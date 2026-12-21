@@ -170,8 +170,10 @@ class HazelcastOperatorReadinessTest {
             readiness.prepare(original,CAPACITIES,List.of("a","b"),() -> {});
             for (var binding : original.bindings()) {
                 Object key = binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? List.of("key") : "key";
-                var map = f.a.getMap(binding.mapName()); map.set(key,"value"); map.evictAll();
-                assertThat(f.b.getMap(binding.mapName()).get(key)).isEqualTo("value");
+                var map = f.a.getMap(binding.mapName());
+                map.set(key, valueFor(binding, "value"));
+                map.evictAll();
+                assertThat(readValue(f.b.getMap(binding.mapName()).get(key))).isEqualTo("value");
                 assertThat(f.b.getConfig().getMapConfigs()).containsKey(binding.configurationPattern());
             }
         }
@@ -183,7 +185,7 @@ class HazelcastOperatorReadinessTest {
             var old = manifest(1); readiness.prepare(old,CAPACITIES,List.of("a","b"),() -> {});
             for (var binding : old.bindings()) {
                 Object key = binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? List.of("key") : "key";
-                f.a.getMap(binding.mapName()).set(key,"retained");
+                f.a.getMap(binding.mapName()).set(key, valueFor(binding, "retained"));
             }
             assertThat(f.bytes.values).isNotEmpty(); int coldSize = f.bytes.values.size();
             readiness.releaseHot(old);
@@ -196,13 +198,13 @@ class HazelcastOperatorReadinessTest {
             var next = manifest(2); readiness.prepare(next,CAPACITIES,List.of("a","b"),() -> {});
             for (var binding : next.bindings()) {
                 Object key = binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? List.of("key") : "key";
-                assertThat(f.b.getMap(binding.mapName()).get(key)).isEqualTo("retained");
+                assertThat(readValue(f.b.getMap(binding.mapName()).get(key))).isEqualTo("retained");
             }
             readiness.releaseHot(old);
             for (var binding : next.bindings()) {
                 Object key = binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? List.of("key") : "key";
                 f.a.getMap(binding.mapName()).evictAll();
-                assertThat(f.b.getMap(binding.mapName()).get(key)).isEqualTo("retained");
+                assertThat(readValue(f.b.getMap(binding.mapName()).get(key))).isEqualTo("retained");
                 var first = binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE
                         ? f.registryA.nest(binding.mapName(),"cache") : f.registryA.join(binding.mapName());
                 var second = binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE
@@ -211,6 +213,20 @@ class HazelcastOperatorReadinessTest {
             }
             assertThat(f.bytes.values).hasSize(coldSize);
         }
+    }
+
+    private static Object valueFor(OperatorMapBinding binding, String value) {
+        if (binding.placement().resource() != OperatorPlacement.Resource.NEST_STATE) return Map.of("value", value);
+        var root = new io.tapstate.runtime.engine.nest.RootAssembly();
+        root.applyRoot(Map.of("value", value), new io.tapstate.core.event.SourceOrder(1, 1));
+        return root;
+    }
+
+    private static Object readValue(Object value) {
+        if (value instanceof io.tapstate.runtime.engine.nest.RootAssembly root) {
+            return root.render(List.of()).orElseThrow().get("value");
+        }
+        return ((Map<?, ?>) value).get("value");
     }
 
     @Test void releaseNeverCreatesAnAbsentHotMapAndRefusesForgedCoordinatesBeforeCleanup() {

@@ -742,18 +742,16 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         if (captured.isEmpty()) return Map.of();
         captured.forEach(this::requireKey);
         return transaction(false, (store, session) -> {
-            for(var key:captured)if(key.type()==WorkloadClaimType.CAPTURE || key.type()==WorkloadClaimType.VALIDATION)storedScope(session,key);
-            Map<Document, WorkloadClaimKey> pipelines = new LinkedHashMap<>();
-            for (var key : captured) if (key.type() == WorkloadClaimType.PIPELINE_ACTUATION) pipelines.put(MongoWorkloadClaimStore.id(key), key);
-            if (!pipelines.isEmpty()) {
-                try (var rows = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session,
-                        new Document("_id", new Document("$in", List.copyOf(pipelines.keySet())))).iterator()) {
-                    while (rows.hasNext()) {
-                        var row = rows.next(); decodeScope(row, pipelines.get(row.get("_id")));
-                    }
-                }
+            for (var key : captured) {
+                if (key.type() == WorkloadClaimType.VALIDATION) storedScope(session, key);
             }
-            return store.readAll(captured);
+            return store.readAll(captured, (key, row) -> {
+                switch (key.type()) {
+                    case CAPTURE -> MongoCaptureCachePreparations.requirePreparation(row, key, scope);
+                    case PIPELINE_ACTUATION -> decodeScope(row, key);
+                    default -> { /* No extra row validation. */ }
+                }
+            });
         });
     }
 

@@ -8,8 +8,6 @@ import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.core.lifecycle.NestStateReading;
 import io.tapstate.core.lifecycle.NestStateWindow;
 import io.tapstate.spi.store.KeyedStateStore;
-import java.io.ByteArrayOutputStream;
-import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -109,7 +107,7 @@ class ColdPartitionRatioDiagnosticTest {
 
     private static void assertLoadedValues(Map<Object, Object> found, List<Object> keys) {
         assertThat(found).hasSize(8);
-        keys.forEach(key -> assertThat(found).containsEntry(key, "value-" + key));
+        keys.forEach(key -> assertThat(found).containsEntry(key, Map.of("value", "value-" + key)));
     }
 
     private static void emit(int repeat, String phase, int partitions, int coldKeys,
@@ -147,13 +145,13 @@ class ColdPartitionRatioDiagnosticTest {
             store.loadAll(List.of("absent-a", "absent-b"));
             assertThat(stats.counted(namespace).keyAccesses()).isEqualTo(4);
             assertThat(stats.counted(namespace).coldKeys()).isEqualTo(4);
-            store.save("first-carried-write", "value");
+            store.save("first-carried-write", Map.of("value", "first"));
             assertThat(stats.counted(namespace).keyAccesses()).isEqualTo(5);
             assertThat(stats.counted(namespace).coldKeys()).isEqualTo(5);
-            store.save("known-absent", "value", true);
+            store.save("known-absent", Map.of("value", "other"), true);
             assertThat(stats.counted(namespace).keyAccesses()).isEqualTo(6);
             assertThat(stats.counted(namespace).coldKeys()).isEqualTo(5);
-            assertThat(store.load("first-carried-write")).isEqualTo("value");
+            assertThat(store.load("first-carried-write")).isEqualTo(Map.of("value", "first"));
             assertThat(stats.counted(namespace).keyAccesses()).isEqualTo(7);
             assertThat(stats.counted(namespace).coldKeys()).isEqualTo(5);
         } finally {
@@ -196,10 +194,8 @@ class ColdPartitionRatioDiagnosticTest {
     private static final class Backend implements KeyedStateStore {
         private final Map<String, Map<String, byte[]>> values = new ConcurrentHashMap<>();
         private final Map<String, List<List<String>>> loads = new ConcurrentHashMap<>();
-        void seed(String namespace, Object key, Object value) throws Exception {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            try (ObjectOutputStream out = new ObjectOutputStream(bytes)) { out.writeObject(value); }
-            save(namespace, NestStateKeys.nameOf(key), bytes.toByteArray());
+        void seed(String namespace, Object key, String value) {
+            save(namespace, NestStateKeys.nameOf(key), NestStateEncoding.encode(Map.of("value", value)));
         }
         synchronized int calls(String namespace) { return loads.getOrDefault(namespace, List.of()).size(); }
         synchronized List<String> loadedKeys(String namespace) {

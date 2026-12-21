@@ -15,9 +15,11 @@ import com.mongodb.client.model.WriteModel;
 import com.mongodb.client.result.UpdateResult;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogBatch;
 import io.tapstate.spi.store.SrsLogBounds;
+import io.tapstate.spi.store.SrsLogDetails;
 import io.tapstate.spi.store.SrsLogRecord;
 import io.tapstate.spi.store.SrsLogStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -76,6 +78,11 @@ public final class MongoSrsLogStore implements SrsLogStore {
     private static final String SEQ = "seq";
     private static final String LARGEST_SEQUENCE = "largestSequence";
     private static final String TRIMMED_THROUGH = "trimmedThrough";
+    private static final String MAX_TRIMMED_EVENT_TIME = "maxTrimmedEventTime";
+    private static final String TRIMMED_TIME_COMPLETE = "trimmedTimeComplete";
+    private static final int TRIM_BATCH_SIZE = 512;
+    private static final int DAILY_RETENTION_DAYS = 30;
+    private static final long DAILY_COVERAGE = Long.MIN_VALUE;
     private static final String BOUNDS_PREFIX = "srs-log-bounds:";
 
     private static final TransactionOptions DURABLE_APPEND = TransactionOptions.builder()
@@ -95,6 +102,10 @@ public final class MongoSrsLogStore implements SrsLogStore {
     private final MongoCollection<Document> boundsCollection;
     private final boolean split;
     private final MongoSrsModelStore models;
+    private final MongoCollection<Document> gaps;
+    private static final String LAST_RETIRED_TIME = "lastRetiredTime";
+    private final MongoCollection<Document> daily;
+    private final java.time.Clock clock;
 
     public MongoSrsLogStore(MongoCollection<Document> collection) {
         this(null, collection, null);
@@ -124,11 +135,18 @@ public final class MongoSrsLogStore implements SrsLogStore {
     /** As above, with the fenced append's validation proved once per {@code lease} rather than on every transaction. */
     MongoSrsLogStore(MongoClient client, MongoCollection<Document> events, MongoCollection<Document> bounds,
             MongoCollection<Document> workloadClaims, MongoSrsModelStore models, MongoSrsLease lease) {
+        this(client, events, bounds, workloadClaims, models, lease, null, java.time.Clock.systemUTC());
+    }
+
+    MongoSrsLogStore(MongoClient client, MongoCollection<Document> events, MongoCollection<Document> bounds,
+            MongoCollection<Document> workloadClaims, MongoSrsModelStore models, MongoSrsLease lease,
+            MongoCollection<Document> daily, java.time.Clock clock) {
         this(Objects.requireNonNull(client, "client"), events, bounds, Objects.requireNonNull(workloadClaims, "workloadClaims"),
-                true, Objects.requireNonNull(models, "models"), Objects.requireNonNull(lease, "lease"));
+                true, Objects.requireNonNull(models, "models"), Objects.requireNonNull(lease, "lease"), daily, clock);
         String database = events.getNamespace().getDatabaseName();
         if (!models.belongsTo(client, database) || !bounds.getNamespace().getDatabaseName().equals(database)
-                || !workloadClaims.getNamespace().getDatabaseName().equals(database)) {
+                || !workloadClaims.getNamespace().getDatabaseName().equals(database)
+                || (daily != null && !daily.getNamespace().getDatabaseName().equals(database))) {
             throw new IllegalArgumentException("SRS events, bounds, claims and models require one cache client and database");
         }
     }
@@ -136,6 +154,12 @@ public final class MongoSrsLogStore implements SrsLogStore {
     private MongoSrsLogStore(MongoClient client, MongoCollection<Document> collection,
             MongoCollection<Document> bounds, MongoCollection<Document> workloadClaims, boolean split, MongoSrsModelStore models,
             MongoSrsLease lease) {
+        this(client, collection, bounds, workloadClaims, split, models, lease, null, java.time.Clock.systemUTC());
+    }
+
+    private MongoSrsLogStore(MongoClient client, MongoCollection<Document> collection,
+            MongoCollection<Document> bounds, MongoCollection<Document> workloadClaims, boolean split, MongoSrsModelStore models,
+            MongoSrsLease lease, MongoCollection<Document> daily, java.time.Clock clock) {
         this.client = client;
         this.split = split;
         this.models = models;
@@ -150,6 +174,10 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 .withReadConcern(ReadConcern.MAJORITY)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.workloadClaims = workloadClaims;
+        this.daily = daily;
+        gaps = daily == null ? null : SystemCollections.SRS_LOG_GAPS.on(
+                client.getDatabase(collection.getNamespace().getDatabaseName()));
+        this.clock = Objects.requireNonNull(clock, "clock");
         if ((client == null) != (workloadClaims == null)) {
             throw new IllegalArgumentException("client and workloadClaims must be supplied together");
         }
@@ -207,6 +235,147 @@ public final class MongoSrsLogStore implements SrsLogStore {
         fenced(fence, session -> collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true)));
     }
 
+    private void appendDailyCount(ClientSession session, String ring, long inserted, boolean fresh) {
+        long day = utcDay();
+        daily.bulkWrite(session, List.of(
+                openDailyCoverage(ring, day, fresh),
+                new UpdateOneModel<>(dailyKey(ring, day),
+                        new Document("$inc", new Document("count", inserted)), new UpdateOptions().upsert(true))));
+    }
+
+    @Override public void openDailyCoverage(String ring, WorkloadClaimFence fence) {
+        if (daily == null) return;
+        if (fence == null || fence.key().type() != WorkloadClaimType.CAPTURE) throw MongoCacheWorkloadClaimStore.claimFenced();
+        transaction(fence, session -> {
+            models.requireCaptureForTrim(session, ring, fence);
+            var observed = splitBounds(session, ring);
+            daily.bulkWrite(session, List.of(openDailyCoverage(ring, utcDay(), observed.largestSequence() == -1)));
+            return null;
+        });
+    }
+
+    private static UpdateOneModel<Document> openDailyCoverage(String ring, long day, boolean complete) {
+        return new UpdateOneModel<>(dailyKey(ring, DAILY_COVERAGE), new Document("$setOnInsert",
+                new Document("firstDay", day).append("firstDayComplete", complete)), new UpdateOptions().upsert(true));
+    }
+
+    @Override public Map<java.time.LocalDate, Long> dailyCounts(String ring, java.time.LocalDate start, java.time.LocalDate end) {
+        long first = start.toEpochDay();
+        long last = end.toEpochDay();
+        if (last < first || last - first >= DAILY_RETENTION_DAYS) throw new IllegalArgumentException("invalid UTC SRS count range");
+        if (daily == null) return Map.of();
+        long today = utcDay();
+        long oldest = Math.max(first, today - DAILY_RETENTION_DAYS + 1);
+        long newest = Math.min(last, today);
+        if (oldest > newest) return Map.of();
+        return transaction(null, session -> {
+            if (models != null) models.checkRing(session, ring, null);
+            var query = new Document("$or", List.of(dailyKey(ring, DAILY_COVERAGE), dailyRange(ring, oldest, newest)));
+            var counts = new java.util.TreeMap<java.time.LocalDate, Long>();
+            Long firstDay = null;
+            boolean firstDayComplete = false;
+            for (var row : daily.find(session, query)) {
+                var id = row.get("_id", Document.class);
+                long at = id.getLong("day");
+                if (at == DAILY_COVERAGE) {
+                    firstDay = row.getLong("firstDay");
+                    firstDayComplete = Boolean.TRUE.equals(row.getBoolean("firstDayComplete"));
+                }
+                else counts.put(java.time.LocalDate.ofEpochDay(at), row.getLong("count"));
+            }
+            if (firstDay == null) return Map.of();
+            long firstCompleteDay = firstDayComplete ? firstDay : firstDay + 1;
+            counts.headMap(java.time.LocalDate.ofEpochDay(firstCompleteDay)).clear();
+            for (long day = Math.max(oldest, firstCompleteDay); day <= newest; day++) {
+                counts.putIfAbsent(java.time.LocalDate.ofEpochDay(day), 0L);
+            }
+            return java.util.Collections.unmodifiableMap(counts);
+        });
+    }
+
+    @Override public Optional<SrsLogDetails> details(String ring, int days) {
+        if (days != 7 && days != 14 && days != 30) throw new IllegalArgumentException("unsupported SRS day range");
+        if (models == null) return Optional.empty();
+        var endpoints = transaction(null, session -> {
+            var boundary = splitBounds(session, ring);
+            long first = boundary.trimmedThrough() + 1;
+            long last = boundary.largestSequence();
+            if (first > last) return new Endpoints(null, last < 0 ? null : last, null, null);
+            var filter = new Document("_id", new Document("$in", List.of(key(ring, first), key(ring, last))));
+            Long firstTime = null;
+            Long lastTime = null;
+            boolean firstPresent = false;
+            for (var row : collection.find(session, filter).projection(new Document("ts", 1))) {
+                long sequence = splitSequence(row);
+                Long time = row.get("ts") instanceof Long value && value > 0 ? value : null;
+                if (sequence == first) {
+                    firstTime = time;
+                    firstPresent = true;
+                }
+                if (sequence == last) lastTime = time;
+            }
+            return new Endpoints(firstPresent ? first : null, last, firstTime, lastTime);
+        });
+        String name = collection.getNamespace().getCollectionName();
+        var statistics = StoreIo.call(() -> {
+            try {
+                return client.getDatabase(collection.getNamespace().getDatabaseName()).runCommand(new Document("collStats", name));
+            } catch (com.mongodb.MongoCommandException unavailable) {
+                return new Document();
+            }
+        });
+        var today = java.time.LocalDate.ofEpochDay(utcDay());
+        return Optional.of(new SrsLogDetails(name, nonnegative(statistics.get("count")), nonnegative(statistics.get("size")),
+                endpoints.first(), endpoints.last(), endpoints.firstTime(), endpoints.lastTime(), endpoints.lastTime(),
+                dailyCounts(ring, today.minusDays(days - 1L), today)));
+    }
+
+    private static Long nonnegative(Object value) {
+        return value instanceof Number number && number.longValue() >= 0 ? number.longValue() : null;
+    }
+
+    @Override public Map<String, Long> lastDurableTimes(java.util.Set<String> rings) {
+        if (rings.isEmpty()) return Map.of();
+        return transaction(null, session -> {
+            var bounds = inspectRetainedBounds(session, client.getDatabase(collection.getNamespace().getDatabaseName()), rings).byRing();
+            var keys = bounds.entrySet().stream().filter(entry -> entry.getValue().largestSequence() > entry.getValue().trimmedThrough())
+                    .map(entry -> key(entry.getKey(), entry.getValue().largestSequence())).toList();
+            if (keys.isEmpty()) return Map.of();
+            var zerosExcluded = new java.util.HashMap<String, Long>();
+            for (var row : collection.find(session, new Document("_id", new Document("$in", keys))).projection(new Document("ts", 1))) {
+                if (row.get("ts") instanceof Long time && time > 0)
+                    zerosExcluded.put(row.get("_id", Document.class).getString("ring"), time);
+            }
+            return Map.copyOf(zerosExcluded);
+        });
+    }
+
+    private record Endpoints(Long first, Long last, Long firstTime, Long lastTime) {}
+
+    @Override public void pruneDailyCounts(String ring, WorkloadClaimFence fence) {
+        if (daily == null) return;
+        if (fence == null || fence.key().type() != WorkloadClaimType.CAPTURE) throw MongoCacheWorkloadClaimStore.claimFenced();
+        transaction(fence, session -> {
+            models.requireCaptureForTrim(session, ring, fence);
+            pruneDaily(session, ring);
+            return null;
+        });
+    }
+
+    private void pruneDaily(ClientSession session, String ring) {
+        if (daily != null) daily.deleteMany(session, dailyRange(ring, DAILY_COVERAGE + 1, utcDay() - DAILY_RETENTION_DAYS));
+    }
+
+    private long utcDay() { return java.time.LocalDate.ofInstant(clock.instant(), java.time.ZoneOffset.UTC).toEpochDay(); }
+
+    private static Document dailyId(String ring, long day) { return new Document("ring", ring).append("day", day); }
+
+    private static Document dailyKey(String ring, long day) { return new Document("_id", dailyId(ring, day)); }
+
+    private static Document dailyRange(String ring, long first, long last) {
+        return new Document("_id", new Document("$gte", dailyId(ring, first)).append("$lte", dailyId(ring, last)));
+    }
+
     private void appendSplit(String ring, long firstSeq, long lastSeq, List<SrsLogRecord> original,
             List<WriteModel<Document>> writes, EvidenceReader reader, boolean useEvidence, EvidenceWriteRejected firstFailure) {
         WorkloadClaimFence fence = reader.fence();
@@ -244,9 +413,13 @@ public final class MongoSrsLogStore implements SrsLogStore {
             var eventWrites = collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
             boolean allNew = eventWrites.getUpserts().size() == original.size();
             if (firstFailure != null && !allNew) throw firstFailure.original;
-            var boundsWrite = localAppend ? appendLocalBounds(ring, lastSeq, fence) : appendBounds(ring, lastSeq);
+            var boundsWrite = localAppend ? appendLocalBounds(ring, firstSeq, lastSeq, fence) : appendSplitBounds(ring, firstSeq, lastSeq);
             var updated = boundsCollection.bulkWrite(session, List.of(boundsWrite));
             if (localAppend && updated.getMatchedCount() != 1) throw MongoCacheWorkloadClaimStore.claimFenced();
+            if (daily != null && !eventWrites.getUpserts().isEmpty()) {
+                appendDailyCount(session, ring, eventWrites.getUpserts().size(),
+                        firstSeq == 0 && eventWrites.getUpserts().getFirst().getIndex() == 0);
+            }
             boolean firstAttempt = attempts.getAndIncrement() == 0;
             boolean identical = eventWrites.getMatchedCount() == original.size() && eventWrites.getModifiedCount() == 0;
             // Disabling new coverage cannot authorize a replacement to inherit older coverage.
@@ -377,6 +550,14 @@ public final class MongoSrsLogStore implements SrsLogStore {
         return bounds(ring).largestSequence();
     }
 
+    @Override public long trimmedThrough(String ring) {
+        if (!split) return bounds(ring).trimmedThrough();
+        if (models != null) models.checkActive();
+        var row = StoreIo.call(() -> boundsCollection.find(new Document("_id", boundsId(ring))).first());
+        if (row == null) throw unreadableSplit("bounds");
+        return decodeSplitBounds(row).trimmedThrough();
+    }
+
     @Override
     public SrsLogBounds ringInitializationBounds(String ring) {
         Objects.requireNonNull(ring,"ring");
@@ -503,23 +684,248 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (originalCaptureFence == null || originalCaptureFence.key().type() != WorkloadClaimType.CAPTURE) {
             throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
         }
-        if (split) {
-            Long trimmed = transaction(originalCaptureFence, session -> {
-                var identity = models == null ? null : models.requireCaptureForTrim(session, ring, originalCaptureFence);
-                SrsLogBounds observed = splitBounds(session, ring);
-                long cut = Math.min(throughSeq, observed.largestSequence());
-                if (cut < 0 || cut <= observed.trimmedThrough()) return null;
-                if (models != null) cut = models.confirmedTrimCut(session,identity,cut);
-                if (cut < 0 || cut <= observed.trimmedThrough()) return null;
-                boundsCollection.updateOne(session, new Document("_id", boundsId(ring)),
-                        new Document("$max", new Document(TRIMMED_THROUGH, cut)));
-                collection.deleteMany(session, ringRange(ring, cut));
-                return cut;
-            });
-            if (trimmed != null && capabilities != null) capabilities.trim(ring, trimmed, originalCaptureFence);
+        if (!split) {
+            trimLegacy(ring, throughSeq, originalCaptureFence);
             return;
         }
-        trimLegacy(ring, throughSeq, originalCaptureFence);
+        long limit = throughSeq;
+        while (true) {
+            long requested = limit;
+            TrimPage page = transaction(originalCaptureFence, session -> {
+                var identity = models == null ? null : models.requireCaptureForTrim(session, ring, originalCaptureFence);
+                var observed = splitBounds(session, ring);
+                long cut = Math.min(requested, observed.largestSequence());
+                if (cut <= observed.trimmedThrough()) return null;
+                if (models != null) cut = models.confirmedTrimCut(session, identity, cut);
+                if (cut <= observed.trimmedThrough()) return null;
+                return retirePage(session, ring, observed, cut, null, identity == null ? null : identity.table(),
+                        () -> models.retentionRoot(session, identity, ring));
+            });
+            if (page == null) return;
+            if (capabilities != null) capabilities.trim(ring, page.through(), originalCaptureFence);
+            if (!page.more()) return;
+            limit = page.limit();
+        }
+    }
+
+    @Override public void trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
+            WorkloadClaimFence fence) {
+        if (models == null || fence == null || fence.key().type() != WorkloadClaimType.CAPTURE) {
+            throw MongoCacheWorkloadClaimStore.claimFenced();
+        }
+        // Freeze the first observed high-water mark. Each page rechecks the claim and retention revision.
+        long limit = Long.MAX_VALUE;
+        while (true) {
+            long requested = limit;
+            TrimPage page = transaction(fence, session -> {
+                var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
+                if (root == null) return null;
+                var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
+                Integer days = selected.daysByTable().get(table);
+                if (days == null) return null;
+                models.requireRetentionRing(root, table, ring);
+                var observed = splitBounds(session, ring);
+                if (selected.trimOnly() && requested == Long.MAX_VALUE) pruneDaily(session, ring);
+                long cut = Math.min(requested, observed.largestSequence());
+                if (cut <= observed.trimmedThrough()) return null;
+                long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
+                return retirePage(session, ring, observed, cut, throughTime, table, () -> root);
+            });
+            if (page == null || !page.more()) return;
+            limit = page.limit();
+        }
+    }
+
+    private record TrimPage(long through, long limit, boolean more) {}
+
+    private TrimPage retirePage(ClientSession session, String ring, SrsLogBounds observed, long limit,
+            Long expiredAt, String table, java.util.function.Supplier<Document> root) {
+        long first = observed.trimmedThrough() + 1;
+        var page = new Retirement(observed);
+        var range = new Document("_id", new Document("$gte", key(ring, first)).append("$lte", key(ring, limit)));
+        // Charge physical rows, not sequence numbers. A hole spanning millions of keys is one index seek.
+        try (var rows = collection.find(session, range).projection(new Document("ts", 1))
+                .sort(new Document("_id", 1)).limit(TRIM_BATCH_SIZE).iterator()) {
+            while (rows.hasNext()) {
+                var row = rows.next();
+                long sequence = splitSequence(row);
+                var time = row.get("ts") instanceof Long value ? value : null;
+                if (sequence != page.through + 1 && !page.cross(session, ring, table, root, sequence, time, expiredAt)) break;
+                // Zero denotes a legacy unknown timestamp. Never pass a malformed or fresh event on expiry.
+                if (expiredAt != null && (time == null || time < 0 || time > 0 && time > expiredAt)) break;
+                page.retire(sequence, time);
+            }
+        }
+        if (page.through > observed.trimmedThrough()) {
+            page.publish(session, ring);
+            collection.deleteMany(session, new Document("_id",
+                    new Document("$gte", key(ring, first)).append("$lte", key(ring, page.through))));
+        }
+        return new TrimPage(page.through, limit, page.through < limit && page.rows == TRIM_BATCH_SIZE);
+    }
+
+    private final class Retirement {
+        private long through;
+        private long maxTime;
+        private boolean complete;
+        private int rows;
+        private Long lastTime;
+        private Document chain;
+        private long confirmed;
+        private String tableName;
+        private final List<Document> missing = new ArrayList<>();
+
+        Retirement(SrsLogBounds observed) {
+            through = observed.trimmedThrough();
+            maxTime = observed.maxTrimmedEventTime();
+            complete = observed.trimmedTimeComplete();
+        }
+
+        void retire(long sequence, Long time) {
+            rows++;
+            through = sequence;
+            lastTime = knownTime(time);
+            if (lastTime == null) complete = false;
+            else maxTime = Math.max(maxTime, lastTime);
+        }
+
+        boolean cross(ClientSession session, String ring, String table, java.util.function.Supplier<Document> root,
+                long next, Long time, Long expiredAt) {
+            // Standalone split stores have no capture models or management policy. Their
+            // caller already supplied an explicit confirmed cut, including a non-zero base.
+            if (models == null && expiredAt == null) {
+                complete = false;
+                return true;
+            }
+            if (gaps == null || table == null || through < 0) return false;
+            if (chain == null) {
+                chain = root.get();
+                tableName = table;
+                var checkpoint = chain.get("checkpoint", Document.class);
+                if (checkpoint == null) return false;
+                var frontier = MongoSrsChainStore.checkpointFrom(checkpoint).tables().get(table);
+                if (frontier == null || !frontier.model().miningChainId().equals(chain.getString("_id"))) return false;
+                confirmed = frontier.sequence();
+            }
+            if (confirmed < next) return false;
+            if (rows == 0) {
+                var boundary = boundsCollection.find(session, new Document("_id", boundsId(ring))).first();
+                lastTime = boundary.getLong(LAST_RETIRED_TIME);
+            }
+            missing.add(new Document("_id", key(ring, through + 1)).append("last", next - 1)
+                    .append("beforeTime", lastTime).append("afterTime", knownTime(time))
+                    .append("recordedAt", clock.millis()).append("reason", expiredAt == null ? "ack" : "expiry"));
+            through = next - 1;
+            complete = false;
+            lastTime = null;
+            return true;
+        }
+
+        void publish(ClientSession session, String ring) {
+            var values = new Document(TRIMMED_THROUGH, through).append(MAX_TRIMMED_EVENT_TIME, maxTime)
+                    .append(TRIMMED_TIME_COMPLETE, complete).append(LAST_RETIRED_TIME, lastTime);
+            boundsCollection.updateOne(session, new Document("_id", boundsId(ring)), new Document("$set", values));
+            if (!missing.isEmpty()) {
+                var expires = new java.util.Date(clock.millis() + GAP_HISTORY_MILLIS);
+                missing.forEach(row -> row.put("retireAt", expires));
+                gaps.insertMany(session, missing);
+                recordNotice(session, ring, chain.getString("_id"), tableName, missing);
+            }
+        }
+    }
+
+    private static Long knownTime(Long time) { return time != null && time > 0 ? time : null; }
+
+    @Override public List<Gap> gaps(String ring, Long before, int limit) {
+        if (limit < 1 || limit > 513) throw new IllegalArgumentException("invalid gap page size");
+        if (gaps == null || before != null && before <= 0) return List.of();
+        return transaction(null, session -> {
+            splitBounds(session, ring);
+            var filter = ringRange(ring, before == null ? Long.MAX_VALUE : before - 1);
+            var result = new ArrayList<Gap>();
+            for (var doc : gaps.find(session, filter).sort(new Document("_id", -1)).limit(limit)) {
+                result.add(new Gap(splitSequence(doc), doc.getLong("last"), doc.getLong("beforeTime"),
+                        doc.getLong("afterTime"), doc.getLong("recordedAt"), doc.getString("reason")));
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    private static final long GAP_HISTORY_MILLIS = java.time.Duration.ofDays(30).toMillis();
+    private static final long GROUP_MILLIS = java.time.Duration.ofMinutes(5).toMillis();
+
+    // A due digest is immutable across retries. While its delivery is pending, coalesce all
+    // later intervals into one successor. A missing receiver cannot grow a queue per table.
+    private void recordNotice(ClientSession session, String ring, String chain, String table, List<Document> ranges) {
+        var key = new Document("_id", new Document("notice", ring));
+        var state = gaps.find(session, key).first();
+        long now = clock.millis();
+        if (state == null) state = new Document(key).append("chain", chain).append("table", table).append("ring", ring);
+        state.remove("retireAt");
+        if (!state.containsKey("due")) {
+            state.put("due", Math.max(now, state.get("nextAllowed", 0L)));
+        }
+        String slot = state.containsKey("current") && state.getLong("due") <= now ? "following" : "current";
+        var summary = state.get(slot, Document.class);
+        var first = ranges.getFirst();
+        var last = ranges.getLast();
+        if (summary == null) {
+            summary = new Document("first", splitSequence(first)).append("beforeTime", first.get("beforeTime"))
+                    .append("count", 0L).append("intervals", 0L).append("largest", 0L);
+            state.put(slot, summary);
+        }
+        long count = summary.getLong("count");
+        long largest = summary.getLong("largest");
+        for (var range : ranges) {
+            long size = range.getLong("last") - splitSequence(range) + 1;
+            count = Math.addExact(count, size);
+            largest = Math.max(largest, size);
+        }
+        summary.put("intervals", summary.getLong("intervals") + ranges.size());
+        summary.put("count", count);
+        summary.put("largest", largest);
+        summary.put("last", last.getLong("last"));
+        summary.put("afterTime", last.get("afterTime"));
+        gaps.replaceOne(session, key, state,
+                new com.mongodb.client.model.ReplaceOptions().upsert(true));
+    }
+
+    @Override public List<GapNotice> dueGapNotices(int limit) {
+        if (limit < 1 || limit > 64) throw new IllegalArgumentException("invalid notice limit");
+        if (gaps == null) return List.of();
+        return transaction(null, session -> {
+            var result = new ArrayList<GapNotice>();
+            for (var row : gaps.find(session, new Document("due", new Document("$lte", clock.millis())))
+                    .sort(new Document("due", 1).append("_id", 1)).limit(limit)) {
+                var current = row.get("current", Document.class);
+                result.add(new GapNotice(row.getString("ring"), row.getString("chain"), row.getString("table"),
+                        current.getLong("first"), current.getLong("last"), current.getLong("count"),
+                        current.getLong("intervals"), current.getLong("largest"), current.getLong("beforeTime"),
+                        current.getLong("afterTime"), row.getLong("due")));
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    @Override public void acknowledgeGapNotice(GapNotice notice) {
+        transaction(null, session -> {
+            var key = new Document("_id", new Document("notice", notice.ring())).append("due", notice.due())
+                    .append("current.first", notice.first()).append("current.last", notice.last());
+            var state = gaps.find(session, key).first();
+            if (state == null) return null;
+            long now = clock.millis();
+            state.put("nextAllowed", now + GROUP_MILLIS);
+            if (state.containsKey("following")) {
+                state.put("current", state.remove("following"));
+                state.put("due", now + GROUP_MILLIS);
+            } else {
+                state.remove("current");
+                state.remove("due");
+                state.put("retireAt", new java.util.Date(now + GAP_HISTORY_MILLIS));
+            }
+            gaps.replaceOne(session, key, state);
+            return null;
+        });
     }
 
     private void trimLegacy(String ring, long throughSeq, WorkloadClaimFence fence) {
@@ -566,9 +972,14 @@ public final class MongoSrsLogStore implements SrsLogStore {
         return splitBounds(session, ring, null);
     }
     private SrsLogBounds splitBounds(ClientSession session, String ring, MongoSrsReadFacts facts) {
-        if (models != null) models.checkRing(session, ring, facts);
-        Document stored = facts == null ? boundsCollection.find(session, new Document("_id", boundsId(ring))).first()
-                : facts.bounds(session, boundsCollection, new Document("_id", boundsId(ring)));
+        Document stored;
+        if (models != null) {
+            stored = models.checkRing(session, ring, facts);
+        } else {
+            var filter = new Document("_id", boundsId(ring));
+            stored = facts == null ? boundsCollection.find(session, filter).first()
+                    : facts.bounds(session, boundsCollection, filter);
+        }
         if (stored == null) {
             if (collection.find(session, ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null) throw unreadableSplit("bounds");
             return new SrsLogBounds(-1L, -1L);
@@ -596,12 +1007,26 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 || !(stored.get(LARGEST_SEQUENCE) instanceof Long largest) || !(stored.get(TRIMMED_THROUGH) instanceof Long trimmed)) {
             throw unreadableSplit("bounds");
         }
-        try { return new SrsLogBounds(largest, trimmed); }
+        try {
+            if (stored.containsKey(MAX_TRIMMED_EVENT_TIME)) {
+                return new SrsLogBounds(largest, trimmed, stored.getLong(MAX_TRIMMED_EVENT_TIME),
+                        stored.getBoolean(TRIMMED_TIME_COMPLETE));
+            }
+            return new SrsLogBounds(largest, trimmed);
+        }
         catch (IllegalArgumentException invalid) { throw unreadableSplit("bounds"); }
     }
 
     static boolean validSplitBoundsShape(Document stored) {
-        var keys = stored.keySet();
+        var keys = new java.util.HashSet<>(stored.keySet());
+        if (keys.remove(LAST_RETIRED_TIME) && stored.get(LAST_RETIRED_TIME) != null
+                && !(stored.get(LAST_RETIRED_TIME) instanceof Long)) return false;
+        if (keys.contains(MAX_TRIMMED_EVENT_TIME) || keys.contains(TRIMMED_TIME_COMPLETE)) {
+            if (!(stored.get(MAX_TRIMMED_EVENT_TIME) instanceof Long)
+                    || !(stored.get(TRIMMED_TIME_COMPLETE) instanceof Boolean)) return false;
+            keys.remove(MAX_TRIMMED_EVENT_TIME);
+            keys.remove(TRIMMED_TIME_COMPLETE);
+        }
         return keys.equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH))
                 || (keys.equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH, MongoSrsAppendFences.FIELD))
                         && MongoSrsAppendFences.validStamp(stored.get(MongoSrsAppendFences.FIELD)));
@@ -713,8 +1138,18 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 new UpdateOptions().upsert(true));
     }
 
-    private static UpdateOneModel<Document> appendLocalBounds(String ring, long lastSeq, WorkloadClaimFence fence) {
-        var filter = new Document("_id", boundsId(ring)).append(MongoSrsAppendFences.FENCE, WorkloadClaimDocuments.stored(fence));
+    private static UpdateOneModel<Document> appendSplitBounds(String ring, long firstSeq, long lastSeq) {
+        return new UpdateOneModel<>(appendRange(ring, firstSeq),
+                new Document("$max", new Document(LARGEST_SEQUENCE, lastSeq))
+                        .append("$setOnInsert", new Document(TRIMMED_THROUGH, -1L)), new UpdateOptions().upsert(true));
+    }
+
+    private static Document appendRange(String ring, long firstSeq) {
+        return new Document("_id", boundsId(ring)).append(TRIMMED_THROUGH, new Document("$lt", firstSeq));
+    }
+
+    private static UpdateOneModel<Document> appendLocalBounds(String ring, long firstSeq, long lastSeq, WorkloadClaimFence fence) {
+        var filter = appendRange(ring, firstSeq).append(MongoSrsAppendFences.FENCE, WorkloadClaimDocuments.stored(fence));
         // Even an idempotent retry must write the fence document and conflict with revocation.
         var update = new Document("$max", new Document(LARGEST_SEQUENCE, lastSeq))
                 .append("$inc", new Document(MongoSrsAppendFences.WRITES, 1L));
@@ -782,6 +1217,13 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (record.after() != null) {
             document.append("after", RowImages.toDocument(record.after()));
         }
+        if (record.rowDelta() != null) {
+            var delta = record.rowDelta();
+            var evidence = new Document("key", delta.stableKey())
+                    .append("set", delta.assignments()).append("unset", delta.removals());
+            if (delta.completeImages()) evidence.append("completeImages", true);
+            document.append("rowDelta", evidence);
+        }
         return document;
     }
 
@@ -795,11 +1237,18 @@ public final class MongoSrsLogStore implements SrsLogStore {
                     rowImage(document, "after"),
                     document.getLong("schemaVer"),
                     readFence(document.get("captureFence", Document.class)),
-                    document.containsKey("epoch") ? document.getLong("epoch") : 0L);
+                    document.containsKey("epoch") ? document.getLong("epoch") : 0L,
+                    readRowDelta(document.get("rowDelta", Document.class)));
         } catch (RuntimeException e) {
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", String.valueOf(document.get("_id")), "field", "record"), e);
         }
+    }
+
+    private static RowDelta readRowDelta(Document document) {
+        return document == null ? null : new RowDelta(document.getString("key"),
+                document.getList("set", String.class), document.getList("unset", String.class),
+                document.getBoolean("completeImages", false));
     }
 
     private static Map<String, Object> rowImage(Document document, String field) {

@@ -110,13 +110,17 @@ final class NativePipelineRecovery {
         var sources=new LinkedHashMap<String,SourceResource>();
         for(String source:pipeline.sourceIds())sources.put(source,StoredArtifacts.requireSource(snapshot,source));
         var scope = pass.scope();
+        if (views instanceof io.tapstate.adapters.mongostore.MongoCacheDomain cache) {
+            var retained = cache.retainedSourceRoutes(scope, () -> pass.requirePipeline(id));
+            models = models.withDirectOverrides(RetainedSourceRoutes.directOverrides(authored, pipeline, sources, retained));
+        }
         var inputs = models.preparationInputs(scope, authored, pipeline, sources);
         Optional<PipelineCacheRecovery> summary;
         try {
             summary = configuration.cacheRecoveries().readForCaptureStartup(id);
         } catch (RuntimeException failure) {
             // Report the source refusal first, even when CONFIG cannot choose the startup branch.
-            preparer.verifyRetainedSources(scope, inputs);
+            preparer.verifyRetainedSources(scope, inputs, readMode(authored));
             throw failure;
         }
         if (summary.isEmpty()) {
@@ -126,7 +130,7 @@ final class NativePipelineRecovery {
             var targets = new ArrayList<SinkPreparationStore.Input>();
             var layout = new ArrayList<SinkPreparationStore.MatchLayout>();
             var retained = captures.retainedPlanningModels(pass, snapshot, models, guard -> {
-                var sinks = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, original, guard);
+                var sinks = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, readMode(authored), original, guard);
                 targets.addAll(sinks.targets());
                 layout.addAll(sinks.layout());
                 return sinks.hasPreparedModels();
@@ -143,7 +147,7 @@ final class NativePipelineRecovery {
             return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, candidate);
         }
         // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
-        var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, pass.claim(),
+        var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, readMode(authored), pass.claim(),
                 () -> pass.requirePipeline(id));
         if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
         if(!summary.orElseThrow().targetScope().equals(scope))throw fenced();
@@ -336,6 +340,7 @@ final class NativePipelineRecovery {
                 || !plan.manifest().dependencyHash().equals(inspected.manifest().dependencyHash())
                 || !plan.manifest().affectedPipelineIds().equals(inspected.manifest().affectedPipelineIds()))throw fenced();
     }
+    private static ReadMode readMode(PipelineResource pipeline){return ReadMode.effective(pipeline);}
     private void requireAvailable(){active.run();if(!available.getAsBoolean())throw fenced();}
     private static TapstateException fenced(){return new TapstateException(IoError.PIPELINE_INTENT_FENCED,Map.of(),null);}
 }

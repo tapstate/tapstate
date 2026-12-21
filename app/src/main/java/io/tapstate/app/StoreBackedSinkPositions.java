@@ -4,7 +4,6 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
-import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.SrsConsumerId;
@@ -53,16 +52,16 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
             sources.put(binding, source);
             resolve(pipeline, binding, source, nativeStore != null).ifPresent(value -> resolutions.put(binding, value));
         }
-        Map<String, Optional<CapturePreparation>> captures = new LinkedHashMap<>();
+        Map<String, Optional<ThreeLayerStorePort.SinkObservationRoute>> routes = new LinkedHashMap<>();
         Map<String, String> positions = new LinkedHashMap<>();
         resolutions.forEach((binding, resolution) -> {
             var ref = pipeline.sourceReference(binding);
             boolean direct = ref instanceof io.tapstate.core.model.SourceRef.Spec spec && !spec.srs();
             if (nativeStore != null && !direct && (pipeline.settings() == null
                     || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)) {
-                var prepared = nativeStore.sinkObservationCapture(scope, sources.get(binding), resolution);
-                captures.put(binding, prepared);
-                prepared.flatMap(value -> nativeStore.sharedSinkOffset(scope, value, binding))
+                var route = nativeStore.sinkObservationRoute(scope, sources.get(binding), resolution);
+                routes.put(binding, route);
+                route.flatMap(value -> nativeStore.sinkObservationOffset(scope, value, binding))
                         .ifPresent(offset -> addLabeledPositions(positions, binding, resolution, resolutions.values(), offset));
                 return;
             }
@@ -83,8 +82,8 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
                         || !resolve(pipeline, binding, source, true).equals(Optional.ofNullable(resolutions.get(binding))))
                     throw ThreeLayerStorePort.refused();
             });
-            captures.forEach((binding, prepared) -> {
-                if (!prepared.equals(nativeStore.sinkObservationCapture(scope, sources.get(binding), resolutions.get(binding))))
+            routes.forEach((binding, route) -> {
+                if (!route.equals(nativeStore.sinkObservationRoute(scope, sources.get(binding), resolutions.get(binding))))
                     throw ThreeLayerStorePort.refused();
             });
         });

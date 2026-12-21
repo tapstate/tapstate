@@ -45,6 +45,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final SrsChainStore chains;
     private final SrsModelStore models;
     private final SrsLogStore log;
+    private final boolean indexed;
+    private final List<SrsCaptureCheckpoint> pendingIndexBatches = new ArrayList<>();
+    private long pendingIndexBytes;
     private final HazelcastInstance member;
     private final Runnable guard;
     private final boolean positionEditsRestricted;
@@ -107,6 +110,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         this.chains = stores.chains().guardedBy(this::requireActive);
         this.models = stores.models().guardedBy(this::requireActive);
         this.log = stores.log();
+        this.indexed = stores.batchCheckpoints().available();
         this.revision = opened.checkpointRevision();
         this.checkpointInEpoch = opened.checkpoint() != null && opened.checkpoint().position().order().epoch() == opened.epoch();
         this.batchOrder = checkpointInEpoch ? Math.max(0, opened.checkpoint().position().order().seq()) : 0;
@@ -244,6 +248,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                         ? prior.sequence()
                         : saved.ddlSequence() - 1;
         frontiers.put(table, new SrsTableCheckpoint(key, sequence));
+        log.openDailyCoverage(saved.ringName(), fence);
     }
 
     /** Starts only once; a snapshot preparation receipt cannot replace this CDC session's own callback. */
@@ -355,7 +360,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         ready();
         if (opened.pendingFreshFull() != null) return;
         if (opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch()) {
-            pendingCheckpoint = checkpointAt(new ChainPosition(SourceOrder.snapshotRow(opened.epoch()), position.token()));
+            remember(checkpointAt(new ChainPosition(SourceOrder.snapshotRow(opened.epoch()), position.token())));
             flushCheckpoint();
         }
     }
@@ -369,9 +374,11 @@ public final class SrsCaptureWriter implements AutoCloseable {
             if (model == null) throw new TapstateException(CaptureError.EVENT_TABLE_NOT_SELECTED, Map.of("table", event.src()), null);
             // The connector's DDL origin is not a complete structural model or an ordered model boundary.
             if (event.op() == Op.DDL || event.op() == Op.READ) throw unavailable(event.src());
+            if (event.ts() <= 0) throw new TapstateException(CaptureError.SRS_EVENT_TIME_UNAVAILABLE,
+                    Map.of("chain", opened.miningChainId(), "table", event.src()), null);
             SourcePosition token = i == events.size() - 1 ? position.orElse(null) : null;
             selected.computeIfAbsent(event.src(), ignored -> new ArrayList<>()).add(new SrsItem(token, event.op(), event.ts(),
-                    event.before(), event.after(), model.key().modelVersion(), fence, opened.epoch()));
+                    event.before(), event.after(), model.key().modelVersion(), fence, opened.epoch(), event.rowDelta()));
         }
         // Validate every table and model before admitting the first share of this source batch.
         for (var entry : selected.entrySet()) {
@@ -384,8 +391,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
         position.ifPresent(token -> {
             if (batchOrder >= Long.MAX_VALUE - 1) throw unproven();
             long next = batchOrder + 1;
-            pendingCheckpoint = checkpointAt(new ChainPosition(new SourceOrder(opened.epoch(), next), token.token()));
-            if (!batchCheckpoints || !checkpointInEpoch) flushCheckpoint();
+            remember(checkpointAt(new ChainPosition(new SourceOrder(opened.epoch(), next), token.token())));
+            if (!batchCheckpoints || !checkpointInEpoch
+                    || pendingIndexBatches.size() == SrsBatchCheckpointStore.MAX_BATCHES) flushCheckpoint();
             batchOrder = next;
         });
     }
@@ -394,16 +402,39 @@ public final class SrsCaptureWriter implements AutoCloseable {
         return new SrsCaptureCheckpoint(position, Map.copyOf(frontiers), positionEditsRestricted);
     }
 
+    private void remember(SrsCaptureCheckpoint checkpoint) {
+        if (indexed) {
+            long bytes = SrsBatchCheckpointStore.evidenceBytes(chainId, opened.captureId(), checkpoint);
+            if (bytes > SrsBatchCheckpointStore.MAX_EVIDENCE_BYTES) throw unproven();
+            if (pendingIndexBytes + bytes > SrsBatchCheckpointStore.MAX_EVIDENCE_BYTES) flushCheckpoint();
+            pendingIndexBatches.add(checkpoint);
+            pendingIndexBytes += bytes;
+        }
+        pendingCheckpoint = checkpoint;
+    }
+
     synchronized void flushCheckpoint() {
         var expected = pendingCheckpoint;
         if (expected == null) return;
         requireActive();
-        SrsChainState saved = chains.checkpoint(opened.miningChainId(), revision, expected, fence).orElseThrow(this::unproven);
+        var receipt = indexed
+                ? chains.checkpointWithIndex(chainId, revision, List.copyOf(pendingIndexBatches), fence)
+                : chains.checkpoint(chainId, revision, expected, fence);
+        SrsChainState saved = receipt.orElseThrow(this::unproven);
         if (!expected.equals(saved.checkpoint()) || saved.checkpointRevision() != revision + 1) throw unproven();
         requireActive();
         revision = saved.checkpointRevision();
         checkpointInEpoch = true;
         pendingCheckpoint = null;
+        pendingIndexBatches.clear();
+        pendingIndexBytes = 0;
+    }
+
+    void pruneDailyCounts() {
+        guard.run();
+        for (String table : opened.servingTables()) {
+            log.pruneDailyCounts(SrsRingbuffer.ringName(opened.miningChainId(), table), fence);
+        }
     }
 
     synchronized void finishCheckpointing() {

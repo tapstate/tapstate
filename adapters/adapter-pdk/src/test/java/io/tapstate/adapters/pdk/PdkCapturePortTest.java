@@ -462,6 +462,32 @@ class PdkCapturePortTest {
     }
 
     @Test
+    void aReplicaCoveredPreparedTablePinsItsSeamWithoutReadingConnectorRows(@TempDir Path dir) {
+        String key = "replica-covered-read-" + java.util.UUID.randomUUID();
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        System.getProperties().put(key, reads);
+        var observed = new AtomicReference<SourcePosition>();
+        var request = new io.tapstate.spi.capture.SnapshotPreparation(7, null);
+        var jar = Synthetic.retryingSnapshotSource(dir, key, true);
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.RetryingSnapshotSource", null))
+                     .withReplicaCoveredSnapshotTables(java.util.Set.of("t1"))
+                     .withSnapshotPreparation((preparation, seam, tables) -> {
+                         assertThat(preparation).isEqualTo(request);
+                         assertThat(tables).containsOnlyKeys("t1");
+                         observed.set(seam);
+                     });
+             var session = port.snapshotSession(config("t1"), request);
+             var batch = session.read("t1")) {
+            assertThat(observed.get()).isNotNull();
+            assertThat(batch.seam()).contains(observed.get());
+            assertThat(batch.hasNext()).isFalse();
+            assertThat(reads).hasValue(0);
+        } finally {
+            System.getProperties().remove(key);
+        }
+    }
+
+    @Test
     void closingSessionWakesFullReadAheadBeforeStoppingConnector() throws Exception {
         String connectorId = "stop-awaiting-read-" + System.nanoTime();
         Path classes = Path.of(StopAwaitingReadSource.class.getProtectionDomain()

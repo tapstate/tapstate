@@ -10,6 +10,9 @@ public interface SourceChangeGuard {
     void beforeBatch(Iterable<Envelope> rows);
     void poll();
 
+    /** Opt in only when the original event's exact assignments are needed for move admission. */
+    default boolean needsUpdateEvidence() { return false; }
+
     @FunctionalInterface
     interface Factory extends Serializable {
         SourceChangeGuard open(Processor.Context context);

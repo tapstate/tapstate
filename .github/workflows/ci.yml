@@ -1097,6 +1097,7 @@ jobs:
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh
           bash .github/scripts/connector-workflow-smoke.sh
+          python3 -B .github/scripts/maven-cache-state-smoke.py
           bash .github/scripts/ci-shard-smoke.sh
           bash .github/scripts/ci-aggregate-smoke.sh
           bash .github/scripts/ci-shape-smoke.sh

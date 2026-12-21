@@ -539,13 +539,18 @@ class OnPremMcpModeSwitchTest {
         }
 
         @Bean
-        ApplyService applyService(ArtifactStore store) {
+        AuditGate auditGate() {
+            return new AuditGate(record -> { }, Clock.systemUTC());
+        }
+
+        @Bean
+        ApplyService applyService(ArtifactStore store, AuditGate audit) {
             TapstateCatalog catalog = TapstateCatalog.load();
             SchemaStore schemas = new SchemaStore() {
                 @Override public void save(DiscoveredSourceModel discovered) { }
                 @Override public Optional<DiscoveredSourceModel> get(String connectionId) { return Optional.empty(); }
             };
-            return new ApplyService(() -> catalog, store, new AuditGate(record -> { }, Clock.systemUTC()),
+            return new ApplyService(() -> catalog, store, audit,
                     schemas, PlanAdvisories.none(), SchemaDerivation.none());
         }
 

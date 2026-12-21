@@ -17,6 +17,7 @@ import org.bson.Document;
 final class MongoAlertCoordinator implements AlertStore {
     private static final int MAX_DEFINITIONS = 1000;
     private static final String CLUSTER_NODE_KIND = "cluster-node";
+    private static final String REVISION_FIELD = "revision";
     private final MongoConfigurationDomain domain;private final MongoDatabase db;private final SourceConfigCipherProvider keys;
     private final MongoConfigurationArtifactStore artifacts;private final MongoConfigurationSecurityStores security;
     private final MongoStorageBindingStore bindings;private final Host host;private final Clock clock;private final AlarmTypeCatalog catalog;
@@ -92,9 +93,9 @@ final class MongoAlertCoordinator implements AlertStore {
         });
     }
     /** New versions may add the missing default to a bound CONFIG with the current alert capability. */
-    void ensureCacheRttRule() {
+    void ensureBuiltinRule(String typeId) {
         var candidate = MongoAlertConfigurationStore.initialRules(host.scope(), host.deployment(), clock.instant()).stream()
-                .filter(rule -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(rule.typeId())).findFirst().orElseThrow();
+                .filter(rule -> typeId.equals(rule.typeId())).findFirst().orElseThrow();
         String id = candidate.header().identity().id();
         domain.alertTransaction(new MongoReadBudget(Duration.ofSeconds(10)), session -> {
             host.locallyActive().run();
@@ -711,6 +712,16 @@ final class MongoAlertCoordinator implements AlertStore {
         return same ? Optional.empty() : Optional.of(planning());
     }
 
+    @Override public Optional<Planning> planningIfVersionChanged(PlanVersion expected) {
+        Objects.requireNonNull(expected);
+        boolean same = poll((session, version) -> {
+            ConfigurationVersion.validateAlertState(version, true);
+            return version.getLong(REVISION_FIELD) == expected.configurationRevision()
+                    && version.getLong(ConfigurationVersion.ALERT_FENCE) == expected.alertFence();
+        });
+        return same ? Optional.empty() : Optional.of(planning());
+    }
+
     private Document planningVersion(ClientSession session){
         var version=SystemCollections.CONFIGURATION_VERSION.on(db).find(session,new Document("_id",ConfigurationVersion.ID)).first();
         ConfigurationVersion.validateAlertState(version,true);return version;
@@ -758,8 +769,14 @@ final class MongoAlertCoordinator implements AlertStore {
         var schedules=new LinkedHashMap<AlertSchedule.Key,Stored<AlertSchedule.Record>>();boolean isolated=false;
         var low=MongoAlertDeliveryCodec.scope(host.scope()).append("subjectKind",new org.bson.types.MinKey());
         var high=MongoAlertDeliveryCodec.scope(host.scope()).append("subjectKind",new org.bson.types.MaxKey());
-        var rows=SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(db).find(s,new Document("_id",new Document("$gte",low).append("$lte",high))
-                .append("batch",null).append("retiredAt",null)).hintString("_id_").limit(1001);
+        // Unretired schedules always store cleanupAt == null, so alert_cleanup skips retired history in _id order.
+        var rows=SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(db).find(s,
+                new Document("_id.authorityId",host.scope().authorityId())
+                        .append("_id.clusterId",host.scope().clusterId())
+                        .append("cleanupAt",null)
+                        .append("_id",new Document("$gte",low).append("$lte",high))
+                        .append("batch",null).append("retiredAt",null))
+                .hintString("alert_cleanup").limit(1001);
         int roots=0;try(var iterator=rows.iterator()){while(iterator.hasNext()){var row=iterator.next();if(++roots>1000)throw unreadable("planning-schedules-budget");budget.charge(row);
             try{var id=row.get("_id",Document.class);var key=MongoAlertReads.scheduleKey(id);var v=MongoAlertScheduleCodec.read(key,row);schedules.put(key,new Stored<>(v.recordRevision(),v.value()));}
             catch(TapstateException failure){if(failure.code()!=IoError.DOCUMENT_UNREADABLE)throw failure;isolated=true;}
@@ -839,6 +856,9 @@ final class MongoAlertCoordinator implements AlertStore {
         }else if(resource.kind().equals("source")){
             var row=captured!=null?captured:SystemCollections.SOURCES.on(db).find(s,new Document("_id",resource.id())).first();
             return row==null||!MongoSourceIdentity.read(row).binding().incarnation().equals(resource.incarnation());
+        }else if(resource.kind().equals("srs-log")){
+            var cache = bindings.cachePreparationForTransaction(s).orElseThrow(() -> stale("cache-binding")).authScope();
+            return bindingRemoved(resource.incarnation(), cache.cacheIncarnation(), cache.bindingVersion());
         }else if(resource.kind().equals("cluster-storage")){
             if(resource.id().equals("cache")) {
                 var current=bindings.cachePreparationForTransaction(s).orElseThrow(()->stale("cache-binding"));
@@ -1030,6 +1050,10 @@ final class MongoAlertCoordinator implements AlertStore {
                 if(found==null)throw stale("pipeline-incarnation");artifacts.decode(found);
             }
         } else if(r.kind().equals("cluster")){if(!r.id().equals(host.scope().clusterId())||!r.incarnation().equals(host.setup().installationId()))throw stale("cluster-incarnation");}
+        else if (r.kind().equals("srs-log")) {
+            var cache = bindings.cachePreparationForTransaction(s).orElseThrow(() -> stale("cache-binding")).authScope();
+            if (!r.incarnation().equals(cache.cacheIncarnation() + ":" + cache.bindingVersion())) throw stale("cache-binding");
+        }
         else if(r.kind().equals("cluster-node")||r.kind().equals("cluster-storage")) {
             var proof=host.resourceEvidence().apply(r).orElseThrow(()->stale("resource-capability-unavailable"));if(!r.equals(proof.resource()))throw stale("foreign-resource-proof");
             if(proof instanceof NodeEvidence n){nodeResource(s,r,n);if(!n.expected())throw stale("retired-member");}

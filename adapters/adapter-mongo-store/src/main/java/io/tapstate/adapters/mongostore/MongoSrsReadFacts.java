@@ -4,10 +4,14 @@ import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsSnapshotPin;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -18,6 +22,8 @@ import org.bson.json.JsonWriterSettings;
 
 /** Dependency reads shared only by one read operation in its original transaction callback. */
 final class MongoSrsReadFacts {
+    // Each lookup returns at most two 64 KiB rows, below the BSON response-document limit.
+    private static final int PROOFS_PER_AGGREGATE = 64;
     private record Lookup(SystemCollections table, String filter, boolean idOnly) {}
     private static final JsonWriterSettings EXACT_BSON = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
     private final ClientSession session;
@@ -86,22 +92,43 @@ final class MongoSrsReadFacts {
     }
 
     /** Prefetches the bounded predicates of one retained checkpoint without weakening their decoders. */
-    void prefetchStartupCheckpoint(Document root, io.tapstate.spi.store.SrsCaptureCheckpoint checkpoint) {
+    void prefetchStartupCheckpoint(Document root, SrsCaptureCheckpoint checkpoint) {
         prefetchStartupCheckpoint(root, checkpoint, null);
     }
 
-    void prefetchStartupCheckpoint(Document root, io.tapstate.spi.store.SrsCaptureCheckpoint checkpoint, SrsSnapshotPin pin) {
+    void prefetchStartupCheckpoint(Document root, SrsCaptureCheckpoint checkpoint, SrsSnapshotPin pin) {
         requireSession(session, database);
         if (checkpoint == null || checkpoint.tables().isEmpty() || checkpoint.tables().size() > 8) {
             prefetchSnapshotReferences(root, pin);
             return;
         }
-        var requested = new java.util.LinkedHashMap<Lookup, Query>();
+        var requested = new LinkedHashMap<Lookup, Query>();
+        if (!addCheckpointReferences(root, checkpoint, requested)) return;
+        addSnapshotReferences(root, pin, requested);
+        prefetchStartupProofs(root, List.copyOf(requested.values()));
+    }
+
+    /** Page proofs use the same exact predicates and reuse only results from this transaction. */
+    void prefetchStatusCheckpoints(Map<Document, SrsCaptureCheckpoint> checkpoints) {
+        if (checkpoints.isEmpty()) return;
+        var requested = new LinkedHashMap<Lookup, Query>();
+        checkpoints.forEach((root, checkpoint) -> {
+            seed(SystemCollections.SRS_CHAINS, root);
+            if (checkpoint != null && checkpoint.tables().size() <= 8) addCheckpointReferences(root, checkpoint, requested);
+        });
+        var anchor = checkpoints.keySet().iterator().next();
+        var queries = new ArrayList<>(requested.values());
+        for (int from = 0; from < queries.size(); from += PROOFS_PER_AGGREGATE) {
+            prefetchStartupProofs(anchor, queries.subList(from, Math.min(from + PROOFS_PER_AGGREGATE, queries.size())));
+        }
+    }
+
+    private boolean addCheckpointReferences(Document root, SrsCaptureCheckpoint checkpoint, Map<Lookup, Query> requested) {
         var contexts = new MongoSrsModelContexts(database, scope);
         for (var at : checkpoint.tables().values()) {
             var key = at.model();
             var head = contexts.head(root, key.table());
-            if (head == null || !(head.get("ringName") instanceof String ring)) return;
+            if (head == null || !(head.get("ringName") instanceof String ring)) return false;
             addQuery(requested, SystemCollections.SRS_MODEL_CONTEXTS,
                     new Document("_id", MongoSrsModelContexts.contextId(key)), false);
             addQuery(requested, SystemCollections.SRS_MODEL_CONTEXTS,
@@ -119,15 +146,14 @@ final class MongoSrsReadFacts {
                         new Document("_id", MongoSrsLogStore.key(ring, at.sequence())), false);
             }
         }
-        addSnapshotReferences(root, pin, requested);
-        prefetchStartupProofs(root, requested);
+        return true;
     }
 
     void prefetchSnapshotReferences(Document root, SrsSnapshotPin pin) {
         requireSession(session, database);
         var requested = new java.util.LinkedHashMap<Lookup, Query>();
         addSnapshotReferences(root, pin, requested);
-        if (requested.size() > 1) prefetchStartupProofs(root, requested);
+        if (requested.size() > 1) prefetchStartupProofs(root, List.copyOf(requested.values()));
     }
 
     private void addSnapshotReferences(Document root, SrsSnapshotPin pin, Map<Lookup, Query> requested) {
@@ -141,12 +167,11 @@ final class MongoSrsReadFacts {
         }
     }
 
-    private void prefetchStartupProofs(Document root, Map<Lookup, Query> requested) {
-        if (requested.isEmpty()) return;
+    private void prefetchStartupProofs(Document root, List<Query> queries) {
+        if (queries.isEmpty()) return;
         var stages = new java.util.ArrayList<Document>();
         stages.add(new Document("$match", new Document("_id", root.get("_id"))));
         stages.add(new Document("$project", new Document("_id", 1)));
-        var queries = java.util.List.copyOf(requested.values());
         for (int i = 0; i < queries.size(); i++) {
             var query = queries.get(i);
             var bytes = new Document("$bsonSize", "$$ROOT");

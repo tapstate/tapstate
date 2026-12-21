@@ -1163,6 +1163,13 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 var mapping = readScopedMapping(session, scope, held != null);
                 if (repeatsPendingClear(session, held, mapping, desired)) return ClearingStopWrite.SAVED;
                 generation = requireGeneration(scope, mapping);
+                if (held != null && !held.deleted() && held.desired().targetState() == PipelineState.STOPPED
+                        && !held.desired().purgeState() && desired != null
+                        && desired.targetState() == PipelineState.RUNNING && desired.purgeState()
+                        && !MongoPipelinePreparationFacts.completedStopClear(
+                                mapping, MongoPipelinePreparationFacts.decode(scope.pipelineId(), mapping, clusterId), held)) {
+                    throw fenced();
+                }
             } else {
                 generation = requireAdmittedScope(session, scope);
             }
@@ -1202,6 +1209,28 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             if (desired == null && current != null && Boolean.TRUE.equals(current.get("deleted"))) return ClearingStopWrite.SAVED;
             requireHistoryResetAllowsIntentWrite(session, scope.pipelineId());
             ConfigurationVersion.advance(session, versions, client);
+            if (desired != null && desired.targetState() == PipelineState.RUNNING) {
+                var artifacts = bindings.configurationArtifacts();
+                var pipeline = artifacts.getInTransaction(session, scope.pipelineId())
+                        .filter(io.tapstate.core.model.PipelineResource.class::isInstance)
+                        .map(io.tapstate.core.model.PipelineResource.class::cast).orElse(null);
+                if (pipeline != null) {
+                    var definitions = new java.util.HashMap<String, io.tapstate.core.model.Resource>();
+                    for (String id : pipeline.sourceIds()) artifacts.getInTransaction(session, id).ifPresent(source -> definitions.put(id, source));
+                    var fallback = new java.util.HashSet<String>();
+                    if (held != null && held.desired() != null && held.desired().targetState() == PipelineState.PAUSED) {
+                        if (pipeline.transforms() != null) for (var step : pipeline.transforms()) {
+                            if (step instanceof io.tapstate.core.model.Step.Use use)
+                                artifacts.getInTransaction(session, use.use()).ifPresent(resource -> definitions.put(use.use(), resource));
+                        }
+                        fallback.addAll(pipeline.sourceBindings());
+                        io.tapstate.core.dsl.SharedReplicaInputs.resolve(pipeline, definitions)
+                                .forEach(dependency -> fallback.remove(dependency.node()));
+                    }
+                    MongoPipelineStatePreparations.requireSharedSources(pipeline, id ->
+                            definitions.get(id) instanceof io.tapstate.core.model.SourceResource source ? source : null, fallback);
+                }
+            }
             if (artifact != null && desired != null && desired.targetState() == PipelineState.STOPPED && desired.purgeState()
                     && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
                 bindings.configurationArtifacts().requireClearingDependencies(session, artifact);

@@ -128,16 +128,6 @@ final class InProcessServer implements ServerHandle {
         return (String) org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, candidate);
     }
 
-    void inspectStorageNow() throws ReflectiveOperationException {
-        var business = nativeBusiness();
-        var field = business.getClass().getDeclaredField("storageInspection");
-        field.setAccessible(true);
-        var inspection = field.get(business);
-        var run = inspection.getClass().getDeclaredMethod("runOnce");
-        run.setAccessible(true);
-        run.invoke(inspection);
-    }
-
     /** Boots the assembly against the given store and returns once its surface is listening. */
     static InProcessServer start(String storeUri) {
         return start(storeUri, SharedMongo.OPERATOR_STATE_DATABASE);
@@ -461,6 +451,11 @@ final class InProcessServer implements ServerHandle {
                 .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), pipeline);
     }
 
+    void awaitAlertScanReady() {
+        ObservationWorkerFixture.awaitAlertScanReady(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList());
+    }
+
     /** The real scheduled pass, for a case that controls its storage interleaving. */
     Runnable publishingObservations() {
         return synchronousPublishingPass(convergenceDriver());
@@ -584,6 +579,28 @@ final class InProcessServer implements ServerHandle {
         }
         if (publishers.size() != 1) throw new AssertionError("expected one native publisher: " + publishers.size());
         return publishers.getFirst();
+    }
+
+    /** Hold this server's own local convergence slot until the command is queued or has failed. */
+    <T> T duringLocalPass(io.tapstate.spi.store.PipelineIntentScope scope, java.util.concurrent.Callable<T> request)
+            throws Exception {
+        var owner = field(convergenceDriver(), "actuation");
+        var enter = owner.getClass().getDeclaredMethod("enterPass", scope.getClass());
+        enter.setAccessible(true);
+        var waiting = (java.util.Set<?>) field(owner, "waitingControls");
+        var call = new java.util.concurrent.FutureTask<>(request);
+        var worker = new Thread(call, "stopped-command");
+        try {
+            try (var pass = (AutoCloseable) enter.invoke(owner, scope)) {
+                worker.start();
+                Await.until("the stopped command to reach the held pass", java.time.Duration.ofSeconds(10),
+                        () -> waiting.contains(scope.pipelineId()) || call.isDone(), () -> scope.pipelineId());
+            }
+            return call.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            if (!call.isDone()) call.cancel(true);
+            worker.join(5000);
+        }
     }
 
     /** Forces the next scheduled sample to exercise the normal position reader. */

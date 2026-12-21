@@ -26,7 +26,7 @@ class TrackedLeafDepartureStateTest {
         root.departTrackedLeaf(departure(LEAF, 4));
         root.documentSent();
 
-        root = (RootAssembly) NestStateMapStore.decodeState("bets", StateWaveSize.encode(root));
+        root = (RootAssembly) NestStateMapStore.decodeState("bets", NestStateEncoding.encode(root));
         assertThat(root.tombstones()).isZero();
         assertThat(root.forgetLeafDeparturesBelow(chain -> Optional.of(order(4)))).isFalse();
         assertThat(root.takeTrackedLeaf(arrival(LEAF, 3))).isFalse();

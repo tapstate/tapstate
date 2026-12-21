@@ -41,11 +41,16 @@ public final class MongoCaptureCancellation {
 
     public static void cancel(CaptureStatePreparations configuration, CaptureCachePreparations cache,
             FirstCaptureCreation grant, WorkloadClaimFence owner) {
+        cancel(configuration, cache, grant, owner, null);
+    }
+
+    public static void cancel(CaptureStatePreparations configuration, CaptureCachePreparations cache,
+            FirstCaptureCreation grant, WorkloadClaimFence owner, SourceBindingIdentity sourceIdentity) {
         if (!(configuration instanceof MongoCaptureStatePreparations config)
                 || !(cache instanceof MongoCaptureCachePreparations original)
                 || !(grant instanceof MongoCaptureStatePreparations.Creation creation)) throw fenced();
         creation.requireActive();
-        var cancellation = creation.cancellation(owner);
+        var cancellation = creation.cancellation(owner, sourceIdentity);
         original.checkUnopened(cancellation);
         config.beginCancellation(cancellation);
         finish(config, original, cancellation);

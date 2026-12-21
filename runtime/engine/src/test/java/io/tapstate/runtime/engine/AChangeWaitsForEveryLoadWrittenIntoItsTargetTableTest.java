@@ -10,6 +10,10 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.processor.Processors;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.AwaitedLoad;
+import io.tapstate.core.sql.JoinTree;
+import io.tapstate.runtime.engine.join.JoinBinding;
+import io.tapstate.runtime.engine.join.JoinStoresBinding;
+import io.tapstate.runtime.engine.join.ReplicaSnapshotInputs;
 import io.tapstate.core.lifecycle.NodeParallelism;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -26,6 +30,7 @@ import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.nest.HeapNestStores;
 import io.tapstate.runtime.engine.nest.NestBinding;
+import io.tapstate.runtime.engine.nest.NestLookup;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
@@ -33,6 +38,7 @@ import io.tapstate.spi.transform.TransformPort;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import org.junit.jupiter.api.Test;
@@ -92,8 +98,9 @@ class AChangeWaitsForEveryLoadWrittenIntoItsTargetTableTest {
      * A nest's documents are rows of its own and never load rows of the tables it reads, so a sink spreading
      * loads receives no row of theirs: the tables behind the nest wait for nothing there.
      */
-    @Test
-    void aTableReachingTheSinkOnlyThroughANestWaitsForNothingThere() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void replicaCoveredNestHoldsBothInputStreamsForTheDurableLoad(boolean replicaCovered) {
         Embed orders = new Embed("o", Map.of("customer_id", "customer_id"), EmbedAs.ARRAY, "orders",
                 List.of("order_id"), null, null, null);
         TransformBody.Nest body = new TransformBody.Nest(null, null,
@@ -115,7 +122,8 @@ class AChangeWaitsForEveryLoadWrittenIntoItsTargetTableTest {
                 step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
                 element -> (SupplierEx<SinkWriter>) SettlingWriter::new,
                 ref -> List.of(((FromRef.Literal) ref).ref()),
-                new NestBinding(tables::get, HeapNestStores.onHeap(), (from, released) -> { }));
+                new NestBinding(tables::get, HeapNestStores.onHeap(), (from, released) -> { })
+                        .withReplicaLookups(new NestSnapshotCoverage(replicaCovered)));
         ExecutionShape shape = new ExecutionShape(1,
                 Map.of("serve.s", new NodeParallelism("serve.s", 2, NodeParallelism.Origin.EXPLICIT,
                         NodeParallelism.Scope.NATIVE, 1, 2, 2, List.of())),
@@ -126,7 +134,40 @@ class AChangeWaitsForEveryLoadWrittenIntoItsTargetTableTest {
                 new FrontierBinding(Map.of("customers", "customers", "orders", "orders")), shape);
 
         for (String source : List.of("customers", "orders")) {
-            assertThat(dag.getVertex(source).getMetaSupplier()).as(source).isNotInstanceOf(LoadGatedSource.class);
+            if (replicaCovered) {
+                assertThat(awaitedBy(dag, source)).containsExactlyInAnyOrder(
+                        new AwaitedLoad("serve.s", "customers", SPREADING_WRITERS),
+                        new AwaitedLoad("serve.s", "orders", SPREADING_WRITERS));
+            } else {
+                assertThat(dag.getVertex(source).getMetaSupplier()).as(source).isNotInstanceOf(LoadGatedSource.class);
+            }
+        }
+    }
+
+    @Test
+    void aReplicaJoinHoldsBothChangeStreamsForTheCompleteSnapshotEvenWithOneWriter() {
+        var graph = new JoinTree.Join(new JoinTree.Source("o", "orders"), new JoinTree.Source("c", "customers"),
+                io.tapstate.core.sql.JoinKind.INNER, List.of(new JoinTree.KeyPair(new JoinTree.ColumnRef("o", "customer"),
+                        new JoinTree.ColumnRef("c", "id"))), false);
+        var plan = new io.tapstate.core.sql.JoinPlan(List.of(), graph, Map.of());
+        var input = new ReplicaSnapshotInputs(JoinStoresBinding.onTheCluster(), Map.of("orders", 1L, "customers", 1L));
+        var join = new JoinBinding(step -> plan, step -> List.of("id"), input);
+        var from = FromClause.aliases(Map.of("o", FromRef.literal("orders"), "c", FromRef.literal("customers")));
+        var body = new TransformBody.Join(io.tapstate.core.model.JoinEngine.BUILTIN,
+                "SELECT o.id FROM o JOIN c ON o.customer=c.id");
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders"), SourceRef.bare("customers")),
+                List.of(Step.inline("joined", from, body, null)), null,
+                new ServeBlock.Inline("serve", FromRef.literal("joined"),
+                        List.of(new SyncElement("s", "dest", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(source -> ProcessorMetaSupplier.of(Processors.mapP(FunctionEx.identity())),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> (SupplierEx<SinkWriter>) SettlingWriter::new, ref -> List.of(((FromRef.Literal) ref).ref()));
+        var dag = PipelineDagBuilder.build(pipeline, bindings.withJoin(join), new NoAcks(),
+                new FrontierBinding(Map.of("customers", "customers", "orders", "orders")), ExecutionShape.totalOne());
+        for (var source : List.of("customers", "orders")) {
+            assertThat(awaitedBy(dag, source)).containsExactlyInAnyOrder(
+                    new AwaitedLoad("serve.s", "orders", List.of("serve.s#0")),
+                    new AwaitedLoad("serve.s", "customers", List.of("serve.s#0")));
         }
     }
 
@@ -193,6 +234,15 @@ class AChangeWaitsForEveryLoadWrittenIntoItsTargetTableTest {
                 step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
                 element -> (SupplierEx<SinkWriter>) SettlingWriter::new,
                 ref -> upstreams.getOrDefault(ref, List.of()));
+    }
+
+    private record NestSnapshotCoverage(boolean covered) implements NestBinding.ReplicaLookups {
+        @Override public NestBinding.ReplicaLookup bind(HazelcastInstance member, NestLookup lookup) {
+            return null;
+        }
+        @Override public Set<String> coveredSnapshotStreams() {
+            return covered ? Set.of("orders") : Set.of();
+        }
     }
 
     private static final class SettlingWriter implements SinkWriter {

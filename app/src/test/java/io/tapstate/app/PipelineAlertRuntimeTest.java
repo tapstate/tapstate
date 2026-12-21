@@ -1,6 +1,8 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.control.core.ControlError;
 import io.tapstate.core.alerting.*;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.*;
@@ -56,6 +58,31 @@ class PipelineAlertRuntimeTest {
         return new PipelineAlertRuntime(() -> new PipelineAlertRuntime.Services(fixture.store, fixture.host), intentStore,
                 (scope, claim) -> Optional.of(()->{}), () -> { }, fixture.clock);
     }
+    @Test void structureInspectionRejectsReportsUntilRulesAreLoaded() {
+        var domain = SystemCollections.Database.CONFIG;
+        var rule = StructureInspectionAlertTest.rule(domain, AlertChannelPolicy.Deployment.ON_PREM);
+        var differences = List.of(StructureInspectionAlertTest.missingIndex(domain, "required_index", null));
+        when(fixture.store.evaluationRules(any(), anyInt()))
+                .thenReturn(new AlertStore.DefinitionPage(List.of(rule), null));
+        try (var runtime = runtime()) {
+            assertThatThrownBy(() -> runtime.structureInspection(StructureInspectionAlertTest.CLUSTER,
+                    () -> {}, T, domain, differences, true))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            assertThat(rows).isEmpty();
+
+            runtime.tick();
+            drained(runtime);
+            runtime.structureInspection(StructureInspectionAlertTest.CLUSTER, () -> {}, T, domain, differences, true);
+            drained(runtime);
+
+            assertThat(rows.values()).singleElement().satisfies(row -> {
+                assertThat(row.value().snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+                assertThat(row.value().snapshot().lastObservedAt()).isEqualTo(T);
+            });
+        }
+    }
+
     @Test void terminalReceiptWaitsForDurableAlertWorkAndRejectsLateEvidence() throws Exception {
         var entered = new CountDownLatch(1);var release = new CountDownLatch(1);
         doAnswer(call -> {
