@@ -153,7 +153,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         if(MongoCachePipelinePreparations.phase(row,old)!=PipelineCachePreparations.Phase.PREPARED
                 || !original.previousPreparationId().equals(row.get(PIPELINE_PREPARATION,Document.class).getString(PREPARATION_ID)))throw rebuild(old);
         var state=new MongoCachePipelineAccess(client,database,old,null,() -> active(original),retention).state(session, true);
-        requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
+        requireOriginalPriorMarker(original, row, state);
         if(state.getLong(EPOCH)!=request.originalStateEpoch())throw rebuild(old);
         return java.util.stream.Stream.concat(MongoPipelineSourcePreparations.retained(session,database,old).directChannels().stream(),
                         MongoSrsRouteHandoffs.archived(row,old).values().stream())
@@ -267,7 +267,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             throw rebuild(old);
         }
         var state = stores.access().state(ctx.session(), row);
-        requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
+        requireOriginalPriorMarker(original, row, state);
         requireAdvanceableCounters(request, state, claim);
         MongoPipelineSourcePreparations.retained(row, old);
         var consumers = new MongoSrsConsumerStore(client, database, business, () -> active(original), () -> {});
@@ -471,6 +471,16 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 || claim.executionGeneration() != original.originalClaim().executionGeneration()
                 || claim.topologyRevision() != original.originalClaim().topologyRevision()
                 || claim.topologyRevision() > current.topologyRevision()) throw fenced();
+    }
+
+    private static void requireOriginalPriorMarker(PipelineRebuildPreparation original, Document row, Document state) {
+        var request = original.request();
+        var old = request.originalScope();
+        if (request.intent().desired().purgeState()) {
+            requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
+        } else {
+            requirePriorMarker(row, old, original.previousPreparationId(), state);
+        }
     }
 
     /** Returns whether the marker proves the current scope, with verified pre-retirement history ignored. */

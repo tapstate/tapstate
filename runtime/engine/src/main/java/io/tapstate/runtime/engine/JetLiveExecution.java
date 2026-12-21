@@ -68,7 +68,10 @@ public final class JetLiveExecution {
                     .filter(value -> value.getAddress().equals(master)).findFirst().orElse(null);
             if (target == null) return null;
             if (target.localMember()) return localOrder(member, jobId);
-            var result = member.getExecutorService(START_ORDER).submitToMember(new ReadOrder(jobId), target)
+            PeriodicReading.checkInterrupted();
+            var executor = member.getExecutorService(START_ORDER);
+            PeriodicReading.checkInterrupted();
+            var result = executor.submitToMember(new ReadOrder(jobId), target)
                     .get(500, TimeUnit.MILLISECONDS);
             return result != null && result.coordinator().equals(target.getUuid())
                     && master.equals(actual.node.getNodeEngine().getMasterAddress()) ? result : null;

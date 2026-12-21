@@ -4,12 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
+import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.jet.JetService;
+import com.hazelcast.jet.Job;
+import com.hazelcast.jet.core.JobStatus;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CaptureReading;
 import io.tapstate.core.lifecycle.ExecutionPlan;
 import io.tapstate.core.lifecycle.InitialLoad;
 import io.tapstate.core.lifecycle.SnapshotReading;
 import io.tapstate.core.lifecycle.TableSnapshot;
+import io.tapstate.runtime.engine.Engine;
 import io.tapstate.spi.store.*;
 import java.time.Instant;
 import java.util.Map;
@@ -45,6 +50,54 @@ class RunBoundCaptureReadingsTest {
             new WorkloadOwner("node", "boot"), 2, 3, 1);
     private static final ExecutionFence ORIGINAL = new ExecutionFence(SCOPE, CLAIM);
     private static final Instant BEGAN = Instant.parse("2026-01-01T00:00:00Z");
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void revokedSampleStopsBeforeArrivalsOrTheFinalIdentityLookup(boolean interruptDuringArrivals) {
+        var readings = new RunBoundCaptureReadings(new NoOpCaptureCoordinator(), id -> {
+            assertThat(Thread.currentThread().isInterrupted()).as("identity lookup after interruption").isFalse();
+            if (!interruptDuringArrivals) Thread.currentThread().interrupt();
+            return Optional.of(ORIGINAL);
+        }, id -> {
+            assertThat(Thread.currentThread().isInterrupted()).as("arrival lookup after interruption").isFalse();
+            Thread.currentThread().interrupt();
+            return CaptureReading.NONE;
+        });
+        assertRevoked(() -> readings.capturedRows("flow"));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"config", "status", "metrics"})
+    void revokedSampleStopsBeforeTheNextJobRead(String nextRead) {
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new java.util.concurrent.ConcurrentHashMap<>());
+        var jet = mock(JetService.class);
+        when(member.getJet()).thenReturn(jet);
+        var engine = new Engine(member);
+        var job = mock(Job.class);
+        when(job.getConfig()).thenThrow(new AssertionError("config read after interruption"));
+        when(job.getMetrics()).thenThrow(new AssertionError("metrics read after interruption"));
+        when(jet.getJob("flow")).thenAnswer(call -> {
+            if (!nextRead.equals("metrics")) Thread.currentThread().interrupt();
+            return job;
+        });
+        when(job.getStatus()).thenAnswer(call -> {
+            assertThat(Thread.currentThread().isInterrupted()).as("status read after interruption").isFalse();
+            Thread.currentThread().interrupt();
+            return JobStatus.RUNNING;
+        });
+        if (nextRead.equals("config")) assertRevoked(() -> engine.captureRun("flow"));
+        else assertRevoked(() -> engine.capturedRows("flow"));
+    }
+
+    private static void assertRevoked(java.util.function.Supplier<?> read) {
+        var refusal = ThreeLayerStorePort.refused();
+        try {
+            assertThatThrownBy(() -> ConvergenceDriver.measurePeriodic("flow", () -> { throw refusal; }, read))
+                    .isSameAs(refusal);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @Test void noCurrentEngineRunReportsAbsenceWithoutReadingAnOldCapture() {
         var captures = mock(PipelineCaptureCoordinator.class);
