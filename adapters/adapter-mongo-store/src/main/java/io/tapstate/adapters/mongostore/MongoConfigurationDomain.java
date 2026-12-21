@@ -329,6 +329,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public boolean startAdmissionEnabled() { return schemaVersion() == MongoStartAdmissionSchema.VERSION; }
     public boolean durableStopCompletionEnabled() { requireOpen(); return durableStopCompletion; }
 
+    public io.tapstate.spi.store.SrsReplicaSettingsStore srsReplicaSettings() {
+        requireOpen();
+        return new MongoSrsReplicaSettingsStore(connection.client(), connection.database(), this::requireOpen, artifacts);
+    }
+
+    public void prepareSrsReplicaSettings() {
+        requireOpen();
+        new MongoSrsReplicaSettingsStore(connection.client(), connection.database(), this::requireOpen, artifacts).prepare();
+    }
+
     /** Catalog-only inspection. On-demand collections are inspected when present, not treated as missing. */
     public java.util.List<MongoStructureInspection.Difference> inspectStructure(MongoReadBudget budget) {
         requireOpen();
@@ -343,6 +353,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 .find(new Document("_id", "config")).first());
         var skipped = java.util.EnumSet.noneOf(SystemCollections.class);
         if (schema != null) {
+            if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
+                required.add(SystemCollections.SRS_REPLICA_SETTINGS);
+            }
             var installed = MongoFirstClearingStopSchema.componentVersion(schema);
             if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
                     || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
@@ -485,8 +498,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public io.tapstate.spi.store.AlertStore alertsForBoundRuntime(io.tapstate.spi.store.AlertStore.Host host,
             io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
         var coordinator = alertCoordinator(host, catalog, clock);
-        if (catalog.types().stream().anyMatch(type -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(type.id()))) {
-            coordinator.ensureCacheRttRule();
+        for (String typeId : java.util.List.of(io.tapstate.core.alerting.CacheRtt.TYPE,
+                io.tapstate.core.alerting.BuiltinAlarmTypes.SRS_LOG_GAP)) {
+            if (catalog.types().stream().anyMatch(type -> typeId.equals(type.id()))) coordinator.ensureBuiltinRule(typeId);
         }
         return coordinator;
     }
@@ -653,6 +667,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return new MongoSourceIdentityPreparation(connection.client(), connection.database(), clusterId,
                 configurationKey.refresh(budget), this::requireOpen).step(operationId, budget);
     }
+    public boolean operatorValidationWritesEnabled() {
+        requireOpen();
+        return MongoValidationTaskCodec.canWrite(connection.database());
+    }
+
+    AutoCloseable permitOperatorValidation(MongoCacheDomain cache) {
+        requireOpen();
+        return cache.permitOperatorValidation(connection.database());
+    }
+
     public String databaseName() { requireOpen(); return connection.database().getName(); }
 
     static MongoStorageBindingStore maintenanceBindings(MongoConnection connection, String cluster) {
@@ -985,6 +1009,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return artifacts;
     }
 
+    public boolean mayReadSharedSource(String pipeline, String source) {
+        requireOpen();
+        return artifacts.mayReadSharedSource(pipeline, source);
+    }
+
     public CatalogStore catalog() {
         return catalog;
     }
@@ -1011,7 +1040,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     public record StartSnapshot(io.tapstate.core.model.PipelineResource pipeline, PipelineStateMapping mapping,
-            PipelinePreparation preparation, Optional<io.tapstate.spi.store.PipelineIntentSnapshot> intent) {}
+            PipelinePreparation preparation, Optional<io.tapstate.spi.store.PipelineIntentSnapshot> intent,
+            boolean completedStopClear) {
+        public StartSnapshot(io.tapstate.core.model.PipelineResource pipeline, PipelineStateMapping mapping,
+                PipelinePreparation preparation, Optional<io.tapstate.spi.store.PipelineIntentSnapshot> intent) {
+            this(pipeline, mapping, preparation, intent, false);
+        }
+    }
 
     /** Definition, state generation, and previous intent from one CONFIG snapshot. */
     public Optional<StartSnapshot> startSnapshot(String pipelineId) {
@@ -1033,7 +1068,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     var preparation = MongoPipelinePreparationFacts.decode(pipelineId, mapping, clusterId);
                     var intent = new MongoPipelineIntentStore(client, database, clusterId, bindings)
                             .loadRetainedInTransaction(session, pipelineId);
-                    return Optional.of(new StartSnapshot(pipeline, MongoPipelineStateMappings.decode(pipelineId, mapping), preparation, intent));
+                    boolean cleared = mapping != null && intent.filter(
+                            snapshot -> MongoPipelinePreparationFacts.completedStopClear(mapping, preparation, snapshot)).isPresent();
+                    return Optional.of(new StartSnapshot(pipeline, MongoPipelineStateMappings.decode(pipelineId, mapping),
+                            preparation, intent, cleared));
                 }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.SNAPSHOT)
                         .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
             }
@@ -1056,8 +1094,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var row = mapping.orElseThrow();
         var prepared = MongoPipelinePreparationFacts.decode(pipelineId, row, clusterId);
         var decoder = new MongoPipelineIntentStore(connection.client(), database, clusterId, bindings);
+        var decodedIntent = intent.map(decoder::decode);
+        boolean cleared = decodedIntent.filter(
+                intentSnapshot -> MongoPipelinePreparationFacts.completedStopClear(row, prepared, intentSnapshot)).isPresent();
         return Optional.of(new StartSnapshot(pipeline, MongoPipelineStateMappings.decode(pipelineId, row),
-                prepared, intent.map(decoder::decode)));
+                prepared, decodedIntent, cleared));
     }
 
     public Optional<ArtifactStore.ReadableInventory> startPlanningInventory(
@@ -2132,8 +2173,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     /** HTTP admission reads authentication authority without auditing business configuration. */
-    public void requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
-        requireOpen(); bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
+    public boolean requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
+        requireOpen();
+        return bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
     }
 
     /** Retains the current setup generation from the request's existing authority snapshot. */
@@ -2502,6 +2544,82 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                             configuration.requireValidationHandoff),
                     cache.validationControlHandle(authority, local)));
         }
+        /** A read-only negative check for obsolete rights. An active slot or an older
+         * permission still requires the ordinary fenced recovery and cleanup path. */
+        public Optional<ClosedCountLedger> settledRowLedger(io.tapstate.core.validation.ValidationOwner owner) {
+            requireOpen();
+            if (countOwner != null || !pipelineId().equals(owner.pipelineId())) throw MongoValidationPreparations.fenced();
+            var observed = new MongoValidationClaimObservation(configuration.connection.database(),
+                    configuration.bindings, scope(), pipelineId());
+            var ledger = cache.observeClosedCountLedger(observed, original.subject(), owner);
+            if (ledger.isEmpty()) return ledger;
+            var store = new MongoValidationAdmissionStore(configuration.connection.client(), configuration.connection.database(),
+                    configuration.clusterId, this::requireOpen, new MongoValidationPreparations.Authority(original));
+            boolean current = store.transaction(session -> store.rowPermissionsCurrent(session, owner));
+            if (!current) return Optional.empty();
+            // Confirm the same live owner and closed ledger after the independent CONFIG read.
+            var checked = cache.observeClosedCountLedger(observed, original.subject(), owner);
+            requireOpen();
+            return ledger.equals(checked) ? checked : Optional.empty();
+        }
+
+        /** Preserve ordinary owner authority. Only the two handshakes for a manual scan combine their reads. */
+        public io.tapstate.spi.store.ValidationControlStore manualOperatorControl(
+                io.tapstate.core.validation.ValidationRunIdentity original) {
+            var current = control();
+            return current instanceof MongoValidationControlStore store
+                    ? store.forManualRows(java.util.Objects.requireNonNull(original)) : current;
+        }
+
+        public io.tapstate.spi.store.ValidationControlStore manualRowsControl() {
+            var current = control();
+            return current instanceof MongoValidationControlStore store ? store.forManualRows(null) : current;
+        }
+
+        /** Control construction verifies the complete preparation, binding, cache scope and schema.
+         * Sibling handles share that construction proof only. Each operation still enters its own fence. */
+        public CountHandles manualRowsHandles() {
+            var control = manualRowsControl();
+            var client = configuration.connection.client();
+            var database = configuration.connection.database();
+            var authority = new MongoValidationPreparations.Authority(original);
+            return new CountHandles(
+                    new MongoValidationResultStore(client, database, configuration.clusterId, this::requireOpen, authority),
+                    new MongoValidationAdmissionStore(client, database, configuration.clusterId, this::requireOpen, authority),
+                    control);
+        }
+
+        public boolean settledManualHistory(io.tapstate.spi.store.WorkloadClaimFence node,
+                io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec) {
+            return !spec.task().hasOperatorBindings() && settledFullHistory(node, saved, spec, true);
+        }
+
+        /** Internal single-member startup check. No proof is carried across transactions or requests. */
+        public boolean settledFullHistory(io.tapstate.spi.store.WorkloadClaimFence node,
+                io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec) {
+            return settledFullHistory(node, saved, spec, false);
+        }
+
+        private boolean settledFullHistory(io.tapstate.spi.store.WorkloadClaimFence node,
+                io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec,
+                boolean manual) {
+            if (saved.closed() || !pipelineId().equals(saved.task().pipelineId())
+                    || spec.mode() != io.tapstate.core.validation.ValidationMode.FULL
+                    || spec.method() != io.tapstate.core.validation.ValidationMethod.FULL_COLUMN
+                    || !spec.task().equals(saved.comparison())) return false;
+            int keep = saved.settings().full().historyLimit();
+            if (!(history() instanceof MongoValidationControlStore controls)) return false;
+            var statuses = controls.settledFull(node, saved.task(), spec, keep);
+            if (statuses.isEmpty() || !(reports() instanceof MongoValidationResultStore reports)) return false;
+            var retention = new io.tapstate.spi.store.ValidationReports.Retention(saved.task(), spec.mode(), keep, statuses.get());
+            if (spec.task().hasOperatorBindings() && statuses.get().stream()
+                    .anyMatch(status -> status.run().admission().configurationRevision() != saved.revision())) return false;
+            if (!reports.matchesSettledFull(retention, spec, manual, saved.revision())) return false;
+            if (manual) return true;
+            var result = reports.retain(retention);
+            return !result.blocked() && result.removed() == 0 && result.retained() == statuses.get().size();
+        }
+
         public io.tapstate.spi.store.ValidationRunHistory history() { requireOpen(); return cache.validationHistory(original, local); }
         public io.tapstate.spi.store.ValidationReportAdmission admissions() {
             requireCurrent(); return new MongoValidationAdmissionStore(configuration.connection.client(), configuration.connection.database(), configuration.clusterId,

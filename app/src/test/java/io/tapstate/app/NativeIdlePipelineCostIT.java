@@ -113,6 +113,13 @@ class NativeIdlePipelineCostIT {
                     request(http,base,token,"POST","/api/pipelines/idle-orders/draft:publish",Map.of("revision",1),200);
                     request(http,base,token,"POST","/api/pipelines/idle-orders:start",Map.of(),200);
                     await().atMost(Duration.ofSeconds(90)).until(()->data.getCollection("idle_order_views").countDocuments()==5);
+                    var initialViews = data.getCollection("idle_order_views").find().into(new ArrayList<>());
+                    assertThat(initialViews).hasSize(5).allSatisfy(view -> {
+                        var children = view.getList("lines", Document.class);
+                        assertThat(children).hasSize(1);
+                        assertThat(children.getFirst().get("_id")).isEqualTo(view.get("_id"));
+                        assertThat(children.getFirst().get("parent_id")).isEqualTo(view.get("_id"));
+                    });
                     Files.writeString(work.resolve("ready.json"),JsonWriter.write(request(http,base,token,"GET","/api/pipelines/idle-orders/status",null,200)));
                     var results = new ArrayList<Map<String, Object>>();
                     if (measure) {
@@ -220,12 +227,15 @@ class NativeIdlePipelineCostIT {
                 var observation = observations.find(pipeline).first();
                 assertThat(observation).isNotNull();
                 assertThat(observation.getDate("observedAt")).isAfter(original);
-                assertThat(observation.get("snapshot", Document.class)).hasSize(2)
+                assertThat(observation.get("snapshot", Document.class)).containsOnlyKeys("orders", "lines")
                         .allSatisfy((table, value) -> {
                             assertThat(value).isInstanceOf(Document.class);
                             var snapshot = (Document) value;
                             assertThat(snapshot.getBoolean("landed")).isTrue();
-                            assertThat(snapshot.getLong("rowsDone")).isEqualTo(5L);
+                            // Replica-covered children are assembled without another connector scan.
+                            long connectorRows = table.equals("orders") ? 5L : 0L;
+                            assertThat(snapshot.getLong("rowsDone")).isEqualTo(connectorRows);
+                            assertThat(snapshot.getLong("rowsTotal")).isEqualTo(connectorRows);
                         });
             });
         } finally {

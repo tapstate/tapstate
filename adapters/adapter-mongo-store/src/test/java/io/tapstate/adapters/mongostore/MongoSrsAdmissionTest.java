@@ -59,6 +59,9 @@ class MongoSrsAdmissionTest {
         when(bounds.find(eq(session), any(Bson.class))).thenReturn(stored);
         when(stored.first()).thenReturn(new Document("_id", MongoSrsLogStore.boundsId(RING))
                 .append("largestSequence", 20L).append("trimmedThrough", 9L));
+        when(models.checkRing(eq(session), eq(RING), nullable(MongoSrsReadFacts.class)))
+                .thenReturn(new Document("_id", MongoSrsLogStore.boundsId(RING))
+                        .append("largestSequence", 20L).append("trimmedThrough", 9L));
         when(claims.updateOne(eq(session), any(Bson.class), any(Bson.class))).thenReturn(UpdateResult.acknowledged(1, 1L, null));
         when(events.bulkWrite(eq(session), anyList(), any(BulkWriteOptions.class))).thenReturn(write);
         when(models.requireEvent(eq(session), eq(RING), any(), eq(true))).thenReturn(new MongoSrsModelStore.EventModelRange(0, null));

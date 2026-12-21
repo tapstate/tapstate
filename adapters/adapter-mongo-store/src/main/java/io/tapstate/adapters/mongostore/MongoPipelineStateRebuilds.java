@@ -10,6 +10,10 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
+import io.tapstate.core.model.Settings;
+import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
 import org.bson.Document;
@@ -36,6 +40,7 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
     private static final String INTENT_REVISION = "intentRevision";
     private static final String SHARED_RECOVERY = "sharedRecovery";
     private static final String CONNECTOR_BINDINGS = "connectorBindings";
+    static final String SHARED_CDC_START = "sharedCdcStartV1";
     private final MongoClient client;
     private final MongoDatabase database;
     private final String clusterId;
@@ -197,6 +202,14 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         var removed = new Document("cacheRecovery", "").append(SHARED_RECOVERY, "");
         var updated = new Document("stateGeneration", target.stateGeneration()).append("phase", "ACTIVE")
                 .append("cachePreparation", MongoPipelinePreparationFacts.encode(result)).append("stateRebuild", annex);
+        var desired = pending.request.intent().desired();
+        if (pending.formatVersion == 2 && desired.targetState() == PipelineState.STOPPED
+                && artifacts.getInTransaction(session, target.pipelineId()).orElseThrow(MongoPipelineStateRebuilds::fenced)
+                        instanceof PipelineResource pipeline && sharedCdc(pipeline)) {
+            updated.append(SHARED_CDC_START, startDigest(annex, pipeline, pending.request.inputs(), pending.request.dependencyHashes()));
+        } else {
+            removed.append(SHARED_CDC_START, "");
+        }
         var tracking = MongoPipelineRunAttempt.attach(mapping, pending.request.intent()).runAttempt();
         if (tracking != null) {
             updated.append(MongoPipelineRunAttempt.FIELD,
@@ -331,14 +344,18 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
     /** Immutable original coordinates for CACHE comparison; this accessor performs no CONFIG IO. */
     static FullCoordinates originalFullCoordinates(CompletedPipelineFull original) {
         if (!(original instanceof Completed completed)) throw fenced();
+        return coordinates(completed.prepared, completed.annex);
+    }
+
+    private static FullCoordinates coordinates(PipelinePreparation prepared, Document annex) {
         try {
-            var annex = completed.annex; var old = MongoPipelinePreparationFacts.scope(annex.get("originalScope", Document.class));
+            var old = MongoPipelinePreparationFacts.scope(annex.get("originalScope", Document.class));
             var raw = annex.get("originalClaim", Document.class);
             var claim = new WorkloadClaimFence(new WorkloadClaimKey(old.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, old.pipelineId()),
                     new WorkloadOwner(raw.getString("nodeId"), raw.getString("bootId")), raw.getLong("claimGeneration"),
                     raw.getLong("executionGeneration"), raw.getLong("topologyRevision"));
-            return new FullCoordinates(old, completed.targetScope, completed.operationId(), completed.preparationId(),
-                    annex.getString("previousPreparationId"), completed.confirmationHash(), claim, completed.prepared.issuerNode(),
+            return new FullCoordinates(old, prepared.scope(), annex.getString("operationId"), prepared.preparationId(),
+                    annex.getString("previousPreparationId"), annex.getString("confirmationHash"), claim, prepared.issuerNode(),
                     annex.get("result", Document.class).getLong("checkpointEpoch"));
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(); }
     }
@@ -492,11 +509,16 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
     }
     private void verifyDependencies(ClientSession session, String pipelineId, PipelinePreparationInputs inputs, Map<String, String> dependencies) {
         var root = artifacts.getInTransaction(session, pipelineId).orElseThrow(MongoPipelineStateRebuilds::fenced);
-        if (!(root instanceof io.tapstate.core.model.PipelineResource pipeline)) throw fenced();
+        if (!(root instanceof PipelineResource pipeline)
+                || !dependencyHashes(session, pipeline, inputs, dependencies.keySet()).equals(dependencies)) throw fenced();
+    }
+
+    private Map<String, String> dependencyHashes(ClientSession session, PipelineResource pipeline,
+            PipelinePreparationInputs inputs, Set<String> explicitDependencies) {
         var captureArtifacts = inputs.sourceArtifactHashes(pipeline);
-        var known = new java.util.HashMap<String, io.tapstate.core.model.Resource>(); known.put(root.id(), root);
-        var queue = new java.util.ArrayDeque<io.tapstate.core.model.Resource>(); queue.add(root);
-        var visited = new java.util.HashSet<String>(); var confirmed = new java.util.HashSet<String>();
+        var known = new java.util.HashMap<String, io.tapstate.core.model.Resource>(); known.put(pipeline.id(), pipeline);
+        var queue = new java.util.ArrayDeque<io.tapstate.core.model.Resource>(); queue.add(pipeline);
+        var visited = new java.util.HashSet<String>(); var dependencies = new java.util.HashMap<String,String>();
         while (!queue.isEmpty()) {
             var resource = queue.remove(); if (!visited.add(resource.id())) continue;
             for (var edge : io.tapstate.core.dsl.ReferenceGraph.declaredReferences(resource)) {
@@ -508,15 +530,93 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
                 if (!edge.kind().equals(target.kind())) throw fenced();
                 String actual = CanonicalHash.of(target);
                 String capture = captureArtifacts.get(edge.id());
-                String dependency = dependencies.get(edge.id());
-                if (capture == null ? !actual.equals(dependency) : !actual.equals(capture)) throw fenced();
-                if (dependency != null) {
-                    if (!actual.equals(dependency)) throw fenced();
-                    confirmed.add(edge.id());
-                }
+                if (capture != null && !actual.equals(capture)) throw fenced();
+                if (capture == null || explicitDependencies.contains(edge.id())) dependencies.put(edge.id(), actual);
             }
         }
-        if (!confirmed.equals(dependencies.keySet())) throw fenced();
+        return Map.copyOf(dependencies);
+    }
+
+    private static boolean sharedCdc(PipelineResource pipeline) {
+        return pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.CDC_ONLY
+                && pipeline.sources().stream().anyMatch(ref -> ref instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs()));
+    }
+
+    // The original full closure still authenticates the CACHE inputs. This projection is only for comparing start edits.
+    private static String startDigest(Document annex, PipelineResource pipeline, PipelinePreparationInputs inputs,
+            Map<String, String> dependencies) {
+        var settings = pipeline.settings();
+        var refs = pipeline.sources().stream().map(ref -> ref instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs())
+                ? SourceRef.of(ref.id(), true, ref.nodeConfig(), ref.alias(), null) : ref).toList();
+        boolean directInherits = refs.stream().anyMatch(ref -> ref instanceof SourceRef.Spec spec
+                && Boolean.FALSE.equals(spec.srs()) && ref.startFrom() == null);
+        var projected = new PipelineResource(pipeline.id(), pipeline.metadata(), refs, pipeline.transforms(),
+                pipeline.view(), pipeline.serve(), directInherits ? settings : new Settings(settings.errorPolicy(),
+                        settings.batchSize(), settings.parallelism(), settings.schedule(), settings.readMode(), null),
+                pipeline.experimental());
+        var fixed = new PipelinePreparationInputs(CanonicalHash.of(projected), inputs.sourceHashes(),
+                inputs.selectedTables(), inputs.directChannels());
+        return CanonicalHash.ofText(JsonWriter.write(new Document(SHARED_CDC_START, annex)
+                .append("inputs", inputClosureHash(fixed, dependencies))));
+    }
+
+    record ClearedStart(FullCoordinates coordinates, String originalClosure, Map<String, String> dependencies) {
+        boolean matches(PipelinePreparationInputs retained) {
+            return originalClosure.equals(inputClosureHash(retained, dependencies));
+        }
+    }
+
+    static final class StartProofMismatch extends TapstateException {
+        StartProofMismatch(PipelineIntentScope scope) {
+            super(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN, Map.of("pipeline", scope.pipelineId()), null);
+        }
+    }
+
+    ClearedStart verifyClearedStart(ClientSession session, Document mapping, CapturePreparationRequest request,
+            PipelineResource pipeline, String captureId, boolean retainedInputsMatch) {
+        var scope = request.pipeline();
+        if (!mapping.containsKey("stateRebuild") || !sharedCdc(pipeline)) return null;
+        if (mapping.containsKey("cacheRecovery") || mapping.containsKey(SHARED_RECOVERY))
+            return requireRetainedInputs(scope, retainedInputsMatch);
+        var prepared = MongoPipelinePreparationFacts.decode(scope.pipelineId(), mapping, clusterId);
+        requireCompletedPrior(mapping, prepared);
+        var annex = mapping.get("stateRebuild", Document.class);
+        if (!scope.equals(prepared.scope()) || annexVersion(annex, true) != 2)
+            return requireRetainedInputs(scope, retainedInputsMatch);
+        var bindings = MongoPipelineStateMappings.connectorBindings(mapping).orElse(null);
+        var inputs = request.inputs();
+        var dependencies = dependencyHashes(session, pipeline, inputs, Set.of());
+        String closure = annex.getString("inputClosureHash");
+        if (closure.equals(inputClosureHash(inputs, dependencies))) return null;
+        // A cleared reader can already have a seeded sink binding before its first capture.
+        if (bindings == null || !scope.equals(bindings.scope()) || bindings.handoff() == null
+                || bindings.find(request.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE).isPresent())
+            return requireRetainedInputs(scope, retainedInputsMatch);
+        var start = bindings.handoff();
+        if (start.phase() != ConnectorRunBindings.Phase.PREPARED
+                || start.intentRevision() != annex.get(RESULT_FIELD, Document.class).getLong(INTENT_REVISION) + 1)
+            return requireRetainedInputs(scope, retainedInputsMatch);
+        var intent = intents.loadInTransaction(session, scope.pipelineId()).orElseThrow(MongoPipelineStateRebuilds::fenced);
+        if (!scope.equals(intent.scope()) || intent.intentRevision() != start.intentRevision() || intent.deleted()
+                || intent.desired().targetState() != PipelineState.RUNNING || intent.desired().purgeState()
+                || !inputs.pipelineHash().equals(intent.desired().revision())
+                || start.candidates().stream().noneMatch(candidate -> request.sourceId().equals(candidate.nodeId())
+                        && captureId.equals(candidate.captureId()))) throw fenced();
+        var original = coordinates(prepared, annex);
+        if (request.originalPipeline().executionGeneration() != original.originalClaim().executionGeneration() + 1)
+            throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        // The clearing digest cannot prove the artifact hash of a versioned shared chain.
+        if (request.sharedArtifact() != null
+                || !startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START)))
+            return requireRetainedInputs(scope, retainedInputsMatch);
+        return new ClearedStart(original, closure, dependencies);
+    }
+
+    // Without a start override, prove exact CACHE inputs before CONFIG reserves the chain.
+    // A dependency-only edit can change the closure while leaving those inputs intact.
+    private static ClearedStart requireRetainedInputs(PipelineIntentScope scope, boolean retainedInputsMatch) {
+        if (!retainedInputsMatch) throw new StartProofMismatch(scope);
+        return null;
     }
 
     private Pending retained(PipelineRebuildRequest original, String hash, Document mapping) {

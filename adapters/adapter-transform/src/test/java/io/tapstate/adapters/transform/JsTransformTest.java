@@ -35,6 +35,97 @@ class JsTransformTest {
         }
     }
 
+    @Test
+    void validationReplaySnapshotsEachEmitAndRejectsUnknownFactsAndOverBudgetOutputs() {
+        var source = "function process(r,ctx){r.after.n=1;ctx.emit(r);r.after.n=2;ctx.emit(r);return null;}";
+        var input = Map.<String,Object>of("id",7L,"items",List.of(Map.of("value",42L)));
+        try (var replay = new ValidationScript(source,()->{},65536,2)) {
+            assertThat(replay.replay("orders",input)).extracting(row -> row.after().get("n")).containsExactly(1L,2L);
+            assertThat(input).doesNotContainKey("n");
+        }
+        for (long bytes : List.of(1024L,65536L)) {
+            try (var limited = new ValidationScript(source,()->{},bytes,1)) {
+                assertThatThrownBy(() -> limited.replay("orders",input)).isInstanceOf(TapstateException.class);
+            }
+        }
+        for (String fact : List.of("r.ts","r.before","r.op","Math.random()","Date.now()","r['ts']"))
+            assertThatThrownBy(() -> new ValidationScript("function process(r){r.after.x="+fact+";return r;}",()->{},65536,2))
+                    .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void validationScriptConditionsUseTheCurrentRowAndNeverBorrowPriorEventFacts() {
+        for (var op : List.of("===", "!==", ">", ">=", "<", "<=")) {
+            var source = "function process(r){if(r.after.amount " + op + " 10)return r;return null;}";
+            try (var replay = new ValidationScript(source, () -> {}, 65536, 1)) {
+                assertThat(replay.replay("orders", Map.of("amount", 10L))).as(op + " at boundary")
+                        .hasSize(List.of("===", ">=", "<=").contains(op) ? 1 : 0);
+                assertThat(replay.replay("orders", Map.of("amount", 11L))).as(op + " above boundary")
+                        .hasSize(List.of("!==", ">", ">=").contains(op) ? 1 : 0);
+            }
+        }
+        for (var condition : List.of("r.before.amount > 0", "r.ts > 0", "Math.random() > 0", "r.after.amount + 1 > 10")) {
+            String script = "function process(r){if(" + condition + ")return r;return null;}";
+            assertThatThrownBy(() -> new ValidationScript(script, () -> {}, 65536, 1))
+                    .as(condition).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(TransformError.SCRIPT_OUTPUT_INVALID));
+        }
+    }
+
+    @Test
+    void replayChecksInitializersBeforeEvaluatingTheScript() {
+        var callback = "function process(r){return r;}";
+        try (var replay = new ValidationScript("const version = 1, ready = true, name = 'v1', empty = null;" + callback, () -> {}, 65536, 1)) {
+            assertThat(replay.replay("orders", Map.of("id", 1L))).hasSize(1);
+        }
+        for (var value : List.of("Date.now()", "Math.random()", "(process = () => null)", "['x'.repeat(1000000)]", "/x/")) {
+            var script = "const init = " + value + ";" + callback;
+            assertThat(ValidationScript.canReplay(script)).as(value).isFalse();
+            assertThatThrownBy(() -> new ValidationScript(script, () -> {}, 65536, 1))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(TransformError.SCRIPT_OUTPUT_INVALID));
+        }
+    }
+
+    @Test
+    void replayRejectsUnboundedStringGrowthBeforeExecutingGuestAssignments() {
+        var growth = "function process(r){" + "r.after.x = r.after.x + r.after.x;".repeat(12) + "return r;}";
+        assertThatThrownBy(() -> new ValidationScript(growth,()->{},2048,1)).isInstanceOf(TapstateException.class);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(20)
+    void cancellingOneReplayInsideEmitDoesNotPublishAPrefixOrCancelTheNormalPort() throws Exception {
+        var entered=new java.util.concurrent.CountDownLatch(1);
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        var cancelled=new java.util.concurrent.atomic.AtomicBoolean();
+        var guest=new java.util.concurrent.atomic.AtomicBoolean();
+        var script="function process(r,ctx){r.after.n=1;ctx.emit(r);r.after.n=2;ctx.emit(r);return null;}";
+        Runnable guard=()->{
+            if(!guest.get()){
+                try{org.graalvm.polyglot.Context.getCurrent();}
+                catch(IllegalStateException outside){return;}
+                guest.set(true);
+                entered.countDown();
+                try{resume.await();}
+                catch(InterruptedException stopped){Thread.currentThread().interrupt();throw new AssertionError(stopped);}
+            }
+            if(cancelled.get()) throw TransformErrors.scriptOutputInvalid("owner cancelled");
+        };
+        try(var normal=js(script);var replay=new ValidationScript(script,guard,65536,2);
+            var worker=java.util.concurrent.Executors.newSingleThreadExecutor()){
+            var answer=worker.submit(()->replay.replay("orders",Map.of("id",7L)));
+            try {
+                assertThat(entered.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                cancelled.set(true);
+                assertThat(answer.isDone()).isFalse();
+                assertThat(normal.transform(Envelope.read(1L,"orders",Map.of("id",7L),null))).hasSize(2);
+            }finally{resume.countDown();}
+            assertThatThrownBy(()->answer.get(5,java.util.concurrent.TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class).hasCauseInstanceOf(TapstateException.class);
+            assertThat(normal.transform(Envelope.read(2L,"orders",Map.of("id",8L),null))).hasSize(2);
+        }
+    }
+
     private static TransformPort js(String script) {
         return StatelessTransforms.js(script);
     }

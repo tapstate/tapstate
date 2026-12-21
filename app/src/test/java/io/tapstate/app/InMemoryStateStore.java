@@ -54,4 +54,13 @@ final class InMemoryStateStore implements StateStore {
         }
         return outcome;
     }
+
+    @Override
+    public CasOutcome recordLeaseRecovery(String pipelineId, CheckpointDoc expected,
+            CheckpointDoc.LeaseRecovery recovery, Instant at) {
+        var next = new CheckpointDoc(pipelineId, expected.stateJson(), expected.epoch(), expected.touchTime(), recovery);
+        return docs.replace(pipelineId, expected, next)
+                ? new CasOutcome.Applied(next)
+                : new CasOutcome.Fenced(read(pipelineId).orElseThrow().epoch());
+    }
 }

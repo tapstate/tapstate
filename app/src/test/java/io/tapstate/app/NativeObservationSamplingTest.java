@@ -28,8 +28,11 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -71,6 +74,45 @@ class NativeObservationSamplingTest {
         f.sampling.recordPublishedRunning(f.pass, newer);
         when(f.result.checkpoint()).thenReturn(Optional.of(newer));
         assertThat(f.sampling.hasPublishedRunning(f.pass, f.result)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"execution", "recheck", "plan", "fallback"})
+    void anInterruptedRevokedReadingStopsBeforeTheNextNativeLookup(String next) {
+        var f = new Fixture();
+        var sampling = new NativeObservationSampling(f.configuration, f.cache, f.captures, id -> {
+            assertThat(Thread.currentThread().isInterrupted()).as("entered execution lookup").isFalse();
+            return Optional.of(EXECUTION);
+        }, id -> {
+            assertThat(Thread.currentThread().isInterrupted()).as("entered plan lookup").isFalse();
+            return null;
+        }, "views", Clock.systemUTC());
+        if (!next.equals("fallback")) {
+            sampling.recordPublishedRunning(f.pass, CHECKPOINT);
+            f.cacheHas(CHECKPOINT);
+            when(f.configuration.observationConfiguration(CONFIG, "views", Map.of())).thenAnswer(call -> {
+                if (next.equals("recheck")) Thread.currentThread().interrupt();
+                return new MongoConfigurationDomain.ObservationCheck(false, Optional.of(
+                        new MongoConfigurationDomain.ObservationConfiguration(null, Map.of(), Map.of())));
+            });
+        }
+        var refusal = ThreeLayerStorePort.refused();
+        Runnable ticket = () -> {
+            if (Thread.currentThread().isInterrupted()) throw refusal;
+            // Simulate shutdown immediately after the last successful check before plan retrieval.
+            if (next.equals("plan")) Thread.currentThread().interrupt();
+        };
+        try {
+            if (next.equals("execution")) Thread.currentThread().interrupt();
+            assertThatThrownBy(() -> ConvergenceDriver.measurePeriodic(PIPELINE, ticket, () ->
+                    sampling.publishRunning(f.publisher, f.pass, CHECKPOINT, CONFIG, () -> true, ticket, () -> {
+                        if (next.equals("fallback")) Thread.currentThread().interrupt();
+                        return Optional.of(new ObservationPublisher.Publication(f.running, true));
+                    }))).isSameAs(refusal);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test void supersededConfigurationSuppressesBothPublishPaths() {

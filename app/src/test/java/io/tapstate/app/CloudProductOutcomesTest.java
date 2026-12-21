@@ -184,6 +184,8 @@ class CloudProductOutcomesTest {
         var log = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(CloudProductOutcomes.class);
         var captured = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
         captured.start();
+        var previousLevel = log.getLevel();
+        log.setLevel(ch.qos.logback.classic.Level.WARN);
         log.addAppender(captured);
         try {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 2, Clock.systemUTC())) {
@@ -200,6 +202,8 @@ class CloudProductOutcomesTest {
                     .as("only a matching receipt confirms delivery").isEqualTo(recover ? 0L : 1L);
         } finally {
             log.detachAppender(captured);
+            log.setLevel(previousLevel);
+            captured.stop();
             server.stop(0);
         }
     }
@@ -404,6 +408,8 @@ class CloudProductOutcomesTest {
         var log = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(CloudProductOutcomes.class);
         var captured = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
         captured.start();
+        var previousLevel = log.getLevel();
+        log.setLevel(ch.qos.logback.classic.Level.WARN);
         log.addAppender(captured);
         try (var outcomes = CloudProductOutcomes.loopbackFixture(CloudRuntimeSettings.resolve(start(server)), 1, Clock.systemUTC())) {
             outcomes.created(PIPELINE);
@@ -429,6 +435,8 @@ class CloudProductOutcomesTest {
         } finally {
             release.countDown();
             log.detachAppender(captured);
+            log.setLevel(previousLevel);
+            captured.stop();
             server.stop(0);
         }
     }

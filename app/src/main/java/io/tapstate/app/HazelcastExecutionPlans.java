@@ -109,6 +109,19 @@ final class HazelcastExecutionPlans implements ExecutionPlans, ExecutionPlanReco
         return originalOrPrior(plan.original(), scope, ceiling);
     }
 
+    /** Strict absence check for non-live or absent plans; topology errors remain unknown. */
+    boolean noLivePlan(io.tapstate.spi.store.PipelineIntentScope scope) {
+        Object held = member.<String, Object>getMap(MAP_NAME).get(scope.pipelineId());
+        if (held == null) return true;
+        if (!(held instanceof ScopedPlan plan) || plan.live()) return false;
+        var prior = plan.original().scope();
+        return prior != null && prior.pipelineId().equals(scope.pipelineId())
+                && prior.clusterId().equals(scope.clusterId())
+                && prior.bindingVersion() == scope.bindingVersion()
+                && prior.cacheIncarnation().equals(scope.cacheIncarnation())
+                && prior.stateGeneration() <= scope.stateGeneration();
+    }
+
     static boolean originalOrPrior(ExecutionFence prior, io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.WorkloadClaimFence ceiling) {
         if (prior.scope() == null || !sameBusiness(prior, new ExecutionFence(scope, ceiling))

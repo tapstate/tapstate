@@ -22,6 +22,31 @@ class ValidationReportServiceTest {
         @Override public Mirror observe(Observation command){writes++;throw new AssertionError("read cannot publish");}
         @Override public Cleanup retain(Retention command){writes++;throw new AssertionError("read cannot expire");}
     }
+    @Test void aStoppedReportWithoutAConfirmedLimitHidesEvenAFullQuotaOfPartialResults(){
+        var reports=new Reports();var original=reports.row;
+        reports.row=new ValidationReports.Snapshot(original.admission(),original.specification(),true,ValidationRunState.STOPPED,
+                Instant.EPOCH,Instant.EPOCH,null,null,1000,4000,original.counts());
+        var service=new ValidationReportService(reports,new ValidationMetadataBudget());
+        try(var response=service.report(ID)){
+            assertThat(response.value().result()).isEqualTo("INCOMPLETE");
+            assertThat(response.value().counts()).isEmpty();
+            assertThat(response.value().rootCount()).isEqualTo("0");
+        }
+        try(var response=service.roots(ID,"0","10")){assertThat(response.value()).isNull();}
+    }
+    @Test void onlyAnExplicitLimitExposesStoppedObservationsAndNeverClaimsCompletion(){
+        var reports=new Reports();var original=reports.row;
+        var service=new ValidationReportService(reports,new ValidationMetadataBudget());
+        for(var reason:ValidationControlStore.StopReason.values()){
+            reports.row=new ValidationReports.Snapshot(original.admission(),original.specification(),true,ValidationRunState.STOPPED,
+                    Instant.EPOCH,Instant.EPOCH,null,null,0,1,original.counts(),List.of(),reason);
+            try(var response=service.report(ID)){
+                assertThat(response.value().stopReason()).isEqualTo(reason.name());
+                assertThat(response.value().result()).isEqualTo("INCOMPLETE");
+                assertThat(response.value().counts()).hasSize(reason==ValidationControlStore.StopReason.PROBLEM_LIMIT?1:0);
+            }
+        }
+    }
     @Test void reportKeepsExactCountsAndFrozenScopeWithoutPromotingAConfigTerminalToPhysicalDrain(){
         var pool=new ValidationMetadataBudget();var reports=new Reports();var service=new ValidationReportService(reports,pool);
         try(var response=service.report(ID)){

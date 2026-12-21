@@ -82,18 +82,21 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 requireStructure, lease, batchReclaimRelations, batchReclaimReadiness, batchReclaimReferences);
     }
     @Override public long reclaim(String chainId,WorkloadClaimFence fence) {
+        return reclaimWithToken(chainId, fence).deleted();
+    }
+    @Override public ReclaimResult reclaimWithToken(String chainId, WorkloadClaimFence fence) {
         if(chainId==null || chainId.isBlank())throw new IllegalArgumentException("blank mining chain");
         Objects.requireNonNull(fence,"originalCapture");
         if(fence.key().type()!=WorkloadClaimType.CAPTURE || !scope.clusterId().equals(fence.key().clusterId()))throw claimFenced();
         // An empty retention pass leaves the append proof valid.
         boolean changed = true;
         try {
-            long deleted = transaction(session -> reclaimInSession(session, chainId, fence));
-            changed = deleted > 0;
-            return deleted;
+            var result = transaction(session -> reclaimInSession(session, chainId, fence));
+            changed = result.deleted() > 0;
+            return result;
         } finally { if (changed) lease.drop(); }
     }
-    private long reclaimInSession(ClientSession session, String chainId, WorkloadClaimFence fence) {
+    private ReclaimResult reclaimInSession(ClientSession session, String chainId, WorkloadClaimFence fence) {
             boolean batchRelations = batchReclaimRelations.getAsBoolean();
             boolean batchReferences = batchRelations && batchReclaimReferences.getAsBoolean();
             if (batchRelations && batchReclaimReadiness.getAsBoolean())
@@ -121,6 +124,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
             if (!fence.key().resourceId().equals(chain.get("captureId"))) throw claimFenced();
             var checkpoint = state.checkpoint();
             var protectedKeys = new java.util.HashSet<>(pinned);
+            protectedKeys.addAll(MongoSrsReplicaControlStore.buildingModels(session, database, scope, chainId));
             if(state.pendingFreshFull()!=null)protectedKeys.addAll(state.pendingFreshFull().models().values());
             if(checkpoint!=null)checkpoint.tables().values().forEach(value -> protectedKeys.add(value.model()));
             long deleted=0;
@@ -149,7 +153,8 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 }
             }
             if (deleted > 0) lease.drop();
-            return deleted;
+            String observedToken = deleted == 0 ? MongoSrsConsumerStore.reclaimToken(chain, protectedKeys) : null;
+            return new ReclaimResult(deleted, observedToken);
     }
     private long retainedModelBytes(ClientSession session, String chain) {
         long bytes = 0;
@@ -287,6 +292,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         if (batchBytes == null) requireBusiness(session);
         else requireActive.run();
         Document chain = requireChain(session, model.key());
+        MongoSrsChainStore.requireCaptureRunning(chain);
         if (!Long.valueOf(model.key().captureEpoch()).equals(chain.get("epoch"))
                 || !fence.key().resourceId().equals(chain.get("captureId"))) throw unavailable(model.key());
         if (WorkloadClaimDocuments.proveCapture(session, SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), fence, PROVE_CAPTURE)
@@ -881,7 +887,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
     void checkRing(ClientSession session, String ring) {
         checkRing(session, ring, null);
     }
-    void checkRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
+    Document checkRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
         var control = contexts.firstOnRing(session, ring, facts);
         Document chain;
         if (control != null) {
@@ -912,6 +918,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 throw missing;
             }
         }
+        return bounds;
     }
 
     /** Trimming historical rows belongs to the chain's current original capture tenure. */
@@ -939,8 +946,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
 
     long confirmedTrimCut(ClientSession session,SrsModelKey identity,long requested) {
         requireScope(identity);
+        long replicaCut = MongoSrsReplicaControlStore.limitOrdinaryTrim(session, database, scope, identity, requested);
         return new MongoSrsConsumerStore(client,database,scope,requireActive,null)
-                .limitTrimToConfirmed(session,identity.miningChainId(),identity.table(),requested);
+                .limitTrimToConfirmed(session,identity.miningChainId(),identity.table(),replicaCut);
     }
 
     EventModelRange requireEvent(ClientSession session, String ring, SrsLogRecord event, boolean writing) {
@@ -975,6 +983,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         requirePublished(control, model);
         EventModelRange range = range(session, model, control, facts);
         if (writing) {
+            MongoSrsChainStore.requireCaptureRunning(chain);
             if (chain.getLong("modelWriteFence") >= Long.MAX_VALUE - 1) throw eventUnavailable(ring, epoch, version);
             // Capture replacement and context closure both write this root, including when claim IDs differ.
             Document expected = new Document("_id", chain.get("_id")).append("cacheIncarnation", scope.cacheIncarnation())
@@ -986,6 +995,21 @@ public final class MongoSrsModelStore implements SrsModelStore {
             }
         }
         return new ModelReference(model, control.fence(), range);
+    }
+
+    Document reserveRetentionRevision(ClientSession session, String chain, long revision, WorkloadClaimFence fence) {
+        return new MongoSrsChainStore(client, database, scope).reserveRetentionRevision(session, chain, revision, fence);
+    }
+
+    Document retentionRoot(ClientSession session, SrsModelKey identity, String ring) {
+        var root = requireChain(session, identity);
+        requireRetentionRing(root, identity.table(), ring);
+        return root;
+    }
+
+    void requireRetentionRing(Document root, String table, String ring) {
+        var head = contexts.head(root, table);
+        if (head == null || !ring.equals(head.get("ringName"))) throw claimFenced();
     }
 
     private EventModelRange range(ClientSession session, SrsModel model, MongoSrsModelContexts.Context control, MongoSrsReadFacts facts) {

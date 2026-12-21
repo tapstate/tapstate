@@ -1,7 +1,9 @@
 package io.tapstate.core.dsl;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
@@ -86,6 +88,37 @@ public final class ValidationDeclarations {
             this.upstreamSourceIds = Set.copyOf(upstreamSourceIds);
             accountedMetadataBytes = inspector.bytes;
         }
+        private Inspection(Inspection original, Route route) {
+            output = original.output;
+            from = original.from;
+            view = original.view;
+            sync = original.sync;
+            var selected = new LinkedHashMap<String, Step.Inline>();
+            for (var step : route.steps()) selected.put(step.id(), step);
+            steps = Map.copyOf(selected);
+            routes = List.of(route);
+            pending = original.pending;
+            requiredResourceIds = original.requiredResourceIds;
+            upstreamSourceIds = Set.of(route.source());
+            accountedMetadataBytes = original.accountedMetadataBytes;
+        }
+
+        /** Keep the whole output's dependencies. Narrow only independent literal tables after all renames. */
+        public Inspection independentTable(String source, String table) {
+            if (sync == null || view != null || routes.size() < 2 || !pending.isEmpty() || steps.isEmpty()) return this;
+            for (var step : steps.values()) {
+                if (!(step.body() instanceof TransformBody.MapProjection map) || map.softDelete() != null
+                        || map.fields().values().stream().anyMatch(FieldRule.Computed.class::isInstance)) return this;
+            }
+            Route selected = null;
+            var destinations = new LinkedHashSet<String>();
+            for (var route : routes) {
+                if (route.table() == null || !destinations.add(TableRename.apply(route.table(), sync.rename()))) return this;
+                if (route.source().equals(source) && route.table().equals(table)) selected = route;
+            }
+            return selected == null ? this : new Inspection(this, selected);
+        }
+
         public Output output() { return output; }
         public FromClause from() { return from; }
         /** The selected or traversed view, or null when the selected path does not visit a view. */
@@ -99,6 +132,19 @@ public final class ValidationDeclarations {
         /** Selected upstream declarations, excluding destination-only Source dependencies. */
         public Set<String> upstreamSourceIds() { return upstreamSourceIds; }
         public long accountedMetadataBytes() { return accountedMetadataBytes; }
+    }
+
+    /** Existing Sync identifiers keep precedence when a pipeline also declares a view. */
+    public static Output selectedOutput(PipelineResource pipeline, Map<String,Resource> resources, String id) {
+        if (pipeline.view() != null && id.equals(viewId(pipeline.view()))) {
+            var syncs = switch (pipeline.serve()) {
+                case ServeBlock.Inline inline -> inline.sync();
+                case ServeBlock.Use use -> resources.get(use.use()) instanceof ServeResource service ? service.sync() : null;
+                case null -> null;
+            };
+            if (syncs == null || syncs.stream().noneMatch(sync -> id.equals(sync.id()))) return new Output(OutputKind.VIEW,id);
+        }
+        return new Output(OutputKind.SYNC,id);
     }
 
     public static Inspection inspect(PipelineResource pipeline, Map<String, Resource> snapshot,

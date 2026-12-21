@@ -9,9 +9,17 @@ public interface SrsModelStore {
     /** Retained canonical model bodies for one chain remain within the existing one-mebibyte limit. */
     long RETAINED_MODEL_BUDGET_BYTES = 1024L * 1024L;
 
+    /** Result of a fenced reclaim pass, including the token observed inside the reclaim transaction when supported. */
+    record ReclaimResult(long deleted, String observedToken) {}
+
     /** Reclaims a bounded batch of entire closed contexts only after every durable reference is gone. */
     default long reclaim(String miningChainId, WorkloadClaimFence originalCapture) {
         throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+    }
+
+    /** Reclaims eligible contexts and returns the exact reclaim token verified inside the reclaim transaction. */
+    default ReclaimResult reclaimWithToken(String miningChainId, WorkloadClaimFence originalCapture) {
+        return new ReclaimResult(reclaim(miningChainId, originalCapture), null);
     }
 
     /** Keeps the original operation authorization before and after every callback attempt. */

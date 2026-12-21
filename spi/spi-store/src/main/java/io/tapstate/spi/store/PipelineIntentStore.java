@@ -31,6 +31,14 @@ public interface PipelineIntentStore {
         return loadForActuation(pipelineId).map(intent -> new ActuationReading(intent, java.util.OptionalLong.empty()));
     }
 
+    /**
+     * Reads runtime actuation snapshots for a bounded batch of pipeline ids from one CONFIG snapshot.
+     * Absent keys indicate ids that require an individual {@link #readForActuation(String)} pass.
+     */
+    default Map<String, Optional<ActuationReading>> readForActuation(java.util.Collection<String> pipelineIds) {
+        return Map.of();
+    }
+
     /** Returns the retained permission even after CACHE has committed the matching Stop. */
     default Optional<StopReservation.StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
         throw new UnsupportedOperationException("Stop completion permits require CONFIG");

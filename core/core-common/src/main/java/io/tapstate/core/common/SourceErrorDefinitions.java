@@ -21,6 +21,8 @@ public final class SourceErrorDefinitions {
             DEFINITIONS.define(6, Severity.ERROR, Set.of("id", "referrers"));
     public static final ProductErrorDefinition SRS_CHANGE_WHILE_RUNNING =
             DEFINITIONS.define(7, Severity.ERROR, Set.of("id", "pipelines"));
+    public static final ProductErrorDefinition SRS_HAS_ENABLED_REPLICAS =
+            DEFINITIONS.define(8, Severity.ERROR, Set.of("id", "tables"));
 
     private SourceErrorDefinitions() {}
 

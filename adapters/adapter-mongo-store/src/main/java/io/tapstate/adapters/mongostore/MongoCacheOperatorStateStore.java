@@ -56,6 +56,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     private final SystemCollections table;
     private final Document address;
     private final String mapName;
+    private final String joinKind;
     private final long addressBytes;
     private final Validation validation;
     private final AtomicReference<Lease> lease = new AtomicReference<>();
@@ -97,6 +98,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         this.access = Objects.requireNonNull(access, "access"); this.placement = Objects.requireNonNull(placement, "placement");
         if (!access.scope.equals(placement.scope())) throw MongoCachePipelineAccess.fenced();
         target = access.operatorDatabase(placement.database(), placement.resource());
+        joinKind = MongoJoinStateDocument.kind(placement.resource());
         table = table(placement.resource()); mapName = placement.mapName();
         address = new Document("scope", MongoPipelinePreparationFacts.scope(placement.scope()))
                 .append("database", placement.database()).append("resource", placement.resource().name())
@@ -159,13 +161,16 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         for (var entry : states.entrySet()) {
             Document id = id(entry.getKey());
             byte[] captured = Objects.requireNonNull(entry.getValue(), STATE_FIELD).clone();
-            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + captured.length;
+            var replacement = row(id, captured);
+            long payloadBytes = joinKind == null ? stateBytes(replacement)
+                    : replacement.get(STATE_FIELD, Document.class).get("payload", org.bson.RawBsonDocument.class).getByteLength() + 128L;
+            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + payloadBytes;
             if (!batch.isEmpty() && (batch.size() == BATCH_KEYS || bytes + weight > BATCH_BYTES)) {
                 writeBatch(batch);
                 batch.clear();
                 bytes = 0;
             }
-            batch.add(new ReplaceOneModel<>(new Document("_id", id), row(id, captured), new ReplaceOptions().upsert(true)));
+            batch.add(new ReplaceOneModel<>(new Document("_id", id), replacement, new ReplaceOptions().upsert(true)));
             bytes += weight;
         }
         writeBatch(batch);
@@ -204,14 +209,15 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
             var id = id(entry.getKey());
             var state = entry.getValue().state();
             var route = entry.getValue().routingKey();
-            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + state.length
+            var replacement = releaseRow(id, state, route);
+            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + stateBytes(replacement)
                     + (route == null ? 0 : route.length + 64L);
             if (!batch.isEmpty() && bytes + weight > BATCH_BYTES) {
                 writeBatch(batch);
                 batch.clear();
                 bytes = 0;
             }
-            batch.add(new ReplaceOneModel<>(new Document("_id", id), releaseRow(id, state, route),
+            batch.add(new ReplaceOneModel<>(new Document("_id", id), replacement,
                     new ReplaceOptions().upsert(true)));
             bytes += weight;
         }
@@ -238,7 +244,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     void replaceStoppedRoots(ClientSession session, Document inventory, long count,
             java.util.function.Consumer<java.util.function.BiConsumer<String, byte[]>> replay) {
         requireStoppedPlacement(session, inventory);
-        if (table.on(target).countDocuments(session, stoppedRootFilter()) != count) {
+        if (table.on(target).countDocuments(session, nestPayloadFilter()) != count) {
             throw MongoCachePipelineAccess.claimFenced();
         }
         class Batch implements java.util.function.BiConsumer<String, byte[]> {
@@ -248,11 +254,12 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
 
             public void accept(String key, byte[] value) {
                 var identity = id(key);
-                long weight = value.length + 2L * key.length();
+                var replacement = row(identity, value);
+                long weight = stateBytes(replacement) + 2L * key.length();
                 if (!rows.isEmpty() && (rows.size() == BATCH_KEYS || bytes + weight > BATCH_BYTES)) flush();
                 var filter = new Document("_id", identity).append("pendingRelease", new Document("$exists", false))
                         .append("releaseKey", new Document("$exists", false));
-                rows.add(new ReplaceOneModel<>(filter, row(identity, value)));
+                rows.add(new ReplaceOneModel<>(filter, replacement));
                 bytes += weight;
             }
 
@@ -271,7 +278,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         if (batch.matched != count) throw MongoCachePipelineAccess.claimFenced();
     }
 
-    private Document stoppedRootFilter() {
+    private Document nestPayloadFilter() {
         return new Document(ID_PLACEMENT, address).append(ID_KEY, new Document("$not",
                 java.util.regex.Pattern.compile("^" + OperatorStateText.encode(
                         io.tapstate.core.common.NestDeleteReceiptKey.PREFIX))));
@@ -280,7 +287,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     long inspectStopped(ClientSession session, Document inventory, Runnable check, PipelineStoreViews.NestVisitor visitor) {
         requireStoppedPlacement(session, inventory);
         long count = 0;
-        try (var cursor = table.on(target).find(session, stoppedRootFilter())
+        try (var cursor = table.on(target).find(session, nestPayloadFilter())
                 .hintString("operator_placement").batchSize(BATCH_KEYS).iterator()) {
             while (cursor.hasNext()) {
                 if (count % BATCH_KEYS == 0) check.run();
@@ -312,8 +319,14 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
                     .limit(MAX_PAGE_KEYS).batchSize(1).iterator()) {
                 while (cursor.hasNext()) {
                     var value = cursor.next();
+                    if (!Integer.valueOf(MongoNestStateDocument.FORMAT).equals(value.get(FORMAT_VERSION_FIELD))) {
+                        Document old = rows().find(session, new Document("_id", value.get("_id"))).first();
+                        if (old == null) throw access.unreadable("operator-release-key");
+                        MongoNestStateDocument.read(access, old);
+                        throw access.unreadable("operator-release-key");
+                    }
                     if (!(value.get("_id") instanceof Document id) || !id.keySet().equals(java.util.Set.of("placement","key"))
-                            || !Integer.valueOf(2).equals(value.get(FORMAT_VERSION_FIELD)) || !address.equals(id.get("placement"))
+                            || !address.equals(id.get("placement"))
                             || !(id.get("key") instanceof String encoded) || !(value.get("releaseKey") instanceof Binary key)
                             || key.getType() != 0) throw access.unreadable("operator-release-key");
                     long held = addressBytes + 2L * encoded.length() + key.getData().length;
@@ -602,15 +615,101 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         return new OrderedStateStore.Entry(key, orderedState(row));
     }
     private Document id(String key) { return new Document("placement", address).append("key", OperatorStateText.encode(Objects.requireNonNull(key, "key"))); }
-    private Document row(Document id, byte[] value) { return new Document("_id", id).append(FORMAT_VERSION_FIELD, table == SystemCollections.CACHE_NEST_STATE ? 2 : 1).append(STATE_FIELD, new Binary(value)); }
+
+    private boolean deleteReceipt(Document id) {
+        return table == SystemCollections.CACHE_NEST_STATE && id.getString("key").startsWith(
+                OperatorStateText.encode(io.tapstate.core.common.NestDeleteReceiptKey.PREFIX));
+    }
+
+    private Document row(Document id, byte[] value) {
+        if (joinKind != null) return MongoJoinStateDocument.write(access, id, joinKind, value);
+        // Target receipts keep their original binary representation in this reserved key range.
+        if (deleteReceipt(id)) return new Document("_id", id).append(FORMAT_VERSION_FIELD, 2)
+                .append(STATE_FIELD, new Binary(value));
+        return table == SystemCollections.CACHE_NEST_STATE
+                ? MongoNestStateDocument.write(access, id, value)
+                : new Document("_id", id).append(FORMAT_VERSION_FIELD, 1).append(STATE_FIELD, new Binary(value));
+    }
+
+    private static int stateBytes(Document row) {
+        return switch (row.get(STATE_FIELD)) {
+            case org.bson.RawBsonDocument document -> document.getByteLength();
+            case Binary binary -> binary.getData().length;
+            default -> throw new IllegalStateException("missing state payload");
+        };
+    }
+
+    void requireCompatibleJoin(ClientSession session) {
+        // A generation has one writer format. Probe one indexed header per registered placement.
+        // Each actual load, including a batched one, still validates its full payload.
+        var first = rows().find(session, new Document("_id.placement", address)).hintString("operator_placement")
+                .projection(new Document(FORMAT_VERSION_FIELD, 1).append("state.kind", 1)
+                        .append("state.payloadVersion", 1).append("payloadType", new Document("$type", "$state.payload")))
+                .first();
+        if (first == null) return;
+        if (Integer.valueOf(MongoJoinStateDocument.FORMAT).equals(first.get(FORMAT_VERSION_FIELD))) {
+            if (!(first.get(STATE_FIELD) instanceof Document state) || !joinKind.equals(state.get("kind"))
+                    || !Integer.valueOf(1).equals(state.get("payloadVersion")) || !"object".equals(first.get("payloadType"))) {
+                throw access.unreadable("join-state-version");
+            }
+            return;
+        }
+        var id = first.get("_id", Document.class);
+        var row = rows().find(session, new Document("_id", id)).first();
+        if (row == null) throw access.unreadable("join-state");
+        decode(row, id);
+    }
+
+    void requireCompatibleNest(ClientSession session) {
+        // Validate the header even when every row carries the current outer version.
+        var first = rows().find(session, nestPayloadFilter())
+                .hintString("operator_placement")
+                .projection(new Document(FORMAT_VERSION_FIELD, 1)
+                        .append("state.kind", 1).append("state.payloadVersion", 1)
+                        .append("payloadType", new Document("$type", "$state.payload")))
+                .first();
+        if (first == null) return;
+        var id = idFromPlacement(first);
+        if (Integer.valueOf(MongoNestStateDocument.FORMAT).equals(first.get(FORMAT_VERSION_FIELD))) {
+            if (!(first.get(STATE_FIELD) instanceof Document state)) throw access.unreadable("operator-state");
+            MongoNestStateDocument.requireHeader(access, state.get("kind"), state.get("payloadVersion"), first.get("payloadType"));
+            // A current row cannot vouch for other keys in a partially upgraded placement.
+            var incompatible = rows().find(session, nestPayloadFilter()
+                            .append(FORMAT_VERSION_FIELD, new Document("$ne", MongoNestStateDocument.FORMAT)))
+                    .hintString("operator_placement").first();
+            if (incompatible != null) decode(incompatible, idFromPlacement(incompatible));
+            return;
+        }
+        var row = rows().find(session, new Document("_id", id)).first();
+        if (row == null) throw access.unreadable("operator-state");
+        decode(row, id);
+    }
+
+    private Document idFromPlacement(Document row) {
+        if (!(row.get("_id") instanceof Document id) || !address.equals(id.get("placement"))
+                || !(id.get("key") instanceof String encoded)) throw access.unreadable("operator-identity");
+        try {
+            return id(OperatorStateText.decode(encoded));
+        } catch (IllegalArgumentException invalid) {
+            throw access.unreadable("operator-identity");
+        }
+    }
+
     private byte[] decode(Document row, Document id) {
-        if (!id.equals(row.get("_id")) || !Integer.valueOf(table == SystemCollections.CACHE_NEST_STATE ? 2 : 1).equals(row.get(FORMAT_VERSION_FIELD))
-                || !(row.get(STATE_FIELD) instanceof Binary binary) || binary.getType() != 0) throw access.unreadable("operator-state");
+        if (!id.equals(row.get("_id"))) throw access.unreadable("operator-identity");
+        if (joinKind != null) {
+            if (row.containsKey("pendingRelease") || row.containsKey("releaseKey")) throw access.unreadable("join-state");
+            return MongoJoinStateDocument.read(access, joinKind, row);
+        }
         if (row.containsKey("pendingRelease") || row.containsKey("releaseKey")) {
             if (table != SystemCollections.CACHE_NEST_STATE || !Boolean.TRUE.equals(row.get("pendingRelease"))
                     || !(row.get("releaseKey") instanceof Binary key) || key.getType() != 0)
                 throw access.unreadable("operator-release-key");
         }
+        if (table == SystemCollections.CACHE_NEST_STATE && !deleteReceipt(id)) return MongoNestStateDocument.read(access, row);
+        if (!Integer.valueOf(table == SystemCollections.CACHE_NEST_STATE ? 2 : 1).equals(row.get(FORMAT_VERSION_FIELD))
+                || !(row.get(STATE_FIELD) instanceof Binary binary) || binary.getType() != 0)
+            throw access.unreadable("operator-state");
         return binary.getData().clone();
     }
 }

@@ -17,6 +17,7 @@ import java.util.function.Supplier;
 
 /** Native physical tails and private snapshot attachments have independent lifetimes and authority. */
 public final class NativeSrsCaptureRunUnit implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger(NativeSrsCaptureRunUnit.class.getName());
     private final SrsStoreViews views;
     private final HazelcastInstance member;
     private final SourceAcknowledgements acknowledgements;
@@ -26,13 +27,64 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         return thread;
     });
     private final CaptureObservation.Factory observations;
+    // Only the timer is shared. A slow database call must never occupy the timer thread.
+    private final java.util.concurrent.ExecutorService checkpointWorkers = java.util.concurrent.Executors.newCachedThreadPool(
+            Thread.ofPlatform().daemon().name("tapstate-srs-flush-", 0).factory());
     private final Set<Tail> tails = ConcurrentHashMap.newKeySet();
     private final Set<CaptureRun> snapshots = ConcurrentHashMap.newKeySet();
     private final Set<CaptureRun> closingSnapshots = ConcurrentHashMap.newKeySet();
     private final Map<Runnable,CompletableFuture<Void>> closingOpenings = new ConcurrentHashMap<>();
     private final Map<Runnable,Runnable> pendingCloses = new ConcurrentHashMap<>();
     private final Map<CaptureRun,Runnable> runOwners = new ConcurrentHashMap<>();
+    private final Map<RetentionKey, RetentionState> retentionStates = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
+
+    private record RetentionKey(CacheBusinessScope scope, String chainId) {}
+
+    private static final class RetentionState {
+        private WorkloadClaimFence capture;
+        private final Map<String, Long> knownTrimmed = new HashMap<>();
+        private String settledReclaimToken;
+
+        synchronized void resetIfFenceChanged(WorkloadClaimFence originalCapture) {
+            if (!originalCapture.equals(capture)) {
+                capture = originalCapture;
+                knownTrimmed.clear();
+                settledReclaimToken = null;
+            }
+        }
+
+        synchronized boolean alreadyTrimmedThrough(WorkloadClaimFence originalCapture, String ring, long floor) {
+            if (!originalCapture.equals(capture)) return false;
+            Long known = knownTrimmed.get(ring);
+            return known != null && floor <= known;
+        }
+
+        synchronized void recordTrimmedThrough(WorkloadClaimFence originalCapture, String ring, long trimmed) {
+            if (originalCapture.equals(capture)) {
+                knownTrimmed.merge(ring, trimmed, Math::max);
+            }
+        }
+
+        synchronized boolean isReclaimSettled(WorkloadClaimFence originalCapture, boolean trimmedAny, String token) {
+            return !trimmedAny && token != null && originalCapture.equals(capture)
+                    && token.equals(settledReclaimToken);
+        }
+
+        synchronized void clearReclaimSettlement(WorkloadClaimFence originalCapture) {
+            if (originalCapture.equals(capture)) {
+                settledReclaimToken = null;
+            }
+        }
+
+        synchronized void recordReclaimResult(WorkloadClaimFence originalCapture, SrsModelStore.ReclaimResult result) {
+            if (originalCapture.equals(capture)) {
+                settledReclaimToken = result.deleted() == 0 && result.observedToken() != null
+                        ? result.observedToken()
+                        : null;
+            }
+        }
+    }
 
     /** The same canonical log instance must also back the member's durable ring configuration. */
     public NativeSrsCaptureRunUnit(CacheBusinessScope scope,SrsStores stores,HazelcastInstance member) {
@@ -48,7 +100,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             guard.run();
             if (!scope.equals(expected)) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED,Map.of(),null);
             return new SrsStores(stores.chains().guardedBy(guard),stores.models().guardedBy(guard),
-                    stores.log(),stores.consumers().guardedBy(guard));
+                    stores.log(),stores.consumers().guardedBy(guard),stores.batchCheckpoints());
         };
         this.acknowledgements = new SourceAcknowledgements();
         checkpoints.setRemoveOnCancelPolicy(true);
@@ -119,10 +171,13 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                     owned.opening = null;
                     var opened = epoch.publish() == null ? state : writer.opened();
                     boolean awaitingCheckpoint = opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch();
-                    owned.subscription = acknowledgements.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
+                    owned.subscription = owned.sourceAcks.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
                             opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint ? opened : null);
                     fixed.run();
-                    owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::flushScheduled, 10, 10, TimeUnit.SECONDS);
+                    owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::scheduleFlush, 10, 10, TimeUnit.SECONDS);
+                    if (stores.batchCheckpoints().available()) {
+                        owned.maintenanceTask = checkpoints.scheduleWithFixedDelay(owned::scheduleMaintenance, 1, 1, TimeUnit.SECONDS);
+                    }
                     return owned;
                 } finally { owned.operations.unlock(); }
             }
@@ -163,6 +218,12 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         Runnable fixed=guard(requireActive);fixed.run();var stores=views.srs(scope,fixed);
         var floors = new TreeMap<String, Long>();
         var snapshot = planned == null ? stores.consumers().retentionSnapshot(chainId) : Optional.of(planned);
+        var state = retentionState(scope, chainId, originalCapture);
+        var policy = snapshot.map(SrsConsumerStore.RetentionSnapshot::policy);
+        boolean expiredTrimmed = false;
+        if (policy.isPresent() && !policy.orElseThrow().trimOnly()) {
+            expiredTrimmed = retainExpired(stores, chainId, policy.orElseThrow(), originalCapture, fixed, state);
+        }
         if (snapshot.isPresent()) {
             var retained = snapshot.orElseThrow();
             for (var consumer : retained.consumers()) {
@@ -173,12 +234,75 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             if (confirmed.isEmpty()) return;
             floors.putAll(confirmed.orElseThrow());
         }
-        for(var entry:floors.entrySet())if(entry.getValue()>=0) {
-            fixed.run();String ring=SrsRingbuffer.ringName(chainId,entry.getKey());
-            long trimmed=stores.log().bounds(ring).trimmedThrough();fixed.run();
-            if(entry.getValue()>trimmed) {stores.log().trim(ring,entry.getValue(),originalCapture);fixed.run();}
+        boolean confirmedTrimmed = trimConfirmedRings(stores, chainId, originalCapture, fixed, floors, state);
+        boolean trimmedAny = expiredTrimmed || confirmedTrimmed;
+        String token = snapshot.map(SrsConsumerStore.RetentionSnapshot::reclaimToken).orElse(null);
+        reclaimModelsIfNeeded(stores, chainId, originalCapture, fixed, state, trimmedAny, token);
+    }
+
+    private RetentionState retentionState(CacheBusinessScope scope, String chainId, WorkloadClaimFence originalCapture) {
+        if (retentionStates.size() > 512) retentionStates.clear();
+        var state = retentionStates.computeIfAbsent(new RetentionKey(scope, chainId), ignored -> new RetentionState());
+        state.resetIfFenceChanged(originalCapture);
+        return state;
+    }
+
+    private static boolean trimConfirmedRings(SrsStores stores, String chainId, WorkloadClaimFence originalCapture,
+            Runnable fixed, Map<String, Long> floors, RetentionState state) {
+        boolean trimmedAny = false;
+        for (var entry : floors.entrySet()) {
+            long floor = entry.getValue();
+            if (floor < 0) continue;
+            fixed.run();
+            String ring = SrsRingbuffer.ringName(chainId, entry.getKey());
+            if (!state.alreadyTrimmedThrough(originalCapture, ring, floor)) {
+                var bounds = stores.log().bounds(ring);
+                fixed.run();
+                long trimmed = bounds.trimmedThrough();
+                state.recordTrimmedThrough(originalCapture, ring, trimmed);
+                long cut = Math.min(floor, bounds.largestSequence());
+                if (cut > trimmed) {
+                    stores.log().trim(ring, cut, originalCapture);
+                    state.clearReclaimSettlement(originalCapture);
+                    fixed.run();
+                    trimmedAny = true;
+                }
+            }
         }
-        stores.models().reclaim(chainId,originalCapture);fixed.run();
+        return trimmedAny;
+    }
+
+    private static void reclaimModelsIfNeeded(SrsStores stores, String chainId, WorkloadClaimFence originalCapture,
+            Runnable fixed, RetentionState state, boolean trimmedAny, String token) {
+        if (state.isReclaimSettled(originalCapture, trimmedAny, token)) return;
+        // Clear any prior settlement before reclaim runs so a failed reclaim retry cannot skip cleanup.
+        state.clearReclaimSettlement(originalCapture);
+        var result = stores.models().reclaimWithToken(chainId, originalCapture);
+        fixed.run();
+        state.recordReclaimResult(originalCapture, result);
+    }
+
+    private static boolean retainExpired(SrsStores stores, String chain, SrsRetentionPolicy policy,
+            WorkloadClaimFence fence, Runnable active, RetentionState state) {
+        var now = java.time.Instant.now();
+        boolean trimmedAny = false;
+        for (String table : policy.daysByTable().keySet()) {
+            active.run();
+            if (stores.log().trimExpired(chain, SrsRingbuffer.ringName(chain, table), table, policy.revision(), now, fence)) {
+                if (state != null) state.clearReclaimSettlement(fence);
+                trimmedAny = true;
+            }
+        }
+        stores.batchCheckpoints().prune(chain, policy.revision(), now, fence);
+        active.run();
+        return trimmedAny;
+    }
+
+    public void retainStopped(CacheBusinessScope scope, String chain, SrsRetentionPolicy policy,
+            WorkloadClaimFence fence, Runnable requireActive) {
+        if (!policy.trimOnly()) throw new IllegalArgumentException("stopped log maintenance requires trim-only authority");
+        var active = guard(requireActive);
+        retainExpired(views.srs(scope, active), chain, policy, fence, active, null);
     }
 
     private static void recordRetentionFloors(Map<String, Long> floors, SrsChainState chain,
@@ -358,6 +482,12 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         private volatile Runnable opening;
         private final CaptureHealth health;
         private ScheduledFuture<?> checkpointTask;
+        private final SourceAcknowledgements sourceAcks = new SourceAcknowledgements();
+        private final AtomicBoolean flushing = new AtomicBoolean();
+        private final AtomicBoolean maintaining = new AtomicBoolean();
+        private ScheduledFuture<?> maintenanceTask;
+        private String maintenanceFailure;
+        private volatile java.time.LocalDate lastDailyPrune;
         private final Runnable owner;
         private final AtomicBoolean ended = new AtomicBoolean();
         private final ReentrantLock operations = new ReentrantLock();
@@ -372,6 +502,15 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 if (checkpointTask != null) checkpointTask.cancel(false);
             } finally { operations.unlock(); }
         }
+        private void scheduleFlush() {
+            if (flushing.compareAndSet(false, true)) {
+                checkpointWorkers.execute(() -> {
+                    try { flushScheduled(); }
+                    finally { flushing.set(false); }
+                });
+            }
+        }
+
         private void flushScheduled() {
             operations.lock();
             try {
@@ -381,11 +520,30 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 health.fail(failure);
             } finally { operations.unlock(); }
         }
+        private void scheduleMaintenance() {
+            var day = java.time.LocalDate.now(java.time.ZoneOffset.UTC);
+            if (day.equals(lastDailyPrune) || !maintaining.compareAndSet(false, true)) return;
+            checkpointWorkers.execute(() -> {
+                try {
+                    if (ended.get()) return;
+                    writer.pruneDailyCounts();
+                    lastDailyPrune = day;
+                    maintenanceFailure = null;
+                } catch (RuntimeException failure) {
+                    String code = failure instanceof TapstateException coded ? coded.code().code() : failure.getClass().getSimpleName();
+                    if (!code.equals(maintenanceFailure)) LOG.log(System.Logger.Level.WARNING,
+                            "Could not maintain shared log metadata [{0}]", code);
+                    maintenanceFailure = code;
+                } finally { maintaining.set(false); }
+            });
+        }
         @Override public void close() {
             operations.lock();
             try {
                 if (ended.get()) return;
                 if (checkpointTask != null) checkpointTask.cancel(false);
+                if (maintenanceTask != null) maintenanceTask.cancel(false);
+                sourceAcks.close();
                 writer.close(); if(subscription!=null)subscription.close(); writer.stopSources();
                 if(opening!=null)opening.run();
                 ended.set(true); tails.remove(this);
@@ -484,11 +642,13 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     }
     @Override public synchronized void close() {
         closed.set(true);
+        retentionStates.clear();
         Throwable first = null;
         for (var run : List.copyOf(snapshots)) first = closeAfter(first,() -> stopSnapshot(run));
         for (var tail : List.copyOf(tails)) first = closeAfter(first,tail::close);
         for(var pending:List.copyOf(pendingCloses.keySet()))first=closeAfter(first,() -> closePending(pending));
         checkpoints.shutdownNow();
+        checkpointWorkers.shutdownNow();
         first = closeAfter(first,acknowledgements::close);
         if (first instanceof RuntimeException runtime) throw runtime;
         if (first instanceof Error error) throw error;

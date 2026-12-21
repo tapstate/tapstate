@@ -61,6 +61,48 @@ class ApplyServiceNestValidationTest {
             TapstateCatalog::load, artifacts, new AuditGate(record -> { }, FIXED_CLOCK), schemas,
             PlanAdvisories.none(), SchemaDerivation.none());
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void typedNestPlanningEnforcesTheSameSharedReplicaAdmissionAsPublishing(boolean logsEnabled) {
+        seedHospitalSchemas();
+        var parser = new io.tapstate.core.dsl.DslParser();
+        artifacts.saveAll(List.of(parser.parse(SOURCE_YAML + "srs: { enabled: " + logsEnabled + " }\n"),
+                parser.parse(TARGET_YAML)));
+        var pipeline = parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: hpi_shared
+                source: [{id: HPI, srs: %s}]
+                transforms:
+                  - id: case_doc
+                    type: nest
+                    from: { c: cpi_case, d: discharge_information }
+                    root:
+                      from: c
+                      embed:
+                        - from: d
+                          on: { case_no: case_no, hospital_code: hospital_code }
+                          as: array
+                          path: Discharge
+                          arrayKey: [ hospital_code, case_no, specialty, create_dtm ]
+                serve:
+                  from: case_doc
+                  sync: [{id: out, source: tgt_mg, write_mode: upsert}]
+                """.formatted(!logsEnabled));
+        var expected = logsEnabled
+                ? io.tapstate.core.common.CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED
+                : io.tapstate.core.common.CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED;
+        assertThatThrownBy(() -> applyService.planDraftPublication("author", pipeline))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code().code()).isEqualTo(expected.code()));
+        assertThat(applyService.validateTyped(pipeline).diagnostics()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.code()).isEqualTo(expected.code()));
+        assertThatThrownBy(() -> applyService.prepareTyped(pipeline))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code().code()).isEqualTo(expected.code()));
+        assertThatThrownBy(() -> applyService.planDraftPublication(pipeline))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code().code()).isEqualTo(expected.code()));
+        assertThat(artifacts.get(pipeline.id())).isEmpty();
+    }
+
     @Test
     void acceptsSupersetGatheringAndReferencePredicatesAndSingleUniqueIndexWithoutPrimaryKey() {
         seedHospitalSchemas();

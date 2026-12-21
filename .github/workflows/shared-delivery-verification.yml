@@ -111,9 +111,10 @@ jobs:
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          name: shared-delivery-connector-maven-inputs
+          artifact-ids: ${{ needs.maven-inputs.outputs.artifact-id }}
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/connector-maven/run
       - name: Check the existing Docker runtime
         run: docker info

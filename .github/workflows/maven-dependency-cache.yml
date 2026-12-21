@@ -1,0 +1,254 @@
+name: Publish shared Maven dependencies
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: refresh
+  push:
+    branches: [main]
+    paths:
+      - '**/pom.xml'
+      - '.mvn/**'
+      - '.github/scripts/*maven*'
+      - '.github/scripts/shared-maven-repository.py'
+      - '.github/actions/restore-maven-dependencies/**'
+      - '.github/workflows/maven-dependency-cache.yml'
+      - '.github/workflows/nightly-maven.yml'
+      - '.github/workflows/release-images.yml'
+      - 'deploy/docker/image-smoke.sh'
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Refresh, rebuild, resume, roll back, or publish the first generation for a pilot
+        type: choice
+        options: [refresh, clean, resume, rollback, pilot]
+        default: refresh
+      pilot-progress-source:
+        description: Earlier main commit whose retained downloads may seed the pilot
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: shared-maven-dependency-publisher
+  queue: max
+
+jobs:
+  source:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-22.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      head: ${{ steps.state.outputs.head }}
+      progress-sha: ${{ steps.pilot.outputs.progress-sha || steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - id: source
+        env:
+          MODE: ${{ inputs.mode || 'refresh' }}
+        run: |
+          case "$MODE" in refresh|clean|resume|rollback|pilot) ;; *) exit 2 ;; esac
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/maven-cache-state.py read
+      - name: Admit the pilot and check the retained-download source
+        id: pilot
+        if: inputs.mode == 'pilot'
+        env:
+          STATE_HEAD: ${{ steps.state.outputs.head }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          PROGRESS_SHA: ${{ inputs.pilot-progress-source || steps.source.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/maven-dependency-cache.yml@$GITHUB_REF" ||
+                -n "$STATE_HEAD" ]]; then
+            echo '::error::The Maven cache pilot requires a direct manual dispatch before the state ref exists.'
+            exit 1
+          fi
+          if [[ ! "$PROGRESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::The retained-download source must be a full commit SHA.'
+            exit 1
+          fi
+          if [[ "$PROGRESS_SHA" != "$SOURCE_SHA" ]]; then
+            relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$PROGRESS_SHA...$SOURCE_SHA" --jq .status)
+            if [[ "$relation" != ahead ]]; then
+              echo '::error::The retained-download source must be an ancestor of the source pinned on main.'
+              exit 1
+            fi
+          fi
+          echo "progress-sha=$PROGRESS_SHA" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    if: inputs.mode != 'rollback'
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13+9.0.LTS'
+      - run: bash .github/scripts/setup-ci-maven.sh
+      - uses: ./.github/actions/restore-maven-dependencies
+        if: inputs.mode != 'clean'
+        with:
+          token: ${{ github.token }}
+      - name: Restore interrupted downloads
+        if: inputs.mode == 'resume' || inputs.mode == 'pilot'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/connector-maven/progress
+          key: shared-maven-progress-${{ runner.arch }}-${{ needs.source.outputs.progress-sha }}-
+      - name: Resolve and verify the actual Maven entry points
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: bash .github/scripts/prepare-shared-maven-cache.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maven-candidate-${{ runner.arch }}
+          overwrite: true
+          path: ${{ runner.temp }}/maven-candidate-${{ runner.arch }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain checked downloads after failure
+        if: failure() && !cancelled()
+        id: progress
+        env:
+          CONNECTOR_MAVEN_PUBLIC_INPUTS: 'true'
+        run: bash .github/scripts/connector-maven-inputs.sh retain-progress
+      - uses: actions/cache/save@v4
+        if: failure() && !cancelled() && steps.progress.outputs.saved == 'true'
+        with:
+          path: ${{ runner.temp }}/connector-maven/progress
+          key: shared-maven-progress-${{ runner.arch }}-${{ needs.source.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  assemble:
+    needs: [source, prepare]
+    runs-on: ubuntu-22.04
+    outputs:
+      key: ${{ steps.candidate.outputs.key }}
+      digest: ${{ steps.candidate.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: maven-candidate-*
+          path: ${{ runner.temp }}/candidates
+      - uses: ./.github/actions/restore-maven-dependencies
+        id: serving
+        with:
+          token: ${{ github.token }}
+      - name: Merge verified platform inputs and reject conflicts
+        id: candidate
+        env:
+          OLD_HIT: ${{ steps.serving.outputs.cache-hit }}
+          OLD_KEY: ${{ steps.serving.outputs.key }}
+          OLD_DIGEST: ${{ steps.serving.outputs.digest }}
+          MODE: ${{ inputs.mode || 'refresh' }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/shared-maven-cache"
+          candidates=()
+          for architecture in X64 ARM64; do
+            candidate="$RUNNER_TEMP/candidates/maven-candidate-$architecture"
+            test "$(cat "$candidate/source")" = "$SOURCE_SHA"
+            candidates+=("$candidate")
+          done
+          rm -rf "$store"
+          python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store"
+          digest=$(python3 .github/scripts/shared-maven-repository.py seal "$store")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" != clean && "$OLD_HIT" == true && "$OLD_DIGEST" == "$digest" ]]; then
+            echo "key=$OLD_KEY" >> "$GITHUB_OUTPUT"
+            echo 'reused=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "key=maven-dependencies-v1-$digest-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache/save@v4
+        if: steps.candidate.outputs.reused != 'true'
+        with:
+          path: ${{ runner.temp }}/shared-maven-cache
+          key: ${{ steps.candidate.outputs.key }}
+      - name: Remove the local candidate before readback
+        run: rm -rf "$RUNNER_TEMP/shared-maven-cache"
+      - uses: actions/cache/restore@v4
+        id: readback
+        with:
+          path: ${{ runner.temp }}/shared-maven-cache
+          key: ${{ steps.candidate.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Require exact readback and complete integrity
+        env:
+          HIT: ${{ steps.readback.outputs.cache-hit }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          test "$HIT" = true
+          test "$(python3 .github/scripts/shared-maven-repository.py verify "$RUNNER_TEMP/shared-maven-cache")" = "$DIGEST"
+
+  publish:
+    needs: [source, assemble]
+    if: always() && needs.source.result == 'success' && (needs.assemble.result == 'success' || inputs.mode == 'rollback')
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Read back the previous generation before rollback
+        if: inputs.mode == 'rollback'
+        id: previous
+        uses: ./.github/actions/restore-maven-dependencies
+        with:
+          generation: previous
+          token: ${{ github.token }}
+      - name: Advance the serving generation atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_HEAD: ${{ needs.source.outputs.head }}
+          KEY: ${{ needs.assemble.outputs.key }}
+          DIGEST: ${{ needs.assemble.outputs.digest }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          MODE: ${{ inputs.mode }}
+          PREVIOUS_KEY: ${{ steps.previous.outputs.key }}
+          PREVIOUS_DIGEST: ${{ steps.previous.outputs.digest }}
+          PREVIOUS_HIT: ${{ steps.previous.outputs.cache-hit }}
+        run: |
+          if [[ "$MODE" == rollback ]]; then
+            test "$PREVIOUS_HIT" = true
+            python3 .github/scripts/maven-cache-state.py rollback --head "$EXPECTED_HEAD" --verified-key "$PREVIOUS_KEY" --verified-digest "$PREVIOUS_DIGEST"
+          else
+            promotion_args=(--head "$EXPECTED_HEAD" --key "$KEY" --digest "$DIGEST" --source-sha "$SOURCE_SHA")
+            if [[ "$MODE" == pilot ]]; then
+              python3 .github/scripts/maven-cache-state.py pilot "${promotion_args[@]}"
+            else
+              python3 .github/scripts/maven-cache-state.py promote "${promotion_args[@]}"
+            fi
+          fi

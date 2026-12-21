@@ -65,6 +65,7 @@ def validated_intents(repo, run_id, branch, errors=None):
                                  for item in page['artifacts']]}
     names = {item['name'] for item in listing['artifacts'] if not item['expired']}
     reported = set()
+    basic_archive_error = None
     with tempfile.TemporaryDirectory() as directory:
         for lane in ROUTES:
             name = f'nightly-delivery-{lane}-1'
@@ -81,11 +82,17 @@ def validated_intents(repo, run_id, branch, errors=None):
                 for message in messages:
                     verify_message(message, lane, run_id)
                 if lane == 'basic':
-                    reserved = [reserved_group_message(message, group_reservation(repo, message))
+                    reserved = [reserved_group_message(message, group_reservation(repo, message), repo=repo)
                                 for message in messages]
                     messages = [message for message in reserved if message is not None]
+                    if not messages:
+                        reported.discard(lane)
             except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
-                errors.append(f'{run_id} {lane}: {type(error).__name__}')
+                if lane == 'basic':
+                    reported.discard(lane)
+                    basic_archive_error = f'{run_id} {lane}: {type(error).__name__}'
+                else:
+                    errors.append(f'{run_id} {lane}: {type(error).__name__}')
                 continue
             yield from messages
     planned = re.fullmatch(
@@ -100,9 +107,14 @@ def validated_intents(repo, run_id, branch, errors=None):
         for lane in ('basic', 'feature'):
             if lane not in reported and scope in ('both', lane):
                 try:
-                    yield from message_plan(repo, event, run_id, sha, lane, aliases, group_readback=True)
+                    fallback = message_plan(repo, event, run_id, sha, lane, aliases, group_readback=True)
+                    if lane == 'basic' and fallback:
+                        basic_archive_error = None
+                    yield from fallback
                 except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
                     errors.append(f'{run_id} {lane}: {type(error).__name__}')
+        if basic_archive_error:
+            errors.append(basic_archive_error)
         if own_errors and errors:
             raise ValueError('Nightly lane evidence requires attention: ' + ', '.join(errors))
         return
@@ -110,6 +122,8 @@ def validated_intents(repo, run_id, branch, errors=None):
     if manual and 'both' not in reported and run['status'] == 'completed':
         event = {'repository': repository, 'inputs': {'scope': 'both'}}
         yield from message_plan(repo, event, run_id, manual[1], 'both', aliases)
+    if basic_archive_error:
+        errors.append(basic_archive_error)
     if own_errors and errors:
         raise ValueError('Nightly lane evidence requires attention: ' + ', '.join(errors))
 

@@ -1303,11 +1303,13 @@ class MongoCachePipelineRebuildsIT {
 
     @Test void clearingRebuildIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline() {
         withFixture(f -> {
-            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> { });
+            var third = neverDeletedGenerationWithEarlierMarker(f, true, (marker, update) -> { });
+            assertThat(third.request().intent().desired().purgeState()).isTrue();
             assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
             assertThat(f.mapping()).containsEntry("phase", "REBUILDING")
                     .containsEntry("operationId", third.request().operationId())
                     .containsEntry("stateGeneration", 3L);
+            assertThat(f.mapping().get("stateRebuild", Document.class)).containsEntry("formatVersion", 2);
             assertThat(f.rebuilds().originalDirectSources(third, f.node)).isEmpty();
 
             var completed = f.configuration.rebuilds().complete(f.rebuilds().prepare(third, f.node, TTL, AT));
@@ -1318,11 +1320,33 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void nonClearingRebuildRejectsAnEarlierGenerationMarkerWithoutRetirement() {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, false, (marker, update) -> { });
+            assertThat(third.request().intent().desired().purgeState()).isFalse();
+            assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
+            assertThat(f.mapping().get("stateRebuild", Document.class)).containsEntry("formatVersion", 1);
+            var before = f.snapshot();
+            assertThatThrownBy(() -> f.rebuilds().originalDirectSources(third, f.node))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("id", "flow").containsEntry("field", "pipeline-rebuild");
+                    });
+            assertThatThrownBy(() -> f.rebuilds().prepare(third, f.node, TTL, AT))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("id", "flow").containsEntry("field", "pipeline-rebuild");
+                    });
+            assertThat(f.snapshot()).isEqualTo(before);
+            f.configuration.rebuilds().requirePending(third);
+        });
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"checkpointEpoch", "runtimeWriteFence", "claimGeneration", "pipelineRetirement"})
     void clearingRebuildRejectsAnEarlierGenerationMarkerThatDoesNotPrecedeTheLiveRow(String damage) {
         withFixture(f -> {
-            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, true, (marker, update) -> {
                 switch (damage) {
                     case "checkpointEpoch" -> marker.put("checkpointEpoch", f.state().getLong("epoch"));
                     case "runtimeWriteFence" -> marker.put("runtimeWriteFence", f.state().getLong("runtimeWriteFence"));
@@ -1331,6 +1355,7 @@ class MongoCachePipelineRebuildsIT {
                     default -> update.append("pipelineRetirement", null);
                 }
             });
+            assertThat(third.request().intent().desired().purgeState()).isTrue();
             var before = f.snapshot();
             assertCode(() -> f.rebuilds().prepare(third, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
             assertThat(f.snapshot()).isEqualTo(before);
@@ -1338,18 +1363,33 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    private static void requestClearingStop(Fixture f) {
+        var current = f.configuration.intents().load("flow").orElseThrow();
+        var clearing = new DesiredState("flow", PipelineState.STOPPED, current.desired().revision(), true);
+        assertThat(f.configuration.intents().compareAndSet(current.scope(), current.intentRevision(), clearing)).isTrue();
+    }
+
     /**
-     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third,
-     * and restores the marker left by the first replacement onto the generation 3 claim row.
+     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third
+     * with the requested clearing intent, and restores the marker left by the first replacement onto the
+     * generation 3 claim row.
      */
-    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f,
+    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f, boolean thirdClearing,
             java.util.function.BiConsumer<Document, Document> damage) {
+        requestClearingStop(f);
         var first = f.pending(0);
+        assertThat(first.request().intent().desired().purgeState()).isTrue();
         f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
         var earlier = new Document(f.claim().get("pipelineRebuild", Document.class));
+        requestClearingStop(f);
         var second = f.pending(f.state().getLong("epoch"));
+        assertThat(second.request().intent().desired().purgeState()).isTrue();
         f.configuration.rebuilds().complete(f.rebuilds().prepare(second, f.node, TTL, AT));
+        if (thirdClearing) {
+            requestClearingStop(f);
+        }
         var third = f.pending(f.state().getLong("epoch"));
+        assertThat(third.request().intent().desired().purgeState()).isEqualTo(thirdClearing);
         var update = new Document();
         damage.accept(earlier, update);
         f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", update.append("pipelineRebuild", earlier)));
@@ -1845,7 +1885,7 @@ class MongoCachePipelineRebuildsIT {
     @Test void reopenedCleanupUsesOnlyTheFrozenDeletedScopeAfterItsReplacementIsRunning() {
         withFixture(f -> {
             var running=f.advance("flow");var old=new OperatorPlacement(f.scope,f.cache.getName(),OperatorPlacement.Resource.JOIN_FACTS,"join","fact","facts");
-            var writer=f.domain.operatorState(old,running,ACTIVE);writer.save(old.mapName(),"old",new byte[]{1});
+            var writer=f.domain.operatorState(old,running,ACTIVE);writer.save(old.mapName(),"old",MongoJoinStateFixture.fact(1));
             var pipeline=f.configuration.artifacts().get("flow").orElseThrow();
             var request=new PipelineRetirementRequest("delete-and-clean-later",f.scope,CanonicalHash.of(pipeline),java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(running,0)));
             var pending=f.configuration.retirements().begin(request);f.configuration.retirements().complete(f.domain.pipelineRetirements(f.business,ACTIVE).retire(pending,f.node));
@@ -1855,7 +1895,7 @@ class MongoCachePipelineRebuildsIT {
             f.configuration.preparations().complete(f.domain.pipelinePreparations(f.business,ACTIVE).seed(reservation,f.configuration.preparations(),AT));
             var store=f.domain.workloadClaims(f.business);var current=store.advanceExecution(store.acquirePipeline(scope,OWNER,1,TTL).claim(),1,java.util.Set.of(OWNER.nodeId())).orElseThrow();
             var replacement=new OperatorPlacement(scope,f.cache.getName(),OperatorPlacement.Resource.JOIN_FACTS,"join","fact","facts");
-            f.domain.operatorState(replacement,WorkloadClaimFence.from(current),ACTIVE).save(replacement.mapName(),"keep",new byte[]{2});
+            f.domain.operatorState(replacement,WorkloadClaimFence.from(current),ACTIVE).save(replacement.mapName(),"keep",MongoJoinStateFixture.fact(2));
             try(var reopened=MongoCacheDomain.connect(f.connection,Duration.ofSeconds(5),"old-payload-retry")) {
                 var cleanup=reopened.retiredPipelinePayloads(f.business,ACTIVE);var original=cleanup.find(f.scope).orElseThrow();
                 assertThat(cleanup.list("flow",0,128)).containsExactly(original);
@@ -1864,12 +1904,12 @@ class MongoCachePipelineRebuildsIT {
                 assertThat(cleanup.reclaim(original,f.node)).isGreaterThan(0);assertThat(cleanup.reclaim(original,f.node)).isZero();
                 assertThat(cleanup.find(f.scope)).contains(original);assertThat(cleanup.list("flow",1,128)).isEmpty();
             }
-            assertThat(f.domain.operatorState(replacement).load(replacement.mapName(),"keep")).contains(new byte[]{2});
+            assertThat(f.domain.operatorState(replacement).load(replacement.mapName(),"keep")).contains(MongoJoinStateFixture.fact(2));
             // Under a standing lease the late write is refused by the claim compare-and-set; if the fixture outlived
             // the lease, the proof refuses it instead. Either refusal ends the lease, and the next attempt fails
             // closed at the proof on the replaced scope.
-            assertLateWriteRefused(() -> writer.save(old.mapName(),"late",new byte[]{3}));
-            assertCode(() -> writer.save(old.mapName(),"late",new byte[]{3}),IoError.CACHE_BUSINESS_FENCED);
+            assertLateWriteRefused(() -> writer.save(old.mapName(),"late",MongoJoinStateFixture.fact(3)));
+            assertCode(() -> writer.save(old.mapName(),"late",MongoJoinStateFixture.fact(3)),IoError.CACHE_BUSINESS_FENCED);
             assertThat(f.claim().getLong("executionGeneration")).isEqualTo(2);
         });
     }
@@ -1942,7 +1982,7 @@ class MongoCachePipelineRebuildsIT {
     @Test void retiredPayloadCleanupDoesNotRequireAStillRunningSuccessorBusinessLease() {
         withFixture(f -> {
             var fence=f.advance("flow");var location=new OperatorPlacement(f.scope,f.cache.getName(),OperatorPlacement.Resource.JOIN_FACTS,"join","fact","facts");
-            f.domain.operatorState(location,fence,ACTIVE).save(location.mapName(),"old",new byte[]{1});
+            f.domain.operatorState(location,fence,ACTIVE).save(location.mapName(),"old",MongoJoinStateFixture.fact(1));
             var pending=f.pending(0);var receipt=f.rebuilds().prepare(pending,f.node,TTL,AT);
             f.claims().updateOne(new Document("_id.resourceId","flow"),new Document("$set",new Document("leaseUntil",new java.util.Date(0))));
             assertThat(f.rebuilds().reclaim(receipt)).isGreaterThan(0);
@@ -1989,24 +2029,24 @@ class MongoCachePipelineRebuildsIT {
             var fence=f.advance("flow");
             var location=new OperatorPlacement(f.scope,f.cache.getName(),OperatorPlacement.Resource.JOIN_FACTS,"join","fact","facts");
             var writer=f.domain.operatorState(location,fence,ACTIVE);var values=new java.util.HashMap<String,byte[]>();
-            for(int i=0;i<300;i++)values.put("key-"+i,new byte[]{1});values.forEach((key,value) -> writer.save(location.mapName(),key,value));
+            for(int i=0;i<300;i++)values.put("key-"+i,MongoJoinStateFixture.fact(1));values.forEach((key,value) -> writer.save(location.mapName(),key,value));
             f.initial("independent");var otherScope=new PipelineIntentScope(f.scope.clusterId(),f.scope.bindingVersion(),f.scope.cacheIncarnation(),"independent",1);
             var other=f.advance("independent");
             var neighbor=new OperatorPlacement(otherScope,f.cache.getName(),OperatorPlacement.Resource.JOIN_FACTS,"join","fact","facts");
-            f.domain.operatorState(neighbor,other,ACTIVE).save(neighbor.mapName(),"keep",new byte[]{9});
+            f.domain.operatorState(neighbor,other,ACTIVE).save(neighbor.mapName(),"keep",MongoJoinStateFixture.fact(9));
             var pending=f.pending(0);var receipt=f.rebuilds().prepare(pending,f.node,TTL,AT);
             long first=f.rebuilds().reclaim(receipt);assertThat(first).isEqualTo(256);
             assertThat(SystemCollections.CACHE_JOIN_FACTS.on(f.cache).countDocuments()).isEqualTo(45);
             assertThat(f.rebuilds().reclaim(receipt)).isGreaterThanOrEqualTo(44).isLessThanOrEqualTo(256);
             assertThat(f.rebuilds().reclaim(receipt)).isZero();
             assertThat(SystemCollections.CACHE_JOIN_FACTS.on(f.cache).countDocuments()).isOne();
-            assertThat(f.domain.operatorState(neighbor).load(neighbor.mapName(),"keep")).contains(new byte[]{9});
+            assertThat(f.domain.operatorState(neighbor).load(neighbor.mapName(),"keep")).contains(MongoJoinStateFixture.fact(9));
             try(var session=f.cacheClient.startSession()){session.withTransaction(() -> {MongoOperatorInventory.requireRetired(session,f.cache,pending);return null;});}
             // Under a standing lease the late write is refused by the claim compare-and-set; if the fixture outlived
             // the lease, the proof refuses it instead. Either refusal ends the lease, and the next attempt fails
             // closed at the proof on the replaced scope.
-            assertLateWriteRefused(() -> writer.save(location.mapName(),"late",new byte[]{3}));
-            assertCode(() -> writer.save(location.mapName(),"late",new byte[]{3}),IoError.CACHE_BUSINESS_FENCED);
+            assertLateWriteRefused(() -> writer.save(location.mapName(),"late",MongoJoinStateFixture.fact(3)));
+            assertCode(() -> writer.save(location.mapName(),"late",MongoJoinStateFixture.fact(3)),IoError.CACHE_BUSINESS_FENCED);
             f.configuration.rebuilds().complete(receipt);assertThat(f.rebuilds().reclaim(receipt)).isZero();
             var claims=f.domain.workloadClaims(f.business);
             claims.advanceExecution(claims.readPipeline(pending.request().targetScope()).orElseThrow().claim(),1,java.util.Set.of(OWNER.nodeId())).orElseThrow();
@@ -2058,7 +2098,7 @@ class MongoCachePipelineRebuildsIT {
             var original = f.pending(9);
             var placement = new OperatorPlacement(f.scope,f.cache.getName(),OperatorPlacement.Resource.JOIN_FACTS,"join","fact","facts");
             var writer = f.domain.operatorState(placement,original.request().originalClaim(),ACTIVE);
-            writer.save(placement.mapName(),"original",new byte[]{1,2});
+            writer.save(placement.mapName(),"original",MongoJoinStateFixture.fact(1));
             var before = f.claim(); var oldState = f.state();
             var running = new Observation("flow", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, AT, List.of());
             var observations = f.domain.pipelineObservations(f.scope, original.request().originalClaim(), ACTIVE);
@@ -2085,8 +2125,8 @@ class MongoCachePipelineRebuildsIT {
             // Under a standing lease the late write is refused by the claim compare-and-set; if the fixture outlived
             // the lease, the proof refuses it instead. Either refusal ends the lease, and the next attempt fails
             // closed at the proof on the replaced scope.
-            assertLateWriteRefused(() -> writer.save(placement.mapName(),"late",new byte[]{3}));
-            assertCode(() -> writer.save(placement.mapName(),"late",new byte[]{3}),IoError.CACHE_BUSINESS_FENCED);
+            assertLateWriteRefused(() -> writer.save(placement.mapName(),"late",MongoJoinStateFixture.fact(3)));
+            assertCode(() -> writer.save(placement.mapName(),"late",MongoJoinStateFixture.fact(3)),IoError.CACHE_BUSINESS_FENCED);
             var again=f.rebuilds().prepare(original,f.node,TTL,AT.plusSeconds(1));
             assertThat(again.claim()).isEqualTo(receipt.claim()); assertThat(again.checkpointEpoch()).isEqualTo(receipt.checkpointEpoch());
         });

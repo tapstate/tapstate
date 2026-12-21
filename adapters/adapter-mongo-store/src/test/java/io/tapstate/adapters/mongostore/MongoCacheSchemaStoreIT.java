@@ -81,6 +81,95 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void exactTableReadsRequireThePublishedConfigurationAndArtifact() {
+        withFixture(f -> {
+            var store = f.store();
+            var original = discovery("source-a", "first", 1L);
+            var expected = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var limit = Duration.ofSeconds(3);
+            store.save(original);
+            assertThat(store.observedTable("source-a", "first.orders", expected, limit)).isEmpty();
+            store.save(original, expected);
+            assertThat(store.get("source-a")).contains(original);
+            assertThat(store.observedTable("source-a", "first.orders", expected, limit)).get()
+                    .satisfies(found -> assertThat(found.table()).isEqualTo(original.model().tables().getFirst()));
+            assertThat(store.observedTable("source-a", "missing", expected, limit)).isEmpty();
+            for (var wrong : List.of(new SchemaStore.Provenance("b".repeat(64), expected.artifactHash()),
+                    new SchemaStore.Provenance(expected.configurationHash(), "a".repeat(64)))) {
+                assertThat(store.observedTable("source-a", "first.orders", wrong, limit)).isEmpty();
+            }
+            var witness = f.rows().find(new Document("_id",new Document("discoverySource","source-a"))).first();
+            assertThat(witness.keySet()).containsExactlyInAnyOrder("_id","generation","configurationHash","artifactHash","ordinals","cacheScope");
+            store.save(original);
+            assertThat(store.observedTable("source-a", "first.orders", expected, limit)).isEmpty();
+        });
+    }
+
+    @Test void namedDiscoveryReadsExamineOnlyTheEnvelopeDirectoryAndRequestedTable() {
+        withFixture(f -> {
+            var expected = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var store = f.store();
+            for (int size : List.of(1, 1000)) {
+                var tables = java.util.stream.IntStream.range(0, size)
+                        .mapToObj(i -> new SourceTable("table" + i,List.of(),List.of(),List.of())).toList();
+                String source = "catalog" + size;
+                store.save(new DiscoveredSourceModel(source,"connector",1L,new SourceModel(tables)), expected);
+                f.database.runCommand(new Document("profile",2));
+                try {
+                    assertThat(store.observedTable(source,"table" + (size-1),expected,Duration.ofSeconds(3))).isPresent();
+                    assertThat(store.observedTable(source,"absent",expected,Duration.ofSeconds(3))).isEmpty();
+                } finally {
+                    f.database.runCommand(new Document("profile",0));
+                }
+                var records = f.database.getCollection("system.profile").find(new Document("ns",
+                        f.database.getName() + ".source_schemas")).into(new ArrayList<>());
+                var reads = records.stream().filter(row -> row.containsKey("docsExamined")
+                        && row.get("command",Document.class).toJson().contains(source)).toList();
+                assertThat(reads).hasSize(5).allSatisfy(row ->
+                        assertThat(((Number)row.get("docsExamined")).longValue()).isEqualTo(1));
+            }
+        });
+    }
+
+    @Test void exactObservationJoinsOnlyTheRequestedTablesPublishedRequiredKeys() {
+        withFixture(f -> {
+            var key = List.of("tenant", "number");
+            var table = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), null, List.of(key));
+            var peer = new SourceTable("returns", table.fields(), List.of(), table.indexes());
+            var source = new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(peer, table)));
+            var store = f.store();
+            var provenance = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var version = "pdk-validation-model-v1:" + "c".repeat(64);
+            store.save(source, provenance, Map.of("orders", version));
+            var timeout = Duration.ofSeconds(3);
+            SchemaStore.TableObservation observed;
+            f.database.runCommand(new Document("profile", 2));
+            try {
+                observed = store.observedTable("src", "orders", provenance, timeout).orElseThrow();
+            } finally {
+                f.database.runCommand(new Document("profile", 0));
+            }
+            var reads = f.database.getCollection("system.profile")
+                    .find(new Document("ns", f.database.getName() + ".source_schemas"))
+                    .into(new ArrayList<>()).stream().filter(row -> row.containsKey("docsExamined")).toList();
+            assertThat(reads).extracting(row -> ((Number) row.get("docsExamined")).intValue())
+                    .containsExactlyInAnyOrder(1, 1, 2);
+            assertThat(observed.modelVersion()).isEqualTo(version);
+            assertThat(observed.table()).isEqualTo(table);
+            assertThat(store.observedTable("src", "returns", provenance, timeout).orElseThrow().table()).isEqualTo(peer);
+            var evidence = new Document("_id", ".src." + observed.generation() + ".1");
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "returns")));
+            assertUnreadable(() -> store.observedTable("src", "orders", provenance, timeout));
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "orders")
+                    .append("requiredUniqueKeys", List.of(List.of("x".repeat(64 * 1024))))));
+            assertThat(store.observedTable("src", "orders", provenance, timeout)).isEmpty();
+            f.rows().deleteOne(evidence);
+            assertThat(store.observedTable("src", "orders", provenance, timeout).orElseThrow().table().requiredUniqueKeys()).isEmpty();
+        });
+    }
+
     @Test void oldNativeReadersSeeCanonicalTablesAndNewReadersJoinOnlyTheirPublishedEvidence() {
         withFixture(f -> {
             var key = List.of("tenant", "number");

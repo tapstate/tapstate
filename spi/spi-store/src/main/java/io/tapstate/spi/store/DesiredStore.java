@@ -35,24 +35,37 @@ public interface DesiredStore {
     /** Returns the current desired intent for a pipeline, or empty if none is set. */
     Optional<DesiredState> read(String pipelineId);
 
-    record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
+    record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision, boolean cleared) {
+        public StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {
+            this(desired, scope, revision, false);
+        }
+    }
     record ClearingStopIntent(StartIntent original, boolean prepared) {}
     record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions,
-            String analyticsActorId) {
+            String analyticsActorId, io.tapstate.core.model.ReadMode readMode) {
         public StartPreparation {
             analyticsActorId = PipelineRunAttempt.sanitizeActorId(analyticsActorId);
         }
 
+        public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions,
+                String analyticsActorId) {
+            this(scope, inputs, dimensions, analyticsActorId, null);
+        }
+
         public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
-            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY, null);
+            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY, null, null);
         }
 
         public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
-            this(scope, inputs, dimensions, null);
+            this(scope, inputs, dimensions, null, null);
         }
 
         public StartPreparation withAnalyticsActorId(String actorId) {
-            return new StartPreparation(scope, inputs, dimensions, actorId);
+            return new StartPreparation(scope, inputs, dimensions, actorId, readMode);
+        }
+
+        public StartPreparation withReadMode(io.tapstate.core.model.ReadMode mode) {
+            return new StartPreparation(scope, inputs, dimensions, analyticsActorId, mode);
         }
     }
 
@@ -76,6 +89,9 @@ public interface DesiredStore {
     default StartIntent readForRetainedTransition(String pipelineId) {
         return readForStart(pipelineId);
     }
+
+    /** A saved Source change can require reassembling a paused consumer without editing its Pipeline. */
+    default boolean reassemblePausedSourceRoutes(io.tapstate.core.model.PipelineResource pipeline, StartIntent original) { return false; }
 
     /** Writes against the observed intent, or returns false if the store only supports a plain upsert. */
     default boolean commitRetainedTransition(DesiredState desired, StartIntent original) {

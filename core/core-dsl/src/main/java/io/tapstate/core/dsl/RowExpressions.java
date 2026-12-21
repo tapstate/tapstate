@@ -547,6 +547,16 @@ public final class RowExpressions {
         return next;
     }
 
+    /** First previous-image input in a checked expression, excluding locally bound macro variables. */
+    public static Optional<String> previousRowField(CelAbstractSyntaxTree ast) {
+        return CelNavigableAst.fromAst(ast).getRoot().allNodes()
+                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.IDENT
+                        && BEFORE.equals(node.expr().ident().name()) && !isComprehensionVariable(node, BEFORE))
+                .map(node -> node.parent().filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT)
+                        .map(parent -> parent.expr().select().field()).orElse(BEFORE))
+                .findFirst();
+    }
+
     private static boolean isComprehensionVariable(CelNavigableExpr node, String name) {
         for (var parent = node.parent().orElse(null); parent != null; parent = node.parent().orElse(null)) {
             if (parent.getKind() == CelExpr.ExprKind.Kind.COMPREHENSION) {

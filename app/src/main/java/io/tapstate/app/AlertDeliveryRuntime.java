@@ -20,9 +20,11 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     }
     record Failure(String code, Map<String,Object> parameters) { }
     private record Pending(AlertIntent.Identity identity, DeliveryAttempt.Permit permit, NotificationChannel.Result result, int jitter) { }
+    private static final String PHASE_KEY = "phase";
+    private static final String PHASE_DISPATCH = "dispatch";
     private final AlertStore store; private final Clock clock; private final String worker; private final Runnable active;
     private final Channels channels; private final Function<AlertTestAuthority,AlertStore.Access> continuation;
-    private final ScheduledThreadPoolExecutor timer=new ScheduledThreadPoolExecutor(1,r->{return ShutdownAwait.daemon(r,"alert-delivery-control");});
+    private final AdaptiveIdleScheduler scheduler;
     private final ThreadPoolExecutor pool=new ThreadPoolExecutor(4,4,0,TimeUnit.SECONDS,new SynchronousQueue<>(),r->{return ShutdownAwait.daemon(r,"alert-delivery");});
     private final Map<String,NotificationChannel> calls=new ConcurrentHashMap<>();
     private final Set<NotificationChannel> cleanupChannels=ConcurrentHashMap.newKeySet();
@@ -35,38 +37,83 @@ final class AlertDeliveryRuntime implements AutoCloseable {
             new LinkedBlockingQueue<>(),task->ShutdownAwait.daemon(task,"alert-delivery-stop"));
     private CompletableFuture<Void> cancelled,channelsClosed;
     private final java.util.concurrent.atomic.AtomicReference<Failure> failure=new java.util.concurrent.atomic.AtomicReference<>(); private AlertStore.DueCursor cursor;
+
     AlertDeliveryRuntime(AlertStore store,Clock clock,String worker,Runnable active,Channels channels,
             Function<AlertTestAuthority,AlertStore.Access> continuation) {
-        this.store=store;this.clock=clock;this.worker=worker;this.active=active;this.channels=channels;this.continuation=continuation;timer.setRemoveOnCancelPolicy(true);
+        this(store,clock,worker,active,channels,continuation,AdaptiveIdleScheduler.DEFAULT);
     }
-    void start(){synchronized(scheduling){if(!closed.get())timer.scheduleWithFixedDelay(this::tick,0,1,TimeUnit.SECONDS);}}
+
+    AlertDeliveryRuntime(AlertStore store,Clock clock,String worker,Runnable active,Channels channels,
+            Function<AlertTestAuthority,AlertStore.Access> continuation,AdaptiveIdleScheduler.Cadence cadence) {
+        this.store=store;this.clock=clock;this.worker=worker;this.active=active;this.channels=channels;this.continuation=continuation;
+        this.scheduler = new AdaptiveIdleScheduler("alert-delivery-control", cadence, this::tickIdle);
+    }
+
+    void start() {
+        scheduler.start();
+    }
+
+    void wake() {
+        scheduler.wake();
+    }
+
     /** Capability inspection is local and never opens a channel or resolves private material. */
     boolean supportsForManagement(AlertIntent.Frozen frozen){return !closed.get()&&channels.supports(frozen);}
-    synchronized void tick(){
-        if(closed.get())return;
+    synchronized void tick(){tickIdle();}
+
+    synchronized boolean tickIdle() {
+        if (closed.get()) {
+            return false;
+        }
         try {
             active.run();
             for(var result:List.copyOf(pending.values())) persist(result);
             renew();
-            if(pending.isEmpty()&&running.isEmpty()&&store.deliveryIntentsEmpty()){
-                active.run();cursor=null;failure.set(null);return;
+            if (pending.isEmpty() && running.isEmpty() && store.deliveryIntentsEmpty()) {
+                active.run();
+                cursor = null;
+                failure.set(null);
+                return true;
             }
-            var page=store.dueIntents(clock.instant(),cursor,32);cursor=page.next();
-            boolean paused=page.isolatedRecords();
-            for(var row:page.rows()){
-                var value=row.value();var id=value.frozen().identity();String key=id.deliveryId();
-                if(running.contains(key)||pending.containsKey(key))continue;
-                if(settle(row))continue;
-                if(store.unavailableRule(value.frozen(),new AlertStore.ReadAccess(true,Set.of(),active)).isPresent()){paused=true;continue;}
-                if(!channels.supports(value.frozen())){paused=true;continue;}
-                if(value.state().permitsStopped()||value.state().nextAttemptAt()==null)continue;
-                if(running.size()+pending.size()>=4||byChannel.getOrDefault(id.channelType(),0)>=2)continue;
-                running.add(key);byChannel.merge(id.channelType(),1,Integer::sum);
-                try { pool.execute(()->dispatch(id)); }
-                catch(RejectedExecutionException full){release(id);paused=true;}
+            boolean fromHead = cursor == null;
+            var page = store.dueIntents(clock.instant(), cursor, 32);
+            cursor = page.next();
+            boolean paused = page.isolatedRecords();
+            for (var row : page.rows()) {
+                paused |= dispatchDueRow(row);
             }
-            failure.set(paused?new Failure(AlertError.CHANNEL_UNAVAILABLE.code(),Map.of("phase","dispatch")):null);
-        }catch(TapstateException unavailable){failure.set(new Failure(unavailable.code().code(),Map.of("phase","dispatch")));}
+            failure.set(paused ? new Failure(AlertError.CHANNEL_UNAVAILABLE.code(), Map.of(PHASE_KEY, PHASE_DISPATCH)) : null);
+            return fromHead && pending.isEmpty() && running.isEmpty() && cursor == null && !paused && page.rows().isEmpty();
+        } catch (TapstateException unavailable) {
+            failure.set(new Failure(unavailable.code().code(), Map.of(PHASE_KEY, PHASE_DISPATCH)));
+            return false;
+        }
+    }
+
+    private boolean dispatchDueRow(AlertStore.Stored<AlertIntent.Record> row) {
+        var value = row.value();
+        var id = value.frozen().identity();
+        String key = id.deliveryId();
+        if (running.contains(key) || pending.containsKey(key) || settle(row)) {
+            return false;
+        }
+        if (store.unavailableRule(value.frozen(), new AlertStore.ReadAccess(true, Set.of(), active)).isPresent()
+                || !channels.supports(value.frozen())) {
+            return true;
+        }
+        if (value.state().permitsStopped() || value.state().nextAttemptAt() == null
+                || running.size() + pending.size() >= 4 || byChannel.getOrDefault(id.channelType(), 0) >= 2) {
+            return false;
+        }
+        running.add(key);
+        byChannel.merge(id.channelType(), 1, Integer::sum);
+        try {
+            pool.execute(() -> dispatch(id));
+            return false;
+        } catch (RejectedExecutionException full) {
+            release(id);
+            return true;
+        }
     }
     private void renew(){
         for(String id:running){
@@ -170,7 +217,7 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     int occupied(){return running.size()+pending.size();}
     @Override public void close(){
         synchronized(scheduling){
-            closed.set(true);timer.shutdown();pool.shutdown();
+            closed.set(true);scheduler.close();pool.shutdown();
             // Local admission slots end immediately; executor/channel owners remain until quiescence.
             running.clear();pending.clear();
             if(cancelled==null || cancelled.isCompletedExceptionally())
@@ -181,7 +228,7 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     }
     void awaitStopped(long deadline){
         close();
-        ShutdownAwait.executor(timer,deadline);ShutdownAwait.executor(pool,deadline);
+        scheduler.awaitStopped(deadline);ShutdownAwait.executor(pool,deadline);
         CompletableFuture<Void> result;
         synchronized(scheduling){result=cancelled;}
         ShutdownAwait.future(result,deadline);

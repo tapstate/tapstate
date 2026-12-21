@@ -11,6 +11,7 @@ import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.RollupFunction;
 import io.tapstate.core.model.RollupPick;
 import io.tapstate.core.model.RollupResultType;
+import io.tapstate.core.validation.ValidationError;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -30,6 +31,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -423,15 +426,42 @@ class RollupFieldsFoldExactlyTest {
         RollupSpec tolerant = RollupCompiler.compile("amount_total", RollupField.of(RollupFunction.SUM,
                 "=has(after.prize) ? after.amount * after.prize.value : 0", null, null, null), scope);
         assertThat(tolerant.references()).as("the expression says what a missing prize contributes").isEmpty();
+        assertThat(RollupExpressions.validationInputs(tolerant.field(), tolerant.argument(), false, scope))
+                .containsExactlyInAnyOrder(List.of("prize"), List.of("prize", "value"), List.of("amount"));
         List<RollupElement> missing = List.of(
                 new RollupElement(List.of(1), row("amount", 2L, "prize", Map.of("value", 5L)), Set.of()),
                 new RollupElement(List.of(2), row("amount", 1L), Set.of("prize")));
         assertThat(RollupFold.apply(List.of(tolerant), missing, "t1")).containsEntry("amount_total", 10L);
+        var validation = new RollupFold.Validation();
+        validation.prepare(tolerant);
+        assertThat(validation.apply(List.of(tolerant), missing, "t1", () -> {}, ignored -> {}))
+                .containsEntry("amount_total", 10L);
 
         RollupSpec columnTested = RollupCompiler.compile("x", RollupField.of(RollupFunction.SUM,
                 "=has(after.prize.value) ? after.amount : 0", null, null, null), scope);
         assertThat(columnTested.references()).as("testing a column of the reference reads the reference")
                 .containsExactly("prize");
+    }
+
+    @Test
+    void validationDistinguishesMalformedReferenceParentsFromMissingReferences() {
+        var scope = new RollupScope(Map.of(), true,
+                Map.of("prize", RollupScope.ofColumns(Map.of("value", ValueType.INT64), true)), Map.of(), Map.of());
+        var spec = RollupCompiler.compile("total", field(RollupFunction.SUM, "=after.prize.value"), scope);
+        var validation = new RollupFold.Validation();
+        validation.prepare(spec);
+        var present = element(1, row("prize", Map.of("value", 5L)));
+        assertThat(validation.apply(List.of(spec), List.of(present, element(2, row("prize", null))),
+                "t1", () -> {}, ignored -> {})).containsEntry("total", 5L);
+        for (Object invalid : List.of("bad", 7L, Map.of("value", "bad"))) {
+            var rows = List.of(present, element(2, row("prize", invalid)));
+            assertThatThrownBy(() -> validation.apply(List.of(spec), rows, "t1", () -> {}, ignored -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RollupError.EVALUATION_FAILED);
+                        assertThat(failure.args()).containsEntry("field", "total").containsEntry("root", "t1")
+                                .containsEntry("expression", "after.prize.value");
+                    });
+        }
     }
 
     @Test
@@ -453,6 +483,68 @@ class RollupFieldsFoldExactlyTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(e -> assertThat(((TapstateException) e).code()).isEqualTo(RollupError.EVALUATION_FAILED))
                 .satisfies(e -> assertThat(((TapstateException) e).args()).containsEntry("root", "(document)"));
+    }
+
+    @Test
+    void validationRollupChargesEachProgramAndStopsOnCancellation() {
+        var spec = compile("total", field(RollupFunction.SUM, "=after.qty * 2"));
+        var run = new RollupFold.Validation();
+        run.prepare(spec);
+        var rows = List.of(element(1, row("qty", 3L)), element(2, row("qty", 4L)));
+        var operations = new AtomicInteger();
+        assertThat(run.apply(List.of(spec), rows, "order", () -> {}, cost -> operations.addAndGet((int) cost)))
+                .containsEntry("total", 14L);
+        assertThat(operations.get()).isEqualTo(128);
+
+        var exhausted = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "nestTree.operations"), null);
+        assertThatThrownBy(() -> run.apply(List.of(spec), List.of(element(1, row("qty", "wrong type"))),
+                "order", () -> {}, cost -> { throw exhausted; })).isSameAs(exhausted);
+
+        var cancelled = new TapstateException(ValidationError.READ_CANCELLED, Map.of("table", "items"), null);
+        var checks = new AtomicInteger();
+        assertThatThrownBy(() -> run.apply(List.of(spec), rows, "order", () -> {
+            if (checks.incrementAndGet() == 4) throw cancelled;
+        }, cost -> {})).isSameAs(cancelled);
+        assertThat(checks.get()).isEqualTo(4);
+    }
+
+    @Test
+    void validationPresenceTestsUseTheSameStringFieldsAsThePublishedFold() {
+        var fields = Map.of("email", ValueType.of(TapstateType.STRING), "qty", ValueType.INT64);
+        var scope = new RollupScope(fields, true, Map.of("ref", RollupScope.ofColumns(fields, true)), Map.of(), Map.of());
+        var rows = List.of(element(1, row("qty", 7L, "email", "", "ref", Map.of("email", "present"))),
+                element(2, row("qty", 15L, "ref", Map.of("qty", 1L))));
+        for (var path : List.of(List.of("email"), List.of("ref", "email"))) {
+            var predicate = "=has(after." + String.join(".", path) + ")";
+            var spec = RollupCompiler.compile("n", RollupField.of(RollupFunction.SUM, "$qty", predicate, null, null), scope);
+            var expected = RollupFold.apply(List.of(spec), rows, "root");
+            assertThat(expected).containsEntry("n", 7L);
+            assertThat(RollupExpressions.validationInputs("n", spec.filter(), true, scope)).containsExactly(path);
+            var run = new RollupFold.Validation();
+            run.prepare(spec);
+            assertThat(run.apply(List.of(spec), rows, "root", () -> {}, ignored -> {})).isEqualTo(expected);
+        }
+        for (var invalid : List.of("has(after.unknown)", "has(after.ref.unknown)", "after.email > 1"))
+            assertThatThrownBy(() -> RollupExpressions.validationInputs("n", invalid, true, scope))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+    }
+
+    @Test
+    void validationRollupRefusesUnboundedExpressionShapesAtBinding() {
+        assertThatThrownBy(() -> RollupExpressions.validationInputs("total", "after.qty" + " + 1".repeat(40), false, ITEMS))
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+        assertThatThrownBy(() -> RollupExpressions.validationInputs("total", "[after.qty].map(n, n + 1)", false, ITEMS))
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+    }
+
+    @Test
+    void validationRollupLimitsDistinctProgramsBeforePreparation() {
+        var specs = IntStream.rangeClosed(1, 129).mapToObj(value -> new RollupSpec("total", RollupFunction.SUM,
+                "after.qty * " + value, List.of(), null, ValueType.INT64, ValueType.INT64, null, null, Set.of())).toList();
+        RollupFold.Validation.requireProgramLimit(specs.stream().limit(128));
+        assertThatThrownBy(() -> RollupFold.Validation.requireProgramLimit(specs.stream()))
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
     }
 
     // ---- helpers ------------------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import io.tapstate.spi.store.SrsConsumerMembership;
 import io.tapstate.spi.store.SrsConsumerStore;
 import io.tapstate.spi.store.SrsConsumerRun;
 import io.tapstate.spi.store.SrsSnapshotPin;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import io.tapstate.spi.store.StorageBinding;
@@ -60,6 +61,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Real transactions over an explicitly prepared business fixture; production capture is not exercised. */
 @RequiresDocker
 class MongoSrsConsumerStoreIT {
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void directCheckpointAdoptionKeepsOnlyTheActiveSourceIncarnation(boolean detach) {
+        withBusiness(f -> {
+            var refs = publishSnapshotModels(f, Set.of("orders"));
+            f.chains().requestTables(CHAIN, Set.of("orders"), f.captureFence());
+            assertThat(f.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.captureFence())).isTrue();
+            var point = new ChainPosition(SourceOrder.snapshotRow(1), "retained");
+            f.chains().checkpoint(CHAIN, 0, new SrsCaptureCheckpoint(point,
+                    Map.of("orders", new SrsTableCheckpoint(refs.get("orders"), -1))), f.captureFence()).orElseThrow();
+            var proof = new io.tapstate.spi.store.SourceBindingIdentity("saved-source", UUID.randomUUID().toString(), 1);
+            var store = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE, () -> {}, () -> {});
+            var member = store.attachForStartup(A, Set.of("orders"), f.fenceA(), proof).orElseThrow();
+            assertThat(member.sourceIdentity()).isEqualTo(proof);
+            if (detach) assertThat(store.detach(A, member.revision(), f.fenceA()).orElseThrow().detached()).isTrue();
+            try (var session = f.client().startSession()) {
+                session.withTransaction(() -> {
+                    store.adoptDirectCheckpoint(session, A, f.fenceA(), point, Map.of("orders", -1L), null);
+                    return null;
+                });
+            }
+            var reopened = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE);
+            assertThat(reopened.find(A.key()).orElseThrow().sourceIdentity()).isEqualTo(detach ? null : proof);
+        });
+    }
+
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
             .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
     private static final CacheBusinessScope SCOPE = new CacheBusinessScope("cluster-a", 1, "cache-a");
@@ -112,6 +139,34 @@ class MongoSrsConsumerStoreIT {
             assertThatThrownBy(() -> f.consumers().attachForStartup(A, tables, WorkloadClaimFence.from(second)))
                     .isInstanceOf(TapstateException.class);
             assertThat(f.consumers().find(A.key())).contains(attached);
+
+            var inputs = new io.tapstate.spi.store.PipelinePreparationInputs("a".repeat(64),
+                    Map.of(A.key().sourceId(), "b".repeat(64)), Map.of(A.key().sourceId(), tables), List.of());
+            SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).updateOne(
+                    new Document("_id", MongoWorkloadClaimStore.id(currentFence.key())),
+                    new Document("$set", new Document("pipelineSources", MongoPipelineSourcePreparations.encode(inputs))));
+            assertThat(admitted.retentionSnapshot(CHAIN).orElseThrow().consumers()).singleElement()
+                    .extracting(io.tapstate.spi.store.SrsConsumerStore.RetentionConsumer::source)
+                    .isEqualTo(new io.tapstate.spi.store.SrsConsumerStore.RetainedSource("a".repeat(64), "b".repeat(64)));
+
+            var fourth = authority.advanceExecution(third, 1, Set.of(third.owner().nodeId())).orElseThrow();
+            assertThat(admitted.retentionSnapshot(CHAIN).orElseThrow().consumers()).singleElement()
+                    .extracting(io.tapstate.spi.store.SrsConsumerStore.RetentionConsumer::source).isNull();
+            var nextFence = WorkloadClaimFence.from(fourth);
+            var original = admitted.attachForStartup(A, tables, nextFence).orElseThrow();
+            var proof = new io.tapstate.spi.store.SourceBindingIdentity("saved-source", UUID.randomUUID().toString(), 1);
+            assertThat(original.sourceIdentity()).isNull();
+            var retained = admitted.attachForStartup(A, tables, nextFence, proof).orElseThrow();
+            assertThat(retained.sourceIdentity()).isEqualTo(proof);
+            assertThat(retained.revision()).isEqualTo(original.revision());
+            var reopened = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE);
+            assertThat(reopened.find(A.key())).contains(retained);
+            var progress = reopened.progress(A).orElseThrow();
+            assertThat(progress.cursor()).isEqualTo(before.cursor());
+            assertThat(progress.revision()).isEqualTo(before.revision());
+            assertThat(reopened.startLoadProgress(new PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(),
+                    SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration()), CHAIN, Set.of(A.key().sourceId())))
+                    .isPresent();
         });
     }
 
@@ -3713,6 +3768,70 @@ class MongoSrsConsumerStoreIT {
     private static void code(Throwable failure, IoError expected) {
         assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> { assertThat(error.code()).isEqualTo(expected); assertThat(error.getCause()).isNull(); });
     }
+    @Test void retentionSnapshotReclaimTokenTracksModelHeadsAndConsumerPins() {
+        withBusiness(f -> {
+            var published = publishSnapshotModels(f, Set.of("orders"));
+            var first = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            var repeat = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(first.reclaimToken()).isNotBlank().isEqualTo(repeat.reclaimToken());
+
+            f.consumers().attach(A, 0, Set.of("orders"), f.fenceA()).orElseThrow();
+            var attached = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(attached.reclaimToken()).isEqualTo(first.reclaimToken());
+
+            var key = published.get("orders");
+            var pin = new io.tapstate.spi.store.SrsSnapshotPin(1, "seam-1", Map.of("orders", key));
+            assertThat(f.consumers().pinSnapshot(A, 1, 0, pin, f.fenceA())).isTrue();
+            var pinned = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(pinned.reclaimToken()).isNotBlank().isNotEqualTo(attached.reclaimToken());
+
+            var chains = f.chains();
+            chains.requestTables(CHAIN, Set.of("orders"), f.captureFence());
+            assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.captureFence())).isTrue();
+            var checkpoint = new io.tapstate.spi.store.SrsCaptureCheckpoint(
+                    new ChainPosition(SourceOrder.snapshotRow(1), "cut"),
+                    Map.of("orders", new io.tapstate.spi.store.SrsTableCheckpoint(key, -1)), true);
+            chains.checkpoint(CHAIN, 0, checkpoint, f.captureFence()).orElseThrow();
+            var checkpointed = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            var log = new MongoSrsLogStore(f.client(), SystemCollections.SRS_EVENTS.on(f.database()),
+                    SystemCollections.SRS_LOG_BOUNDS.on(f.database()), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()), models(f));
+            log.store(ring("orders"), 0, new io.tapstate.spi.store.SrsLogRecord("t0",
+                    io.tapstate.core.event.Op.INSERT, 1, null, Map.of("id", 0), 0, f.captureFence(), 1));
+            var heartbeat = new io.tapstate.spi.store.SrsCaptureCheckpoint(
+                    new ChainPosition(new SourceOrder(1, 0), "cut-heartbeat"),
+                    Map.of("orders", new io.tapstate.spi.store.SrsTableCheckpoint(key, 0)), true);
+            chains.checkpoint(CHAIN, 1, heartbeat, f.captureFence()).orElseThrow();
+            var afterHeartbeat = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(afterHeartbeat.reclaimToken())
+                    .as("checkpoint advance with unchanged model keys keeps reclaimToken stable")
+                    .isEqualTo(checkpointed.reclaimToken());
+            chains.openEpoch(CHAIN, 1, f.captureFence()).orElseThrow();
+            assertThat(chains.publishServingTables(CHAIN, 2, Set.of("orders"), f.captureFence())).isTrue();
+            models(f).publishInitial(new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 2, 0),
+                    ring("orders"), models(f).require(key).table(), f.captureFence());
+            var nextEpoch = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(nextEpoch.reclaimToken()).isNotBlank().isNotEqualTo(afterHeartbeat.reclaimToken());
+
+            // A building replica protects its replayAnchor model; leaving CATCHING_UP -> READY changes reclaimToken.
+            var replicaId = new Document("cacheIncarnation", SCOPE.cacheIncarnation())
+                    .append("sourceId", "replica-src").append("table", "orders");
+            SystemCollections.SRS_REPLICA_CONTROL.on(f.database()).insertOne(new Document("_id", replicaId)
+                    .append("phase", "CATCHING_UP")
+                    .append("replayAnchor", new Document("chain", CHAIN).append("table", "orders")
+                            .append("cacheIncarnation", SCOPE.cacheIncarnation()).append("epoch", 2L)
+                            .append("modelVersion", 0L).append("sequence", 0L)));
+            var replicaBuilding = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(replicaBuilding.reclaimToken()).isNotBlank().isNotEqualTo(nextEpoch.reclaimToken());
+            SystemCollections.SRS_REPLICA_CONTROL.on(f.database()).updateOne(
+                    new Document("_id", replicaId), new Document("$set", new Document("phase", "READY")));
+            var replicaReady = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(replicaReady.reclaimToken()).isEqualTo(nextEpoch.reclaimToken());
+            var reclaimResult = models(f).reclaimWithToken(CHAIN, f.captureFence());
+            assertThat(reclaimResult.deleted()).isZero();
+            assertThat(reclaimResult.observedToken()).isEqualTo(replicaReady.reclaimToken());
+        });
+    }
+
     @Test void trimmingAnEarlierConfirmedCutCannotDeleteANewConsumersUnconfirmedRows() {
         withBusiness(f -> {
             publishSnapshotModels(f,Set.of("orders"));var log=new MongoSrsLogStore(f.client(),SystemCollections.SRS_EVENTS.on(f.database()),

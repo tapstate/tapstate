@@ -289,6 +289,8 @@ class OnPremMcpModeSwitchTest {
 
     @Test
     void inProcessTransportStreamsAsyncPipelinePreviewOverRealSpringMvcAndClosesSessions() {
+        var root = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        var originalLevel = root.getLevel();
         try (var context = new SpringApplicationBuilder(PreviewMvcApp.class)
                 .run("--server.address=127.0.0.1", "--server.port=0", "--spring.main.banner-mode=off",
                         "--logging.level.root=ERROR")) {
@@ -420,7 +422,10 @@ class OnPremMcpModeSwitchTest {
             assertThat(storedV3.metadata().description()).isEqualTo("Same connector via MVC");
             assertThat(storedV3.metadata().labels()).containsExactlyEntriesOf(Map.of("team", "sales"));
             assertThat(storedV3.config()).containsEntry("password", "${PATH}");
+        } finally {
+            root.setLevel(originalLevel);
         }
+        assertThat(root.getLevel()).isEqualTo(originalLevel);
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -539,13 +544,18 @@ class OnPremMcpModeSwitchTest {
         }
 
         @Bean
-        ApplyService applyService(ArtifactStore store) {
+        AuditGate auditGate() {
+            return new AuditGate(record -> { }, Clock.systemUTC());
+        }
+
+        @Bean
+        ApplyService applyService(ArtifactStore store, AuditGate audit) {
             TapstateCatalog catalog = TapstateCatalog.load();
             SchemaStore schemas = new SchemaStore() {
                 @Override public void save(DiscoveredSourceModel discovered) { }
                 @Override public Optional<DiscoveredSourceModel> get(String connectionId) { return Optional.empty(); }
             };
-            return new ApplyService(() -> catalog, store, new AuditGate(record -> { }, Clock.systemUTC()),
+            return new ApplyService(() -> catalog, store, audit,
                     schemas, PlanAdvisories.none(), SchemaDerivation.none());
         }
 

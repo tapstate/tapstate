@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoCaptureCancellation;
 import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -11,6 +12,7 @@ import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.CaptureId;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CapturePreparation;
+import io.tapstate.spi.store.CaptureCachePreparations;
 import io.tapstate.spi.store.CaptureStatePreparations;
 import io.tapstate.spi.store.ConnectorBindingStore;
 import io.tapstate.spi.store.ConnectorRunBindings;
@@ -87,6 +89,7 @@ final class PipelineConnectorExecutions {
 
     private final PipelineIntentStore intents;
     private final CaptureStatePreparations captures;
+    private final CaptureCachePreparations cache;
     private final RequiredNoteStore notes;
     private final SrsStoreViews srs;
     private final ConnectorProvisioner connectors;
@@ -118,6 +121,14 @@ final class PipelineConnectorExecutions {
             RequiredNoteStore notes, SrsStoreViews srs, ConnectorProvisioner connectors,
             java.util.function.Predicate<PipelineIntentScope> recoveryPinned, Duration captureWait,
             java.util.function.LongSupplier monotonicClock) {
+        this(intents, captures, notes, srs, connectors, recoveryPinned, captureWait, monotonicClock, null);
+    }
+
+    PipelineConnectorExecutions(PipelineIntentStore intents, CaptureStatePreparations captures,
+            RequiredNoteStore notes, SrsStoreViews srs, ConnectorProvisioner connectors,
+            java.util.function.Predicate<PipelineIntentScope> recoveryPinned, Duration captureWait,
+            java.util.function.LongSupplier monotonicClock, CaptureCachePreparations cache) {
+        this.cache = cache;
         this.intents = intents;
         this.captures = captures;
         this.notes = notes;
@@ -199,9 +210,9 @@ final class PipelineConnectorExecutions {
         var ref = connectors.resolveRetained(fixed, privateScope, required);
         String chain = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), ref.contentHash(), null);
         String capture = SourceCaptureIdentity.sharedCapture(chain);
-        var existing = captures.guardedBy(guard).read(business(scope), capture).orElse(null);
+        var existing = MongoCaptureCancellation.readForStartup(captures.guardedBy(guard), cache, business(scope), capture).orElse(null);
         var owner = chainOwner(scope, chain);
-        return binding(source, ref.contentHash(), existing == null ? new RequiredNoteScope(owner, 1) : fixed.open(owner),
+        return binding(source, ref.contentHash(), existing == null ? MongoCaptureCancellation.nextScope(captures, owner) : fixed.open(owner),
                 capture, existing == null ? chain : existing.chainId());
     }
 
@@ -311,7 +322,7 @@ final class PipelineConnectorExecutions {
             var candidate = find(state.handoff().candidates(), node.id(), node.purpose());
             if (candidate != null && candidate.chainId() == null) {
                 var old = find(state.effective(), node.id(), node.purpose());
-                stagePrivate(candidate, old, node, fixed);
+                stagePrivate(candidate, old != null && old.chainId() != null ? null : old, node, fixed);
             }
         }
     }
@@ -435,7 +446,7 @@ final class PipelineConnectorExecutions {
         for (var old : from) {
             if (old.chainId() == null) continue;
             var replacement = find(retained, old.nodeId(), old.purpose());
-            if (replacement != null && old.chainId().equals(replacement.chainId())) continue;
+            if (replacement != null && (replacement.chainId() == null || old.chainId().equals(replacement.chainId()))) continue;
             var context = consumerContext(scope, old);
             // A prepared candidate may fail before its shared chain or consumer exists in CACHE.
             // Any existing membership (active or detached) still goes through find() to validate chain relations.
@@ -497,7 +508,7 @@ final class PipelineConnectorExecutions {
     private AttachedCapture attachedCapture(PipelineIntentScope scope, Node node, String canonical,
             RequiredNoteStore fixed, Runnable guard) {
         if (canonical == null) return null;
-        var prep = captures.guardedBy(guard).read(business(scope), SourceCaptureIdentity.sharedCapture(canonical)).orElse(null);
+        var prep = MongoCaptureCancellation.readForStartup(captures.guardedBy(guard), cache, business(scope), SourceCaptureIdentity.sharedCapture(canonical)).orElse(null);
         if (prep == null) return null;
         var context = new SrsConsumerContext(new SrsConsumerKey(prep.chainId(), scope.pipelineId(), node.id()),
                 scope.stateGeneration());
@@ -524,6 +535,13 @@ final class PipelineConnectorExecutions {
 
     private Binding select(PipelineIntentScope scope, long revision, Node node, Binding old,
             RequiredNoteStore fixed, Runnable guard) {
+        if (old != null && (node.canonicalSharedChain() == null) != (old.chainId() == null)) {
+            var origin = fixed.origin(old.notes());
+            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig()))
+                throw rebuildRequired(scope);
+            connectors.resolveRetained(fixed, old.notes(), origin);
+            return selectArtifactBinding(scope, revision, node, null, old.sha256(), fixed, guard);
+        }
         if (old == null && node.legacySharedChain() != null) {
             var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
             if (retained != null) return retained.binding();
@@ -550,9 +568,9 @@ final class PipelineConnectorExecutions {
         }
         var canonical = node.canonicalSharedChain();
         var capture = SourceCaptureIdentity.sharedCapture(canonical);
-        var oldShared = captures.guardedBy(guard).read(business(scope), capture).orElse(null);
+        var oldShared = MongoCaptureCancellation.readForStartup(captures.guardedBy(guard), cache, business(scope), capture).orElse(null);
         if (old == null && oldShared == null)
-            return binding(node, hash, new RequiredNoteScope(chainOwner(scope, canonical), 1), capture, canonical);
+            return binding(node, hash, MongoCaptureCancellation.nextScope(captures, chainOwner(scope, canonical)), capture, canonical);
         if (old == null) {
             var token = fixed.open(chainOwner(scope, oldShared.canonicalChainId()));
             if (startupOrigin(fixed, token, oldShared).filter(origin -> origin.artifactHash().equals(hash)).isPresent())
@@ -561,15 +579,15 @@ final class PipelineConnectorExecutions {
         String discriminator = old == null ? null : discriminator(scope, revision);
         var chain = SourceCaptureIdentity.versionedSharedChain(canonical, hash, discriminator);
         capture = SourceCaptureIdentity.sharedCapture(chain);
-        var prepared = captures.guardedBy(guard).read(business(scope), capture).orElse(null);
+        var prepared = MongoCaptureCancellation.readForStartup(captures.guardedBy(guard), cache, business(scope), capture).orElse(null);
         var noteOwner = chainOwner(scope, chain);
-        return binding(node, hash, prepared == null ? new RequiredNoteScope(noteOwner, 1) : fixed.open(noteOwner),
+        return binding(node, hash, prepared == null ? MongoCaptureCancellation.nextScope(captures, noteOwner) : fixed.open(noteOwner),
                 capture, prepared == null ? chain : prepared.chainId());
     }
 
     private void requireCompatibleSourceCapture(PipelineIntentScope scope, Node node,
             io.tapstate.adapters.pdk.ConnectorRef ref, RequiredNoteStore fixed, Runnable guard) {
-        var existing = captures.guardedBy(guard).read(business(scope),
+        var existing = MongoCaptureCancellation.readForStartup(captures.guardedBy(guard), cache, business(scope),
                 SourceCaptureIdentity.sharedCapture(node.sourceSharedChain()));
         if (existing.isEmpty()) return;
         var preparation = existing.orElseThrow();
@@ -579,7 +597,7 @@ final class PipelineConnectorExecutions {
         var origin = startupOrigin(fixed, token, preparation).orElseThrow(PipelineConnectorExecutions::noteScopeUnavailable);
         if (ConnectorNoteOrigin.sourcePreImageMatches(origin, ref, node.settings(), node.nodeConfig())) return;
         if (!node.sourceSharedChain().equals(node.canonicalSharedChain())) {
-            var requested = captures.guardedBy(guard).read(business(scope),
+            var requested = MongoCaptureCancellation.readForStartup(captures.guardedBy(guard), cache, business(scope),
                     SourceCaptureIdentity.sharedCapture(node.canonicalSharedChain())).orElse(null);
             if (requested != null && requested.mode() == CapturePreparation.Mode.SHARED_SRS
                     && requested.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings()))) {
@@ -596,16 +614,17 @@ final class PipelineConnectorExecutions {
                 Map.of("source", node.sourceResourceId(), "capture", preparation.captureId(), "pipelines", pipelines), null);
     }
 
-    private static Optional<RequiredNoteOrigin> startupOrigin(RequiredNoteStore fixed, RequiredNoteScope token,
+    private Optional<RequiredNoteOrigin> startupOrigin(RequiredNoteStore fixed, RequiredNoteScope token,
             CapturePreparation preparation) {
         var origin = fixed.originIfPresent(token);
         // Only a new shared generation may have a reservation without an origin.
-        if (origin.isEmpty() && initialOriginCanBePending(token, preparation)) throw new OriginPending(preparation, token);
+        if (origin.isEmpty() && initialOriginCanBePending(captures, token, preparation)) throw new OriginPending(preparation, token);
         return origin;
     }
 
-    static boolean initialOriginCanBePending(RequiredNoteScope token, CapturePreparation preparation) {
-        return token.generation() == 1 && !preparation.replacement() && preparation.mode() == CapturePreparation.Mode.SHARED_SRS;
+    static boolean initialOriginCanBePending(CaptureStatePreparations captures, RequiredNoteScope token, CapturePreparation preparation) {
+        return !preparation.replacement() && preparation.mode() == CapturePreparation.Mode.SHARED_SRS
+                && token.equals(MongoCaptureCancellation.nextScope(captures, token.owner()));
     }
 
     static TapstateException noteScopeUnavailable() {
