@@ -4,6 +4,7 @@ import com.hazelcast.nio.ObjectDataInput;
 import com.hazelcast.nio.ObjectDataOutput;
 import com.hazelcast.nio.serialization.StreamSerializer;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -11,7 +12,9 @@ import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadOwner;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -43,7 +46,16 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         writeRow(out, item.after());
         out.writeLong(item.schemaVer());
         writeFence(out, item.captureFence());
-        out.writeLong(item.epoch());
+        var delta = item.rowDelta();
+        // Epochs are non-negative. Use the sign bit for evidence without changing ordinary records.
+        out.writeLong(delta == null ? item.epoch() : ~item.epoch());
+        if (delta != null) {
+            out.writeString(delta.stableKey());
+            // A negative count was invalid in the original sparse format.
+            if (delta.completeImages()) out.writeInt(ABSENT);
+            writeFields(out, delta.assignments());
+            writeFields(out, delta.removals());
+        }
     }
 
     @Override
@@ -62,7 +74,27 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         } catch (java.io.EOFException legacy) {
             epoch = 0L;
         }
-        return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, epoch);
+        if (epoch >= 0) {
+            return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, epoch);
+        }
+        var key = in.readString();
+        int count = in.readInt();
+        boolean complete = count == ABSENT;
+        var assignments = readFields(in, complete ? in.readInt() : count);
+        var delta = new RowDelta(key, assignments, readFields(in, in.readInt()), complete);
+        return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, ~epoch, delta);
+    }
+
+    private static void writeFields(ObjectDataOutput out, List<String> fields) throws IOException {
+        out.writeInt(fields.size());
+        for (String field : fields) out.writeString(field);
+    }
+
+    private static List<String> readFields(ObjectDataInput in, int size) throws IOException {
+        if (size < 0) throw new IOException("negative update evidence field count");
+        var fields = new ArrayList<String>();
+        for (int i = 0; i < size; i++) fields.add(in.readString());
+        return fields;
     }
 
     private static void writeFence(ObjectDataOutput out, WorkloadClaimFence fence) throws IOException {

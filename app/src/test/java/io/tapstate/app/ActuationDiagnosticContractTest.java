@@ -9,13 +9,14 @@ import static org.assertj.core.api.Assertions.*;
 class ActuationDiagnosticContractTest {
     @Test void actuationDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = ActuationError.values();
-        assertThat(codes).hasSize(39);
+        assertThat(codes).hasSize(40);
+        assertThat(ActuationError.JOIN_APPEND_UNSUPPORTED.code()).isEqualTo("TS0360040");
         assertThat(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED.code()).isEqualTo("TS0360037");
         assertThat(ActuationError.SYNC_MATCH_TABLE_UNKNOWN.code()).isEqualTo("TS0360038");
         assertThat(ActuationError.SYNC_MATCH_FIELD_UNKNOWN.code()).isEqualTo("TS0360039");
         var codesWithoutHistoricalAliases = Set.of(ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED,
                 ActuationError.SYNC_MATCH_PLAN_UNVERIFIED, ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
-                ActuationError.SYNC_MATCH_FIELD_UNKNOWN);
+                ActuationError.SYNC_MATCH_FIELD_UNKNOWN, ActuationError.JOIN_APPEND_UNSUPPORTED);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "actuation."

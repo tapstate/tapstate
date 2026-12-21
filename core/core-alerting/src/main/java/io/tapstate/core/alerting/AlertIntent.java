@@ -169,6 +169,8 @@ public final class AlertIntent {
                 case BuiltinAlarmTypes.VALIDATION_FAILED -> keys.equals(Set.of("pipelineId","taskId","errorCode"))
                         || keys.equals(Set.of("pipelineId","taskId","errorCode","runId"));
                 case BuiltinAlarmTypes.VALIDATION_SUCCEEDED -> keys.equals(Set.of("pipelineId","taskId","runId"));
+                case BuiltinAlarmTypes.SRS_LOG_GAP -> keys.equals(Set.of("chainId", "table", "firstMissing",
+                        "lastMissing", "missingCount", "ranges", "largestGap", "previousTime", "nextTime"));
                 case BuiltinAlarmTypes.ENGINE_UNAVAILABLE -> keys.equals(Set.of("nodeId","reason"))
                         && Set.of("out-of-memory","node-session-lost","unexpected-stop").contains(values.get("reason"));
                 default -> false;

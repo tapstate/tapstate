@@ -111,32 +111,18 @@ class AWriteOntoAKeyHoldingNothingDoesNotFetchWhatIsNotThereTest {
         store.save("resident", new CountedState(), true);
         long putOverAState = COPIES.get();
 
-        assertThat(ontoNothing)
-                .describedAs("a put onto a key holding nothing copied the state %d times: one handed to "
-                        + "the map, one written to the layer behind it. The second is what both forms pay, "
-                        + "so the first is the whole price of the trip it removes", ontoNothing)
-                .isEqualTo(2);
-        assertThat(carried)
-                .describedAs("a carried write copied the state %d times. One is the write to the layer "
-                        + "behind the map; the map itself is handed no copy at all, which is what makes "
-                        + "this the form every write after the first uses", carried)
-                .isOne();
-        assertThat(putOverAState)
-                .describedAs("a put onto a key already holding a document copied the state %d times, "
-                        + "against the carried write's %d on the same key. It is three because the "
-                        + "operation renders the value being replaced as well as the one replacing it - so "
-                        + "the extra copies grow with everything that key has ever absorbed, and grow on "
-                        + "every event rather than once per residency. That is the arithmetic keeping this "
-                        + "form to the key holding nothing", putOverAState, carried)
-                .isEqualTo(3);
+        // Cold BSON encoding is independent of Java copies between the caller and the map.
+        assertThat(ontoNothing).as("only the newly stored value crosses the map").isOne();
+        assertThat(carried).as("the carried write hands no copy to the map").isZero();
+        assertThat(putOverAState).as("both the old and new values cross the map").isEqualTo(2);
     }
 
     /** A state that says how many times it has been copied. */
-    private static final class CountedState implements Serializable {
+    private static final class CountedState extends LinkedHashMap<String, Object> {
 
         private static final long serialVersionUID = 1L;
 
-        private final long[] payload = new long[64];
+        CountedState() { put("payload", new long[64]); }
 
         private void writeObject(ObjectOutputStream out) throws IOException {
             COPIES.incrementAndGet();

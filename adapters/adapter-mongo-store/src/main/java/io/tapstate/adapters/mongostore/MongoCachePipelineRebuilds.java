@@ -43,6 +43,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             SystemCollections.CACHE_AGGREGATE_STATE);
     private static final List<SystemCollections> METADATA_FACETS = List.of(
             SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,
+            SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS, SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY,
             SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY,
             SystemCollections.CACHE_SINK_PREPARATIONS, SystemCollections.CACHE_SNAPSHOT_ORDERS,
             SystemCollections.CACHE_SNAPSHOT_COUNTS);
@@ -80,6 +81,14 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     }
     MongoCachePipelineRebuilds(MongoClient client, MongoDatabase database, CacheBusinessScope business, Runnable active, Duration retention,
                               OperatorDatabaseBinding operatorDatabases) {
+        this(client, database, business, active, retention, operatorDatabases, null);
+    }
+    private final java.util.function.Function<String, java.security.PublicKey> joinTrust;
+
+    MongoCachePipelineRebuilds(MongoClient client, MongoDatabase database, CacheBusinessScope business,
+            Runnable active, Duration retention, OperatorDatabaseBinding operatorDatabases,
+            java.util.function.Function<String, java.security.PublicKey> joinTrust) {
+        this.joinTrust = joinTrust;
         this.operatorDatabases=operatorDatabases;
         this.client = Objects.requireNonNull(client, "client"); this.database = Objects.requireNonNull(database, "database");
         this.business = Objects.requireNonNull(business, "business"); this.requireActive = Objects.requireNonNull(active, "requireActive");
@@ -144,9 +153,10 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         if(MongoCachePipelinePreparations.phase(row,old)!=PipelineCachePreparations.Phase.PREPARED
                 || !original.previousPreparationId().equals(row.get(PIPELINE_PREPARATION,Document.class).getString(PREPARATION_ID)))throw rebuild(old);
         var state=new MongoCachePipelineAccess(client,database,old,null,() -> active(original),retention).state(session, true);
-        requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
+        requireOriginalPriorMarker(original, row, state);
         if(state.getLong(EPOCH)!=request.originalStateEpoch())throw rebuild(old);
-        return MongoPipelineSourcePreparations.retained(session,database,old).directChannels().stream()
+        return java.util.stream.Stream.concat(MongoPipelineSourcePreparations.retained(session,database,old).directChannels().stream(),
+                        MongoSrsRouteHandoffs.archived(row,old).values().stream())
                 .map(DirectChannelPreparation::context).collect(java.util.stream.Collectors.toSet());
     }
 
@@ -257,7 +267,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             throw rebuild(old);
         }
         var state = stores.access().state(ctx.session(), row);
-        requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
+        requireOriginalPriorMarker(original, row, state);
         requireAdvanceableCounters(request, state, claim);
         MongoPipelineSourcePreparations.retained(row, old);
         var consumers = new MongoSrsConsumerStore(client, database, business, () -> active(original), () -> {});
@@ -292,6 +302,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         long writeFence = state.getLong(RUNTIME_WRITE_FENCE) + 1;
         var receipt = new Receipt(this, original, ctx.currentNode(), nextClaim, epoch, writeFence);
         new MongoCacheDerivedSchemaStore(stores.access()).retireInTransaction(session, false);
+        MongoJoinResultStore.retirement(session, database, old, joinTrust, true);
         MongoOperatorInventory.retire(session, database, original, snapshot.row());
         Document expected = new Document(snapshot.filter()).append(PIPELINE_SCOPE, MongoPipelinePreparationFacts.scope(old))
                 .append(PIPELINE_PREPARATION, snapshot.row().get(PIPELINE_PREPARATION));
@@ -386,6 +397,9 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         var encoded = MongoPipelinePreparationFacts.scope(target);
         var checks = new java.util.LinkedHashMap<String, Document>();
         for (var table : COLD) checks.put(table.collectionName(), new Document("_id.placement.scope", encoded));
+        for (var table : MongoCacheMetadataStructure.NEST_LOAD_TABLES) {
+            checks.put(table.collectionName(), new Document(ID_SCOPE, encoded));
+        }
         checks.put(SystemCollections.CACHE_SINK_PREPARATIONS.collectionName(), MongoSinkPreparationStore.scopeFilter(target));
         checks.put(SystemCollections.CACHE_NEST_SHAPES.collectionName(), new Document(ID_SCOPE, encoded));
         checks.put(SystemCollections.CACHE_DERIVED_SCHEMAS.collectionName(), new Document(SCOPE, encoded));
@@ -412,6 +426,9 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     private void requireEmptyPayloads(ClientSession session, PipelineIntentScope target) {
         var encoded = MongoPipelinePreparationFacts.scope(target);
         for (var table : COLD) absent(session, table, new Document("_id.placement.scope", encoded), target);
+        for (var table : MongoCacheMetadataStructure.NEST_LOAD_TABLES) {
+            absent(session, table, new Document(ID_SCOPE, encoded), target);
+        }
         MongoSinkPreparationStore.requireEmpty(session, database, target);
         absent(session, SystemCollections.CACHE_NEST_SHAPES, new Document(ID_SCOPE, encoded), target);
         absent(session, SystemCollections.CACHE_DERIVED_SCHEMAS, new Document(SCOPE, encoded), target);
@@ -449,6 +466,16 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 || claim.topologyRevision() > current.topologyRevision()
                 || !MongoPipelineSourcePreparations.retained(session, database, target)
                         .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
+    }
+
+    private static void requireOriginalPriorMarker(PipelineRebuildPreparation original, Document row, Document state) {
+        var request = original.request();
+        var old = request.originalScope();
+        if (request.intent().desired().purgeState()) {
+            requirePriorMarkerForClearing(row, old, original.previousPreparationId(), state);
+        } else {
+            requirePriorMarker(row, old, original.previousPreparationId(), state);
+        }
     }
 
     /** Returns whether the marker proves the current scope, with verified pre-retirement history ignored. */

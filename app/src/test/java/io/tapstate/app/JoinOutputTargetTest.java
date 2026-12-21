@@ -50,6 +50,42 @@ import org.junit.jupiter.params.provider.CsvSource;
 class JoinOutputTargetTest {
 
     @Test
+    void replicaKeysFollowCardinalityAndSavedSelectionsOnTheFinalTable() {
+        String many = DIMENSION_KEY_PUBLISHED_PIPELINE.replace("LEFT JOIN", "JOIN");
+        assertThat(replicaTarget(many).writeKey()).containsExactly("order_id", "customer_id");
+        assertThat(replicaTarget(many.replace("c.cust_ref", "c.id")).writeKey()).containsExactly("order_id");
+        assertThat(replicaTarget(DIMENSION_KEY_PUBLISHED_PIPELINE).writeKey()).isEmpty();
+        assertThat(replicaTarget(JOIN_PIPELINE.replace("c.cust_ref", "c.id OR o.id = c.id")).writeKey()).isEmpty();
+        assertThat(replicaTarget(JOIN_PIPELINE).writeKey()).isEmpty();
+        assertThat(replicaTarget(many.replace("source: orders_dest }",
+                "source: orders_dest, match_fields: [order_id, customer_id] }")).writeKey())
+                .containsExactly("order_id", "customer_id");
+        String manual = many.replace("source: orders_dest }",
+                "source: orders_dest, match_fields: [customer_name], match_fields_by_table: { orders: [customer_id, order_id] } }");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var table = replicaTarget(manual);
+            assertThat(table.writeKey()).containsExactly("customer_id", "order_id");
+            assertThat(table.matchOriginHash()).isNotBlank();
+        }
+    }
+
+    private static TargetTable replicaTarget(String yaml) {
+        var store = validated(ORDERS_SRC, CUSTOMERS_SRC, TARGET, yaml);
+        discovered(store, "orders_src", "orders", List.of("id"),
+                new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("customer_ref", "bigint", TapstateType.INT64));
+        discovered(store, "customers_src", "customers", List.of("id"),
+                new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("cust_ref", "bigint", TapstateType.INT64),
+                new SourceField("name", "varchar", TapstateType.STRING));
+        var dag = new StoreBackedDagSource(store, capturing(new LinkedHashMap<>()));
+        var targets = new ArrayList<TargetTable>();
+        dag.replicaWriteTargets((io.tapstate.core.model.PipelineResource) new DslParser().parse(yaml),
+                (coordinate, stream, table) -> targets.add(table));
+        return targets.getFirst();
+    }
+
+    @Test
     void temporaryDiscoveryReadFailuresReachTheWorkerRetryLoop() {
         var store = new InMemoryStorePort();
         var parser = new DslParser();
@@ -210,11 +246,10 @@ class JoinOutputTargetTest {
                     .isInstanceOfSatisfying(TapstateException.class, failure ->
                             assertThat(failure.code()).isEqualTo(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED));
 
-            TargetTable appended = bind(pipeline.replace("source: orders_dest }", "source: orders_dest, write_mode: append }"),
-                    List.of("id", "region")).get("widen");
-            assertThat(namesOf(appended)).contains("order_key");
-            assertThat(appended.fields()).noneMatch(TargetField::primaryKey);
-            assertThat(appended.indexes()).noneMatch(TargetIndex::unique);
+            assertThatThrownBy(() -> bind(pipeline.replace("source: orders_dest }",
+                    "source: orders_dest, write_mode: append }"), List.of("id", "region")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ActuationError.JOIN_APPEND_UNSUPPORTED));
         }
     }
 
@@ -342,19 +377,21 @@ class JoinOutputTargetTest {
         assertThat(targets.get("widen").name()).isEqualTo("orders");
     }
 
-    /**
-     * An append never matches a write to an existing row, so it has no use for a key - the reading the
-     * source-side key rule already takes, and the two must not disagree about what a keyless write
-     * means. Measured while the refusal was unconditional: this pipeline was refused by name for a
-     * key it never needed. The upsert half of the pair is what keeps the refusal from being switched
-     * off altogether; without it, "no key needed" would read the same as "the check is gone".
-     */
+    @Test void mixedAppendRefusalLeavesThePipelineUnchangedAcrossRetries() {
+        String pipeline = JOIN_PIPELINE.replace("source: orders_dest }",
+                "source: orders_dest }, { id: history, source: orders_dest, write_mode: append, rename: { prefix: log_ } }");
+        assertThat(pipeline).contains("write_mode: append");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThatThrownBy(() -> bind(pipeline)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ActuationError.JOIN_APPEND_UNSUPPORTED));
+        }
+    }
+
     @Test
-    void anAppendNeedsNoFactKeyWhileAnUpsertStillDoes() {
-        Map<String, TargetTable> appended = bind(unkeyedInto("append"));
-        assertThat(keyOf(appended.get("widen"))).isEmpty();
-        assertThat(appended.get("widen").indexes()).isEmpty();
-        assertThat(namesOf(appended.get("widen"))).containsExactly("total", "customer_name");
+    void joinRefusesAppendAndStillValidatesAnUpsertKey() {
+        assertThatThrownBy(() -> bind(unkeyedInto("append")))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ActuationError.JOIN_APPEND_UNSUPPORTED));
 
         assertThatThrownBy(() -> bind(unkeyedInto("upsert")))
                 .isInstanceOf(TapstateException.class)

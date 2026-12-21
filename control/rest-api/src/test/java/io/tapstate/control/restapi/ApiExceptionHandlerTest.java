@@ -50,6 +50,18 @@ class ApiExceptionHandlerTest {
 
     private final ApiExceptionHandler handler = new ApiExceptionHandler(MessageCatalog.bundled());
 
+    @Test
+    void sharedReplicaValidationRefusalsAreClientErrors() {
+        var params = Map.<String, Object>of("pipeline", "flow", "source", "orders", "node", "input", "operator", "nest");
+        for (var definition : List.of(io.tapstate.core.common.CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED,
+                io.tapstate.core.common.CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED)) {
+            var response = handler.handle(new TapstateException(new StubCode(definition.code()), params, null));
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(response.getBody().code()).isEqualTo(definition.code());
+            assertThat(response.getBody().params()).isEqualTo(params);
+        }
+    }
+
     @Test void confirmedDiagnosticsOnlyDecorateAuthenticatedBusinessErrors() throws Exception {
         var request = new MockHttpServletRequest();
         var response = new MockHttpServletResponse();
@@ -83,6 +95,25 @@ class ApiExceptionHandlerTest {
                 io.tapstate.core.common.IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED,
                 io.tapstate.core.common.IoErrorDefinitions.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED))
             assertThat(ApiExceptionHandler.statusFor(new StubCode(definition.code()))).isEqualTo(HttpStatus.CONFLICT);
+    }
+
+    @Test
+    void srsRefusalsHaveActionableClientStatuses() {
+        var parameters = Map.<String, Object>of("source", "orders", "id", "orders", "table", "items",
+                "tables", List.of("items"), "pipeline", "flow", "pipelines", List.of("flow"));
+        var assertions = new java.util.ArrayList<org.junit.jupiter.api.function.Executable>();
+        for (var code : List.of(IoError.SRS_REPLICA_IN_USE, IoError.SRS_LOG_HAS_RUNNING_CONSUMERS,
+                IoError.SRS_SOURCE_LOG_DISABLED, IoError.SRS_REPLICA_KEY_REQUIRED, IoError.SRS_REPLICA_IMAGE_UNPROVEN,
+                new StubCode(io.tapstate.core.common.SourceErrorDefinitions.SRS_HAS_ENABLED_REPLICAS.code()))) {
+            assertions.add(() -> {
+                var response = handler.handle(new TapstateException(code, parameters, null));
+                assertThat(response.getBody().code()).isEqualTo(code.code());
+                assertThat(response.getStatusCode()).as(code.code()).isEqualTo(
+                        code == IoError.SRS_REPLICA_IMAGE_UNPROVEN || code == IoError.SRS_REPLICA_KEY_REQUIRED
+                                ? HttpStatus.BAD_REQUEST : HttpStatus.CONFLICT);
+            });
+        }
+        org.junit.jupiter.api.Assertions.assertAll(assertions);
     }
 
     @Test
@@ -197,6 +228,14 @@ class ApiExceptionHandlerTest {
             assertThat(response.getBody().params()).isEmpty();
             assertThat(response.getBody().message()).doesNotContain("secret", "private-cause", "host");
         }
+    }
+
+    @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {
+        var response = handler.handle(new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(response.getBody().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+        assertThat(response.getBody().message()).contains("flow", "Join", "older format");
+        assertThat(response.getBody().solution()).contains("Stop", "clear", "full load", "keeps target data");
     }
 
     @Test void aKnownPipelineRequiringAnExplicitStateRebuildIsAStateConflict() {

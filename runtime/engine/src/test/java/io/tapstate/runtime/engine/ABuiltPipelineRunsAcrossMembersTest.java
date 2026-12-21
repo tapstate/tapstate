@@ -95,6 +95,19 @@ class ABuiltPipelineRunsAcrossMembersTest {
     }
 
     @Test
+    void deleteReplayCrossesMembersWithItsOriginalOwnerAndPosition() {
+        var ordinary = Envelope.delete(1, "orders", Map.of("ID", 101L, "ROW_ID", 51L), null);
+        var guarded = ordinary.withDeleteOwnerFields(List.of("ROW_ID"))
+                .withOrder(new io.tapstate.core.event.SourceOrder(2, 1)).withSrcPos("original");
+        var outbound = first.<Envelope>getQueue("delete-replay");
+        var inbound = second.<Envelope>getQueue("delete-replay");
+        outbound.add(guarded);
+        outbound.add(ordinary);
+        assertThat(inbound.remove()).isEqualTo(guarded);
+        assertThat(inbound.remove()).isEqualTo(ordinary);
+    }
+
+    @Test
     @DisplayName("a source on both members reaches the pinned transform and the pinned sink")
     void everyRowFromBothMembersReachesTheSinkThroughAStatelessStep() {
         PipelineResource pipeline = new PipelineResource(

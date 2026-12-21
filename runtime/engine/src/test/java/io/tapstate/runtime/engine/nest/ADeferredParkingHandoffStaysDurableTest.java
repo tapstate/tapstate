@@ -398,10 +398,7 @@ class ADeferredParkingHandoffStaysDurableTest {
             entries.put(key, bytes.toByteArray());
             if (state.releases().isEmpty()) pending.remove(NestStateKeys.nameOf(key));
             else {
-                var encoded = new ByteArrayOutputStream();
-                try (var out = new ObjectOutputStream(encoded)) { out.writeObject(key); }
-                catch (IOException failure) { throw new AssertionError(failure); }
-                pending.put(NestStateKeys.nameOf(key), encoded.toByteArray());
+                pending.put(NestStateKeys.nameOf(key), NestStateEncoding.encodeRoute(key));
             }
         }
         @Override public void remove(Object key) { entries.remove(key); pending.remove(NestStateKeys.nameOf(key)); }

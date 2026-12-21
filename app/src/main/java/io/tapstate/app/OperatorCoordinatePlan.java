@@ -38,6 +38,9 @@ final class OperatorCoordinatePlan {
         }
         Set<String> shape() { return topology.stateIdentityPaths(); }
     }
+    record SnapshotChild(String step, String owner, String source, String rootTable, String stream,
+            String table, int ordinal, List<String> association, int maxRows) {}
+    private final List<SnapshotChild> snapshotChildren;
     private record StateMap(OperatorPlacement placement, long entriesHeldInMemory) {}
     private final PipelineIntentScope scope;
     private final Map<String,NestStep> nests;
@@ -45,6 +48,7 @@ final class OperatorCoordinatePlan {
     private final List<OperatorPlacement> placements;
 
     private OperatorCoordinatePlan(PipelineIntentScope scope,Map<String,NestStep> nests,List<StateMap> maps,List<OperatorPlacement> stores) {
+        this.snapshotChildren = List.of();
         this.scope = scope; this.nests = Map.copyOf(nests);
         this.maps = maps.stream().sorted(java.util.Comparator.comparing(map -> map.placement().mapName())).toList();
         // State an operator commits directly has a position like any other and no map, so no capacity.
@@ -111,6 +115,21 @@ final class OperatorCoordinatePlan {
     private static StateMap joinMap(PipelineIntentScope scope,String database,String step,Resource kind,String alias) {
         return new StateMap(OperatorMapCoordinates.join(scope,database,step,kind,alias),JoinMaps.DEFAULT_ENTRIES_HELD_IN_MEMORY);
     }
+    OperatorCoordinatePlan withSnapshotChildren(List<SnapshotChild> children) {
+        if (children.isEmpty()) return this;
+        return new OperatorCoordinatePlan(this, children);
+    }
+
+    private OperatorCoordinatePlan(OperatorCoordinatePlan prepared, List<SnapshotChild> children) {
+        scope = prepared.scope;
+        maps = prepared.maps;
+        nests = prepared.nests;
+        placements = prepared.placements;
+        snapshotChildren = List.copyOf(children);
+    }
+
+    List<SnapshotChild> snapshotChildren() { return snapshotChildren; }
+
     Map<String,NestStep> nests() { return nests; }
     List<OperatorPlacement> placements() { return placements; }
     Map<String,NestBinding.CompiledStep> compiledNests() {
@@ -122,6 +141,29 @@ final class OperatorCoordinatePlan {
         var databases = new LinkedHashMap<String,String>(); nests.forEach((step,nest) -> databases.put(step,nest.database()));
         return Map.copyOf(databases);
     }
+    Map<String, Integer> snapshotWidths(String pipeline, io.tapstate.runtime.engine.ExecutionShape shape,
+            io.tapstate.core.lifecycle.ParallelismBudget budget) {
+        var widths = new LinkedHashMap<String, Integer>();
+        var costs = blockingVertices();
+        for (var child : snapshotChildren) {
+            widths.computeIfAbsent(child.owner(), ignored -> {
+                int local = shape.isNative(child.step()) ? shape.localOf(child.step()) : 1;
+                return snapshotWidth(pipeline, child.step(), costs.get(child.step()), local, shape.plannedMembers(), budget);
+            });
+        }
+        return Map.copyOf(widths);
+    }
+
+    static int snapshotWidth(String pipeline, String step, int owners, int local, int members,
+            io.tapstate.core.lifecycle.ParallelismBudget budget) {
+        long free = budget.maxBlockingProcessorsPerMember() - (long) owners * local;
+        if (free < 1) throw new TapstateException(ActuationError.NO_SAFE_PARALLELISM, Map.of(
+                "pipeline", pipeline, "node", step, "requested", local * members, "members", members,
+                "candidates", "replica lookup requires one free slot under "
+                        + io.tapstate.core.lifecycle.ParallelismBudget.MAX_BLOCKING_PROCESSORS_PER_MEMBER), null);
+        return (int) Math.min(free, Math.min(2, budget.maxLocalParallelism()));
+    }
+
     Map<String,Integer> blockingVertices() {
         var counts = new LinkedHashMap<String,Integer>();
         nests.forEach((step,nest) -> counts.put(step,nest.topology().vertices().size()+nest.topology().lookups().size()));

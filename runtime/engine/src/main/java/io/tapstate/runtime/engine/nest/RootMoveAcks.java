@@ -57,10 +57,19 @@ final class RootMoveAcks {
     private static String key(UUID id) { return RootMoveAcks.class.getName() + "." + id; }
 
     static void acknowledge(HazelcastInstance member, NestVertex vertex, Ticket ticket, boolean departure) {
-        var delivery = new Delivery(ticket, departure ? 1 : 2);
+        acknowledge(member, vertex.name(), ticket, departure ? 1 : 2);
+    }
+
+    /** A snapshot declaration has exactly one partition owner. */
+    static void registered(HazelcastInstance member, String node, Ticket ticket) {
+        acknowledge(member, node, ticket, 3);
+    }
+
+    private static void acknowledge(HazelcastInstance member, String node, Ticket ticket, int side) {
+        var delivery = new Delivery(ticket, side);
         Member receiver = member.getCluster().getMembers().stream()
                 .filter(candidate -> candidate.getUuid().equals(ticket.member())).findFirst().orElse(null);
-        if (receiver == null) throw unconfirmed(vertex);
+        if (receiver == null) throw new TapstateException(NestError.ROOT_HANDOVER_UNCONFIRMED, Map.of("node", node), null);
         if (receiver.localMember()) {
             delivery.setHazelcastInstance(member);
             delivery.call();
@@ -71,7 +80,7 @@ final class RootMoveAcks {
                 member.getExecutorService("tapstate-root-handover").submitToMember(delivery, receiver);
             } catch (com.hazelcast.core.HazelcastException | java.util.concurrent.RejectedExecutionException failure) {
                 throw new TapstateException(NestError.ROOT_HANDOVER_UNCONFIRMED,
-                        Map.of("node", vertex.name()), failure);
+                        Map.of("node", node), failure);
             }
         }
     }

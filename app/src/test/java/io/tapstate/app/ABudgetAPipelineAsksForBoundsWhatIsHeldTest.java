@@ -7,6 +7,7 @@ import com.hazelcast.map.IMap;
 import io.tapstate.runtime.engine.nest.NestMemoryBudget;
 import io.tapstate.runtime.engine.nest.NestStateMapStoreFactory;
 import io.tapstate.runtime.engine.nest.NestSettings;
+import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.spi.store.KeyedStateStore;
 
 import org.junit.jupiter.api.AfterEach;
@@ -67,7 +68,7 @@ class ABudgetAPipelineAsksForBoundsWhatIsHeldTest {
 
         IMap<Object, Object> map = member.getMap(NAMESPACE);
         for (int i = 0; i < WRITTEN; i++) {
-            map.set("key-" + i, "state-" + i);
+            map.set(java.util.List.of("key-" + i), new RootAssembly());
         }
 
         long resident = map.getLocalMapStats().getOwnedEntryCount();

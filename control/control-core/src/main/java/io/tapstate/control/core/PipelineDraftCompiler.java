@@ -781,11 +781,11 @@ public final class PipelineDraftCompiler {
         return Step.inline(transform.id(), from, body, Map.of());
     }
 
-    private record InputBinding(String source, String table, Set<String> literalTables, List<Pattern> regexTables) {
+    private record InputBinding(String source, String table, Set<String> literalTables, List<Pattern> regexTables, Boolean srs) {
         private static InputBinding ofSingle(String source, String table) {
             Set<String> literals = table == null || table.isBlank() || isRegexReference(table)
                     ? Set.of() : Set.of(table);
-            return new InputBinding(source, table, literals, List.of());
+            return new InputBinding(source, table, literals, List.of(), null);
         }
 
         boolean selectsTable(String tableName) {
@@ -933,7 +933,7 @@ public final class PipelineDraftCompiler {
             }
             var input = nodes.get(node);
             var config = configs.getOrDefault(node, Map.of());
-            if (requiresSourceAlias(input.source(), uses, otherSources, config)) {
+            if (requiresSourceAlias(input, uses, otherSources, config)) {
                 String alias = allocateSourceAlias(aliasParts(node, input), input,
                         occupied, request.reserved().explicitFromTokens());
                 allocated.put(node, alias);
@@ -945,7 +945,7 @@ public final class PipelineDraftCompiler {
                 return;
             }
             String alias = existingAliases.getOrDefault(node, allocated.get(node));
-            result.put(node, SourceRef.of(input.source(), null, configs.getOrDefault(node, Map.of()), alias));
+            result.put(node, SourceRef.of(input.source(), input.srs(), configs.getOrDefault(node, Map.of()), alias));
         });
         return new ResolvedBindings(result, issues.snapshot());
     }
@@ -955,7 +955,7 @@ public final class PipelineDraftCompiler {
         Set<String> occupied = new HashSet<>(otherSources);
         nodes.forEach((node, input) -> {
             if (!existingAliases.containsKey(node)
-                    && !requiresSourceAlias(input.source(), uses, otherSources, configs.getOrDefault(node, Map.of()))) {
+                    && !requiresSourceAlias(input, uses, otherSources, configs.getOrDefault(node, Map.of()))) {
                 occupied.add(input.source());
             }
         });
@@ -978,7 +978,7 @@ public final class PipelineDraftCompiler {
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
             if (!request.existingAliases().containsKey(node)
-                    && requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+                    && requiresSourceAlias(input, uses, request.otherSources(), config)) {
                 preserveOneStoredAlias(node, input, request, occupied, preserved, issues);
             }
         }
@@ -1016,7 +1016,7 @@ public final class PipelineDraftCompiler {
             }
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
-            if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+            if (requiresSourceAlias(input, uses, request.otherSources(), config)) {
                 String legacy = legacyStartFromAliasFor(node, input, request, occupied, issues);
                 if (legacy != null) {
                     occupied.add(legacy);
@@ -1076,7 +1076,7 @@ public final class PipelineDraftCompiler {
             ReservedBindings reserved) {
         return input.source().equals(ref.id())
                 && ref.alias() != null
-                && !ref.nodeConfig().isEmpty()
+                && (!ref.nodeConfig().isEmpty() || input.srs() != null && ref instanceof SourceRef.Spec spec && spec.srs() != null)
                 && (occupied == null || isStoredAliasAvailable(ref.alias(), input, occupied, reserved));
     }
 
@@ -1254,9 +1254,10 @@ public final class PipelineDraftCompiler {
         return isAsciiLetter(ch) || (ch >= '0' && ch <= '9');
     }
 
-    private static boolean requiresSourceAlias(String source, Map<String, Long> uses, Set<String> otherSources,
+    private static boolean requiresSourceAlias(InputBinding input, Map<String, Long> uses, Set<String> otherSources,
             Map<String, Object> config) {
-        return !config.isEmpty() && (uses.get(source) > 1 || otherSources.contains(source));
+        return (input.srs() != null || !config.isEmpty())
+                && (uses.get(input.source()) > 1 || otherSources.contains(input.source()));
     }
 
     private static List<SourceRef> sourceRefs(Map<String, SourceRef> bindings, Set<String> otherSources) {
@@ -1380,7 +1381,16 @@ public final class PipelineDraftCompiler {
 
     private static GraphInputs graphInputs(PipelineDraft draft, boolean requireCompleteEdges,
             PipelineResource existing) {
-        PipelineDraft.Graph graph = Objects.requireNonNull(draft.graph(), "graph payload");
+        return graphInputs(draft, Objects.requireNonNull(draft.graph(), "graph payload"), requireCompleteEdges, existing);
+    }
+
+    static Map<String, SourceRef> graphSourceBindings(PipelineDraft draft, PipelineDraft.Graph graph, PipelineResource existing) {
+        var inputs = graphInputs(draft, graph, false, existing);
+        return inputs.bindingFailures().isEmpty() ? inputs.bindings() : Map.of();
+    }
+
+    private static GraphInputs graphInputs(PipelineDraft draft, PipelineDraft.Graph graph,
+            boolean requireCompleteEdges, PipelineResource existing) {
         String error = graphSizeError(graph);
         if (error != null) throw new IllegalArgumentException(error);
         Map<String, InputBinding> inputSources = new LinkedHashMap<>();
@@ -1424,7 +1434,8 @@ public final class PipelineDraftCompiler {
         if (!hasSelections && node.table() != null && !node.table().isBlank()) {
             addTableSelection(node.table(), isRegexSelection(node.table(), node.config()), literals, regexes);
         }
-        return new InputBinding(node.sourceId(), graphSourceTableHint(node), Set.copyOf(literals), List.copyOf(regexes));
+        Boolean srs = node.metadata().get("sourceSrs") instanceof Boolean mode ? mode : null;
+        return new InputBinding(node.sourceId(), graphSourceTableHint(node), Set.copyOf(literals), List.copyOf(regexes), srs);
     }
 
     private static boolean collectTableSelection(Object value, Set<String> literals, List<Pattern> regexes) {

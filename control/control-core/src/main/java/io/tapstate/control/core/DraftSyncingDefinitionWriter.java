@@ -12,7 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Writes a definition a start's answers changed, and carries the same change into the pipeline's draft in
+ * Writes a definition changed by a start answer or a source read mode edit, and carries that change into the draft in
  * the same transaction.
  *
  * <p>The draft is the editor's copy of the pipeline, and publishing it replaces the definition with what
@@ -45,7 +45,7 @@ public final class DraftSyncingDefinitionWriter implements StartDefinitionWriter
         PreparedArtifact prepared = plan.artifacts().getFirst();
         PipelineDraft.DefinitionChange change = new PipelineDraft.DefinitionChange(changed.id(), expectedContentHash,
                 prepared.resource(), prepared.contentHash(), plan.workspacePreconditions(),
-                draft -> PipelineDraftEdits.carry(draft, changes, expectedContentHash, prepared.contentHash(),
+                draft -> PipelineDraftEdits.carry(draft, changed, changes, expectedContentHash, prepared.contentHash(),
                         clock.instant(), principal));
         PipelineDraftMutation outcome = auditGate.dispatch(ControlOperations.PIPELINE_UPDATE,
                 new AuditContext(principal, changed.id(), expectedContentHash), () -> changeDefinition(change));

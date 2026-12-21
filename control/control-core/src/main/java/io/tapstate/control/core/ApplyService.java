@@ -435,7 +435,9 @@ public final class ApplyService {
         var observedModels = publication == null ? new LinkedHashMap<String, Optional<DiscoveredSourceModel>>() : publication.models();
         Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, observedModels);
         RowExpressionTypeRules.validate(validationResources, discovered);
-        WriteKeyRules.validate(validationResources, discovered);
+        WriteKeyRules.validate(validationResources, discovered, (pipeline, definitions) ->
+                derivation.writesJoinOutput(pipeline, new SchemaDerivation.PublishedInputs(
+                        definitions, observedModels, managedSource)));
         NestTopologyRules.validate(validationResources, discovered);
         // Judged over the submitted resources and resolved against the whole candidate workspace.
         // The two differ on both sides here: the typed path's validation set is a reference closure
@@ -520,6 +522,9 @@ public final class ApplyService {
             prepared.add(new PreparedArtifact(recorded, canonicalForm, CanonicalHash.of(recorded)));
         }
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
+        prepared.stream().map(PreparedArtifact::resource).filter(PipelineResource.class::isInstance)
+                .map(PipelineResource.class::cast)
+                .forEach(pipeline -> io.tapstate.core.dsl.SharedReplicaInputs.requireSharedReading(pipeline, candidateById));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));

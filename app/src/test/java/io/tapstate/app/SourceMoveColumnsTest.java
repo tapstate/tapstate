@@ -30,6 +30,36 @@ import org.junit.jupiter.api.Test;
 
 class SourceMoveColumnsTest {
     @Test
+    void onlyAnAttestedAssociationMoveWithTheSamePinnedRowIdentityCanUseJoinReplay() {
+        var keys = List.of("id", "code");
+        var id = new io.tapstate.spi.store.SrsReplicaSettingsStore.Identity("shop", "capture", "", "", "customers");
+        var rowKey = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("id"));
+        var settings = new io.tapstate.spi.store.SrsReplicaSettingsStore.Settings(id, true, rowKey, 3);
+        var pin = JoinReplicaPreparation.DimensionKey.proven(List.of("id"), settings);
+        assertThat(pin).isEqualTo(new JoinReplicaPreparation.DimensionKey("id", 3));
+        assertThat(JoinReplicaPreparation.DimensionKey.proven(List.of("code"), settings)).isNull();
+        assertThat(JoinReplicaPreparation.DimensionKey.proven(List.of(), settings)).isNull();
+        assertThat(JoinReplicaPreparation.DimensionKey.proven(List.of("id"), null)).isNull();
+        var before = Map.<String, Object>of("id", 7, "code", "C7");
+        var after = Map.<String, Object>of("id", 7, "code", "B");
+        var delta = new io.tapstate.core.event.RowDelta("id", List.of("code"), List.of());
+        var move = Envelope.update(1, "customers", before, after, null);
+        assertThat(ScopedKeyMoveGuard.mayMove(move, keys)).isTrue();
+        assertThat(ScopedKeyMoveGuard.journaledAssociation(move.withRowDelta(delta), keys, pin)).isTrue();
+        assertThat(ScopedKeyMoveGuard.journaledAssociation(move.withRowDelta(delta), keys, null)).isFalse();
+        assertThat(ScopedKeyMoveGuard.journaledAssociation(move, keys, pin)).isFalse();
+        assertThat(ScopedKeyMoveGuard.journaledAssociation(move.withRowDelta(
+                new io.tapstate.core.event.RowDelta("id", List.of("name"), List.of())), keys, pin)).isFalse();
+        for (var previous : List.of(Map.<String, Object>of("id", 8, "code", "C7"),
+                Map.<String, Object>of("id", 7), Map.<String, Object>of("code", "C7"))) {
+            var uncertain = Envelope.update(1, "customers", previous, after, null).withRowDelta(delta);
+            assertThat(ScopedKeyMoveGuard.mayMove(uncertain, keys)).isTrue();
+            assertThat(ScopedKeyMoveGuard.journaledAssociation(uncertain, keys, pin)).isFalse();
+        }
+    }
+
+    @Test
     void nestChecksRenamedKeysAndUniqueIndexesOnTheirSourceColumns() {
         var table = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)),
                 List.of(new TargetIndex(List.of("number"), true)));

@@ -336,12 +336,21 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         if (current.pending() || !current.preparation().equals(original)) throw refused();
     }
 
-    /** One snapshot command for request authority; business resources are validated by their own operations. */
-    void requireRequestAuthenticationPublished(CachePreparation original, MongoReadBudget budget) {
-        requestAuthenticationSetup(original, budget);
+    private record RequestAuthenticationObservation(StorageSetupScope setup, boolean recoveryPending) {}
+
+    /** One snapshot command for request authority; returns whether durable recovery work is present. */
+    boolean requireRequestAuthenticationPublished(CachePreparation original, MongoReadBudget budget) {
+        return requestAuthenticationObservation(original, budget)
+                .map(RequestAuthenticationObservation::recoveryPending)
+                .orElse(true);
     }
 
     Optional<StorageSetupScope> requestAuthenticationSetup(CachePreparation original, MongoReadBudget budget) {
+        return requestAuthenticationObservation(original, budget).map(RequestAuthenticationObservation::setup);
+    }
+
+    private Optional<RequestAuthenticationObservation> requestAuthenticationObservation(
+            CachePreparation original, MongoReadBudget budget) {
         if (client.getClusterDescription().getServerDescriptions().stream().anyMatch(server -> server.getMaxWireVersion() < 13)) {
             requireAuthenticationPublished(original, budget);
             return Optional.empty();
@@ -358,13 +367,13 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
                     authorityLookup(SystemCollections.STORAGE_SETUP, "setup", null),
                     authorityLookup(SystemCollections.STORAGE_RECOVERY, "recovery", null));
             Document row = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(selected).aggregate(pipeline).first();
-            var currentSetup = decodeRequestAuthenticationSetup(row, original);
+            var observation = decodeRequestAuthenticationObservation(row, original);
             budget.requireRemaining(); requireActive.run();
-            return Optional.of(currentSetup);
+            return Optional.of(observation);
         });
     }
 
-    private static StorageSetupScope decodeRequestAuthenticationSetup(Document row, CachePreparation original) {
+    private static RequestAuthenticationObservation decodeRequestAuthenticationObservation(Document row, CachePreparation original) {
         if (row == null || !SINGLETON_ID.equals(row.get("_id"))) throw refused();
         requireClusterIdentity(row);
         var expected = original.authScope();
@@ -373,6 +382,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         Document bound = authorityDocument(row, BINDING_SLOT);
         Document stage = authorityDocument(row, SETUP_SLOT);
         StorageSetupScope currentSetup;
+        boolean recoveryPending;
         try {
             if (!expected.clusterId().equals(bound.get(CLUSTER_ID_FIELD))
                     || !MongoConfigurationDomain.LAYOUT.equals(bound.get(LAYOUT_ID_FIELD))
@@ -385,11 +395,13 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             currentSetup = new StorageSetupScope(expected.clusterId(), stage.getString(INSTALLATION_ID_FIELD),
                     stage.getString(OPERATION_ID_FIELD), generation);
             if (!StorageBinding.defaultSourceId(expected.mode()).equals(bound.get(DEFAULT_SOURCE_ID_FIELD))) throw refused();
-            var current = MongoStorageRecoveryStore.read(authorityDocument(row, RECOVERY_SLOT), owner,
+            Document recovery = authorityDocument(row, RECOVERY_SLOT);
+            var current = MongoStorageRecoveryStore.read(recovery, owner,
                     expected.mode(), expected.bindingVersion(), () -> stage).authentication();
             if (current.pending() || !current.preparation().equals(original)) throw refused();
+            recoveryPending = !MongoStorageRecoveryStore.idleCompletionRecord(recovery, original);
         } catch (NullPointerException | IllegalArgumentException | ClassCastException malformed) { throw unreadable(); }
-        return currentSetup;
+        return new RequestAuthenticationObservation(currentSetup, recoveryPending);
     }
 
     StorageBinding observationBinding(CacheBusinessScope expected, Document bound, Document stage, Document recovery) {
