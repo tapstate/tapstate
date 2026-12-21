@@ -5,6 +5,10 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RenameCase;
@@ -109,6 +113,115 @@ class RenameRulesTest {
                 null, null));
 
         assertThatCode(() -> Workspace.of(batch)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void onlyTheSelectedUnionInputsMayShareOneSyncDestination() {
+        var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);
+        var sink = new SyncElement("a", "tgt", null, spec, null);
+        assertThatCode(() -> unionWorkspace(List.of(sink), List.of("orders", "items"))).doesNotThrowAnyException();
+        var other = new SyncElement("b", "tgt", null, spec, null);
+        assertThat(catchThrowable(() -> unionWorkspace(List.of(sink, other), List.of("orders", "items"))))
+                .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.path()).isEqualTo("serve.sync[1].rename"));
+        assertThat(catchThrowable(() -> unionWorkspace(List.of(sink), List.of("orders", "items", "combined"))))
+                .isInstanceOfSatisfying(DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @Test
+    void aFilteredUnionKeepsThePhysicalTableNamesOfBothBranches() {
+        var spec = rename(Map.of("orders", "combined", "items", "combined"), null, null, null);
+        var sync = List.of(new SyncElement("a", "tgt", null, spec, null));
+        var resources = batch(List.of("orders", "items"), sync, List.of("tgt"));
+        resources.removeLast();
+        var eligible = io.tapstate.core.model.Step.inline("eligible", io.tapstate.core.model.FromClause.list(
+                FromRef.literal("src.orders")), new io.tapstate.core.model.TransformBody.Filter("after.id > 0"), null);
+        var union = io.tapstate.core.model.Step.inline("merged", io.tapstate.core.model.FromClause.list(
+                FromRef.literal("eligible"), FromRef.literal("src.items")), new io.tapstate.core.model.TransformBody.Union(), null);
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(eligible, union), null,
+                new ServeBlock.Inline(null, FromRef.literal("merged"), sync, null, null), null, null));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void aSingleConsumerKeepsOnlyTheExplicitUnionLanding() {
+        var sink = new SyncElement("a", "tgt", null,
+                rename(Map.of("orders", "combined", "items", "combined"), null, null, null), null);
+        var expanded = Step.inline("expanded", FromClause.list(FromRef.literal("src.orders")),
+                new TransformBody.Unwind("lines", "seq", null, null, null), null);
+        var merged = Step.inline("merged", FromClause.list(FromRef.literal("expanded"), FromRef.literal("src.items")),
+                new TransformBody.Union(), null);
+        var projected = Step.inline("projected", FromClause.list(FromRef.literal("merged")),
+                new TransformBody.MapProjection(Map.of("mark", FieldRule.literal("new"))), null);
+        var kept = Step.inline("kept", FromClause.list(FromRef.literal("projected")),
+                new TransformBody.Filter("after.id > 0"), null);
+        for (String last : List.of("merged", "projected", "kept")) {
+            var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("src")),
+                    List.of(expanded, merged, projected, kept), null,
+                    new ServeBlock.Inline(null, FromRef.literal(last), List.of(sink), null, null), null, null);
+            assertThat(RenameRules.servesUnion(pipeline)).isTrue();
+            var resources = batch(List.of("orders", "items"), List.of(sink), List.of("tgt"));
+            resources.removeLast();
+            resources.add(pipeline);
+            assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+            var collision = batch(List.of("orders", "items", "combined"), List.of(sink), List.of("tgt"));
+            collision.removeLast();
+            collision.add(pipeline);
+            assertThat(catchThrowable(() -> Workspace.of(collision))).isInstanceOfSatisfying(DslException.class,
+                    error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "type: nest, root: {from: o, key: [id], embed: [{from: i, on: {owner: id}, as: array, path: items, arrayKey: [id]}]}",
+            "type: join, engine: builtin, sql: 'SELECT o.id FROM o INNER JOIN i ON o.id = i.owner'"
+    })
+    void unionLandingUsesThePublishedTableWithoutExemptingDependencies(String assembly) {
+        var pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                transforms:
+                  - {id: assembled, from: {o: src.orders, i: src.items}, %s}
+                  - {id: merged, type: union, from: [assembled, src.more]}
+                serve: {from: merged, sync: [{id: a, source: tgt, rename: {map: {orders: combined, more: combined%s}}}]}
+                """;
+        var resources = batch(List.of("orders", "items", "more"), List.of(), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new DslParser().parse(pipeline.formatted(assembly, "")));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+        resources.removeLast();
+        resources.add(new DslParser().parse(pipeline.formatted(assembly, ", items: combined")));
+        assertThat(catchThrowable(() -> Workspace.of(resources))).isInstanceOfSatisfying(DslException.class,
+                error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @Test
+    void anExistingMultiTableMapInsideTheUnionKeepsItsLanding() {
+        var resources = batch(List.of("orders", "items", "more"), List.of(), List.of("tgt"));
+        resources.removeLast();
+        resources.add(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: src
+                transforms:
+                  - {id: priced, type: map, from: [src.orders, src.items], fields: {tag: checked}}
+                  - {id: merged, type: union, from: [priced, src.more]}
+                serve: {from: merged, sync: [{id: a, source: tgt, rename: {map: {orders: combined, items: combined, more: combined}}}]}
+                """));
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+    }
+
+    private static Workspace unionWorkspace(List<SyncElement> sync, List<String> tables) {
+        var resources = batch(tables, sync, List.of("tgt"));
+        resources.removeLast();
+        var union = io.tapstate.core.model.Step.inline("merged", io.tapstate.core.model.FromClause.list(
+                FromRef.literal("src.orders"), FromRef.literal("src.items")), new io.tapstate.core.model.TransformBody.Union(), null);
+        resources.add(new PipelineResource("p", null, List.of(SourceRef.bare("src")), List.of(union), null,
+                new ServeBlock.Inline(null, FromRef.literal("merged"), sync, null, null), null, null));
+        return Workspace.of(resources);
     }
 
     // ---- fixtures ----------------------------------------------------------------------

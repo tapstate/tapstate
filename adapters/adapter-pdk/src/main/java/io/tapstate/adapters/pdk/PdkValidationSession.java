@@ -74,7 +74,14 @@ final class PdkValidationSession {
     }
 
     /** Empty projection reads the complete row; a nonempty projection lists literal physical fields. */
-    record Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize) implements Request {
+    record Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize,
+                boolean completeModel, boolean bindAfterDiscovery) implements Request {
+        Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize, boolean completeModel) {
+            this(table, ascendingKeys, projection, batchSize, completeModel, false);
+        }
+        Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize) {
+            this(table, ascendingKeys, projection, batchSize, false);
+        }
         Scan(String table, List<String> ascendingKeys, int batchSize) {
             this(table, ascendingKeys, List.of(), batchSize);
         }
@@ -310,6 +317,9 @@ final class PdkValidationSession {
                 var codecs = new PdkValidationCodecs(connectorId, codecBinding, opened.codecs(),
                         PdkBsonDecimal.usesBsonModel(artifact.className()));
                 var admittedDecoder = Objects.requireNonNull(admission.prepare(model, codecs), "admitted decoder");
+                var modelFields = model.getNameFieldMap();
+                // Paired binding can defer this check through discovery, but admission is now complete.
+                if (modelFields == null || !modelFields.keySet().containsAll(scan.ascendingKeys())) throw protocol();
                 decoder = raw -> {
                     ValidationValues.Row decoded = admittedDecoder.decode(raw);
                     if (scan instanceof Lookup lookup) {
@@ -319,18 +329,23 @@ final class PdkValidationSession {
                     return decoded;
                 };
                 checkAlive(opened);
-                if(paged&&(model.getNameFieldMap()==null||model.getNameFieldMap().size()>maxNativeFields))
+                var fields = scan.projection().isEmpty() ? modelFields.values()
+                        : scan.projection().stream().map(modelFields::get).toList();
+                if(paged&&fields.size()>maxNativeFields)
                     throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.nativeFields"),null);
                 if (scan instanceof Metadata) return null;
-                if(paged)for(var field:model.getNameFieldMap().values()){
+                if(paged)for(var field:fields){
                     var type=PdkTypeMapping.resolve(field.getTapType()).type();
                     if(type==io.tapstate.core.common.TapstateType.ARRAY||type==io.tapstate.core.common.TapstateType.MAP)
                         throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),
                                 "rule","native-nested-codec-expansion-unproven"),null);
                 }
-                if(paged)for(var field:model.getNameFieldMap().values())
-                    if(PdkTypeMapping.resolve(field.getTapType()).type()==io.tapstate.core.common.TapstateType.UNKNOWN)
-                        throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),"rule","field-model-unknown"),null);
+                if (paged) {
+                    for (var field : fields) {
+                        if (PdkTypeMapping.resolve(field.getTapType()).type() == io.tapstate.core.common.TapstateType.UNKNOWN)
+                            throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),"rule","field-model-unknown"),null);
+                    }
+                }
                 if(paged&&scan.ascendingKeys().isEmpty())throw new TapstateException(ConnectorError.CAPABILITY_MISSING,
                         Map.of("connector",connectorId,"capability","bounded-query-stable-order"),null);
                 TapAdvanceFilter filter = TapAdvanceFilter.create().batchSize(scan.batchSize());
@@ -341,9 +356,12 @@ final class PdkValidationSession {
                     scan.projection().forEach(projection::include);
                     filter.projection(projection);
                 }
+                // Related readers overlap their parents. Keep each native lookup page within
+                // the batch charged by its caller, including the final short-page check.
+                int pageRows = scan instanceof Lookup ? scan.batchSize() : PdkValidationReads.POSTGRES_PAGE_ROWS;
                 int offset=0;
                 for(;;){
-                    if(paged)filter.limit(PdkValidationReads.POSTGRES_PAGE_ROWS).skip(offset);
+                    if(paged)filter.limit(pageRows).skip(offset);
                     var received=new java.util.concurrent.atomic.AtomicInteger();
                     final long generation;
                     synchronized(callbackLock){queryOpen=true;generation=++queryGeneration;}
@@ -351,7 +369,7 @@ final class PdkValidationSession {
                         invoke(()->{
                             query.query(opened.context(),filter,model,result->{
                                 if(paged&&result!=null&&result.getResults()!=null
-                                        &&received.addAndGet(result.getResults().size())>PdkValidationReads.POSTGRES_PAGE_ROWS)throw protocol();
+                                        &&received.addAndGet(result.getResults().size())>pageRows)throw protocol();
                                 deliver(opened,rows,result,generation);
                             });return null;
                         });
@@ -359,10 +377,10 @@ final class PdkValidationSession {
                         synchronized(callbackLock){queryOpen=false;if(delivery.get()!=null)failure.record(protocol());}
                     }
                     checkAlive(opened);
-                    if(!paged||received.get()<PdkValidationReads.POSTGRES_PAGE_ROWS)break;
-                    if(offset>Integer.MAX_VALUE-PdkValidationReads.POSTGRES_PAGE_ROWS)
+                    if(!paged||received.get()<pageRows)break;
+                    if(offset>Integer.MAX_VALUE-pageRows)
                         throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.nativeOffset"),null);
-                    offset+=PdkValidationReads.POSTGRES_PAGE_ROWS;
+                    offset+=pageRows;
                 }
                 return null;
             });
@@ -490,10 +508,11 @@ final class PdkValidationSession {
                             Map.of("node", connectorId, "field", field, "rule", "key-field-missing"), null);
             }
         }
-        if (!model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())
+        // Direct full scans resolve missing key fields against the paired models before query admission.
+        if (!(scan instanceof Scan direct && direct.bindAfterDiscovery()) && !model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())
                 || !model.getNameFieldMap().keySet().containsAll(scan.matchFields())
                 || !model.getNameFieldMap().keySet().containsAll(scan.projection())) throw protocol();
-        if (!scan.projection().isEmpty()) {
+        if (!scan.projection().isEmpty() && !(scan instanceof Scan request && request.completeModel())) {
             var required = new LinkedHashMap<String, io.tapdata.entity.schema.TapField>();
             for (String field : scan.projection()) required.put(field, model.getNameFieldMap().get(field));
             // Unused fields must not participate in type/codec admission for a key-only read.

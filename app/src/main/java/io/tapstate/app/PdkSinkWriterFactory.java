@@ -81,6 +81,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     private final PipelineNode node;
     private final PipelineNode.Purpose purpose;
     private final ConfiguredSinkRun configured;
+    private final Set<String> unionAppendTables;
     private final Map<String,TargetIdentityPlan> identities;
     private final String copyDeltaKey;
 
@@ -107,14 +108,15 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
             String connectorId, Map<String, Object> settings, WriteMode writeMode, DdlPolicy ddl,
             Map<String, TargetTable> targets, PipelineNode node, OnFullLoad onFullLoad, boolean fullLoad,
             PipelineNode.Purpose purpose) {
-        this(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,null,null,null);
+        this(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,null,null,null,Set.of());
     }
 
     private PdkSinkWriterFactory(String connectorId,Map<String,Object> settings,WriteMode writeMode,DdlPolicy ddl,
             Map<String,TargetTable> targets,PipelineNode node,OnFullLoad onFullLoad,boolean fullLoad,
-            PipelineNode.Purpose purpose,ConfiguredSinkRun configured,Map<String,TargetIdentityPlan> identities,
-            String copyDeltaKey) {
+            PipelineNode.Purpose purpose, ConfiguredSinkRun configured, Map<String,TargetIdentityPlan> identities,
+            String copyDeltaKey, Set<String> unionAppendTables) {
         this.copyDeltaKey = copyDeltaKey;
+        this.unionAppendTables = Set.copyOf(unionAppendTables);
         this.configured=configured;
         this.identities=identities==null?null:Map.copyOf(identities);
         if (purpose != PipelineNode.Purpose.VIEW && purpose != PipelineNode.Purpose.SYNC) {
@@ -131,6 +133,14 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         this.node = node;
     }
 
+    PdkSinkWriterFactory forUnionAppend() {
+        var seen = new java.util.HashSet<String>();
+        var shared = new java.util.HashSet<String>();
+        for (var target : targets.values()) if (!seen.add(target.name())) shared.add(target.name());
+        return shared.isEmpty() ? this : new PdkSinkWriterFactory(connectorId, settings, writeMode, ddl, targets,
+                node, onFullLoad, fullLoad, purpose, configured, identities, copyDeltaKey, shared);
+    }
+
     PdkSinkWriterFactory forRun(ConfiguredSinkRun run) {
         if(targets.values().stream().anyMatch(target -> target.unwindIdentity()!=null))
             throw new IllegalStateException("configured unwind targets require a frozen identity assessment");
@@ -144,12 +154,12 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
 
     PdkSinkWriterFactory withTargets(Map<String,TargetTable> restored) {
-        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,restored,node,onFullLoad,fullLoad,purpose,null,null,copyDeltaKey);
+        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,restored,node,onFullLoad,fullLoad,purpose,null,null,copyDeltaKey,unionAppendTables);
     }
     PdkSinkWriterFactory forRun(ConfiguredSinkRun run,Map<String,TargetIdentityPlan> identities) {
         if(!node.equals(run.node()) || purpose!=run.purpose())throw new IllegalArgumentException("configured sink run belongs to another node");
         if(!targets.keySet().equals(identities.keySet()))throw new IllegalArgumentException("frozen identities must cover every input stream");
-        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,run,identities,copyDeltaKey);
+        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,run,identities,copyDeltaKey,unionAppendTables);
     }
     java.util.List<io.tapstate.spi.store.SinkPreparationStore.Input> preparationInputs(io.tapstate.spi.store.PipelineIntentScope scope) {
         var physical=identities==null?targets.values():identities.values().stream().map(TargetIdentityPlan::target).toList();
@@ -203,7 +213,9 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
 
     @Override
     public void prepareTargets(HazelcastInstance coordinator) {
-        preparationPort(coordinator, "preparation").prepare(config(), targets);
+        var port = preparationPort(coordinator, "preparation");
+        if (unionAppendTables != null && !unionAppendTables.isEmpty()) port.withUnionAppendTables(unionAppendTables);
+        port.prepare(config(), targets);
     }
 
     @Override
@@ -225,7 +237,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
 
     PdkSinkWriterFactory proveCopyRouting(String key) {
         return new PdkSinkWriterFactory(connectorId, settings, writeMode, ddl, targets, node, onFullLoad,
-                fullLoad, purpose, configured, identities, key);
+                fullLoad, purpose, configured, identities, key, unionAppendTables);
     }
 
     String verifiedCopyDeltaKey() {
