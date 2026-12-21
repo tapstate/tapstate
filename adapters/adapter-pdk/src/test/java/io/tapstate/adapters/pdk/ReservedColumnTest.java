@@ -8,12 +8,14 @@ import io.tapstate.core.common.ReservedFieldError;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceTable;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -101,6 +103,60 @@ class ReservedColumnTest {
         assertThat(entered.after()).containsEntry(RENAMED, "new").doesNotContainKey(RESERVED);
         assertThat(entered.src()).isEqualTo("events");
         assertThat(entered.ts()).isEqualTo(5L);
+    }
+
+    @Test
+    @DisplayName("update evidence follows the rename: its key, its assigned paths and its removed paths")
+    void updateEvidenceIsRenamedWithTheRow() {
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 1);
+        before.put(RESERVED, Map.of("a", 1));
+        Map<String, Object> after = new LinkedHashMap<>(before);
+        after.put(RESERVED, Map.of("a", 2));
+        Envelope event = Envelope.update(5L, "events", before, after, null)
+                .withRowDelta(new RowDelta("id", List.of(RESERVED + ".a", "v"), List.of(RESERVED + ".b")));
+
+        Envelope entered = ReservedColumn.entered("mongo", event);
+
+        assertThat(entered.after()).containsKey(RENAMED).doesNotContainKey(RESERVED);
+        assertThat(entered.rowDelta().stableKey()).isEqualTo("id");
+        assertThat(entered.rowDelta().assignments()).containsExactly(RENAMED + ".a", "v");
+        assertThat(entered.rowDelta().removals()).containsExactly(RENAMED + ".b");
+    }
+
+    @Test
+    @DisplayName("update evidence that does not name the column is carried through a rename unchanged")
+    void unrelatedUpdateEvidenceSurvivesTheRename() {
+        RowDelta delta = new RowDelta("id", List.of("v"), List.of());
+        Envelope event = Envelope.update(5L, "events",
+                Map.of("id", 1, RESERVED, "x", "v", 1), Map.of("id", 1, RESERVED, "x", "v", 2), null)
+                .withRowDelta(delta);
+
+        assertThat(ReservedColumn.entered("mongo", event).rowDelta()).isEqualTo(delta);
+    }
+
+    @Test
+    @DisplayName("a column the source dropped from the row is named as removed under the new name")
+    void aRemovedReservedColumnIsRemovedUnderTheNewName() {
+        Envelope event = Envelope.update(5L, "events", Map.of("id", 1), Map.of("id", 1), null)
+                .withRemoved(Set.of(RESERVED, "v"))
+                .withRowDelta(new RowDelta("id", List.of(), List.of(RESERVED, "v")));
+
+        Envelope entered = ReservedColumn.entered("mongo", event);
+
+        assertThat(entered.removed()).containsExactlyInAnyOrder(RENAMED, "v");
+        assertThat(entered.rowDelta().removals()).containsExactly(RENAMED, "v");
+    }
+
+    @Test
+    @DisplayName("an event that only names the reserved column beside a column of the new name is refused")
+    void aRemovalBesideAColumnOfTheNewNameIsRefused() {
+        Envelope event = Envelope.update(5L, "events", Map.of("id", 1, RENAMED, 1), Map.of("id", 1, RENAMED, 1), null)
+                .withRemoved(Set.of(RESERVED));
+
+        assertThatThrownBy(() -> ReservedColumn.entered("mongo", event))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(ReservedFieldError.RENAME_CONFLICT));
     }
 
     @Test

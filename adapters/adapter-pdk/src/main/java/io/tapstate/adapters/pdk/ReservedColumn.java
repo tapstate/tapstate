@@ -2,6 +2,7 @@ package io.tapstate.adapters.pdk;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.common.ReservedField;
 import io.tapstate.core.common.ReservedFieldError;
 import io.tapstate.spi.store.SourceField;
@@ -9,8 +10,10 @@ import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceTable;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A source column whose name is the one the product reserves, as it is known once it has entered.
@@ -109,17 +112,54 @@ final class ReservedColumn {
     }
 
     /**
-     * {@code event} with a reserved column renamed in both row images; the same object when neither
-     * carries one, which is every event of nearly every table.
+     * {@code event} with a reserved column renamed wherever the event names it: both row images, the
+     * fields it says the row lost, the paths of its update evidence and the owner fields of a guarded
+     * delete. The same object when it names none, which is every event of nearly every table.
      */
     static Envelope entered(String source, Envelope event) {
         Map<String, Object> before = entered(source, event.src(), event.before());
         Map<String, Object> after = entered(source, event.src(), event.after());
-        if (before == event.before() && after == event.after()) {
+        boolean named = event.removed().contains(ReservedField.NAME)
+                || event.deleteOwnerFields().contains(ReservedField.NAME)
+                || event.rowDelta() != null && names(event.rowDelta());
+        if (before == event.before() && after == event.after() && !named) {
             return event;
         }
+        if (named && (holds(event.before(), renamed()) || holds(event.after(), renamed()))) {
+            // The event names the reserved column beside a column the source itself calls by the new name.
+            throw conflict(source, event.src());
+        }
+        Set<String> removed = new LinkedHashSet<>();
+        event.removed().forEach(column -> removed.add(entered(column)));
         return new Envelope(event.op(), event.ts(), event.src(), before, after, event.schema(),
-                event.positions(), event.removed());
+                event.positions(), removed, entered(event.rowDelta()), names(event.deleteOwnerFields()));
+    }
+
+    private static boolean holds(Map<String, Object> row, String column) {
+        return row != null && row.containsKey(column);
+    }
+
+    private static boolean names(RowDelta delta) {
+        return ReservedField.is(delta.stableKey()) || delta.assignments().stream().anyMatch(ReservedColumn::under)
+                || delta.removals().stream().anyMatch(ReservedColumn::under);
+    }
+
+    /** Whether {@code path} is the reserved top-level column or lies inside it. */
+    private static boolean under(String path) {
+        return ReservedField.is(path) || path.startsWith(ReservedField.NAME + ".");
+    }
+
+    /** {@code path}, a dotted path into a row, with a reserved top-level column renamed. */
+    private static String enteredPath(String path) {
+        return under(path) ? renamed() + path.substring(ReservedField.NAME.length()) : path;
+    }
+
+    private static RowDelta entered(RowDelta delta) {
+        if (delta == null || !names(delta)) {
+            return delta;
+        }
+        return new RowDelta(entered(delta.stableKey()), delta.assignments().stream().map(ReservedColumn::enteredPath).toList(),
+                delta.removals().stream().map(ReservedColumn::enteredPath).toList(), delta.completeImages());
     }
 
     private static Map<String, Object> entered(String source, String table, Map<String, Object> row) {
