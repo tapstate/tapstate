@@ -69,7 +69,7 @@ public final class ValidationNestArrayFieldCheck {
             Objects.requireNonNull(sourceView, "sourceView");
             Objects.requireNonNull(uniquePair, "uniquePair");
             Objects.requireNonNull(limits, "limits");
-            if (root.method() != ValidationMethod.FULL_COLUMN) throw ValidationError.invalid("fieldCheck.arrayMethod");
+            if (root.method() != ValidationMethod.FULL_COLUMN && root.method() != ValidationMethod.UNIQUE_KEY) throw ValidationError.invalid("fieldCheck.arrayMethod");
             if (sourceView.accountedBytes() > limits.row().bytes() || sourceView.nodes() > limits.row().nodes()
                     || sourceView.depth() > limits.row().depth()) {
                 throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,

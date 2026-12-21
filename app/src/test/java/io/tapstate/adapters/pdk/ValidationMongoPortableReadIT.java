@@ -51,6 +51,8 @@ class ValidationMongoPortableReadIT {
                                 .append("items", List.of(new Document("n", 1L), new Document("n", 2L)))));
                 database.getCollection("lossy").insertOne(new Document("id", 1L)
                         .append("body", new Document("items", List.of(new Document("amount", Decimal128.parse("9007199254740993"))))));
+                database.getCollection("negative_zero").insertOne(new Document("id", 1L)
+                        .append("body", new Document("items", List.of(new Document("amount", Decimal128.NEGATIVE_ZERO)))));
                 try (var queryIo = Executors.newSingleThreadExecutor(); var decodeIo = Executors.newSingleThreadExecutor()) {
                     ValidationValues.Row owned;
                     try (var cursor = scan(ref, uri, "portable", queryIo, decodeIo)) {
@@ -75,6 +77,16 @@ class ValidationMongoPortableReadIT {
                     assertThat(value(((Map<?, ?>) value(items.get(0))).get("n"))).isEqualTo(1L);
                     assertThat(value(((Map<?, ?>) value(items.get(1))).get("n"))).isEqualTo(2L);
                     try (var cursor = scan(ref, uri, "lossy", queryIo, decodeIo)) {
+                        try (var row = cursor.next().orElseThrow()) {
+                            var nested = (Map<?, ?>) value(row.values().fields().get("body"));
+                            var children = (List<?>) value(nested.get("items"));
+                            var amount = value(((Map<?, ?>) value(children.getFirst())).get("amount"));
+                            assertThat(amount).isEqualTo(new java.math.BigDecimal("9007199254740993"));
+                        }
+                        assertThat(cursor.next()).isEmpty();
+                    }
+                    // A signed zero cannot be restored as an exact BigDecimal.
+                    try (var cursor = scan(ref, uri, "negative_zero", queryIo, decodeIo)) {
                         assertThatThrownBy(cursor::next).isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(ValidationError.CODEC_VALUE_UNAVAILABLE);
                             assertThat(failure.args()).containsEntry("field", "body/items/0/amount");
@@ -99,21 +111,29 @@ class ValidationMongoPortableReadIT {
             String uri = mongo.getReplicaSetUrl(DATABASE);
             try (var observer = MongoClients.create(uri)) {
                 var collection = observer.getDatabase(DATABASE).getCollection("large");
+                var target = observer.getDatabase(DATABASE).getCollection("large_target");
                 collection.createIndex(new Document("id", 1));
+                target.createIndex(new Document("id", 1));
                 var batch = new ArrayList<Document>();
                 // Reverse insertion order discriminates a real native ascending scan from natural order.
                 for (int id = expectedRows - 1; id >= 0; id--) {
                     batch.add(new Document("id", (long)id).append("payload", payload));
-                    if (batch.size() == 128 || id == 0) { collection.insertMany(batch); batch.clear(); }
+                    if (batch.size() == 128 || id == 0) { collection.insertMany(batch); target.insertMany(batch); batch.clear(); }
                 }
+                String last = "y".repeat(payload.length());
+                target.updateOne(new Document("id", expectedRows - 1L), new Document("$set", new Document("payload", last)));
                 long rows = 0;
                 long deliveredPayloadBytes = 0;
-                try (var queryIo = Executors.newSingleThreadExecutor(); var decodeIo = Executors.newSingleThreadExecutor();
-                     var cursor = scan(ref, uri, "large", queryIo, decodeIo)) {
+                try (var queryIo = Executors.newFixedThreadPool(2); var decodeIo = Executors.newFixedThreadPool(2);
+                     var cursor = scan(ref, uri, "large", queryIo, decodeIo);
+                     var other = scan(ref, uri, "large_target", queryIo, decodeIo)) {
                     while (true) {
                         var next = cursor.next();
                         if (next.isEmpty()) break;
-                        try (var row = next.orElseThrow()) {
+                        try (var row = next.orElseThrow(); var counterpart = other.next().orElseThrow()) {
+                            assertThat(value(counterpart.values().fields().get("id"))).isEqualTo(rows);
+                            assertThat(value(counterpart.values().fields().get("payload")))
+                                    .isEqualTo(rows == expectedRows - 1L ? last : payload);
                             assertThat(value(row.values().fields().get("id"))).isEqualTo(rows);
                             String actual = (String)value(row.values().fields().get("payload"));
                             assertThat(actual).isEqualTo(payload);
@@ -121,6 +141,7 @@ class ValidationMongoPortableReadIT {
                             rows++;
                         }
                     }
+                    assertThat(other.next()).isEmpty();
                 }
                 assertThat(rows).isEqualTo(expectedRows);
                 assertThat(deliveredPayloadBytes).isEqualTo((long)expectedRows * payload.length()).isGreaterThan(32L * 1024 * 1024);
@@ -131,7 +152,7 @@ class ValidationMongoPortableReadIT {
     private static ValidationRowCursor scan(ConnectorRef ref, String uri, String table,
             ExecutorService queryIo, ExecutorService decodeIo) {
         return PdkValidationSession.scan("mongodb", ref, Map.of("uri", uri, "database", DATABASE, "isUri", true),
-                "retained-mongo-artifact", new PdkValidationSession.Scan(table, List.of("id"), table.equals("large") ? 64 : 2),
+                "retained-mongo-artifact", new PdkValidationSession.Scan(table, List.of("id"), table.startsWith("large") ? 64 : 2),
                 (model, codecs) -> new PdkValidationRows(model, codecs, path -> {
                     // This fixture explicitly knows the stored BSON Date field is epoch milliseconds;
                     // the PDK DateTime payload expresses that instant as seconds plus nanoseconds.

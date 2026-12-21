@@ -84,6 +84,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     private static final String RING_NAME = "ringName";
     private static final String MEMBERSHIP_REVISION = "membershipRevision";
     private static final String PROGRESS_REVISION = "progressRevision";
+    private static final String EPOCH_FIELD = "epoch";
     private static final int CONTROL_SNAPSHOT_RELATIONS = 128;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
@@ -878,8 +879,34 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                     member.sourceIdentity() == null
                             ? retainedSource(member, retained.get(MongoWorkloadClaimStore.id(member.commandFence().key())), reader)
                             : null)).toList();
-            return new RetentionSnapshot(view.state(), consumers, MongoSrsChainStore.readRetentionPolicy(view.root()).orElse(null));
+            return new RetentionSnapshot(view.state(), consumers,
+                    MongoSrsChainStore.readRetentionPolicy(view.root()).orElse(null),
+                    reclaimToken(session, chain, view, members));
         });
+    }
+
+    private String reclaimToken(ClientSession session, String chain, View view, List<SrsConsumerMembership> active) {
+        var protectedKeys = new java.util.HashSet<SrsModelKey>();
+        for (var member : active) {
+            var pin = view.cursors().get(member.context().key().consumerId()).snapshot();
+            if (pin != null) protectedKeys.addAll(pin.models().values());
+        }
+        protectedKeys.addAll(MongoSrsReplicaControlStore.buildingModels(session, database, scope, chain));
+        var state = view.state();
+        if (state.pendingFreshFull() != null) protectedKeys.addAll(state.pendingFreshFull().models().values());
+        if (state.checkpoint() != null) {
+            for (var table : state.checkpoint().tables().values()) protectedKeys.add(table.model());
+        }
+        return reclaimToken(view.root(), protectedKeys);
+    }
+
+    static String reclaimToken(Document root, java.util.Collection<SrsModelKey> protectedKeys) {
+        var protectedModels = new java.util.TreeSet<String>();
+        for (var key : protectedKeys) protectedModels.add(MongoSrsModelStore.key(key).toJson());
+        var relevant = new Document(EPOCH_FIELD, root.get(EPOCH_FIELD))
+                .append("modelContextHeads", root.get("modelContextHeads"))
+                .append("protectedModels", new ArrayList<>(protectedModels));
+        return io.tapstate.core.model.canonical.CanonicalHash.ofText(relevant.toJson());
     }
 
     private RetainedSource retainedSource(SrsConsumerMembership member, Document claim, MongoWorkloadClaimStore reader) {

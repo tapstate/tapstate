@@ -708,35 +708,42 @@ public final class MongoSrsLogStore implements SrsLogStore {
         }
     }
 
-    @Override public void trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
+    @Override public boolean trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
             WorkloadClaimFence fence) {
         if (models == null || fence == null || fence.key().type() != WorkloadClaimType.CAPTURE) {
             throw MongoCacheWorkloadClaimStore.claimFenced();
         }
         // Freeze the first observed high-water mark. Each page rechecks the claim and retention revision.
         long limit = Long.MAX_VALUE;
+        boolean trimmedAny = false;
         while (true) {
             long requested = limit;
-            TrimPage page = transaction(fence, session -> {
-                var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
-                if (root == null) return null;
-                var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
-                Integer days = selected.daysByTable().get(table);
-                if (days == null) return null;
-                models.requireRetentionRing(root, table, ring);
-                var observed = splitBounds(session, ring);
-                if (selected.trimOnly() && requested == Long.MAX_VALUE) pruneDaily(session, ring);
-                long cut = Math.min(requested, observed.largestSequence());
-                if (cut <= observed.trimmedThrough()) return null;
-                long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
-                return retirePage(session, ring, observed, cut, throughTime, table, () -> root);
-            });
-            if (page == null || !page.more()) return;
+            TrimPage page = transaction(fence, session ->
+                    trimExpiredPage(session, chain, ring, table, policyRevision, now, fence, requested));
+            if (page == null) return trimmedAny;
+            if (page.trimmed()) trimmedAny = true;
+            if (!page.more()) return trimmedAny;
             limit = page.limit();
         }
     }
 
-    private record TrimPage(long through, long limit, boolean more) {}
+    private TrimPage trimExpiredPage(ClientSession session, String chain, String ring, String table,
+            long policyRevision, java.time.Instant now, WorkloadClaimFence fence, long requested) {
+        var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
+        if (root == null) return null;
+        var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
+        Integer days = selected.daysByTable().get(table);
+        if (days == null) return null;
+        models.requireRetentionRing(root, table, ring);
+        var observed = splitBounds(session, ring);
+        if (selected.trimOnly() && requested == Long.MAX_VALUE) pruneDaily(session, ring);
+        long cut = Math.min(requested, observed.largestSequence());
+        if (cut <= observed.trimmedThrough()) return null;
+        long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
+        return retirePage(session, ring, observed, cut, throughTime, table, () -> root);
+    }
+
+    private record TrimPage(long through, long limit, boolean more, boolean trimmed) {}
 
     private TrimPage retirePage(ClientSession session, String ring, SrsLogBounds observed, long limit,
             Long expiredAt, String table, java.util.function.Supplier<Document> root) {
@@ -756,12 +763,13 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 page.retire(sequence, time);
             }
         }
-        if (page.through > observed.trimmedThrough()) {
+        boolean trimmed = page.through > observed.trimmedThrough();
+        if (trimmed) {
             page.publish(session, ring);
             collection.deleteMany(session, new Document("_id",
                     new Document("$gte", key(ring, first)).append("$lte", key(ring, page.through))));
         }
-        return new TrimPage(page.through, limit, page.through < limit && page.rows == TRIM_BATCH_SIZE);
+        return new TrimPage(page.through, limit, page.through < limit && page.rows == TRIM_BATCH_SIZE, trimmed);
     }
 
     private final class Retirement {
