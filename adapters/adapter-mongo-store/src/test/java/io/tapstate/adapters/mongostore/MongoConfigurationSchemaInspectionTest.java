@@ -1,0 +1,117 @@
+package io.tapstate.adapters.mongostore;
+
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.client.ClientSession;
+import com.mongodb.client.FindIterable;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.TransactionBody;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.IoError;
+import java.time.Duration;
+import java.util.Map;
+import java.util.stream.Stream;
+import org.bson.Document;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+class MongoConfigurationSchemaInspectionTest {
+    private static final String CLUSTER = "installed-cluster";
+
+    @Test
+    void reportsTheInstalledVersionWithoutAdvancingTheMarker() {
+        var schema = MongoFirstClearingStopSchema.enablement(CLUSTER, 3);
+        assertThat(inspect(identity(), schema)).isEqualTo(new MongoConfigurationDomain.SchemaVersions(4, 6));
+    }
+
+    static Stream<Document> invalidIdentities() {
+        return Stream.of(null, identity().append("clusterId", "foreign"), identity().append("layoutId", "other"),
+                identity().append("bindingVersion", 1), identity().append("bindingVersion", -1L));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidIdentities")
+    void refusesUnverifiedInstallations(Document identity) {
+        assertUnreadable(identity, new Document("installedVersion", 3), "cluster", "identity");
+    }
+
+    static Stream<Document> invalidMarkers() {
+        return Stream.of(null, new Document("installedVersion", 4L), new Document("installedVersion", 0));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidMarkers")
+    void refusesMissingOrMalformedVersions(Document schema) {
+        assertUnreadable(identity(), schema, "config", "installedVersion");
+    }
+
+    @Test
+    void refusesAnActivationFromAnotherCluster() {
+        assertUnreadable(identity(), MongoFirstClearingStopSchema.enablement("foreign", 3), "config", "firstClearingStop");
+    }
+
+    @Test
+    void reportsBothVersionsWhenTheStoreIsNewerThanTheBinary() {
+        assertThatThrownBy(() -> inspect(identity(), new Document("installedVersion", 7)))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(MigrationError.DATA_NEWER_THAN_BINARY);
+                    assertThat(error.args()).isEqualTo(Map.of("installed", "7", "supported", "6"));
+                });
+    }
+
+    private static Document identity() {
+        return new Document("clusterId", CLUSTER).append("layoutId", MongoConfigurationDomain.LAYOUT)
+                .append("bindingVersion", 0L);
+    }
+
+    private static void assertUnreadable(Document identity, Document schema, String id, String field) {
+        assertThatThrownBy(() -> inspect(identity, schema))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(error.args()).isEqualTo(Map.of("id", id, "field", field));
+                });
+    }
+
+    private static MongoConfigurationDomain.SchemaVersions inspect(Document identity, Document schema) {
+        var settings = new MongoConnectionSettings("mongodb://fixture.invalid/config", null, Duration.ofSeconds(5));
+        var connection = mock(MongoConnection.class);
+        var client = mock(MongoClient.class);
+        var database = mock(MongoDatabase.class);
+        var session = mock(ClientSession.class);
+        when(connection.client()).thenReturn(client);
+        when(connection.database()).thenReturn(database);
+        when(client.startSession()).thenReturn(session);
+        when(session.withTransaction(any(), any(TransactionOptions.class))).thenAnswer(call -> {
+            assertThat(call.<TransactionOptions>getArgument(1).getReadConcern()).isEqualTo(ReadConcern.SNAPSHOT);
+            return call.<TransactionBody<?>>getArgument(0).execute();
+        });
+        var identities = row(database, session, "cluster_identity", "cluster", identity);
+        var markers = row(database, session, "schema_migrations", "config", schema);
+        try (var connections = mockStatic(MongoConnection.class)) {
+            connections.when(() -> MongoConnection.forConfiguration(settings)).thenReturn(connection);
+            var versions = MongoConfigurationDomain.inspectSchema(settings, CLUSTER);
+            verify(session).withTransaction(any(), any(TransactionOptions.class));
+            verifyNoMoreInteractions(ignoreStubs(database, identities, markers));
+            return versions;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static MongoCollection<Document> row(MongoDatabase database, ClientSession session, String name,
+                                                  String id, Document value) {
+        MongoCollection<Document> collection = mock(MongoCollection.class);
+        FindIterable<Document> query = mock(FindIterable.class);
+        when(database.getCollection(name)).thenReturn(collection);
+        when(collection.find(session, new Document("_id", id))).thenReturn(query);
+        when(query.first()).thenReturn(value);
+        return collection;
+    }
+}
