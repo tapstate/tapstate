@@ -3811,6 +3811,21 @@ class MongoSrsConsumerStoreIT {
                     ring("orders"), models(f).require(key).table(), f.captureFence());
             var nextEpoch = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
             assertThat(nextEpoch.reclaimToken()).isNotBlank().isNotEqualTo(afterHeartbeat.reclaimToken());
+
+            // A building replica protects its replayAnchor model; leaving CATCHING_UP -> READY changes reclaimToken.
+            var replicaId = new Document("cacheIncarnation", SCOPE.cacheIncarnation())
+                    .append("sourceId", "replica-src").append("table", "orders");
+            SystemCollections.SRS_REPLICA_CONTROL.on(f.database()).insertOne(new Document("_id", replicaId)
+                    .append("phase", "CATCHING_UP")
+                    .append("replayAnchor", new Document("chain", CHAIN).append("table", "orders")
+                            .append("cacheIncarnation", SCOPE.cacheIncarnation()).append("epoch", 2L)
+                            .append("modelVersion", 0L).append("sequence", 0L)));
+            var replicaBuilding = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(replicaBuilding.reclaimToken()).isNotBlank().isNotEqualTo(nextEpoch.reclaimToken());
+            SystemCollections.SRS_REPLICA_CONTROL.on(f.database()).updateOne(
+                    new Document("_id", replicaId), new Document("$set", new Document("phase", "READY")));
+            var replicaReady = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(replicaReady.reclaimToken()).isEqualTo(nextEpoch.reclaimToken());
         });
     }
 

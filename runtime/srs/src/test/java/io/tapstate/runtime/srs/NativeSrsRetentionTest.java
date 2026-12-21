@@ -211,6 +211,36 @@ class NativeSrsRetentionTest {
         }
     }
 
+    @Test void expiryTrimInvalidatesSettledReclaimToken() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "expiry-token";
+        f.policy = new SrsRetentionPolicy(1, Map.of("a", 7), false);
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            // First pass trims confirmed floor and runs initial reclaim (reclaimed == 0 settles token).
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Second pass with no expiry progress keeps reclaim suppressed.
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Third pass where time-based trimExpired advances bounds forces reclaim to run again.
+            f.expiryTrimmed = true;
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Fourth pass with no further expiry progress returns to settled skip.
+            f.expiryTrimmed = false;
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+        }
+    }
+
     private static WorkloadClaimFence fence(WorkloadClaimType type, String resource) {
         return new WorkloadClaimFence(new WorkloadClaimKey("cluster", type, resource), new WorkloadOwner("node", "boot"), 4,
                 type == WorkloadClaimType.PIPELINE_ACTUATION ? 1 : 0, 1);
@@ -227,6 +257,8 @@ class NativeSrsRetentionTest {
         boolean trackBounds;
         long largestSequence = 99L;
         String reclaimToken;
+        SrsRetentionPolicy policy;
+        boolean expiryTrimmed;
         long reclaimResult;
         WorkloadClaimFence expectedCapture = CAPTURE;
         int snapshotReads;
@@ -282,7 +314,7 @@ class NativeSrsRetentionTest {
                     snapshotReads++;
                     var captured = members.stream().map(member -> new SrsConsumerStore.RetentionConsumer(
                             member, progress.get(member.context()).ringDoneThrough())).toList();
-                    yield Optional.of(new SrsConsumerStore.RetentionSnapshot(chainState(), captured, null, reclaimToken));
+                    yield Optional.of(new SrsConsumerStore.RetentionSnapshot(chainState(), captured, policy, reclaimToken));
                 }
                 case "attached" -> {
                     if (coherentSnapshot) throw new AssertionError(name);
@@ -305,14 +337,16 @@ class NativeSrsRetentionTest {
                     assertThat(args).hasSize(3); assertThat(args[2]).isEqualTo(expectedCapture);
                     trims.put((String) args[0], (Long) args[1]); yield null;
                 }
+                case "trimExpired" -> expiryTrimmed;
                 default -> throw new AssertionError(name);
             });
             var models = proxy(SrsModelStore.class, (name, args) -> {
                 if (!name.equals("reclaim")) throw new AssertionError(name);
                 assertThat(args[0]).isEqualTo(CHAIN); assertThat(args[1]).isEqualTo(expectedCapture); reclaims++; return reclaimResult;
             });
+            var checkpoints = proxy(SrsBatchCheckpointStore.class, (name, args) -> null);
             var member = proxy(HazelcastInstance.class, (name, args) -> { throw new AssertionError(name); });
-            return new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(chains, models, log, consumers), member);
+            return new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(chains, models, log, consumers, checkpoints), member);
         }
     }
 

@@ -881,17 +881,20 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                             : null)).toList();
             return new RetentionSnapshot(view.state(), consumers,
                     MongoSrsChainStore.readRetentionPolicy(view.root()).orElse(null),
-                    reclaimToken(view, members));
+                    reclaimToken(session, chain, view, members));
         });
     }
 
-    private static String reclaimToken(View view, List<SrsConsumerMembership> active) {
+    private String reclaimToken(ClientSession session, String chain, View view, List<SrsConsumerMembership> active) {
         var protectedModels = new ArrayList<String>();
         for (var member : active) {
             var pin = view.cursors().get(member.context().key().consumerId()).snapshot();
             if (pin != null) {
                 for (var key : pin.models().values()) protectedModels.add(MongoSrsModelStore.key(key).toJson());
             }
+        }
+        for (var key : MongoSrsReplicaControlStore.buildingModels(session, database, scope, chain)) {
+            protectedModels.add(MongoSrsModelStore.key(key).toJson());
         }
         var state = view.state();
         if (state.pendingFreshFull() != null) {

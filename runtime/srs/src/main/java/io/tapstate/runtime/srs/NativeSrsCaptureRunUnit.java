@@ -211,8 +211,9 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         var floors = new TreeMap<String, Long>();
         var snapshot = planned == null ? stores.consumers().retentionSnapshot(chainId) : Optional.of(planned);
         var policy = snapshot.map(SrsConsumerStore.RetentionSnapshot::policy);
+        boolean expiredTrimmed = false;
         if (policy.isPresent() && !policy.orElseThrow().trimOnly()) {
-            retainExpired(stores, chainId, policy.orElseThrow(), originalCapture, fixed);
+            expiredTrimmed = retainExpired(stores, chainId, policy.orElseThrow(), originalCapture, fixed);
         }
         if (snapshot.isPresent()) {
             var retained = snapshot.orElseThrow();
@@ -225,7 +226,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             floors.putAll(confirmed.orElseThrow());
         }
         var state = retentionState(scope, chainId, originalCapture);
-        boolean trimmedAny = trimConfirmedRings(stores, chainId, originalCapture, fixed, floors, state);
+        boolean trimmedAny = expiredTrimmed | trimConfirmedRings(stores, chainId, originalCapture, fixed, floors, state);
         String token = snapshot.map(SrsConsumerStore.RetentionSnapshot::reclaimToken).orElse(null);
         reclaimModelsIfNeeded(stores, chainId, originalCapture, fixed, state, trimmedAny, token);
     }
@@ -269,15 +270,19 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         state.recordReclaimResult(originalCapture, reclaimed, token);
     }
 
-    private static void retainExpired(SrsStores stores, String chain, SrsRetentionPolicy policy,
+    private static boolean retainExpired(SrsStores stores, String chain, SrsRetentionPolicy policy,
             WorkloadClaimFence fence, Runnable active) {
         var now = java.time.Instant.now();
+        boolean trimmedAny = false;
         for (String table : policy.daysByTable().keySet()) {
             active.run();
-            stores.log().trimExpired(chain, SrsRingbuffer.ringName(chain, table), table, policy.revision(), now, fence);
+            if (stores.log().trimExpired(chain, SrsRingbuffer.ringName(chain, table), table, policy.revision(), now, fence)) {
+                trimmedAny = true;
+            }
         }
         stores.batchCheckpoints().prune(chain, policy.revision(), now, fence);
         active.run();
+        return trimmedAny;
     }
 
     public void retainStopped(CacheBusinessScope scope, String chain, SrsRetentionPolicy policy,
