@@ -198,18 +198,18 @@ public final class ValidationConfigurationService {
             boolean sameDisableRetry=current.revision()==revision+1&&command.equals(current.commandId())&&!current.settings().full().scheduleEnabled();
             if(current.revision()!=revision&&!sameDisableRetry)return new Closed("CONFLICT",null,null,command.toString(),null);
             long effectiveRevision=current.revision();
+            if(current.settings().full().scheduleEnabled()){
+                var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
+                if(disabled==ValidationTaskStore.Write.APPLIED||disabled==ValidationTaskStore.Write.DUPLICATE){
+                    effectiveRevision=revision+1;
+                }else if(disabled==ValidationTaskStore.Write.CLOSED){
+                    return new Closed("ALREADY_CLOSED",generation.toString(),Long.toString(effectiveRevision),command.toString(),true);
+                }else{
+                    return new Closed("CONFLICT",null,null,command.toString(),null);
+                }
+            }
             var active=current.full().permission();
             if(active!=null&&active.phase()!=ValidationTaskStore.Phase.CLOSED){
-                if(current.settings().full().scheduleEnabled()){
-                    var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
-                    if(disabled==ValidationTaskStore.Write.APPLIED||disabled==ValidationTaskStore.Write.DUPLICATE){
-                        effectiveRevision=revision+1;
-                    }else if(disabled==ValidationTaskStore.Write.CLOSED){
-                        return new Closed("ALREADY_CLOSED",generation.toString(),Long.toString(effectiveRevision),command.toString(),true);
-                    }else{
-                        return new Closed("CONFLICT",null,null,command.toString(),null);
-                    }
-                }
                 if(stops==null||context==null)return new Closed("STOPPING",generation.toString(),Long.toString(effectiveRevision),command.toString(),false);
                 var op=new io.tapstate.runtime.probe.ValidationOperation(context,input.pipeline(),input.task(),
                         active.start().task().generation(),active.start().configurationRevision(),active.start().sequence(),uuid(active.start().commandId()));
