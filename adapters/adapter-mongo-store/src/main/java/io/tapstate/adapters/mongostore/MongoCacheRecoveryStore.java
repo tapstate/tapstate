@@ -110,6 +110,7 @@ final class MongoCacheRecoveryStore implements CacheRecoveryStore {
                     .append("operationId", running.operationId()).append("noteWriteFence", row.getLong("noteWriteFence") + 1)
                     .append("cachePreparation", new Document("phase", "UNASSIGNED")).append("cacheRecovery", MongoCacheRecoveryFacts.encode(summary));
             replacement.remove("stateRebuild");
+            replacement.remove(MongoPipelineStateRebuilds.SHARED_CDC_START);
             MongoPipelineSharedRecoveryFacts.removeOnVerifiedReplacement(row,replacement,summary.previousScope());
             MongoValidationPreparations.beginCacheReplacement(session, database, clusterId, row, replacement, running);
             intents().rebindStopped(session, summary, running.manifest().definitionHashes().get(id));

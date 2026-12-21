@@ -445,6 +445,13 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     static void requireCompletedTarget(ClientSession session, MongoDatabase database, PipelineIntentScope target,
                                        CompletedPipelineFull full, Document row, Document state) {
         var original = MongoPipelineStateRebuilds.originalFullCoordinates(full);
+        requireRebuildCoordinates(session, database, target, original, row, state);
+        if (!MongoPipelineSourcePreparations.retained(session, database, target)
+                .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
+    }
+
+    static void requireRebuildCoordinates(ClientSession session, MongoDatabase database, PipelineIntentScope target,
+            MongoPipelineStateRebuilds.FullCoordinates original, Document row, Document state) {
         if (row == null || state == null || !target.equals(original.targetScope()) || !row.containsKey(PIPELINE_REBUILD)
                 || !target.equals(MongoPipelinePreparationFacts.scope(row.get(PIPELINE_SCOPE, Document.class)))
                 || !target.equals(MongoPipelinePreparationFacts.scope(state.get(SCOPE, Document.class)))
@@ -463,9 +470,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 || claim.claimGeneration() != original.originalClaim().claimGeneration() + 1
                 || claim.executionGeneration() != original.originalClaim().executionGeneration()
                 || claim.topologyRevision() != original.originalClaim().topologyRevision()
-                || claim.topologyRevision() > current.topologyRevision()
-                || !MongoPipelineSourcePreparations.retained(session, database, target)
-                        .equals(MongoPipelineStateRebuilds.originalFullInputs(full))) throw fenced();
+                || claim.topologyRevision() > current.topologyRevision()) throw fenced();
     }
 
     private static void requireOriginalPriorMarker(PipelineRebuildPreparation original, Document row, Document state) {
