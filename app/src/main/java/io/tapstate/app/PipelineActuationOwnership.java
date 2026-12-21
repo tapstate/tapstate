@@ -667,6 +667,17 @@ final class PipelineActuationOwnership {
                 && state.contacted && nanoTime.getAsLong() - state.nextContactNanos < 0;
     }
 
+    /** Whether this member already holds a claim or has local ownership work in flight for the pipeline. */
+    synchronized boolean hasLocalOwnershipState(String pipelineId) {
+        var state = held.get(pipelineId);
+        return state != null && state.claim != null
+                || controls.containsKey(pipelineId)
+                || acquisitions.containsKey(pipelineId)
+                || pendingReleases.containsKey(pipelineId)
+                || passes.containsKey(pipelineId)
+                || waitingControls.contains(pipelineId);
+    }
+
     private ScopedAcquisition reserveAcquisition(PipelineIntentScope scope, Held state, long now) {
         if (scope.equals(state.scope)) {
             if (state.contacted && now - state.nextContactNanos < 0) return null;
