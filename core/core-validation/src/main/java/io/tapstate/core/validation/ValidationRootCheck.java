@@ -133,6 +133,32 @@ public final class ValidationRootCheck {
         }
     }
 
+    public enum OperandState { VALUE, NULL, MISSING_FIELD }
+    public record Operand(OperandState state, String logicalType, Object value) {
+        private static Operand at(ValidationValues.Row row, List<Object> path) {
+            Object value = row.fields();
+            for (var part : path) {
+                while (value instanceof ValidationValues.Typed typed) value = typed.value();
+                if (value instanceof Map<?,?> map && map.containsKey(part)) value = map.get(part);
+                else if (value instanceof List<?> list && part instanceof Integer i && i < list.size()) value = list.get(i);
+                else return new Operand(OperandState.MISSING_FIELD, null, null);
+            }
+            Object raw = value;
+            while (raw instanceof ValidationValues.Typed typed) raw = typed.value();
+            return raw == null ? new Operand(OperandState.NULL, null, null)
+                    : new Operand(OperandState.VALUE, ValidationValueComparison.logicalType(value), value);
+        }
+    }
+    public record Comparison(Finding finding, String ruleStepId, Operand source, Operand target) {}
+    public record UnboundMember(Finding finding, List<String> path, int position, ValidationPhysicalIdentity identity, String readId) {
+        public UnboundMember {path=List.copyOf(path);}
+    }
+    private final List<UnboundMember> unboundMembers;
+    public List<UnboundMember> unboundMembers(){return unboundMembers;}
+    private final boolean noSourceRow;
+    public boolean noSourceRow(){return noSourceRow;}
+    private final List<Comparison> operands;
+    public List<Comparison> operands() { return operands; }
     private final ValidationObservation observation;
     private final ValidationMethod method;
     private final Participation participation;
@@ -159,6 +185,9 @@ public final class ValidationRootCheck {
         notApplicableScopes = List.copyOf(builder.skipped);
         reads = List.copyOf(builder.reads.values());
         samples = List.copyOf(builder.samples);
+        operands = List.copyOf(builder.operands.values());
+        noSourceRow=builder.noSourceRow;
+        unboundMembers=List.copyOf(builder.unboundMembers);
         samplesTruncated = builder.samplesTruncated;
         accountedBytes = builder.bytes;
     }
@@ -203,6 +232,19 @@ public final class ValidationRootCheck {
         private final Set<Skipped> skipped = new LinkedHashSet<>();
         private final Map<ReadKey, Read> reads = new LinkedHashMap<>();
         private final List<Sample> samples = new ArrayList<>();
+        private final Map<Finding,Comparison> operands = new LinkedHashMap<>();
+        private String ruleStepId;
+        private final List<UnboundMember> unboundMembers=new ArrayList<>();
+        void unboundMember(Finding finding,List<String> path,int position,SampledSide target){
+            if(ruleStepId==null)return;
+            mutate(()->{
+                if(unboundMembers.size()==limits.findings())throw limit("memberEvidence");
+                charge(256L+locationBytes(finding.location())+target.identity().retainedBytes()+textBytes(target.readId()));
+                unboundMembers.add(new UnboundMember(finding,path,position,target.identity(),target.readId()));
+            });
+        }
+        private boolean noSourceRow;
+        public Builder declarationAfterEof(){return mutate(()->noSourceRow=true);}
         private final Set<String> pendingSourceReads = new LinkedHashSet<>();
         private final ValidationFailureLatch failure = new ValidationFailureLatch();
         private long bytes;
@@ -327,6 +369,28 @@ public final class ValidationRootCheck {
                 long amount=sampleBytes(sample);
                 if(amount>limits.bytes()-bytes){samplesTruncated=true;return;}
                 bytes+=amount;samples.add(sample);
+            });
+        }
+
+        public Builder comparisonRule(String stepId) {
+            return mutate(() -> ruleStepId = ValidationError.identifier(stepId, "rootCheck.ruleStep"));
+        }
+
+        void operands(Finding finding, ValidationValues.Row source, ValidationValues.Row target, List<Object> path) {
+            if (ruleStepId == null) return;
+            mutate(() -> {
+                if (!findings.containsKey(finding) || operands.containsKey(finding)) throw ValidationError.invalid("rootCheck.operands");
+                charge(256 + textBytes(ruleStepId) + locationBytes(finding.location()));
+                var left = Operand.at(source, path);
+                var right = Operand.at(target, path);
+                for (var operand : List.of(left, right)) {
+                    if (operand.state() == OperandState.VALUE) {
+                        var size = ValidationValues.ownRow(Map.of("v",operand.value()),
+                                new ValidationValues.Limits(limits.bytes(),65536,64)).accountedBytes();
+                        charge(size);
+                    }
+                }
+                operands.put(finding, new Comparison(finding,ruleStepId,left,right));
             });
         }
 
@@ -479,7 +543,7 @@ public final class ValidationRootCheck {
         private void fail(Throwable cause) { failure.record(cause); close(); }
         @Override public void close() {
             closed = true;
-            checks.clear(); findings.clear(); counts.clear(); blocked.clear(); skipped.clear(); reads.clear(); samples.clear(); pendingSourceReads.clear();
+            checks.clear(); findings.clear(); counts.clear(); blocked.clear(); skipped.clear(); reads.clear(); samples.clear(); operands.clear(); unboundMembers.clear(); pendingSourceReads.clear();
         }
         private record ReadKey(Side side, String id) {}
     }

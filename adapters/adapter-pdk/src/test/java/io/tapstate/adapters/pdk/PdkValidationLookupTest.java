@@ -167,6 +167,31 @@ class PdkValidationLookupTest {
         }
     }
 
+    @Test void aRepeatedPageWithADecreasingPhysicalKeyIsNotAnotherRelationMatch() {
+        var postgres = new ConnectorRef(List.of(), "io.tapdata.connector.postgres.PostgresConnector", "2.0.8", null);
+        var order = binding().components();
+        PdkValidationCursor.Decoder decode = raw -> ValidationValues.ownRow(raw, ROW);
+        var lookup = PdkValidationReads.relationOrder(postgres, "items", order, ROW, decode);
+        Map<String,Object> first = Map.of("tenant", 7L, "parent", 11L);
+        Map<String,Object> second = Map.of("tenant", 7L, "parent", 12L);
+        lookup.decode(first);
+        lookup.decode(second);
+        assertThat(lookup.decode(second).fields()).isEqualTo(second);
+        assertThatThrownBy(() -> lookup.decode(first)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION);
+            assertThat(failure.args()).containsEntry("table", "items");
+        });
+
+        var nextParent = Map.<String,Object>of("tenant", 8L, "parent", 1L);
+        var normal = PdkValidationReads.relationOrder(postgres, "items", order, ROW, decode);
+        normal.decode(second);
+        assertThat(normal.decode(nextParent).fields()).isEqualTo(nextParent);
+        var reversed = PdkValidationReads.relationOrder(postgres, "items", order.reversed(), ROW, decode);
+        reversed.decode(second);
+        assertThatThrownBy(() -> reversed.decode(nextParent)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION));
+    }
+
     @Test @Timeout(10) void completeEmptyLookupDoesNotFallBackToAScan() {
         var probe = new Probe("empty");
         try (var query = Executors.newSingleThreadExecutor(); var decode = Executors.newSingleThreadExecutor();

@@ -114,6 +114,20 @@ class MongoValidationTaskStoreIT {
         }
     }
 
+    @Test void selectedViewAndSyncUseTheOriginalManagedBinding(){
+        try(var f=new Fixture()){
+            var artifacts=f.configuration.artifacts();
+            artifacts.create(new SourceResource("replica",null,"mongodb",Map.of("uri","mongodb://business.invalid/replica"),null,null,null,null));
+            var flow=(PipelineResource)artifacts.get("flow").orElseThrow();
+            artifacts.replace("flow",CanonicalHash.of(flow),new PipelineResource(flow.id(),flow.metadata(),flow.sources(),null,
+                    new ViewBlock.Inline("wide",FromRef.literal("orders"),"id",null),
+                    new ServeBlock.Inline("serve",FromRef.literal("orders"),List.of(new SyncElement("out","replica",null,null,null)),null,null),flow.settings(),flow.experimental()));
+            assertThat(f.tasks.declarations(new Selection("flow",List.of("out"))).dependencyHashes()).containsOnlyKeys("input","flow","replica");
+            var both=f.tasks.declarations(new Selection("flow",List.of("wide","out")));
+            assertThat(both.dependencyHashes()).containsOnlyKeys("input","flow","replica","views");
+            assertThat(f.tasks.declarations(new Selection("flow",List.of("wide"))).dependencyHashes()).containsOnlyKeys("input","flow","views");
+        }
+    }
     @Test void selectedDeclarationsExistBeforeAnyTaskAndDoNotLoadUnselectedDestinations() {
         try(var f=new Fixture()){
             f.configuration.artifacts().create(new SourceResource("unselected",null,"mongodb",
@@ -1196,6 +1210,37 @@ class MongoValidationTaskStoreIT {
         }
     }
 
+    @Test void scheduledRetryRechecksTheWindowOnlyBeforeFirstGrant() {
+        try (var f = new Fixture()) {
+            var create = f.create("flow");
+            var due = java.time.Instant.parse("2026-11-01T00:01:00Z");
+            var schedule = new ValidationSchedule.Interval(1, ValidationSchedule.Unit.MINUTES, due.minusSeconds(60), "UTC");
+            var settings = new Settings(new Full(ValidationMethod.COUNT, 1, schedule, true, 1), create.settings().incremental());
+            f.tasks.create(new Create(create.task(), create.comparison(), settings, create.commandId()));
+            var admission = new MongoValidationAdmissionStore(f.configClient, f.configDb, "cluster", () -> {});
+            var start = scheduled(f.read(create.task()), due, 1);
+            var before = f.document(create.task());
+            var attempts = new java.util.concurrent.atomic.AtomicInteger();
+            var admin = f.configClient.getDatabase("admin");
+            try {
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                        .append("data", new Document("failCommands", List.of("update")).append("errorCode", 112)
+                                .append("errorLabels", List.of("TransientTransactionError"))));
+                assertThat(admission.reserveScheduled(start, due, intervalCalculator(), () -> attempts.incrementAndGet() == 1))
+                        .isEqualTo(ValidationReportAdmission.Reservation.WINDOW_EXPIRED);
+            } finally {
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+            }
+            assertThat(attempts.get()).isEqualTo(2);
+            assertThat(f.document(create.task())).isEqualTo(before);
+            assertThat(admission.reserveScheduled(start, due, intervalCalculator(), () -> true))
+                    .isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            assertThat(admission.reserveScheduled(start, due, intervalCalculator(), () -> false))
+                    .isEqualTo(ValidationReportAdmission.Reservation.DUPLICATE);
+            assertThat(f.read(create.task()).full().nextStartSequence()).isEqualTo(2);
+        }
+    }
+
     @Test void scheduledWatermarkSurvivesManualPermissionAndReportHistoryLoss() {
         try (var f = new Fixture()) {
             var create = f.create("flow"); var due = java.time.Instant.parse("2026-11-01T00:01:00Z");
@@ -1325,7 +1370,7 @@ class MongoValidationTaskStoreIT {
         return new ValidationReportAdmission.Start(task, snapshot.revision(), sequence, command.toString(),
                 new ValidationRunIdentity(owner, task.taskId(), "cycle-" + sequence, ValidationMode.FULL, spec.fingerprint(), snapshot.comparison().mappingRevision(), snapshot.comparison().comparisonRulesVersion()));
     }
-    private static ValidationSchedule.Calculator intervalCalculator() {
+    static ValidationSchedule.Calculator intervalCalculator() {
         return new ValidationSchedule.Calculator() {
             public ValidationSchedule.Preview preview(ValidationSchedule schedule, java.time.Instant base, long revision, ValidationSchedule.SearchBudget budget) { throw new UnsupportedOperationException(); }
             public java.time.Instant nextAfter(ValidationSchedule schedule, java.time.Instant after, ValidationSchedule.SearchBudget budget) {

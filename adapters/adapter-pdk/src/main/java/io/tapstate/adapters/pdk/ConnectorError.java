@@ -28,6 +28,7 @@ import java.util.Set;
 public enum ConnectorError implements TapstateErrorCode {
 
     TARGET_IDENTITY_CONFLICT(ConnectorErrorDefinitions.TARGET_IDENTITY_CONFLICT),
+    UNION_APPEND_CONFLICT(ConnectorErrorDefinitions.UNION_APPEND_CONFLICT),
     TARGET_IDENTITY_CHECK_FAILED(ConnectorErrorDefinitions.TARGET_IDENTITY_CHECK_FAILED),
 
 

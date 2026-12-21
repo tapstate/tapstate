@@ -13,6 +13,25 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 
 class ValidationDirectMappingsTest {
+    @Test void fullCountWithoutAReservationRefusesBeforeProbing() {
+        var saved = saved("serve: {from: input.orders, sync: [{id: out, source: target}]}",
+                List.of("orders"), List.of("orders"), false);
+        var configuration = org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
+        var connector = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.ConnectorProvisioner.class);
+        var metadata = new NativeValidationMetadata(configuration, org.mockito.Mockito.mock(ValidationMemberResources.Member.class),
+                connector, java.time.Clock.systemUTC());
+        var startup = new NativeValidationStartup(org.mockito.Mockito.mock(io.tapstate.runtime.engine.Engine.class),
+                org.mockito.Mockito.mock(ValidationPipelineInitials.class), configuration,
+                org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class),
+                new CacheBusinessScope("cluster", 1, "cache"), () -> {}, metadata);
+        var spec = new ValidationRunSpec(saved.original().task().comparison(), ValidationMode.FULL, ValidationMethod.COUNT);
+        assertThatThrownBy(() -> startup.inspect(saved, spec)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+            assertThat(failure.args()).containsEntry("field", "metadata.startupMetadata");
+        });
+        org.mockito.Mockito.verifyNoInteractions(configuration, connector);
+    }
+
     @Test void multipleDirectTablesUseTheSavedRenameRulesAndIndependentPhysicalMetadata() {
         var saved=saved("serve: { from: [input.orders, input.items], sync: [{ id: out, source: target, rename: { prefix: checked_ } }] }",
                 List.of("orders","items"),List.of("checked_orders","checked_items"),false);

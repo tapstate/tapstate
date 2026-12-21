@@ -92,6 +92,24 @@ class ValidationTaskSpecTest {
         assertThat(first.fingerprint()).isNotEqualTo(second.fingerprint());
     }
 
+    @Test void operatorPairingRequiresMatchingExplicitObjectIdDomainsInEitherDirection() {
+        var id = new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.TEXT, Set.of("object-id"));
+        var text = new ValidationKeyBinding.Component(List.of("renamed"), ValidationKey.Kind.TEXT, Set.of("text"));
+        for (var from : List.of(id, text)) {
+            var left = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,
+                    List.of(from), "a".repeat(64), "b".repeat(64));
+            var right = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,
+                    List.of(from == id ? text : id), "a".repeat(64), "b".repeat(64));
+            var key = List.of(new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD, null, from));
+            assertThatCode(() -> new ValidationOperatorBinding(left, left, key, List.of(), List.of())).doesNotThrowAnyException();
+            assertThatThrownBy(() -> new ValidationOperatorBinding(left, right, key, List.of(), List.of()))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                        assertThat(failure.args()).containsEntry("field", "spec.operator.keyDomain");
+                    });
+        }
+    }
+
     @Test void mappingCardinalityIsCheckedBeforeCopyingItsInputs() {
         assertThatThrownBy(() -> new ValidationTaskSpec("flow", hashes(), 1, "rules-v1", java.util.Collections.nCopies(MAX_MAPPINGS + 1, mapping())))
                 .isInstanceOf(TapstateException.class);

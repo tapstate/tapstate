@@ -11,6 +11,69 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 
 class ValidationMemberResourcesTest {
+    @Test void progressCanAcquireTheFrameReleasedBetweenRefusalAndProbeLookup() throws Exception {
+        var clock = java.time.Clock.systemUTC();
+        var original = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            var pair = member.admitRetainedMetadata(2);
+            try (var entry = member.admitMetadata();
+                 var probe = member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})) {
+                var busy = catchThrowableOfType(TapstateException.class, member::admitMetadata);
+                assertThat(busy.args()).containsEntry("limit", "validation.metadataFrames");
+                probe.close();
+                probe.released().toCompletableFuture().get(2, TimeUnit.SECONDS);
+                assertThat(member.snapshot().metadataFrames()).isEqualTo(3);
+                assertThatThrownBy(() -> member.progressAfterProbe(original, System.nanoTime() - 1, busy)).isSameAs(busy);
+                try (var read = member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), busy)) {
+                    entry.requireRetained(member);
+                    read.requireRetained(member);
+                    assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                }
+            } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            assertThat(member.snapshot().metadataFrames()).isZero();
+        }
+    }
+
+    @Test void countAdmissionReservesThePeakBeforeOpeningAParentAndItsSequentialLookup() {
+        var hash = "a".repeat(64);
+        var key = List.of(new ValidationKeyBinding.Component(List.of("id"),ValidationKey.Kind.EXACT_NUMBER,Set.of("exact-number")));
+        var source = new ValidationTaskSpec.Table("input","source","db",null,"orders","model","codec");
+        var target = new ValidationTaskSpec.Table("sink","target","db",null,"orders","model","codec");
+        var child = new ValidationTaskSpec.Table("child","source","db",null,"lines","model","codec");
+        var relation = new ValidationOperatorBinding.Relation("line",null,List.of("lines"),ValidationOperatorBinding.Shape.ARRAY,
+                child,key,key,key,key,hash,hash);
+        var scan = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,key,hash,hash);
+        var nativeCount = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.NATIVE_COUNT,List.of(),hash,hash);
+        var nested = new ValidationOperatorBinding.Relation("allocation","line",List.of("lines","allocations"),
+                ValidationOperatorBinding.Shape.ARRAY,child,key,key,key,key,hash,hash);
+        var sibling = new ValidationOperatorBinding.Relation("return",null,List.of("returns"),
+                ValidationOperatorBinding.Shape.ARRAY,child,key,key,key,key,hash,hash);
+        var binding = new ValidationOperatorBinding(scan,nativeCount,List.of(),List.of(relation,nested,sibling),List.of());
+        var mappings = List.of(new ValidationTaskSpec.Mapping("orders",ValidationTaskSpec.OutputKind.SYNC,"sink",source,target,null,binding));
+        var task = new ValidationTaskSpec("flow",Map.of("flow",hash,"source",hash,"target",hash),1,"rules",mappings);
+        var spec = new ValidationRunSpec(task,ValidationMode.FULL,ValidationMethod.COUNT);
+        var required = NativeValidationOwnerReservations.executionBudget(spec,1);
+        assertThat(required.workers()).isEqualTo(15);
+        assertThat(required.reads()).isEqualTo(3);
+        assertThat(required.connections()).isEqualTo(3);
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster","node","boot",4,()->{});
+            int capacity = member.snapshot().data().capacity().workers();
+            try (var occupied = member.reserve(new ValidationLocalBudget.Amount(0,capacity-required.workers()+1,0,0),0)) {
+                assertThatThrownBy(() -> member.reserve(required,1)).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+                assertThat(member.snapshot().processReserved().reads()).isZero();
+                assertThat(member.snapshot().processors()).isZero();
+            }
+            try (var occupied = member.reserve(new ValidationLocalBudget.Amount(0,capacity-required.workers(),0,0),0);
+                 var granted = member.reserve(required,1)) {
+                assertThat(member.snapshot().processReserved().workers()).isEqualTo(capacity);
+            }
+            assertThat(member.snapshot().processReserved().isEmpty()).isTrue();
+        }
+    }
+
     @Test void aFencedQueuedControlReportsItsFailureWithoutEscapingTheWorker() throws Exception {
         var entered = new CountDownLatch(4);
         var release = new CountDownLatch(1);
@@ -56,6 +119,164 @@ class ValidationMemberResourcesTest {
             } finally { release.countDown(); }
         } finally { release.countDown(); }
     }
+    @Test @org.junit.jupiter.api.Timeout(10)
+    void aSecondProbeForTheSameOperationSharesTheOriginalProgressDeadline() throws Exception {
+        var original = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        var busy = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "validation.metadataFrames"), null);
+        var clock = java.time.Clock.systemUTC();
+        var reader = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var next = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {
+                if (Thread.currentThread() == reader.get()) {
+                    var action = next.getAndSet(null);
+                    if (action != null) action.run();
+                }
+            });
+            var pair = member.admitRetainedMetadata(2);
+            var second = new java.util.concurrent.atomic.AtomicReference<ValidationMemberResources.Probe>();
+            try (var entry = member.admitMetadata();
+                 var probe = member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})) {
+                var read = new FutureTask<>(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), busy));
+                var waiter = Thread.ofPlatform().daemon().unstarted(read);
+                reader.set(waiter);
+                waiter.start();
+                try {
+                    awaitMetadataWait(waiter);
+                    next.set(() -> second.set(member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})));
+                    probe.close();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                    while (second.get() == null && waiter.isAlive() && System.nanoTime() < deadline) Thread.sleep(1);
+                    assertThat(second.get()).isNotNull();
+                    awaitMetadataWait(waiter);
+                    second.get().close();
+                    try (var frame = read.get(2, TimeUnit.SECONDS)) {
+                        frame.requireRetained(member);
+                        entry.requireRetained(member);
+                    }
+                } finally {
+                    waiter.interrupt();
+                    waiter.join(2000);
+                    if (second.get() != null) second.get().close();
+                }
+            } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            assertThat(member.snapshot().metadataFrames()).isZero();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(10)
+    void onlyOneMatchingProgressReadCanWaitForTheProbeToPhysicallyDrain() throws Exception {
+        var clock = java.time.Clock.systemUTC();
+        var original = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        var stale = new ValidationOwnerRouter.Request("flow", "task", original.taskGeneration(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        var busy = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "validation.metadataFrames"), null);
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            var pair = member.admitRetainedMetadata(2);
+            var workers = new CompletableFuture<Void>();
+            var rows = new CompletableFuture<Void>();
+            try (var entry = member.admitMetadata();
+                 var probe = member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})) {
+                probe.retain(() -> {}, workers, rows);
+                assertThatThrownBy(() -> member.progressAfterProbe(stale, System.nanoTime() + TimeUnit.SECONDS.toNanos(20), busy))
+                        .isSameAs(busy);
+                assertThatThrownBy(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(20), busy))
+                        .isSameAs(busy);
+                var result = new FutureTask<>(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), busy));
+                var waiter = Thread.ofPlatform().daemon().start(result);
+                try {
+                    awaitMetadataWait(waiter);
+                    assertThatThrownBy(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.SECONDS.toNanos(20), busy))
+                            .isSameAs(busy);
+                    probe.close();
+                    workers.complete(null);
+                    assertThat(result.isDone()).isFalse();
+                    assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                    rows.complete(null);
+                    try (var response = result.get(2, TimeUnit.SECONDS)) {
+                        entry.requireRetained(member);
+                        response.requireRetained(member);
+                        pair.forEach(lease -> lease.requireRetained(member));
+                        assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                    }
+                } finally { workers.complete(null); rows.complete(null); waiter.interrupt(); waiter.join(2000); }
+            } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            assertThat(member.snapshot().metadataFrames()).isZero();
+            assertThat(member.snapshot().processReserved().isEmpty()).isTrue();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(12)
+    void startupProbeWaitsForOneControlButNeverForAnotherNativeWorker() throws Exception {
+        var clock = java.time.Clock.systemUTC();
+        for (var action : List.of("release", "cancel", "timeout")) {
+            try (var process = new ValidationMemberResources()) {
+                var member = process.bind("cluster", "node", "boot", 4, () -> {});
+                var pair = member.admitRetainedMetadata(2);
+                var cancelled = new AtomicBoolean();
+                try (var start = member.admitMetadata(); var progress = member.admitMetadata()) {
+                    var deadline = clock.instant().plusMillis(action.equals("timeout") ? 500 : 4000);
+                    var request = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1,
+                            "FULL", UUID.randomUUID(), "run");
+                    var result = new FutureTask<>(() -> member.admitStartupProbe(clock, deadline, request, () -> {
+                        if (cancelled.get()) throw new NativeValidationCancellation("node");
+                    }));
+                    var waiter = Thread.ofPlatform().daemon().start(result);
+                    try {
+                        awaitMetadataWait(waiter);
+                        assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                        assertThat(member.snapshot().processReserved().workers()).isOne();
+                        if (action.equals("release")) {
+                            progress.close();
+                            try (var probe = result.get(2, TimeUnit.SECONDS)) {
+                                probe.require();
+                                start.requireRetained(member);
+                                pair.forEach(lease -> lease.requireRetained(member));
+                                assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                                assertThatThrownBy(() -> member.admitStartupProbe(clock, clock.instant().plusSeconds(20), request, () -> {}))
+                                        .isInstanceOf(TapstateException.class);
+                            }
+                        } else {
+                            if (action.equals("cancel")) { cancelled.set(true); member.wakeMetadataWaiters(); }
+                            var failure = catchThrowable(() -> result.get(2, TimeUnit.SECONDS));
+                            assertThat(failure).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(TapstateException.class);
+                            assertThat(((TapstateException) failure.getCause()).code()).isEqualTo(action.equals("cancel")
+                                    ? ValidationError.EXECUTION_CANCELLED : ValidationError.VALUE_LIMIT_EXCEEDED);
+                            assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                        }
+                    } finally { waiter.interrupt(); waiter.join(2000); }
+                } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+                assertThat(member.snapshot().metadataFrames()).isZero();
+                assertThat(member.snapshot().processReserved().isEmpty()).isTrue();
+            }
+        }
+    }
+
+    @Test void retiringTheSavedReaderReturnsItsWorkerAndLeavesTheOtherProbeAlone() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var clock = java.time.Clock.systemUTC();
+        try (var process = new ValidationMemberResources(budget)) {
+            var reader = process.bind("cluster", "node", "boot", 4, () -> {});
+            var other = process.bind("cluster", "node", "boot", 4, () -> {});
+            try (var maintenance = other.admitMaintenanceMetadata(); var work = other.admitWorkMetadata();
+                 var probe = other.admitWorkMetadata()) {
+                var result = new FutureTask<>(() -> reader.admitSavedReadMetadata(clock, clock.instant().plusSeconds(10)));
+                var waiter = Thread.ofPlatform().daemon().start(result);
+                try {
+                    awaitMetadataWait(waiter);
+                    assertThat(other.snapshot().processReserved().workers()).isOne();
+                    reader.close();
+                    assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                    assertThat(other.snapshot().processReserved().isEmpty()).isTrue();
+                    assertThat(budget.inUse()).isEqualTo(3);
+                    work.requireRetained(other);
+                    probe.requireRetained(other);
+                } finally { waiter.interrupt(); waiter.join(2000); }
+            }
+        }
+        assertThat(budget.inUse()).isZero();
+    }
+
     @Test void deferredMetadataRetirementAndCancellationReturnTheWaitingWorkerWithoutReturningOtherFrames()throws Exception{
         for(String ending:List.of("member","process","cancel")){
             var budget=new ValidationMetadataBudget();var cancelled=new AtomicBoolean();

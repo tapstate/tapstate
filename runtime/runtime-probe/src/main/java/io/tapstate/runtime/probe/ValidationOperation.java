@@ -24,7 +24,11 @@ public record ValidationOperation(Context context,String pipeline,String task,UU
         public Table {name(mapping);if(phase==null||!Set.of("PENDING","READING","READ_COMPLETE","READ_FAILED").contains(phase))throw invalid("table");}
     }
     public record Status(ValidationOperation original,String run,Outcome outcome,String state,boolean admitted,boolean waiting,
-            boolean controlUnknown,boolean retired,Drain drain,String reason,List<Table> tables) implements Serializable {
+            boolean controlUnknown,boolean retired,Drain drain,String reason,List<Table> tables,String stopReason) implements Serializable {
+        public Status(ValidationOperation original,String run,Outcome outcome,String state,boolean admitted,boolean waiting,
+                boolean controlUnknown,boolean retired,Drain drain,String reason,List<Table> tables){
+            this(original,run,outcome,state,admitted,waiting,controlUnknown,retired,drain,reason,tables,null);
+        }
         public Status {
             if(original==null||outcome==null||drain==null||tables==null||tables.size()>ValidationTaskSpec.MAX_MAPPINGS)throw invalid("status");
             if(run!=null)name(run);if(state!=null)io.tapstate.core.validation.ValidationRunState.valueOf(state);

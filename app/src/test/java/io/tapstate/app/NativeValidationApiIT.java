@@ -4,6 +4,7 @@ import com.mongodb.client.MongoClients;
 import io.tapstate.control.core.Scope;
 import io.tapstate.control.core.TokenService;
 import io.tapstate.core.model.*;
+import io.tapstate.core.validation.ValidationError;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Files;
@@ -28,14 +29,249 @@ class NativeValidationApiIT {
     @Container static final MongoDBContainer MONGO=NativeValidationOwnerReservationsIT.MONGO;
     @TempDir Path work;
     @Test @Timeout(120) void fullMethodsAndObservedDifferencesUseTheActiveChildAndRealRegisteredPdk()throws Exception{
-        verify(false);
+        verify(false, false);
     }
 
     @Test @Timeout(90) void uriOnlyCountUsesTheRegisteredPdkWithoutAnArtifactCapabilityOverride() throws Exception {
-        verify(true);
+        verify(true, false);
     }
 
-    private void verify(boolean countOnly) throws Exception {
+    @Test @Timeout(120) void operatorPreflightTracksIndexChangesWithoutReadingBusinessRows() throws Exception {
+        verify(false, true);
+    }
+
+    private void verifyOperatorGate(ArtifactStore artifacts,RestClient http,String write,
+            org.springframework.context.ConfigurableApplicationContext child){
+        var from=FromClause.list(FromRef.literal("validation_input.orders"));
+        var step=Step.inline("filtered",from,new TransformBody.Filter("after.id > 0"),null);
+        var flow=new PipelineResource("validation_operator_flow",null,List.of(SourceRef.spec("validation_input",false)),List.of(step),null,
+                new ServeBlock.Inline("serve",FromRef.literal("filtered"),
+                        List.of(new SyncElement("out","validation_target",null,new RenameSpec(null,null,"checked_",null),null)),null,null),null,null);
+        artifacts.create(flow);
+        var tasks=child.getBean(io.tapstate.control.core.ValidationConfigurationService.class);
+        var before=child.getBean(com.hazelcast.core.HazelcastInstance.class).getJet().getJobs().size();
+        for(var method:List.of("COUNT","UNIQUE_KEY","FULL_COLUMN")){
+            var task="operator_"+method.toLowerCase(Locale.ROOT);
+            var keys=method.equals("COUNT")?Map.of():Map.of("orders",Map.of("id",UUID.randomUUID().toString(),
+                    "fields",List.of(Map.of("source","id","target","id"))));
+            var input=Map.of("pipelineId",flow.id(),"taskId",task,"expectedRevision","0","method",method,
+                    "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","validation_input","table","orders")),
+                    "confirmations",keys);
+            var evaluated=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                    .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().body(Map.class);
+            assertThat(evaluated).containsEntry("method",method).containsEntry("fingerprint",null)
+                    .containsEntry("comparisonFingerprint",null);
+            var mapping=(Map<?,?>)((List<?>)evaluated.get("mappings")).getFirst();
+            assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
+            var disabled = Map.of("code", "TS0300028", "params", Map.of("pipeline", flow.id()));
+            assertThat(((List<?>) mapping.get("findings")).contains(disabled)).isTrue();
+            var bypass=Map.of("input",input,"fingerprint","a".repeat(64),"commandId",UUID.randomUUID().toString(),
+                    "historyLimit",10,"scheduleEnabled",true,
+                    "schedule",Map.of("kind","CRON","expression","* * * * *","zoneId","UTC"));
+            var denied=http.post().uri("/api/validation:save").header("Authorization","Bearer "+write)
+                    .contentType(MediaType.APPLICATION_JSON).body(bypass).exchange((request,response)->new AbstractMap.SimpleImmutableEntry<>(
+                            response.getStatusCode().value(),response.bodyTo(Map.class)));
+            assertThat(denied.getKey()).isEqualTo(409);
+            assertThat(denied.getValue()).containsEntry("outcome","PRECHECK_REQUIRED");
+            assertThat(denied.getValue().get("finding")).isEqualTo(disabled);
+            assertThat(tasks.read(flow.id(),task)).isEmpty();
+        }
+        var missing = new PipelineResource("missing_target_flow",null,List.of(SourceRef.spec("validation_input",false)),
+                List.of(step),null,new ServeBlock.Inline("serve",FromRef.literal("filtered"),List.of(
+                new SyncElement("out","validation_target",null,new RenameSpec(null,null,"missing_",null),null)),null,null),null,null);
+        artifacts.create(missing);
+        var draft = Map.of("pipelineId",missing.id(),"taskId","missing_target","expectedRevision","0","method","COUNT",
+                "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","validation_input","table","orders")),
+                "confirmations",Map.of());
+        var evaluated = http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().body(Map.class);
+        var unavailable = (Map<?,?>)((List<?>)evaluated.get("mappings")).getFirst();
+        assertThat(unavailable.get("readiness")).isEqualTo("UNAVAILABLE");
+        var reason = Map.of("code",ValidationError.FULL_TABLE_MISSING.code(),
+                "params",Map.of("node","validation_target","table","missing_orders"));
+        assertThat((List<Map>)unavailable.get("findings")).contains(reason);
+        var rejected = http.post().uri("/api/validation:save").header("Authorization","Bearer "+write)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("input",draft,"fingerprint","a".repeat(64),
+                        "commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false))
+                .exchange((request,response)->{
+                    assertThat(response.getStatusCode().value()).isEqualTo(409);
+                    return response.bodyTo(Map.class);
+                });
+        assertThat(rejected).containsEntry("finding",reason).containsEntry("outcome","PRECHECK_REQUIRED");
+        assertThat(tasks.read(missing.id(),"missing_target")).isEmpty();
+        assertThat(child.getBean(com.hazelcast.core.HazelcastInstance.class).getJet().getJobs()).hasSize(before);
+    }
+
+    private void verifyNestPreflight(ArtifactStore artifacts,RestClient http,String write,String connector,
+            com.mongodb.client.MongoClient data,String sourceDb,String targetDb){
+        var source=data.getDatabase(sourceDb);
+        source.getCollection("nest_orders").insertOne(new Document("_id",102L));
+        source.getCollection("nest_lines").insertOne(new Document("_id",501L).append("order_id",102L).append("local_id",8L));
+        source.getCollection("nest_allocations").insertOne(new Document("_id",601L).append("line_id",501L));
+        source.getCollection("nest_returns").insertOne(new Document("_id",501L).append("order_id",102L));
+        source.getCollection("inventory").insertOne(new Document("_id",501L));
+        data.getDatabase(targetDb).getCollection("checked_nest_orders").insertOne(new Document("_id",102L));
+        artifacts.create(new SourceResource("validation_nest_input",null,connector,
+                Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true),SourceMode.SNAPSHOT,
+                List.of(TableRef.literal("nest_orders"),TableRef.literal("nest_lines"),TableRef.literal("nest_allocations"),
+                        TableRef.literal("nest_returns"),TableRef.literal("inventory")),null,null));
+        var allocation=new Embed("a",Map.of("line_id","_id"),EmbedAs.ARRAY,"allocations",List.of("_id"),null,null,null);
+        var lines=new Embed("l",Map.of("order_id","_id"),EmbedAs.ARRAY,"lines",List.of("local_id"),null,null,List.of(allocation));
+        var returns=new Embed("r",Map.of("order_id","_id"),EmbedAs.ARRAY,"returns",List.of("_id"),null,null,null);
+        var nest=new TransformBody.Nest(null,null,new NestRoot("o",List.of("_id"),null,null,List.of(lines,returns)));
+        var step=Step.inline("assembled",FromClause.aliases(Map.of(
+                "o",FromRef.literal("validation_nest_input.nest_orders"),"l",FromRef.literal("validation_nest_input.nest_lines"),
+                "a",FromRef.literal("validation_nest_input.nest_allocations"),"r",FromRef.literal("validation_nest_input.nest_returns"))),nest,null);
+        var flow=new PipelineResource("validation_nest_flow",null,List.of(SourceRef.spec("validation_nest_input",false)),List.of(step),null,
+                new ServeBlock.Inline("serve",FromRef.literal("assembled"),
+                        List.of(new SyncElement("out","validation_target",null,new RenameSpec(null,null,"checked_",null),null)),null,null),null,null);
+        artifacts.create(flow);
+        var discovery=http.post().uri("/api/connections:discover-schema").header("Authorization","Bearer "+write)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("id","validation_nest_input","connectorId",connector,
+                        "settings",Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true))).retrieve().body(Map.class);
+        assertThat(discovery.get("tables")).isInstanceOf(List.class);
+        var indexName = source.getCollection("nest_lines").createIndex(new Document("local_id",1).append("order_id",1),
+                new com.mongodb.client.model.IndexOptions().unique(true));
+        var sink=data.getDatabase(targetDb);
+        source.runCommand(new Document("profile",2));
+        sink.runCommand(new Document("profile",2));
+        try {
+            for(var method:List.of("COUNT","UNIQUE_KEY","FULL_COLUMN")){
+                var keys=method.equals("COUNT")?Map.of():Map.of("orders",Map.of("id",UUID.randomUUID().toString(),
+                        "fields",List.of(Map.of("source","_id","target","_id"))));
+                var input=Map.of("pipelineId",flow.id(),"taskId","inspect_nest","expectedRevision","0","method",method,
+                        "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","validation_nest_input","table","nest_orders")),
+                        "confirmations",keys);
+                var result=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                        .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().body(Map.class);
+                assertThat(result).containsEntry("fingerprint",null);
+                var unrelated=new HashMap<String,Object>(input);
+                unrelated.put("mappings",List.of(Map.of("mappingId","orders","outputId","out",
+                        "sourceId","validation_nest_input","table","inventory")));
+                var invalidSave=Map.of("input",unrelated,"fingerprint","a".repeat(64),"commandId",UUID.randomUUID().toString(),
+                        "historyLimit",10,"scheduleEnabled",false);
+                for(var endpoint:List.of("evaluate","save")){
+                    http.post().uri("/api/validation:"+endpoint).header("Authorization","Bearer "+write)
+                            .contentType(MediaType.APPLICATION_JSON).body(endpoint.equals("evaluate")?unrelated:invalidSave)
+                            .exchange((request,response)->{
+                                assertThat(response.getStatusCode().value()).isEqualTo(400);
+                                assertThat(response.bodyTo(Map.class)).containsEntry("code",ValidationError.INVALID_CONTRACT.code())
+                                        .containsEntry("params",Map.of("field","selection.sourceTableScope"));
+                                return null;
+                            });
+                }
+                var mapping=(Map<?,?>)((List<?>)result.get("mappings")).getFirst();
+                assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
+                var facts = (List<Map<String,Object>>) mapping.get("inputs");
+                assertThat(facts).hasSize(5).allSatisfy(inputTable -> {
+                    assertThat(inputTable.get("present")).isEqualTo(true);
+                    assertThat(inputTable.get("advancedQuery")).isEqualTo(true);
+                    assertThat(inputTable.get("artifactHash").toString()).matches("[0-9a-f]{64}");
+                });
+                var targetInput = facts.getLast();
+                assertThat(targetInput.get("readCandidate")).isEqualTo(method.equals("COUNT") ? "NATIVE_COUNT" : "ORDERED_SCAN");
+                if (!method.equals("COUNT")) {
+                    assertThat((String)((Map<?,?>)mapping.get("source")).get("modelVersion")).startsWith("discovery:");
+                }
+                var linesInput = facts.stream().filter(item -> "nest_lines".equals(item.get("table"))).findFirst().orElseThrow();
+                var observedIndexes = (List<Map<String,Object>>)linesInput.get("declaredKeys");
+                if (method.equals("UNIQUE_KEY")) {
+                    assertThat(observedIndexes).anySatisfy(index -> assertThat(index.get("fields")).isEqualTo(List.of("local_id","order_id")));
+                    source.runCommand(new Document("profile",0));
+                    source.getCollection("nest_lines").dropIndex(indexName);
+                    source.runCommand(new Document("profile",2));
+                } else {
+                    assertThat(observedIndexes).noneSatisfy(index -> assertThat(index.get("fields")).isEqualTo(List.of("local_id","order_id")));
+                }
+                assertThat((List<?>)mapping.get("relations")).hasSize(3);
+                var relations=new HashMap<List<?>,Map<?,?>>();
+                for(var item:(List<?>)mapping.get("relations")){
+                    var relation=(Map<?,?>)item;
+                    relations.put((List<?>)relation.get("path"),relation);
+                }
+                assertThat(relations.keySet()).containsExactlyInAnyOrder(List.of("lines"),List.of("lines","allocations"),List.of("returns"));
+                var line=relations.get(List.of("lines"));
+                assertThat(line.get("physicalIdentity")).isEqualTo(List.of());
+                assertThat(line.get("memberIdentity")).isEqualTo(List.of());
+                var observedSource=(Map<?,?>)line.get("source");
+                assertThat((String)observedSource.get("modelVersion")).startsWith("discovery:");
+                assertThat((String)observedSource.get("artifactHash")).matches("[0-9a-f]{64}");
+                assertThat(observedSource.get("codecBinding")).isNull();
+                var nested=relations.get(List.of("lines","allocations"));
+                assertThat(((Map<?,?>)nested.get("source")).get("table")).isEqualTo("nest_allocations");
+                assertThat((List<?>)nested.get("lookup")).singleElement().satisfies(item->{
+                    var pair=(Map<?,?>)item;
+                    assertThat(pair.get("parentField")).isEqualTo("_id");
+                    assertThat(pair.get("sourceField")).isEqualTo("line_id");
+                    assertThat(pair.get("domain")).isEqualTo("EXACT_NUMBER");
+                });
+            }
+            var duplicate=Map.of("pipelineId",flow.id(),"taskId","inspect_nest","expectedRevision","0","method","COUNT",
+                    "mappings",List.of(
+                            Map.of("mappingId","one","outputId","out","sourceId","validation_nest_input","table","nest_orders"),
+                            Map.of("mappingId","two","outputId","out","sourceId","validation_nest_input","table","nest_orders")),
+                    "confirmations",Map.of());
+            assertThat(http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                    .contentType(MediaType.APPLICATION_JSON).body(duplicate)
+                    .<Integer>exchange((request,response)->response.getStatusCode().value())).isEqualTo(400);
+            verifyJoinAndScriptPreflight(artifacts,http,write);
+        } finally {
+            source.runCommand(new Document("profile",0));
+            sink.runCommand(new Document("profile",0));
+        }
+        var tables=Set.of("nest_orders","nest_lines","nest_allocations","nest_returns","inventory","checked_nest_orders","checked_inventory");
+        for(var database:List.of(source,sink)){
+            var commands=database.getCollection("system.profile").find().into(new ArrayList<>()).stream()
+                    .map(row->row.get("command",Document.class)).filter(Objects::nonNull).toList();
+            var operations=commands.stream().filter(command->command.values().stream()
+                    .anyMatch(value->value instanceof String name&&tables.contains(name))).toList();
+            assertThat(operations).hasSize(database == source ? 10 : 3).allSatisfy(command -> {
+                assertThat(command).containsKey("listIndexes");
+                assertThat(command.getString("listIndexes")).isNotIn("inventory","checked_inventory");
+            });
+            System.out.println("Validation metadata-only index inspections: " + operations.size());
+        }
+    }
+
+    private static void verifyJoinAndScriptPreflight(ArtifactStore artifacts,RestClient http,String write){
+        String source="validation_nest_input";
+        var target=new ServeBlock.Inline("serve",FromRef.literal("step"),
+                List.of(new SyncElement("out","validation_target",null,new RenameSpec(null,null,"checked_",null),null)),null,null);
+        var join=Step.inline("step",FromClause.aliases(Map.of("o",FromRef.literal(source+".nest_orders"),
+                "r",FromRef.literal(source+".nest_returns"))),new TransformBody.Join(JoinEngine.BUILTIN,
+                "SELECT o._id FROM nest_orders o LEFT JOIN nest_returns r ON o._id = r.order_id"),null);
+        String body="function process(event) { return event; }";
+        var js=Step.inline("step",FromClause.list(FromRef.literal(source+".nest_orders")),new TransformBody.Js(body),null);
+        for(var rule:List.of(join,js)){
+            var pipeline="validation_"+rule.body().type()+"_flow";
+            artifacts.create(new PipelineResource(pipeline,null,List.of(SourceRef.spec(source,false)),List.of(rule),null,target,null,null));
+            var input=Map.of("pipelineId",pipeline,"taskId","inspect","expectedRevision","0","method","FULL_COLUMN",
+                    "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId",source,"table","nest_orders")),
+                    "confirmations",Map.of("orders",Map.of("id",UUID.randomUUID().toString(),
+                            "fields",List.of(Map.of("source","_id","target","_id")))));
+            var result=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write)
+                    .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().body(Map.class);
+            assertThat(result).containsEntry("fingerprint",null);
+            var mapping=(Map<?,?>)((List<?>)result.get("mappings")).getFirst();
+            assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
+            if(rule.body() instanceof TransformBody.Join){
+                assertThat((List<?>)mapping.get("relations")).singleElement().satisfies(item->{
+                    var relation=(Map<?,?>)item;
+                    assertThat(relation.get("alias")).isEqualTo("r");
+                    assertThat(relation.get("direction")).isEqualTo("LEFT");
+                    assertThat(relation.get("physicalIdentity")).isEqualTo(List.of());
+                    assertThat(relation.get("lookup").toString()).contains("order_id","_id","EXACT_NUMBER");
+                    assertThat(((Map<?,?>)relation.get("source")).get("table")).isEqualTo("nest_returns");
+                });
+            }else{
+                assertThat(mapping.get("findings").toString()).contains(ValidationError.FULL_REPLAY_UNAVAILABLE.code());
+                assertThat(mapping.get("replayRules").toString())
+                        .contains(io.tapstate.core.model.canonical.CanonicalHash.ofText(body)).doesNotContain(body);
+            }
+        }
+    }
+
+    private void verify(boolean countOnly, boolean operatorOnly) throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"validation_http","admin","validation-password");
         var configuration = new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
         try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
@@ -81,6 +317,11 @@ class NativeValidationApiIT {
                 assertThat(http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(input)
                         .<Integer>exchange((request,response)->response.getStatusCode().value())).isEqualTo(403);
                 var write=child.getBean(TokenService.class).create(Scope.WRITE);
+                if (operatorOnly) {
+                    verifyOperatorGate(artifacts,http,write,child);
+                    verifyNestPreflight(artifacts,http,write,connector,observer,sourceDb,targetDb);
+                    return;
+                }
                 var response=http.post().uri("/api/validation:evaluate").header("Authorization","Bearer "+write).contentType(MediaType.APPLICATION_JSON).body(input)
                         .retrieve().toEntity(Map.class);var evaluated=response.getBody();assertThat(evaluated).isNotNull();
                 assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");assertThat(evaluated.get("fingerprint")).isInstanceOf(String.class);

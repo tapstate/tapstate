@@ -16,4 +16,13 @@ public interface SchemaDiscoverer extends ExecutionPort {
 
     /** Discovers the source model {@code config}'s connector exposes. */
     SourceModel discover(ConnectionConfig config);
+
+    /** Attribution comes from the artifact actually opened by this discovery. */
+    default Observation discoverWithArtifact(ConnectionConfig config) {
+        return new Observation(discover(config), null);
+    }
+    record Observation(SourceModel model, String artifactHash, java.util.Map<String,String> validationModels) {
+        public Observation(SourceModel model, String artifactHash) { this(model, artifactHash, java.util.Map.of()); }
+        public Observation { validationModels = java.util.Map.copyOf(validationModels); }
+    }
 }

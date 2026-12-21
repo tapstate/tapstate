@@ -46,7 +46,7 @@ public final class ValidationNestObjectFieldCheck {
             Objects.requireNonNull(scope, "scope"); Objects.requireNonNull(sourceView, "sourceView");
             Objects.requireNonNull(source, "source"); Objects.requireNonNull(limits, "limits");
             Objects.requireNonNull(matched, "matched");
-            if (source.state() == ValidationNestSingleSource.State.BLOCKED || root.method() != ValidationMethod.FULL_COLUMN
+            if (source.state() == ValidationNestSingleSource.State.BLOCKED || root.method() != ValidationMethod.FULL_COLUMN && root.method() != ValidationMethod.UNIQUE_KEY
                     || path == null || path.isEmpty() || path.size() > 32 || containerTypes == null || containerTypes.size() > 32) {
                 throw ValidationError.invalid("fieldCheck.objectSource");
             }

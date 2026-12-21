@@ -40,6 +40,27 @@ class MongoValidationCountStoreIT {
             assertThat(SystemCollections.VALIDATION_DIFFERENCES.on(f.database).countDocuments()).isZero();
         }
     }
+    @Test void replayAfterAnUnobservedCountReceiptKeepsTheOriginalReadBoundaries() {
+        try(var f=new Fixture()){
+            var frozen=f.write("one",350,349);
+            // The first publish commits in CONFIG. The caller deliberately discards its receipt.
+            f.first.publishCount(frozen);
+            var committed=f.report();
+            assertThat(f.second.publishCount(frozen)).isEqualTo(ValidationResultStore.Publication.DUPLICATE);
+            var c=frozen.check();
+            var reread=new ValidationCheckEvent.ReadBoundary("later-source-read",c.sourceRead().contractVersion(),
+                    Instant.EPOCH.plusSeconds(1),Instant.EPOCH.plusSeconds(2));
+            var replacement=new ValidationResultStore.CountWrite(f.start.report(),f.spec,
+                    new ValidationCountCheck(c.run(),c.mappingId(),c.outputId(),350,349,reread,c.targetRead()));
+            assertThatThrownBy(()->f.second.publishCount(replacement)).isInstanceOf(TapstateException.class)
+                    .hasMessageContaining("conflictingCountReplay");
+            var reference=new ValidationReports.Reference("flow","task",ValidationMode.FULL,"run",f.task.generation(),1);
+            assertThat(f.second.find(reference).orElseThrow().counts()).containsExactly(c);
+            assertThat(f.report()).isEqualTo(committed);
+            assertThat(SystemCollections.VALIDATION_DIFFERENCES.on(f.database).countDocuments()).isZero();
+        }
+    }
+
     @Test void failedTableAndSuccessfulCountSurviveTheSameCompletedReport() {
         try(var f=new Fixture()) {
             var report=f.start.report();

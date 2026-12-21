@@ -1463,6 +1463,68 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void batchedReadForActuationReadsMultiplePipelinesInOneAggregateAndIsolatesFailures() {
+        withConfiguration((domain, database, scope) -> {
+            var cacheScope = new io.tapstate.spi.store.CacheBusinessScope(
+                    scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+            var scopeB = new PipelineIntentScope(cacheScope.clusterId(), cacheScope.bindingVersion(), cacheScope.cacheIncarnation(), "flow-b", 1);
+            var scopeC = new PipelineIntentScope(cacheScope.clusterId(), cacheScope.bindingVersion(), cacheScope.cacheIncarnation(), "flow-c", 1);
+            var scopeUnprepared = new PipelineIntentScope(cacheScope.clusterId(), cacheScope.bindingVersion(), cacheScope.cacheIncarnation(), "flow-unprepared", 1);
+            var scopeFenced = new PipelineIntentScope(cacheScope.clusterId(), cacheScope.bindingVersion(), cacheScope.cacheIncarnation(), "flow-fenced", 1);
+            var hashes = new java.util.HashMap<String, String>();
+            hashes.put("flow", HASH);
+            for (String extra : List.of("flow-b", "flow-c", "flow-unprepared", "flow-fenced")) {
+                var parsed = new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: " + extra + "\nsource: []\n");
+                domain.artifacts().create(parsed);
+                hashes.put(extra, CanonicalHash.of(parsed));
+            }
+            readyForActuation(domain, database, scope, 0, hashes.get("flow"));
+            readyForActuation(domain, database, scopeB, 0, hashes.get("flow-b"));
+            readyForActuation(domain, database, scopeC, 0, hashes.get("flow-c"));
+            readyForActuation(domain, database, scopeFenced, 0, hashes.get("flow-fenced"));
+            assertThat(domain.intents().compareAndSet(scopeUnprepared, 0,
+                    new DesiredState("flow-unprepared", PipelineState.RUNNING, hashes.get("flow-unprepared"), false, "assembly-a", false, null))).isTrue();
+            // Deleting the pipeline artifact while intent and mapping remain forces PIPELINE_INTENT_FENCED for flow-fenced alone.
+            SystemCollections.PIPELINES.on(database).deleteOne(new Document("_id", "flow-fenced"));
+
+            var store = domain.intents();
+            // Warm up structure inspection before profiling.
+            var singleA = store.readForActuation("flow").orElseThrow();
+            var singleB = store.readForActuation("flow-b").orElseThrow();
+            var singleC = store.readForActuation("flow-c").orElseThrow();
+
+            database.runCommand(new Document("profile", 0));
+            database.getCollection("system.profile").drop();
+            database.runCommand(new Document("profile", 2));
+            Map<String, java.util.Optional<io.tapstate.spi.store.PipelineIntentStore.ActuationReading>> batched;
+            try {
+                batched = store.readForActuation(List.of("flow", "flow-b", "flow-c", "flow-unprepared", "flow-missing", "flow-fenced"));
+            } finally {
+                database.runCommand(new Document("profile", 0));
+            }
+
+            long clusterAggregates = 0;
+            long intentAggregates = 0;
+            for (var entry : database.getCollection("system.profile").find(new Document("op", "command"))) {
+                var command = entry.get("command", Document.class);
+                if (command == null) continue;
+                Object aggregate = command.get("aggregate");
+                if (SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName().equals(aggregate)) clusterAggregates++;
+                if (SystemCollections.PIPELINE_INTENTS.collectionName().equals(aggregate)) intentAggregates++;
+            }
+            assertThat(clusterAggregates).as("one batched CONFIG aggregate covers all pipelines").isEqualTo(1);
+            assertThat(intentAggregates).as("no per-pipeline actuation aggregates inside batch").isZero();
+            assertThat(batched.get("flow")).contains(singleA);
+            assertThat(batched.get("flow-b")).contains(singleB);
+            assertThat(batched.get("flow-c")).contains(singleC);
+            assertThat(batched.get("flow-unprepared")).isEmpty();
+            assertThat(batched.get("flow-missing")).isEmpty();
+            assertThat(batched).doesNotContainKey("flow-fenced");
+            assertThatThrownBy(() -> store.readForActuation("flow-fenced")).satisfies(MongoPipelineIntentStoreIT::fenced);
+        });
+    }
+
+    @Test
     void missingMappingOrConfigurationVersionRefusesWithoutCreatingReplacementFacts() {
         for (var missing : List.of(SystemCollections.OPERATOR_GENERATIONS, SystemCollections.CONFIGURATION_VERSION)) {
             withConfiguration((domain, database, scope) -> {
@@ -1483,6 +1545,10 @@ class MongoPipelineIntentStoreIT {
     }
     private static DesiredState readyForActuation(MongoConfigurationDomain domain, MongoDatabase database, PipelineIntentScope scope,
             long expectedRevision) {
+        return readyForActuation(domain, database, scope, expectedRevision, HASH);
+    }
+    private static DesiredState readyForActuation(MongoConfigurationDomain domain, MongoDatabase database, PipelineIntentScope scope,
+            long expectedRevision, String hash) {
         var node = new io.tapstate.spi.store.WorkloadClaimFence(
                 new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), io.tapstate.spi.store.WorkloadClaimType.NODE_SESSION, "node-a"),
                 new io.tapstate.spi.store.WorkloadOwner("node-a", "boot-a"), 1, 0, 1);
@@ -1490,7 +1556,7 @@ class MongoPipelineIntentStoreIT {
                 io.tapstate.spi.store.PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), node);
         SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(new Document("_id", scope.pipelineId()),
                 new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
-        var desired = intent(PipelineState.RUNNING, false, false, null);
+        var desired = new DesiredState(scope.pipelineId(), PipelineState.RUNNING, hash, false, "assembly-a", false, null);
         assertThat(domain.intents().compareAndSet(scope, expectedRevision, desired)).isTrue();
         return desired;
     }

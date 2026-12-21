@@ -17,7 +17,10 @@ import static org.assertj.core.api.Assertions.*;
 /** Real native admission, original Jet execution, independent root checking and CONFIG publication. */
 @RequiresDocker
 class NativeValidationFullJobIT {
-    @Container static final MongoDBContainer MONGO=NativeValidationOwnerReservationsIT.MONGO;
+    // This class runs in its own fork. Keep the thousand independent transactions and the
+    // original deadline without charging the test for Docker volume latency.
+    @Container static final MongoDBContainer MONGO=NativeValidationOwnerReservationsIT.MONGO
+            .withTmpFs(Map.of("/data/db", "rw,size=640m"));
     static final ValidationValues.Limits ROW=new ValidationValues.Limits(16384,128,12);
     @Test void theOriginalPinnedJobChecksBothTailsAndPersistsOnlyCompleteProblemRoots()throws Exception {
         try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
@@ -509,6 +512,97 @@ class NativeValidationFullJobIT {
             }finally{release.countDown();probe.shutdownNow();assertThat(probe.awaitTermination(5,TimeUnit.SECONDS)).isTrue();}
             await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
             assertThat(f.raw.getDatabase(f.configName).getCollection("validation_differences").countDocuments()).isZero();
+        }
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void quotaOverflowAndManualStopKeepTheFirstCommittedCauseWhilePublicationIsBlocked(boolean manualFirst)throws Exception {
+        try(var f=new NativeValidationOwnerReservationsIT.Fixture();
+            var permit=io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO,f.suffix,f.configuration,f.cache);
+            var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
+            var registry=new ValidationProcessorRegistry(f.member,()->{})) {
+            var start=prepare(f);var reservation=f.owners.take(start);var access=reservation.access();
+            var original=new ValidationControlStore.Run(start.run(),reservation.countingGeneration(),start,reservation.spec());
+            var actual=access.results();var entered=new java.util.concurrent.CountDownLatch(1);var release=new java.util.concurrent.CountDownLatch(1);
+            var pending=new AtomicReference<ValidationResultStore.RootWrite>();var publication=new AtomicReference<ValidationResultStore.Publication>();
+            var captured=org.mockito.Mockito.spy(access);
+            org.mockito.Mockito.doReturn(new ValidationResultStore(){
+                public Publication publish(RootWrite write){
+                    assertThat(Thread.currentThread().getName()).startsWith("validation-control-io");
+                    pending.set(write);entered.countDown();
+                    try{assertThat(release.await(30,TimeUnit.SECONDS)).isTrue();}
+                    catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new AssertionError(interrupted);}
+                    var result=actual.publish(write);publication.set(result);return result;
+                }
+                public Seal seal(Report report){return actual.seal(report);}
+            }).when(captured).results();
+            reservation.access=captured;
+            var probe=java.util.concurrent.Executors.newSingleThreadExecutor();
+            var expected=manualFirst?ValidationControlStore.StopReason.MANUAL:ValidationControlStore.StopReason.PROBLEM_LIMIT;
+            var exactRun=new org.bson.Document("_id.kind","run").append("_id.clusterId",start.run().owner().clusterId())
+                    .append("_id.pipelineId",start.run().owner().pipelineId()).append("_id.taskId",start.run().taskId())
+                    .append("_id.mode",start.run().mode().name()).append("_id.runId",start.run().runId());
+            var stored=f.raw.getDatabase(f.cacheName).getCollection("validation_runs");
+            try{
+                runs.start(start,new NativeValidationFullJob(reservation,registry,f.member,f.process,runs,
+                        ignored->new Plan(start.run(),f.comparison.mappings().getFirst(),true)));
+                assertThat(entered.await(12,TimeUnit.SECONDS)).isTrue();
+                ((java.util.concurrent.ScheduledFuture<?>)org.springframework.test.util.ReflectionTestUtils.getField(runs,"polling")).cancel(false);
+                await(()->runs.controlIdle(start.run()));
+                var root=pending.get().check().observation().root();
+                // Isolate the real owner quota interleave. These are capacity reservations only;
+                // the original scan's blocked write is the sole CONFIG publication attempt.
+                var quota=probe.submit(()->{
+                    var existing=runs.reserveConfirmed(start.run(),root);
+                    assertThat(existing).isPresent();
+                    assertThat(existing.orElseThrow().admission()).isEqualTo(ValidationProblemQuota.Admission.EXISTING);
+                    for(long id=10000;id<10999;id++){
+                        var located=new ValidationRoot(root.mappingId(),root.outputId(),new ValidationKey(List.of(ValidationKey.Part.number(id))),List.of());
+                        Optional<ValidationProblemQuota.Reservation> answer;
+                        do{answer=runs.reserveConfirmed(start.run(),located);if(Thread.currentThread().isInterrupted())throw new AssertionError("quota probe interrupted");}while(answer.isEmpty());
+                        assertThat(answer.orElseThrow().admission()).isEqualTo(ValidationProblemQuota.Admission.RESERVED);
+                    }
+                    return true;
+                });
+                assertThat(quota.get(5,TimeUnit.SECONDS)).isTrue();
+                assertThat(f.raw.getDatabase(f.configName).getCollection("validation_differences").countDocuments()).isZero();
+                if(manualFirst){
+                    // Commit the concurrent manual controller's stop before owner-local overflow
+                    // reaches shared control. Runtime reconciliation must preserve this first cause.
+                    var before=access.control().read(start.run().owner(),original).orElseThrow();
+                    assertThat(access.control().transition(new ValidationControlStore.Transition(original,before.state(),ValidationRunState.STOPPING,true)))
+                            .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                }
+                var overflow=new ValidationRoot(root.mappingId(),root.outputId(),new ValidationKey(List.of(ValidationKey.Part.number(10999))),List.of());
+                var overflowAdmission=probe.submit(()->{
+                    Optional<ValidationProblemQuota.Reservation> answer;
+                    do{answer=runs.reserveConfirmed(start.run(),overflow);if(Thread.currentThread().isInterrupted())throw new AssertionError("quota probe interrupted");}while(answer.isEmpty());
+                    return answer.orElseThrow().admission();
+                });
+                assertThat(overflowAdmission.get(5,TimeUnit.SECONDS)).isEqualTo(ValidationProblemQuota.Admission.LIMIT_REACHED);
+                runs.stop(start.run());
+                await(()->{runs.stop(start.run());var state=stored.find(exactRun).first();return state!=null&&Boolean.TRUE.equals(state.getBoolean("retired"));});
+                assertThat(stored.find(exactRun).first()).containsEntry("state",ValidationRunState.STOPPED.name()).containsEntry("stopReason",expected.name());
+                var pipeline=stored.find(new org.bson.Document("_id.kind","pipeline").append("_id.clusterId",start.run().owner().clusterId())
+                        .append("_id.pipelineId",start.run().owner().pipelineId())).first();
+                assertThat(pipeline).containsEntry("problemLimit",true).containsEntry("countingGeneration",original.countingGeneration());
+                assertThat(runs.read(start.run()).drained()).isFalse();
+                assertThat(runs.publicationsDrained(start.run())).isFalse();
+                assertThat(f.resources.snapshot().processReserved().isEmpty()).isFalse();
+                assertThat(reservation.resources().budget().used().bytes()).isGreaterThanOrEqualTo(NativeValidationRuns.rootPublicationBytes(pending.get().check().accountedBytes()));
+                assertThat(publication).hasNullValue();
+            }finally{release.countDown();probe.shutdownNow();assertThat(probe.awaitTermination(5,TimeUnit.SECONDS)).isTrue();}
+            await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
+            assertThat(publication).hasValue(ValidationResultStore.Publication.CLOSED_OR_EXPIRED);
+            assertThat(f.raw.getDatabase(f.configName).getCollection("validation_differences").countDocuments()).isZero();
+            var reportFilter=new org.bson.Document("_id.clusterId",start.run().owner().clusterId()).append("_id.pipelineId",start.run().owner().pipelineId())
+                    .append("_id.taskId",start.run().taskId()).append("_id.runId",start.run().runId()).append("openVersion",start.sequence());
+            var reports=f.raw.getDatabase(f.configName).getCollection("validation_reports");
+            await(()->{var report=reports.find(reportFilter).first();return report!=null&&report.get("terminalMetadata",org.bson.Document.class)!=null
+                    &&ValidationRunState.STOPPED.name().equals(report.get("terminalMetadata",org.bson.Document.class).getString("state"));});
+            var report=reports.find(reportFilter).first();
+            assertThat(report).containsEntry("closed",true).containsEntry("rootCount",0L);
+            assertThat(report.get("terminalMetadata",org.bson.Document.class)).containsEntry("state",ValidationRunState.STOPPED.name()).containsEntry("stopReason",expected.name());
         }
     }
     @Test void refusedControlPublicationReturnsOnlyTheProvenUnsubmittedPayload()throws Exception {

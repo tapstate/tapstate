@@ -58,6 +58,11 @@ public final class SourceConnectionResolver {
      */
     ResolvedConnection resolveWithSecrets(
             String connectionId, String connectorId, Map<String, Object> settings) {
+        return resolveWithSecrets(connectionId, connectorId, settings, false);
+    }
+
+    ResolvedConnection resolveWithSecrets(String connectionId, String connectorId, Map<String,Object> settings,
+                                           boolean bindDiscovery) {
         Map<String, Object> requested = settings == null ? Map.of() : settings;
         TapstateCatalog catalogSnapshot = catalog.get();
         List<Path> secretPaths = secretPaths(catalogSnapshot, connectorId);
@@ -98,7 +103,9 @@ public final class SourceConnectionResolver {
         ConnectionConfig config = new ConnectionConfig(
                 source == null ? connectionId : source.id(), connectorId, resolved);
         return new ResolvedConnection(config, secretValues(secretPaths, config.settings()), catalogSnapshot,
-                source == null ? null : source.id());
+                source == null ? null : source.id(),
+                bindDiscovery && source != null && source.config().equals(config.settings())
+                        ? io.tapstate.core.model.canonical.CanonicalHash.of(source) : null);
     }
 
     /** Resolves a persisted Source by id without accepting or exposing raw credentials from callers. */
@@ -115,7 +122,8 @@ public final class SourceConnectionResolver {
         return new ResolvedSource(
                 source,
                 new ResolvedConnection(
-                        config, secretValues(secretPaths, config.settings()), catalogSnapshot, source.id()));
+                        config, secretValues(secretPaths, config.settings()), catalogSnapshot, source.id(),
+                        io.tapstate.core.model.canonical.CanonicalHash.of(source)));
     }
 
     /** Resolves the connection config without exposing the credential snapshot to older callers. */
@@ -186,7 +194,7 @@ public final class SourceConnectionResolver {
 
     /** The connection config and the credentials needed to redact its diagnostics. */
     record ResolvedConnection(
-            ConnectionConfig config, List<String> secretValues, TapstateCatalog catalogSnapshot, String sourceId) {
+            ConnectionConfig config, List<String> secretValues, TapstateCatalog catalogSnapshot, String sourceId, String configurationHash) {
 
         public ResolvedConnection {
             Objects.requireNonNull(config, "config");

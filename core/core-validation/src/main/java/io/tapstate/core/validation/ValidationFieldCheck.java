@@ -23,8 +23,10 @@ public final class ValidationFieldCheck {
         private final String mappingId;
         private final String outputId;
         private final Predicate<Object> requirement;
-        private GeneratedId(ValidationRunIdentity run, String mappingId, String outputId, Predicate<Object> requirement) {
+        private final Runnable applied;
+        private GeneratedId(ValidationRunIdentity run, String mappingId, String outputId, Predicate<Object> requirement, Runnable applied) {
             this.run = run; this.mappingId = mappingId; this.outputId = outputId; this.requirement = requirement;
+            this.applied = applied;
         }
     }
     public record Result(long differences, boolean generatedIdValueExempt) {}
@@ -37,12 +39,19 @@ public final class ValidationFieldCheck {
      */
     public static Optional<GeneratedId> generatedId(ValidationRunIdentity run, String mappingId, String outputId, boolean targetGeneratesId,
             boolean sourceMapsId, boolean identityOrRuleDependency, Predicate<Object> requirement) {
+        return generatedId(run, mappingId, outputId, targetGeneratesId, sourceMapsId, identityOrRuleDependency, requirement, () -> {});
+    }
+
+    /** Signal actual use only after this comparison has checked presence, type and the other fields. */
+    public static Optional<GeneratedId> generatedId(ValidationRunIdentity run, String mappingId, String outputId, boolean targetGeneratesId,
+            boolean sourceMapsId, boolean identityOrRuleDependency, Predicate<Object> requirement, Runnable applied) {
         Objects.requireNonNull(run, "run");
+        Objects.requireNonNull(applied, "applied");
         Objects.requireNonNull(requirement, "requirement");
         mappingId = ValidationError.identifier(mappingId, "generatedId.mappingId");
         outputId = ValidationError.identifier(outputId, "generatedId.outputId");
         return targetGeneratesId && !sourceMapsId && !identityOrRuleDependency
-                ? Optional.of(new GeneratedId(run, mappingId, outputId, requirement)) : Optional.empty();
+                ? Optional.of(new GeneratedId(run, mappingId, outputId, requirement, applied)) : Optional.empty();
     }
 
     /**
@@ -149,6 +158,7 @@ public final class ValidationFieldCheck {
                 } else {
                     if (!generatedId.orElseThrow().requirement.test(target.fields().get("_id"))) {
                         record(root, Kind.TARGET_TYPE, id, sourceSample, targetSample);
+                        root.operands(new Finding(Kind.TARGET_TYPE, id), source, target, List.of("_id"));
                         requiredDifferences++;
                     }
                     var fields = new LinkedHashMap<>(target.fields()); fields.remove("_id");
@@ -164,8 +174,11 @@ public final class ValidationFieldCheck {
                     case MISSING_SOURCE -> Kind.TARGET_EXTRA;
                     case MISSING_TARGET -> Kind.TARGET_MISSING;
                 };
-                record(root, kind, new Location(parent.root(), field), sourceSample, targetSample);
+                var fieldLocation = new Location(parent.root(), field);
+                record(root, kind, fieldLocation, sourceSample, targetSample);
+                root.operands(new Finding(kind, fieldLocation), source, target, difference.path());
             });
+            if (exempt && requiredDifferences == 0) generatedId.orElseThrow().applied.run();
             return new Result(requiredDifferences + differences, exempt);
         } catch (RuntimeException | Error failure) {
             root.close();

@@ -40,6 +40,35 @@ class ValidationPredicateCompilerTest {
         }
     }
 
+    @Test void directSourcePositionsUseTheExactValueAtTheOriginalIndex() {
+        var items = new ValidationValues.Typed("array", "ARRAY", "binding", List.of(3, 9007199254740993L));
+        var source = row(Map.of("items", items));
+        for (var condition : List.of("after.items[1] > 9007199254740992", "5 <= after.items[1]")) {
+            var predicate = ValidationPredicateCompiler.compileSourceFilter("chosen", condition, LIMITS);
+            assertThat(predicate.evaluate(source).matches()).isTrue();
+            assertThat(predicate.evaluate(row(Map.of("items", List.of(9L, 3L)))).matches()).isFalse();
+            assertThat(predicate.evaluate(row(Map.of("items", List.of(9L)))).problem()).isEqualTo(
+                    new ValidationPredicate.Problem(ValidationPredicate.ProblemKind.MISSING_FIELD, List.of("items", 1)));
+            assertThat(predicate.evaluate(row(Map.of("items", List.of(9L, "8")))).problem().path()).containsExactly("items", 1);
+            assertThat(predicate.evaluate(source, List.of(List.of("items", 1))).problem().kind())
+                    .isEqualTo(ValidationPredicate.ProblemKind.UNAVAILABLE_FIELD);
+            assertThat(predicate.evaluate(row(Map.of("items", 3L))).problem().path()).containsExactly("items");
+            assertThat(predicate.evaluate(row(Map.of())).problem().path()).containsExactly("items");
+        }
+    }
+
+    @Test void indexingIsNotEnabledForGeneralPredicatesOrUnprovenOperandShapes() {
+        for (var text : List.of("after.items[-1] > 1", "after.items[2147483648] > 1", "after.items[after.id] > 1",
+                "before.items[0] > 1", "after.obj.items[0] > 1", "after.items[0].amount > 1",
+                "after.items[0] > after.id", "after.items[0] > 1.0", "after.items[0] == 'x'",
+                "after.items[0] > 1 && after.active", "after.items.exists(x, x.parts[0] > 1)")) {
+            assertThatThrownBy(() -> ValidationPredicateCompiler.compileSourceFilter("chosen", text, LIMITS))
+                    .as(text).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+        }
+        assertThatThrownBy(() -> compile("after.items[0] > 1")).isInstanceOf(TapstateException.class);
+    }
+
     @Test void syntaxAndClassificationErrorsAreCodedAndPointAtTheExpression() {
         assertThatThrownBy(() -> compile("after.x >")).isInstanceOfSatisfying(TapstateException.class, failure -> {
             assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);

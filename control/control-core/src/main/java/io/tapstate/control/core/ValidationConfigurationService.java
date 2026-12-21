@@ -9,6 +9,7 @@ import io.tapstate.spi.store.ValidationTaskStore;
 import java.time.*;
 import java.util.*;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 import io.tapstate.runtime.probe.ValidationOperation.OwnerLease;
 
 /** Direct FULL authoring over independent evaluation and the original CONFIG compare-and-swap. */
@@ -27,7 +28,14 @@ public final class ValidationConfigurationService {
     public record Candidate(String origin,List<String> fields,List<String> issues) {}
     public record Side(String nodeId,String sourceId,String database,String schema,String table,String modelVersion,String codecBinding,
             String countOperation,List<Field> fields,List<Candidate> candidates,boolean pipelineWriteKeyUnknown) {}
-    public record Mapping(String id,Side source,Side target) {}
+    public record Finding(String code,Map<String,String> params) {}
+    public record Mapping(String id,Side source,Side target,String readiness,List<Finding> findings,
+                          List<ValidationEvaluation.Relation> relations,List<ValidationEvaluation.ReplayRule> replayRules,List<ValidationEvaluation.Input> inputs) {
+        public Mapping(String id, Side source, Side target, String readiness, List<Finding> findings,
+                       List<ValidationEvaluation.Relation> relations, List<ValidationEvaluation.ReplayRule> replayRules) {
+            this(id,source,target,readiness,findings,relations,replayRules,List.of());
+        }
+    }
     public record View(String method,String configurationRevision,String mappingRevision,String fingerprint,String comparisonFingerprint,List<Mapping> mappings,
             String premise,String conclusionScope,ValidationExecutionService.Context context) {}
     /** Owns all projected metadata until HTTP serialization has completed or failed. */
@@ -35,13 +43,17 @@ public final class ValidationConfigurationService {
         private final ValidationEvaluation owner;private View view;
         private Evaluation(ValidationEvaluation owner){this.owner=owner;var value=owner.view();
             view=new View(value.method(),value.configurationRevision(),value.mappingRevision(),value.fingerprint(),owner.comparison().map(ValidationTaskSpec::fingerprint).orElse(null),value.mappings().stream()
-                    .map(mapping->new Mapping(mapping.id(),side(mapping.source()),side(mapping.target()))).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
+                    .map(mapping->new Mapping(mapping.id(),side(mapping.source()),side(mapping.target()),mapping.readiness().name(),
+                            mapping.findings().stream().map(finding->new Finding(finding.code(),finding.params())).toList(),
+                            mapping.relations(),mapping.replayRules(),mapping.inputs())).toList(),value.premise(),value.conclusionScope(),ValidationExecutionService.Context.from(value.context()));}
         public View view(){owner.requireCurrent();return view;}
         @Override public void close(){view=null;owner.close();}
     }
     public record Schedule(String kind,String every,String unit,String anchor,String expression,String zoneId) {}
     public record Save(Input input,String fingerprint,String commandId,int historyLimit,Schedule schedule,boolean scheduleEnabled) {}
-    public record Saved(String outcome,String fingerprint,String taskGeneration) {}
+    public record Saved(String outcome,String fingerprint,String taskGeneration,Finding finding) {
+        public Saved(String outcome,String fingerprint,String taskGeneration) { this(outcome,fingerprint,taskGeneration,null); }
+    }
     public record SavedPair(List<String> source,List<String> target) {}
     public record Key(String confirmationId,List<SavedPair> fields) {}
     public record SavedMapping(String mappingId,String outputId,String sourceId,String sourceTable,String targetSourceId,String targetTable,Key keys) {}
@@ -78,7 +90,7 @@ public final class ValidationConfigurationService {
     }
     public Evaluation evaluate(Input input){
         var checked=check(input);var previous=previous(checked);
-        var lease=evaluations.evaluate(request(checked,previous,!Boolean.FALSE.equals(input.inspectMetadata())));
+        var lease=evaluations.evaluate(request(checked,previous,!Boolean.FALSE.equals(input.inspectMetadata()),true));
         try{return new Evaluation(lease);}catch(RuntimeException|Error failed){lease.close();throw failed;}
     }
     public Saved save(String principal,Save command){
@@ -90,8 +102,36 @@ public final class ValidationConfigurationService {
             if(configured!=null)schedules.preview(configured,clock.instant(),Math.max(1,checked.revision),ValidationSchedule.SearchBudget.DEFAULT);
             var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(checked.method,1,configured,command.scheduleEnabled(),command.historyLimit()),
                     previous==null?new ValidationTaskStore.Incremental(0,10):previous.settings().incremental());
-            try(var evaluated=evaluations.evaluate(request(checked,previous,false))){
-                if(evaluated.comparison().isEmpty())return new Saved("PRECHECK_REQUIRED",null,null);
+            boolean replay=previous!=null&&id.equals(previous.commandId());
+            final ValidationEvaluation evaluated;
+            try {
+                evaluated = evaluations.evaluate(request(checked, previous, !replay, false));
+            } catch (TapstateException failure) {
+                // An incompatible choice cannot match the original confirmation. Keep the save conflict
+                // even when metadata revalidation detects it before the fingerprint comparison.
+                if (failure.code() != ValidationError.RULE_UNSUPPORTED
+                        || !"key-domain-mismatch".equals(failure.args().get("rule"))) throw failure;
+                return new Saved("CONFLICT", null, null, new Finding(failure.code().code(), Map.of(
+                        "node", String.valueOf(failure.args().get("node")), "field", String.valueOf(failure.args().get("field")),
+                        "rule", "key-domain-mismatch")));
+            }
+            try (evaluated) {
+                if(evaluated.comparison().isEmpty()){
+                    var mappings = evaluated.view().mappings();
+                    var finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.UNAVAILABLE)
+                            .flatMap(mapping -> mapping.findings().stream())
+                            .filter(item -> !item.code().equals(ValidationError.FULL_WRITE_DISABLED.code())
+                                    && !item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst()
+                            .or(() -> mappings.stream().flatMap(mapping -> mapping.findings().stream())
+                                    .filter(item -> item.code().equals(ValidationError.FULL_WRITE_DISABLED.code())).findFirst());
+                    if (finding.isEmpty()) {
+                        finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.UNAVAILABLE
+                                        || mapping.readiness() == ValidationEvaluation.Readiness.NOT_CHECKED)
+                                .flatMap(mapping -> mapping.findings().stream())
+                                .filter(item -> item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst();
+                    }
+                    return new Saved("PRECHECK_REQUIRED",null,null,finding.map(item->new Finding(item.code(),item.params())).orElse(null));
+                }
                 var view=evaluated.view();if(!command.fingerprint().equals(view.fingerprint()))return new Saved("CONFLICT",view.fingerprint(),null);
                 evaluated.requireCurrent();
                 if(checked.revision==0){
@@ -120,8 +160,24 @@ public final class ValidationConfigurationService {
                 Long.toString(value.full().nextStartSequence()),value.closed(),value.settings().full().method().name(),value.comparison().fingerprint(),value.settings().full().historyLimit(),
                 schedule(value.settings().full().schedule()),value.settings().full().scheduleEnabled(),value.comparison().mappings().stream().map(mapping->new SavedMapping(
                     mapping.mappingId(),mapping.outputId(),mapping.source().sourceId(),mapping.source().table(),mapping.target().sourceId(),mapping.target().table(),
-                    mapping.keys()==null?null:new Key(mapping.keys().confirmationId(),java.util.stream.IntStream.range(0,mapping.keys().sourcePaths().size())
-                            .mapToObj(index->new SavedPair(mapping.keys().sourcePaths().get(index),mapping.keys().targetPaths().get(index))).toList()))).toList(),ValidationExecutionService.Context.from(context),permission(value),observation(observations.read(value.task(),value.revision()).orElse(null))));
+                    savedKey(mapping, value.settings().full().method()))).toList(),ValidationExecutionService.Context.from(context),permission(value),observation(observations.read(value.task(),value.revision()).orElse(null))));
+    }
+    private static Key savedKey(ValidationTaskSpec.Mapping mapping, ValidationMethod method) {
+        var direct = mapping.keys();
+        if (direct != null) return savedKey(direct.confirmationId(), direct.sourcePaths(), direct.targetPaths());
+
+        var operator = mapping.operator();
+        if (method == ValidationMethod.COUNT || operator == null || operator.comparisonKey().isEmpty()
+                || operator.rules().isEmpty()) return null;
+
+        // A keyed operator stores the confirmation in its first frozen rule and the effective key in its binding.
+        var sourcePaths = operator.comparisonKey().stream().map(component -> component.binding().path()).toList();
+        var targetPaths = operator.target().physicalKey().stream().map(ValidationKeyBinding.Component::path).toList();
+        return savedKey(operator.rules().getFirst().version(), sourcePaths, targetPaths);
+    }
+    private static Key savedKey(String confirmationId, List<List<String>> sourcePaths, List<List<String>> targetPaths) {
+        return new Key(confirmationId, IntStream.range(0, sourcePaths.size())
+                .mapToObj(index -> new SavedPair(sourcePaths.get(index), targetPaths.get(index))).toList());
     }
     private Permission permission(ValidationTaskStore.Snapshot snapshot){
         var value=snapshot.full().permission();if(value==null)return null;var original=value.start();
@@ -173,13 +229,17 @@ public final class ValidationConfigurationService {
                 &&!(command!=null&&command.equals(current.commandId())&&current.revision()==checked.revision+1))throw new StaleDefinition();
         return current;
     }
-    private ValidationEvaluation.Request request(Checked checked,ValidationTaskStore.Snapshot previous,boolean inspectMetadata){
+    private ValidationEvaluation.Request request(Checked checked,ValidationTaskStore.Snapshot previous,boolean inspectMetadata,boolean readOnly){
         return new ValidationEvaluation.Request(new ValidationTaskStore.Selection(checked.task.pipelineId(),checked.choices.stream().map(ValidationEvaluation.Choice::outputId).distinct().toList()),
-                checked.choices,checked.method,checked.confirmations,previous==null?null:previous.comparison(),clock.instant().plusSeconds(45),inspectMetadata,previous==null?null:previous.settings().full().method());
+                checked.choices,checked.method,checked.confirmations,previous==null?null:previous.comparison(),clock.instant().plusSeconds(45),inspectMetadata,previous==null?null:previous.settings().full().method(),
+                readOnly && previous != null && !inspectMetadata);
     }
-    private static Side side(ValidationEvaluation.Side side){return new Side(side.nodeId(),side.sourceId(),side.database(),side.schema(),side.table(),side.modelVersion(),side.codecBinding(),side.countOperation(),
+    private static Side side(ValidationEvaluation.Side side) {
+        if (side == null) return null;
+        return new Side(side.nodeId(),side.sourceId(),side.database(),side.schema(),side.table(),side.modelVersion(),side.codecBinding(),side.countOperation(),
             side.fields().stream().map(field->new Field(field.name(),field.type(),field.keyDomain(),field.unavailableReason())).toList(),
-            side.candidates().stream().map(candidate->new Candidate(candidate.origin(),candidate.fields(),candidate.issues())).toList(),side.pipelineWriteKeyUnknown());}
+            side.candidates().stream().map(candidate->new Candidate(candidate.origin(),candidate.fields(),candidate.issues())).toList(),side.pipelineWriteKeyUnknown());
+    }
     private static ValidationSchedule requiredSchedule(Schedule value){if(value==null)throw invalid("schedule");return schedule(value);}
     private static ValidationSchedule schedule(Schedule value){
         if(value==null)return null;

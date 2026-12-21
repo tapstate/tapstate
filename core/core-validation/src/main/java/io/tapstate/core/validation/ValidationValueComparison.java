@@ -318,7 +318,7 @@ public final class ValidationValueComparison {
         return value == null;
     }
 
-    private static String logicalType(Object value) {
+    static String logicalType(Object value) {
         return value instanceof ValidationValues.Typed typed ? typed.logicalType() : representation(value);
     }
 

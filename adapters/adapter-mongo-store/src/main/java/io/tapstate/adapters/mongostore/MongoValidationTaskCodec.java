@@ -12,9 +12,11 @@ import org.bson.codecs.EncoderContext;
 import org.bson.io.BasicOutputBuffer;
 import java.time.Instant;
 import java.util.*;
+import com.mongodb.client.MongoDatabase;
 
 /** Explicit configuration encoding. Resource ids are values, never dynamic BSON field names. */
 final class MongoValidationTaskCodec {
+    static final int OPERATOR_FORMAT = 3;
     static final int MAX_TASK_BYTES = 256 * 1024;
     static final long MAX_PIPELINE_TASK_BYTES = 16L * 1024 * 1024;
     static final long MAX_CLUSTER_TASK_BYTES = 64L * 1024 * 1024;
@@ -22,10 +24,34 @@ final class MongoValidationTaskCodec {
     static final List<String> CONTROL_FIELDS = List.of("taskGeneration", "modes", "closed", "lastMutationId", "schedulingRevision", "schedulingCommandId");
     private MongoValidationTaskCodec() {}
 
+    // Permissions are bound to exact live database handles, never to names, settings or client input.
+    private static final Set<MongoDatabase> writers = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    static synchronized boolean canWrite(MongoDatabase database) {
+        return writers.contains(database);
+    }
+
+    static synchronized AutoCloseable permit(MongoDatabase config, MongoDatabase cache) {
+        if (config == null || cache == null || config == cache || writers.contains(config) || writers.contains(cache))
+            throw new IllegalStateException("validation database pair already in use or missing");
+        writers.add(config);
+        writers.add(cache);
+        return () -> {
+            synchronized (MongoValidationTaskCodec.class) {
+                writers.remove(config);
+                writers.remove(cache);
+            }
+        };
+    }
+
     record Definition(ValidationTaskSpec comparison, ValidationTaskStore.Settings settings) {}
 
     static Document initial(ValidationTaskStore.Create command) { return initial(command, true); }
     static Document initial(ValidationTaskStore.Create command, boolean covered) {
+        return initial(command, covered, null);
+    }
+    static Document initial(ValidationTaskStore.Create command, boolean covered, MongoDatabase database) {
+        requireWritable(command.comparison(), database);
         return new Document("_id", MongoValidationAdmissionStore.taskId(command.task())).append("formatVersion", covered ? 2 : 1)
                 .append("taskGeneration", command.task().generation().toString()).append("revision", 1L).append("closed", false)
                 .append("modes", new Document("full", initialMode(covered, 1L)).append("incremental", new Document("nextStartSequence", 1L)))
@@ -34,11 +60,26 @@ final class MongoValidationTaskCodec {
     }
 
     static Document update(Document previous, ValidationTaskStore.Snapshot current, ValidationTaskStore.Update command) {
-        var next = new Document(previous).append("revision", current.revision() + 1).append("lastMutationId", command.commandId().toString())
-                .append("definition", definition(command.comparison(), command.settings()));
-        next.remove(MongoValidationAdmissionStore.ALERT_REFUSAL_ORDER);
+        return update(previous, current, command, null);
+    }
+    static Document update(Document previous, ValidationTaskStore.Snapshot current, ValidationTaskStore.Update command, MongoDatabase database) {
+        requireWritable(command.comparison(), database);
+        var next = revise(previous,current,command.commandId(),definition(command.comparison(),command.settings()));
         if (command.settings().incremental().firstCheckDelayMillis() != current.settings().incremental().firstCheckDelayMillis())
             next.append("schedulingRevision", current.schedulingRevision() + 1).append("schedulingCommandId", command.commandId().toString());
+        return next;
+    }
+
+    static Document disableSchedule(Document previous,ValidationTaskStore.Snapshot current,UUID commandId) {
+        var definition = new Document(previous.get("definition",Document.class));
+        definition.put("full",new Document(definition.get("full",Document.class)).append("scheduleEnabled",false));
+        return revise(previous,current,commandId,definition);
+    }
+
+    private static Document revise(Document previous,ValidationTaskStore.Snapshot current,UUID commandId,Document definition) {
+        var next = new Document(previous).append("revision",current.revision()+1).append("lastMutationId",commandId.toString())
+                .append("definition",definition);
+        next.remove(MongoValidationAdmissionStore.ALERT_REFUSAL_ORDER);
         if (Integer.valueOf(2).equals(previous.get("formatVersion"))) {
             var modes = new Document(previous.get("modes", Document.class));
             modes.put("full", new Document(modes.get("full", Document.class)).append("scheduledAdmission", watermark(new ValidationTaskStore.ScheduledAdmission(current.revision() + 1, null, null, null))));
@@ -134,16 +175,44 @@ final class MongoValidationTaskCodec {
         } catch (NullPointerException | ClassCastException | IllegalArgumentException | java.time.DateTimeException | TapstateException invalid) { throw unreadable(); }
     }
 
+    static void requireWritable(ValidationTaskSpec spec) {
+        requireWritable(spec, null);
+    }
+
+    static void requireWritable(ValidationTaskSpec spec, MongoDatabase database) {
+        if (spec.hasOperatorBindings() && !canWrite(database)) throw writesDisabled(spec.pipelineId());
+    }
+
+    static void requireWritableReport(Document report, String pipelineId) {
+        requireWritableReport(report, pipelineId, null);
+    }
+
+    static void requireWritableReport(Document report, String pipelineId, MongoDatabase database) {
+        if (report.get("specSnapshot") instanceof Document snapshot && snapshot.get("comparison") instanceof Document comparison
+                && Integer.valueOf(OPERATOR_FORMAT).equals(comparison.get("formatVersion")) && !canWrite(database)) throw writesDisabled(pipelineId);
+    }
+
+    private static TapstateException writesDisabled(String pipelineId) {
+        return new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", pipelineId, "field", "validation", "rule", "operator comparison writes are disabled"), null);
+    }
+
     static Document comparison(ValidationTaskSpec spec) {
         var dependencies = spec.dependencyHashes().entrySet().stream()
                 .map(entry -> new Document("id", entry.getKey()).append("hash", entry.getValue())).toList();
-        int format = spec.mappings().stream().anyMatch(mapping -> mapping.keys() != null && mapping.keys().deferred()) ? 2 : 1;
+        boolean operator = spec.hasOperatorBindings();
+        int format = operator ? OPERATOR_FORMAT
+                : spec.mappings().stream().anyMatch(mapping -> mapping.keys() != null && mapping.keys().deferred()) ? 2 : 1;
         return new Document("formatVersion", format).append("pipelineId", spec.pipelineId()).append("mappingRevision", spec.mappingRevision())
                 .append("comparisonRulesVersion", spec.comparisonRulesVersion()).append("dependencies", dependencies)
-                .append("mappings", spec.mappings().stream().map(mapping -> new Document("mappingId", mapping.mappingId())
-                        .append("outputKind", mapping.outputKind().name()).append("outputId", mapping.outputId())
-                        .append("source", table(mapping.source())).append("target", table(mapping.target()))
-                        .append("keys", encodeKeys(mapping.keys()))).toList())
+                .append("mappings", spec.mappings().stream().map(mapping -> {
+                    var row = new Document("mappingId", mapping.mappingId())
+                            .append("outputKind", mapping.outputKind().name()).append("outputId", mapping.outputId())
+                            .append("source", table(mapping.source())).append("target", table(mapping.target()))
+                            .append("keys", encodeKeys(mapping.keys()));
+                    if (operator) row.append("operator", mapping.operator() == null ? null : operator(mapping.operator()));
+                    return row;
+                }).toList())
                 .append("fingerprint", spec.fingerprint());
     }
 
@@ -151,7 +220,7 @@ final class MongoValidationTaskCodec {
         try {
             fields(row, "formatVersion", "pipelineId", "mappingRevision", "comparisonRulesVersion", "dependencies", "mappings", "fingerprint");
             int format = integer(row, "formatVersion");
-            if (format != 1 && format != 2) throw unreadable();
+            if (format != 1 && format != 2 && format != OPERATOR_FORMAT) throw unreadable();
             var dependencies = new TreeMap<String, String>();
             for (var value : documents(row, "dependencies", 1024)) {
                 fields(value, "id", "hash");
@@ -159,10 +228,11 @@ final class MongoValidationTaskCodec {
             }
             var mappings = new ArrayList<ValidationTaskSpec.Mapping>();
             for (var value : documents(row, "mappings", ValidationTaskSpec.MAX_MAPPINGS)) {
-                fields(value, "mappingId", "outputKind", "outputId", "source", "target", "keys");
+                if (format == OPERATOR_FORMAT) fields(value, "mappingId", "outputKind", "outputId", "source", "target", "keys", "operator");
+                else fields(value, "mappingId", "outputKind", "outputId", "source", "target", "keys");
                 var keys = value.get("keys", Document.class); ValidationTaskSpec.Keys bound = null;
                 if (keys != null) {
-                    if (format == 2 && keys.containsKey("sourcePaths")) {
+                    if (format != 1 && keys.containsKey("sourcePaths")) {
                         fields(keys, "confirmationId", "sourcePaths", "targetPaths");
                         bound = ValidationTaskSpec.Keys.deferred(keys.getString("confirmationId"), paths(keys, "sourcePaths"), paths(keys, "targetPaths"));
                     } else {
@@ -170,13 +240,68 @@ final class MongoValidationTaskCodec {
                         bound = new ValidationTaskSpec.Keys(keys.getString("confirmationId"), keys(keys, "source"), keys(keys, "target"));
                     }
                 }
+                var operator = value.get("operator", Document.class);
                 mappings.add(new ValidationTaskSpec.Mapping(value.getString("mappingId"), ValidationTaskSpec.OutputKind.valueOf(value.getString("outputKind")),
-                        value.getString("outputId"), table(value.get("source", Document.class)), table(value.get("target", Document.class)), bound));
+                        value.getString("outputId"), table(value.get("source", Document.class)), table(value.get("target", Document.class)),
+                        bound, operator == null ? null : operator(operator)));
             }
             var result = new ValidationTaskSpec(row.getString("pipelineId"), dependencies, number(row, "mappingRevision"), row.getString("comparisonRulesVersion"), mappings);
             if (!comparison(result).equals(row)) throw unreadable();
             return result;
         } catch (NullPointerException | ClassCastException | IllegalArgumentException | java.time.DateTimeException | TapstateException invalid) { throw unreadable(); }
+    }
+
+    private static Document operator(ValidationOperatorBinding binding) {
+        var document = new Document("source", side(binding.source())).append("target", side(binding.target()))
+                .append("comparisonKey", binding.comparisonKey().stream().map(component -> new Document("origin", component.origin().name())
+                        .append("stepId", component.stepId()).append("binding", keys(List.of(component.binding())).getFirst())).toList())
+                .append("relations", binding.relations().stream().map(MongoValidationTaskCodec::relation).toList())
+                .append("rules", binding.rules().stream().map(rule -> new Document("stepId", rule.stepId())
+                        .append("kind", rule.kind()).append("version", rule.version()).append("digest", rule.digest())).toList());
+        if (!binding.branches().isEmpty()) document.append("branches",binding.branches().stream()
+                .map(branch->new Document("table",table(branch.table())).append("read",side(branch.read()))).toList());
+        return document;
+    }
+
+    private static Document relation(ValidationOperatorBinding.Relation relation) {
+        var entry = new Document("id", relation.id())
+                        .append("parentId", relation.parentId()).append("path", relation.path()).append("shape", relation.shape().name())
+                        .append("source", table(relation.source())).append("parentKey", keys(relation.parentKey()))
+                        .append("lookupKey", keys(relation.lookupKey())).append("sourceMemberKey", keys(relation.sourceMemberKey()))
+                        .append("targetMemberKey", keys(relation.targetMemberKey())).append("artifactHash", relation.artifactHash())
+                        .append("capabilityHash", relation.capabilityHash());
+        if (relation.hasDistinctPhysicalKey()) entry.append("sourcePhysicalKey", keys(relation.sourcePhysicalKey()));
+        return entry;
+    }
+
+    private static ValidationOperatorBinding operator(Document value) {
+        var components = documents(value, "comparisonKey", ValidationKey.MAX_COMPONENTS).stream()
+                .map(entry -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.valueOf(entry.getString("origin")),
+                        entry.getString("stepId"), key(entry.get("binding", Document.class)))).toList();
+        var relations = documents(value, "relations", ValidationOperatorBinding.MAX_RELATIONS).stream()
+                .map(entry -> new ValidationOperatorBinding.Relation(entry.getString("id"), entry.getString("parentId"), strings(entry, "path", 32),
+                        ValidationOperatorBinding.Shape.valueOf(entry.getString("shape")), table(entry.get("source", Document.class)),
+                        keys(entry, "parentKey"), keys(entry, "lookupKey"), keys(entry, "sourceMemberKey"), keys(entry, "targetMemberKey"),
+                        entry.getString("artifactHash"), entry.getString("capabilityHash"),
+                        keys(entry, entry.containsKey("sourcePhysicalKey") ? "sourcePhysicalKey" : "sourceMemberKey"))).toList();
+        var rules = documents(value, "rules", ValidationOperatorBinding.MAX_RULES).stream()
+                .map(entry -> new ValidationOperatorBinding.Rule(entry.getString("stepId"), entry.getString("kind"),
+                        entry.getString("version"), entry.getString("digest"))).toList();
+        return new ValidationOperatorBinding(side(value.get("source", Document.class)), side(value.get("target", Document.class)),
+                components, relations, rules, value.containsKey("branches") ?
+                documents(value,"branches",ValidationOperatorBinding.MAX_RELATIONS).stream().map(entry->
+                        new ValidationOperatorBinding.Branch(table(entry.get("table",Document.class)),
+                                side(entry.get("read",Document.class)))).toList() : List.of());
+    }
+
+    private static Document side(ValidationOperatorBinding.Side value) {
+        return new Document("strategy", value.strategy().name()).append("physicalKey", keys(value.physicalKey()))
+                .append("artifactHash", value.artifactHash()).append("capabilityHash", value.capabilityHash());
+    }
+
+    private static ValidationOperatorBinding.Side side(Document value) {
+        return new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.valueOf(value.getString("strategy")),
+                keys(value, "physicalKey"), value.getString("artifactHash"), value.getString("capabilityHash"));
     }
 
     private static Document encodeKeys(ValidationTaskSpec.Keys value) {
@@ -230,14 +355,16 @@ final class MongoValidationTaskCodec {
     }
     private static List<ValidationKeyBinding.Component> keys(Document row, String name) {
         var result = new ArrayList<ValidationKeyBinding.Component>();
-        for (var value : documents(row, name, ValidationKey.MAX_COMPONENTS)) {
-            fields(value, "path", "domain", "numericPolicy", "logicalTypes");
-            var path = strings(value, "path", 32); var types = strings(value, "logicalTypes", 32);
-            if (new HashSet<>(types).size() != types.size()) throw unreadable();
-            result.add(new ValidationKeyBinding.Component(path, ValidationKey.Kind.valueOf(value.getString("domain")), Set.copyOf(types),
-                    ValidationKeyBinding.NumericPolicy.valueOf(value.getString("numericPolicy"))));
-        }
+        for (var value : documents(row, name, ValidationKey.MAX_COMPONENTS)) result.add(key(value));
         return result;
+    }
+
+    private static ValidationKeyBinding.Component key(Document value) {
+        fields(value, "path", "domain", "numericPolicy", "logicalTypes");
+        var path = strings(value, "path", 32); var types = strings(value, "logicalTypes", 32);
+        if (new HashSet<>(types).size() != types.size()) throw unreadable();
+        return new ValidationKeyBinding.Component(path, ValidationKey.Kind.valueOf(value.getString("domain")), Set.copyOf(types),
+                ValidationKeyBinding.NumericPolicy.valueOf(value.getString("numericPolicy")));
     }
     private static Document schedule(ValidationSchedule schedule) {
         if (schedule == null) return null;

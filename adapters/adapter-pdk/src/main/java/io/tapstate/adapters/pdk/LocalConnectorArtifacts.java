@@ -540,11 +540,24 @@ public final class LocalConnectorArtifacts implements ConnectorProvisioner, Conn
         return directory.resolve(hash + ".jar");
     }
 
+    // Only byte-derived strings survive consecutive resolutions. Selection, file verification
+    // and loader acquisition remain live. All calls to load hold the installation monitor.
+    private static final int MAX_RETAINED_SPEC_CHARS = 256 * 1024;
+    private record InspectionResult(String hash, IntrospectedConnector details) {}
+    private InspectionResult lastInspection;
+
     private ConnectorRef load(Installed value) {
         String id = value.registration().connectorId();
         String hash = value.metadata().sha256();
         verifyHash(value.file(), id, hash);
-        return reference(value.file(), hash, introspector.introspect(List.of(value.file())));
+        var inspected = lastInspection;
+        if (inspected == null || !hash.equals(inspected.hash())) {
+            inspected = new InspectionResult(hash, introspector.introspect(List.of(value.file())));
+            // Do not associate a descriptor with the earlier digest if the file changed during inspection.
+            verifyHash(value.file(), id, hash);
+            lastInspection = inspected.details().spec().length() <= MAX_RETAINED_SPEC_CHARS ? inspected : null;
+        }
+        return reference(value.file(), hash, inspected.details());
     }
 
     private ConnectorRef reference(Path file, String hash, IntrospectedConnector details) {

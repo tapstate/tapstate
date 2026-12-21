@@ -145,6 +145,7 @@ public final class ValidationNestTargetArray {
         Finding cause = new Finding(kind, new Location(parent.root(), new ArrayList<>(position)));
         Location scope = new Location(parent.root(), new ArrayList<>(arrayPath));
         root.finding(cause, Optional.empty(), Optional.of(sample));
+        if(kind==Kind.TARGET_KEY_INVALID)root.unboundMember(cause,arrayPath,(Integer)position.get(arrayPath.size()),sample);
         // Missing element identity prevents membership matching, even when its payload is readable.
         root.notApplicable(Check.STRUCTURE, scope, cause);
         if (root.method() == ValidationMethod.FULL_COLUMN) root.notApplicable(Check.VALUES, scope, cause);

@@ -10,6 +10,10 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.CaptureCachePreparations;
+import io.tapstate.spi.store.CaptureCreationResult;
+import io.tapstate.spi.store.CapturePreparationRequest;
+import io.tapstate.spi.store.CaptureStatePreparations;
 import io.tapstate.spi.store.WorkloadClaimStore;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -34,6 +38,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     private final MongoConnection connection;
     private final com.mongodb.client.MongoClient client;
     private final com.mongodb.client.MongoDatabase database;
+    AutoCloseable permitOperatorValidation(com.mongodb.client.MongoDatabase config) {
+        businessActive();
+        return MongoValidationTaskCodec.permit(config, database);
+    }
     private final MongoClaimOperations claimOperations;
     private final MongoStructureProof structures = new MongoStructureProof();
     private final java.util.concurrent.atomic.AtomicReference<Set<SystemCollections>> inspectedCollections =
@@ -303,6 +311,25 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoCacheCloudSessionStore(facts(scope), connection.database(), budget);
     }
 
+    /** Check exact CACHE inputs between CONFIG transactions, before reserving a new shared capture. */
+    public static CaptureCreationResult issueSharedCapture(CaptureStatePreparations configuration,
+            CaptureCachePreparations cache, CapturePreparationRequest request, String startupChain) {
+        if (startupChain != null) {
+            var scope = request.pipeline();
+            MongoCaptureCancellation.resume(configuration, cache,
+                    new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()),
+                    io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(startupChain));
+        }
+        try {
+            return startupChain == null ? configuration.issueFirstCreate(request)
+                    : configuration.issueForStartup(request, startupChain);
+        } catch (MongoPipelineStateRebuilds.StartProofMismatch mismatch) {
+            if (!(configuration instanceof MongoCaptureStatePreparations config)
+                    || !(cache instanceof MongoCaptureCachePreparations preparations)) throw mismatch;
+            return config.issueFirstCreate(request, preparations.matchingTarget(request));
+        }
+    }
+
     /** Verifies a fixed business identity and its schema; individual facets verify their own structures. */
     public io.tapstate.spi.store.CaptureCachePreparations capturePreparations(CacheBusinessScope scope,Runnable requireActive) {
         Objects.requireNonNull(requireActive,"requireActive");return new MongoCaptureCachePreparations(client,database,scope,targetFingerprint,() -> {businessActive();requireActive.run();},rateRetention);
@@ -354,6 +381,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 && "READY".equals(validation.getString("phase"))) required.addAll(MongoValidationSchema.CACHE);
         var selected = java.util.EnumSet.copyOf(required);
         selected.add(SystemCollections.SRS_CDC_CAPABILITIES);
+        selected.add(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS);
         var result = new ArrayList<>(MongoStructureInspection.inspect(database,
                 MongoStructureInspection.namespaces(selected, required, rateRetention), budget));
         var scope = new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation());

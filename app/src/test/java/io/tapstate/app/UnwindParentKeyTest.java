@@ -66,6 +66,52 @@ class UnwindParentKeyTest {
     }
 
     @Test
+    void declaredArraysExpandBothChangeImagesWhileIdenticalTextStaysOneValue() throws Exception {
+        var expand = step("expand", "orders", unwind("seq", null));
+        var old = Map.<String,Object>of("o_id", 1L, "items", new io.tapstate.core.event.ConvertedValue("[1,2]", null));
+        var now = Map.<String,Object>of("o_id", 1L, "items", "[3]");
+        try (var json = StoreBackedDagSource.transformPort(expand, List.of("o_id"), null, true).get();
+             var ordinary = StoreBackedDagSource.transformPort(expand, List.of("o_id")).get()) {
+            var read = Envelope.read(1L, "orders", old, null);
+            assertThat(ordinary.transform(read)).singleElement().satisfies(row ->
+                    assertThat(row.after().get("items")).isSameAs(old.get("items")));
+            assertThat(json.transform(read)).extracting(row -> row.after().get("items")).containsExactly(1L, 2L);
+            var update = json.transform(new Envelope(Op.UPDATE, 2L, "orders", old, now, null));
+            assertThat(update).extracting(Envelope::op).containsExactly(Op.DELETE, Op.UPDATE);
+            assertThat(update.getFirst().before()).containsEntry("seq", 1L).containsEntry("items", 2L);
+            assertThat(update.getLast().before()).containsEntry("items", 1L);
+            assertThat(update.getLast().after()).containsEntry("items", 3L);
+            assertThat(json.transform(new Envelope(Op.DELETE, 3L, "orders", old, null, null))).hasSize(2);
+            assertThat(json.transform(Envelope.read(4L, "orders", Map.of("o_id", 1L, "items", "[]"), null))).isEmpty();
+            var scalar = Envelope.read(5L, "orders", Map.of("o_id", 1L, "items", "\"[1,2]\""), null);
+            assertThat(json.transform(scalar)).singleElement().satisfies(row ->
+                    assertThat(row.after()).containsEntry("items", "\"[1,2]\""));
+        }
+    }
+
+    @Test
+    void expandedJsonMembersCrossTheEnvelopeTransportWithNullAndExactNumbers() throws Exception {
+        com.hazelcast.internal.serialization.InternalSerializationService service = new com.hazelcast.internal.serialization.impl.DefaultSerializationServiceBuilder()
+                .setConfig(new com.hazelcast.config.Config().getSerializationConfig()
+                        .addSerializerConfig(new com.hazelcast.config.SerializerConfig().setTypeClass(Envelope.class)
+                                .setImplementation(new io.tapstate.runtime.engine.EnvelopeSerializer())))
+                .build();
+        var expand = step("expand", "orders", unwind("seq", null));
+        try (var port = StoreBackedDagSource.transformPort(expand, List.of("o_id"), null, true).get()) {
+            var row = Envelope.read(1L, "orders", Map.of("o_id", 1L, "items",
+                    "[null,{\"nested\":[18446744073709551615,1.2300,null]}]"), null);
+            var expanded = port.transform(row);
+            assertThat(expanded).hasSize(2);
+            for (Envelope event : expanded) {
+                Envelope decoded = service.toObject(service.toData(event));
+                assertThat(decoded).isEqualTo(event);
+            }
+        } finally {
+            service.dispose();
+        }
+    }
+
+    @Test
     @DisplayName("an expansion reading a table directly is told that table's discovered key")
     void aTableIsReadForItsDiscoveredKey() {
         Step.Inline expand = step("expand", "orders", unwind("item_no", null));

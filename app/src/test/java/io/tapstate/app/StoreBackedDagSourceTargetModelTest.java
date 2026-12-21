@@ -1895,6 +1895,88 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aUnionPreparesOneCompatibleTargetWithoutClaimingBranchKeysAreUniqueAcrossAppends() {
+        for (boolean reordered : List.of(false, true)) {
+            for (boolean projected : List.of(false, true)) verifyUnionTargets(projected, reordered);
+        }
+    }
+
+    @Test
+    void unionStillRequiresDistinctMatchingColumnsAndOrderedUpsertKeys() {
+        var sync = new SyncElement("out", "dest", io.tapstate.core.model.WriteMode.UPSERT, null, null);
+        var union = Step.inline("merged", FromClause.list(FromRef.literal("left.orders"), FromRef.literal("right.orders")),
+                new TransformBody.Union(), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("left"), SourceRef.bare("right")),
+                List.of(union), null, new ServeBlock.Inline(null, FromRef.literal("merged"), List.of(sync), null, null),
+                null, null);
+        var id = new TargetField("id", "int", true);
+        var tenant = new TargetField("tenant", "int", true);
+        var score = new TargetField("score", "int", false);
+        var label = new TargetField("label", "varchar", false);
+        var left = new TargetTable("orders", List.of(id, tenant, score, label));
+        for (var fields : List.of(List.of(tenant, id, label, score), List.of(id, tenant, label, label),
+                List.of(id, tenant, label, new TargetField("score", "varchar", false)),
+                List.of(id, tenant, label, new TargetField("points", "int", false)))) {
+            var right = new TargetTable("orders", fields);
+            for (var order : List.of(List.of("left.orders", "right.orders"), List.of("right.orders", "left.orders"))) {
+                assertThatThrownBy(() -> TargetModelResolver.syncTargets(pipeline,
+                        Map.of("left.orders", left, "right.orders", right), order, sync, Map.of()))
+                        .as("%s in %s", fields, order).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION));
+            }
+        }
+    }
+
+    private void verifyUnionTargets(boolean projected, boolean reordered) {
+        for (var mode : io.tapstate.core.model.WriteMode.values()) {
+            InMemoryStorePort store = new InMemoryStorePort();
+            for (String id : List.of("left", "right")) {
+                String spelling = id.equals("left") ? "integer" : "int";
+                store.artifacts().save(new SourceResource(id, null, "fixture", Map.of("host", id),
+                        SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+                var key = new SourceField("id", spelling, io.tapstate.core.common.TapstateType.INT64);
+                var score = new SourceField("score", spelling, io.tapstate.core.common.TapstateType.INT64);
+                var label = new SourceField("label", "varchar", io.tapstate.core.common.TapstateType.STRING);
+                var fields = List.of(key, score);
+                if (reordered) fields = id.equals("left") ? List.of(key, score, label) : List.of(key, label, score);
+                store.schemas().save(discovered(id, "fixture", new SourceTable("orders", fields, List.of("id"),
+                        List.of(new io.tapstate.spi.store.SourceIndex("unique_score", List.of("score"), true)))));
+            }
+            store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+            var sync = new SyncElement("out", "dest", mode, null, null);
+            var union = Step.inline("merged", FromClause.list(FromRef.literal("left.orders"), FromRef.literal("right.orders")),
+                    new TransformBody.Union(), null);
+            var projection = Step.inline("projected", FromClause.list(FromRef.literal("merged")),
+                    new TransformBody.MapProjection(Map.of("tag", io.tapstate.core.model.FieldRule.literal("checked"))), null);
+            store.artifacts().save(new PipelineResource("p", null, List.of(SourceRef.bare("left"), SourceRef.bare("right")),
+                    projected ? List.of(union, projection) : List.of(union), null,
+                    new ServeBlock.Inline(null, FromRef.literal(projected ? "projected" : "merged"), List.of(sync), null, null),
+                    null, null));
+            OpenRingGenerations.forSources(store, "left", "right");
+            Map<String, TargetTable> bound = new LinkedHashMap<>();
+            var plan = new StoreBackedDagSource(store, capturingMapBinder(bound)).plannedDagFor("p", null);
+            assertThat(bound).containsOnlyKeys("left.orders", "right.orders");
+            assertThat(bound.values().stream().distinct()).hasSize(1);
+            var target = bound.get("left.orders");
+            if (reordered) {
+                assertThat(target.fields()).extracting(field -> field.name()).containsSubsequence("id", "score", "label");
+            }
+            var expected = mode == io.tapstate.core.model.WriteMode.APPEND ? List.<String>of() : List.of("id");
+            assertThat(target.writeKey()).isEqualTo(expected);
+            String vertex = PipelineDagBuilder.serveVertex(sync, 0);
+            if (mode == io.tapstate.core.model.WriteMode.UPSERT) {
+                assertThat(plan.shape().sinkTargetsOf(vertex)).isEqualTo(Map.of(
+                        "left.orders", new SinkTarget("orders", expected),
+                        "right.orders", new SinkTarget("orders", expected)));
+            } else {
+                assertThat(plan.shape().isNative(vertex)).isFalse();
+                assertThat(target.indexes()).noneMatch(TargetIndex::unique);
+                assertThat(target.fields()).noneMatch(TargetField::primaryKey);
+            }
+        }
+    }
+
+    @Test
     void qualified_sync_renames_keep_same_table_sources_in_distinct_targets() {
         for (List<String> sourceIds : List.of(List.of("left", "right"), List.of("right", "left"))) {
             InMemoryStorePort store = new InMemoryStorePort();

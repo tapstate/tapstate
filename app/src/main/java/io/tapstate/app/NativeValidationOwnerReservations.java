@@ -28,7 +28,14 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private static final int MAX_PIPELINES = 64, MAX_OPERATIONS = 128;
     private static final long HANDOFF_NANOS = Duration.ofSeconds(30).toNanos();
     private static final ValidationLocalBudget.Amount CONTROL_ENVELOPE=new ValidationLocalBudget.Amount(64L*1024,1,0,0);
-    @FunctionalInterface interface Startup {StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec);}
+    record StartupCheck(Request original, Runnable active) {}
+    @FunctionalInterface interface Startup {
+        StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec);
+        default StartupGate inspect(ValidationSavedDeclarations saved, ValidationRunSpec spec,
+                                    ValidationMemberResources.Metadata retained, StartupCheck check){
+            return inspect(saved,spec);
+        }
+    }
     record StartupGate(boolean controlOnly,Supplier<ValidationRunLifecycle.Readiness> current){
         StartupGate{Objects.requireNonNull(current);}
         static StartupGate ready(){return new StartupGate(false,()->ValidationRunLifecycle.Readiness.READY);}
@@ -139,7 +146,19 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     @Override public Result reserve(Request request) { return reserve(request, false); }
 
     @Override public Result reserve(Request request, boolean manualCountHint) {
-        requireActive();var attempt=new ReserveAttempt(request, manualCountHint);var failures=new ValidationFailureLatch();
+        return reserve(request, manualCountHint ? ManualStart.COUNT : ManualStart.NONE);
+    }
+
+    @Override public Result reserveManualRows(Request request) {
+        return reserve(request, ManualStart.DIRECT_FULL);
+    }
+
+    @Override public Result reserveManualOperators(Request request) {
+        return reserve(request, ManualStart.OPERATOR_FULL);
+    }
+
+    private Result reserve(Request request, ManualStart start) {
+        requireActive();var attempt=new ReserveAttempt(request, start);var failures=new ValidationFailureLatch();
         var local=pipeline(request.pipeline());attempt.local=local;
         if(!local.lock.tryLock()){unpin(local);return new Result(Outcome.BUSY,null,null);}
         Result result=null;Throwable bodyFailure=null,cleanupFailure=null;
@@ -156,12 +175,15 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     /** One caller owns preparation and cleanup; failures escape only after lock and pin release. */
     private final class ReserveAttempt {
         private final Request request;
-        private final boolean manualCountHint;
+        private final ManualStart start;
         private Pipeline local;private Reservation operation;private Handoff handoff;
-        private ReserveAttempt(Request request, boolean manualCountHint){this.request=request;this.manualCountHint=manualCountHint;}
+        private ReserveAttempt(Request request, ManualStart start){
+            this.request=request;this.start=start;
+        }
         private Result prepare(){
             try {
-                boolean manualCount = manualCountHint && request.mode().equals("FULL");
+                boolean manualCount = start == ManualStart.COUNT && request.mode().equals("FULL");
+                boolean manualRows = start == ManualStart.DIRECT_FULL;
                 var replacementGeneration = discardStaleLifetime(local, manualCount);
                 reap(local);
                 for(var previous:local.operations.values())if(sameBlock(previous.request,request)&&previous.blocked.contains(request.command()))
@@ -180,7 +202,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 operation = new Reservation(local, request);operation.previous=handoff==null?null:handoff.receipt();operation.blocked=handoff==null?Set.of():handoff.blocked();local.operations.put(key, operation);
                 operation.preparing = true;
                 // The coordinator read the exact task revision. The retained input read below still verifies the method.
-                int frames = manualCount ? 1 : retainedFrames(request);
+                int frames = manualCount ? 1 : manualRows ? 2 : retainedFrames(request);
                 Owner borrowed=null;long borrowedGeneration=0;
                 if(frames==2&&local.owner!=null&&!local.owner.retired.get()&&local.owner.lease.authorized()){
                     var current=local.owner;
@@ -189,12 +211,15 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         if(operation.quotaMetadata!=null){borrowed=current;borrowedGeneration=current.countingGeneration;frames=1;}
                     }
                 }
-                var metadata=resources.admitRetainedMetadataAfterControls(frames,Math.max(1,HANDOFF_NANOS-(handoffClock.getAsLong()-operation.created)),NativeValidationOwnerReservations.this::requireActive,operation.cancelled::get);operation.metadata=metadata.getFirst();
+                var metadata = resources.admitRetainedMetadataAfterControls(frames,
+                        Math.max(1, HANDOFF_NANOS - (handoffClock.getAsLong() - operation.created)),
+                        NativeValidationOwnerReservations.this::requireActive, operation.cancelled::get, !manualRows);
+                operation.metadata = metadata.getFirst();
                 if(metadata.size()==2)operation.quotaMetadata=metadata.getLast();
                 var task = task(request);
                 Runnable active = NativeValidationOwnerReservations.this::requireActive;
                 var definitions = manualCount ? null : configuration.validationTasks(active);
-                if (manualCount) {
+                if (manualCount || manualRows) {
                     var inputs = configuration.boundValidationInputs(task, request.configurationRevision(), active);
                     if (inputs.isEmpty()) return operation.reject();
                     var boundInputs = inputs.orElseThrow();
@@ -206,18 +231,32 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                             configuration.bindings().load().orElseThrow(() -> unauthorized(request.pipeline())).defaultSourceId());
                 }
                 var saved = operation.declarations.original().task();
+                if(request.mode().equals("FULL")&&saved.comparison().hasOperatorBindings()&&!configuration.operatorValidationWritesEnabled())
+                    throw new TapstateException(ValidationError.FULL_WRITE_DISABLED,Map.of("pipeline",request.pipeline()),null);
                 operation.spec = new ValidationRunSpec(saved.comparison(), ValidationMode.valueOf(request.mode()),
                         request.mode().equals("FULL") ? saved.settings().full().method() : ValidationMethod.FULL_COLUMN);
                 if(needsQuota(operation.spec)!=(operation.quotaMetadata!=null))return operation.reject();
+                if (manualRows && (operation.spec.mode() != ValidationMode.FULL
+                        || operation.spec.method() != ValidationMethod.FULL_COLUMN || operation.spec.task().hasOperatorBindings()))
+                    return operation.reject();
                 var selected = saved.mode(operation.spec.mode());
                 if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return operation.reject();
                 if (selected.nextStartSequence() != request.startSequence()) return operation.reject();
-                operation.startup=startup.inspect(operation.declarations,operation.spec);operation.dataEnvelope=envelope(saved,operation.spec);
+                operation.startup = startup.inspect(operation.declarations, operation.spec, operation.metadata, new StartupCheck(request, () -> {
+                    requireActive();
+                    if (operation.cancelled.get()) throw new NativeValidationCancellation(node.get().owner().nodeId());
+                }));
+                operation.dataEnvelope=envelope(saved,operation.spec);
                 operation.unbound = resources.reserve(operation.startup.controlOnly()?CONTROL_ENVELOPE:operation.dataEnvelope, operation.startup.controlOnly()?0:1);
                 operation.claimUncertain = true;
                 if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))
                     throw unauthorized(local.pipeline);
-                var selectedOwner = ensureOwner(local, manualCount);
+                boolean operatorFull = start == ManualStart.OPERATOR_FULL && operation.spec.mode() == ValidationMode.FULL
+                        && operation.spec.method() == ValidationMethod.FULL_COLUMN && saved.comparison().hasOperatorBindings();
+                // A shared owner claim does not grant direct-row startup, control or report semantics.
+                operation.directFull = manualRows;
+                operation.manualOperator = operatorFull;
+                var selectedOwner = ensureOwner(local, manualCount, manualRows || operatorFull ? start : ManualStart.NONE);
                 operation.claimUncertain = false;
                 if (selectedOwner == null) return operation.redirect();
                 var owner = selectedOwner.owner();
@@ -228,7 +267,9 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if(operation.quotaMetadata!=null){owner.quotaMetadata=operation.quotaMetadata;owner.quotaGeneration=owner.countingGeneration;}
                 if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
                     throw invalid("owner.obsoletePermissions");
-                if (!manualCount || needsQuota(operation.spec)) {
+                if ((!manualCount || needsQuota(operation.spec))
+                        && !(manualRows && local.access.settledManualHistory(node.get(), saved, operation.spec))
+                        && !(operatorFull && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
                     NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
                             known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
                 }
@@ -309,8 +350,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             return new ValidationReportAdmission.Start(task(request),request.configurationRevision(),request.startSequence(),request.command().toString(),identity);
         }finally{local.lock.unlock();unpin(local);}
     }
-    record Pending(boolean stopped,boolean drained,ValidationRunState terminal,boolean admitted,String reason) {
-        Pending(boolean stopped,boolean drained){this(stopped,drained,null,false,null);}
+    record Pending(boolean stopped,boolean drained,ValidationRunState terminal,boolean admitted,String reason,String stopReason) {
+        Pending(boolean stopped,boolean drained){this(stopped,drained,null,false,null,null);}
     }
     /** Exact existing handoff only; missing status never creates a Pipeline registry or native authority. */
     Optional<Pending> pending(Request request,ValidationOwner expected,boolean stop){
@@ -330,7 +371,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                     ||!original.bound.budget().identity().owner().equals(expected))return Optional.empty();
             // This is an immutable local receipt, not authority to resume or control a retired run.
             if(original.completed&&original.terminal!=null)return Optional.of(new Pending(original.terminal==ValidationRunState.STOPPED,
-                    original.bound.fullyReleased(),original.terminal,original.terminalAdmitted,original.reason));
+                    original.bound.fullyReleased(),original.terminal,original.terminalAdmitted,original.reason,original.stopReason));
             synchronized(original){
                 if(!original.preparing&&!original.unknown&&!original.claimUncertain&&!original.activated&&original.cancelled.get()
                         &&original.metadata==null&&original.bound.fullyReleased())return Optional.of(new Pending(true,true));
@@ -371,11 +412,12 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
 
     private record SelectedOwner(Owner owner, boolean obsoleteChecked) {}
 
-    private SelectedOwner ensureOwner(Pipeline local, boolean manualCount) {
+    private SelectedOwner ensureOwner(Pipeline local, boolean manualCount, ManualStart rowStart) {
         var current = local.owner;
         if (current != null && !current.retired.get() && current.lease.authorized()) {
-            if (current.countingGeneration == 0) return initializeOwner(local, current, manualCount);
-            var observed = closedCountLedger(current, manualCount);
+            if (current.countingGeneration == 0) return initializeOwner(local, current, manualCount, rowStart);
+            var observed = rowStart != ManualStart.NONE ? access(local).settledRowLedger(current.lease.owner())
+                    : closedCountLedger(current, manualCount);
             if (observed.isPresent()) {
                 var ledger = observed.orElseThrow();
                 if (!current.lease.owner().equals(ledger.owner()) || ledger.countingGeneration() != current.countingGeneration)
@@ -386,7 +428,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         && snapshot.countingGeneration() == current.countingGeneration)) return new SelectedOwner(current, false);
             }
             current.retire();
-            if (!manualCount) current.lease.close();
+            if (!manualCount && rowStart == ManualStart.NONE) current.lease.close();
             local.owner = null;
         } else if (current != null) { current.retire(); local.owner = null; }
         var actualNode = node.get();
@@ -414,6 +456,17 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             granted = tenure.claim();
             claims = new ClusterWorkloadClaims(tenure.claims(), membership);
             countAccess = tenure.access();
+        } else if (rowStart != ManualStart.NONE) {
+            // The ordinary validation claim store advances both generations in one fenced write.
+            // Keep the row quota, report birth and STARTING transition separate from COUNT.
+            claims = new ClusterWorkloadClaims(access.claims(), membership);
+            var topology = membership.committed();
+            if (topology == null) throw unauthorized(local.pipeline);
+            askedAt = System.nanoTime();
+            var acquired = claims.acquireValidationExecution(key, actualNode.owner(), topology.revision(), ttl);
+            if (acquired.isEmpty()) return null;
+            if (!topology.equals(membership.committed())) throw unauthorized(local.pipeline);
+            granted = acquired.orElseThrow();
         } else {
             claims = new ClusterWorkloadClaims(access.claims(), membership);
             var previous = claims.read(key);
@@ -436,12 +489,16 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         owner.countAccess = countAccess;
         local.owner = owner;
         owner.lease.maintain(timers.renewals, timers.deadlines, renewal, Duration.ofMillis(250)); owner.lease.require();
-        return initializeOwner(local, owner, manualCount);
+        return initializeOwner(local, owner, manualCount, rowStart);
     }
 
-    private SelectedOwner initializeOwner(Pipeline local, Owner owner, boolean manualCount) {
-        if (!closeObsolete(local, owner, manualCount)) throw invalid("owner.obsoletePermissions");
-        var observed = closedCountLedger(owner, manualCount);
+    private SelectedOwner initializeOwner(Pipeline local, Owner owner, boolean manualCount, ManualStart rowStart) {
+        var observed = rowStart != ManualStart.NONE ? access(local).settledRowLedger(owner.lease.owner()) : Optional.<MongoConfigurationDomain.ValidationAccess.ClosedCountLedger>empty();
+        if (observed.isEmpty()) {
+            if (!closeObsolete(local, owner, manualCount)) throw invalid("owner.obsoletePermissions");
+            observed = closedCountLedger(owner, manualCount);
+        }
+        owner.lease.require();
         if (observed.isPresent()) {
             long generation = observed.orElseThrow().countingGeneration();
             if (generation == Long.MAX_VALUE) throw invalid("owner.countingGeneration");
@@ -450,8 +507,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         }
         var control = ownerControl(local, owner, manualCount);
         var snapshot = control.snapshot(owner.lease.owner());
-        // Reuse only a clean check from this reservation after the COUNT epoch was registered.
-        boolean reusable = manualCount && owner.countAccess != null && snapshot.active().isEmpty();
+        // Reuse this reservation's cleanup only on an empty ledger. Recovery can change permissions.
+        boolean reusable = (rowStart == ManualStart.DIRECT_FULL || manualCount && owner.countAccess != null) && snapshot.active().isEmpty();
         if (!snapshot.active().isEmpty()) {
             // Recovery must validate the obsolete report under its original identity.
             var recovery = manualCount && owner.countAccess != null ? access(local).control() : control;
@@ -589,7 +646,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         return new Handoff(candidate.getKey(),original,original.previous,Set.copyOf(blocked));
                     }
                 }else if(original.completed&&original.terminalWithoutReport&&original.namesOriginal(permission.start())){
-                    var receipt=new TerminalReceipt(original.request,permission.start(),new Pending(original.terminal==ValidationRunState.STOPPED,true,original.terminal,original.terminalAdmitted,original.reason));
+                    var receipt=new TerminalReceipt(original.request,permission.start(),new Pending(original.terminal==ValidationRunState.STOPPED,true,original.terminal,original.terminalAdmitted,original.reason,original.stopReason));
                     return new Handoff(candidate.getKey(),original,receipt,Set.of());
                 }
             }
@@ -623,10 +680,44 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private static boolean needsQuota(ValidationRunSpec spec){return spec.mode()!=ValidationMode.FULL||spec.method()!=ValidationMethod.COUNT;}
     private ValidationLocalBudget.Amount envelope(ValidationTaskStore.Snapshot saved, ValidationRunSpec spec) {
         int tables = spec.mode() == ValidationMode.FULL ? Math.min(saved.settings().full().maxConcurrentTables(), spec.task().mappings().size()) : 1;
+        return executionBudget(spec, tables);
+    }
+
+    static final int ROW_CONNECTIONS_PER_TABLE = 8;
+
+    static long scanCountBytes(int cursors) {
+        return (16L + 16L * cursors) * 1024 * 1024;
+    }
+
+    static ValidationLocalBudget.Amount executionBudget(ValidationRunSpec spec, int tables) {
         boolean count = spec.method() == ValidationMethod.COUNT;
+        if (count) {
+            int cursors = 0;
+            for (var mapping : spec.task().mappings()) {
+                var binding = mapping.operator();
+                if (binding == null) continue;
+                if (binding.target().strategy() == ValidationOperatorBinding.Strategy.ORDERED_SCAN) cursors = Math.max(cursors,1);
+                if (binding.source().strategy() == ValidationOperatorBinding.Strategy.ORDERED_SCAN) {
+                    // A recursive lookup retains its parent until the child returns. Siblings are serial.
+                    var depth = new HashMap<String,Integer>();
+                    cursors = Math.max(cursors,1 + binding.branches().size());
+                    for (var relation : binding.relations()) {
+                        int parent = relation.parentId() == null ? 1 : depth.get(relation.parentId());
+                        depth.put(relation.id(), parent + 1);
+                        cursors = Math.max(cursors, parent + 1);
+                    }
+                }
+            }
+            if (cursors > 0) {
+                // Each reader retains two worker slots and dispatches a query and a decoder.
+                int slots = Math.multiplyExact(Math.max(2,cursors),tables);
+                return new ValidationLocalBudget.Amount(Math.multiplyExact(scanCountBytes(cursors), tables),
+                        Math.multiplyExact(3 + 4 * cursors,tables),slots,slots);
+            }
+        }
         // Scalar plans still retain their fixed metadata and independently admitted connector buffers.
         return new ValidationLocalBudget.Amount(Math.multiplyExact(count ? 32L * 1024 * 1024 : 64L * 1024 * 1024, tables),
-                Math.multiplyExact(count ? 3 : 20, tables), Math.multiplyExact(count ? 2 : 8, tables), Math.multiplyExact(count ? 2 : 8, tables));
+                Math.multiplyExact(count ? 3 : 20, tables), Math.multiplyExact(count ? 2 : ROW_CONNECTIONS_PER_TABLE, tables), Math.multiplyExact(count ? 2 : 8, tables));
     }
     void expire() {
         long now = handoffClock.getAsLong();
@@ -683,6 +774,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         private volatile Runnable stop;
         private volatile ValidationRunState terminal;
         private boolean terminalAdmitted,terminalWithoutReport;
+        private String stopReason;
         // Publishes lifecycle handles or snapshots; reservation, pipeline and handle guards protect mutation.
         @SuppressWarnings("java:S3077")
         private volatile TerminalReceipt previous;
@@ -691,6 +783,16 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         synchronized ValidationMemberResources.Metadata takeQuotaMetadata(){
             requireReserved();var frame=quotaMetadata;if(frame==null)throw new IllegalStateException("root quota was not admitted with its original declaration");
             quotaMetadata=null;return frame;
+        }
+        // Only original mapping identifiers, bounded by the saved task's mapping count.
+        final Set<String> generatedRootIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private boolean directFull;
+        private boolean manualOperator;
+        boolean manualDirectFull() { requireReserved(); return directFull; }
+        ValidationControlStore startControl() {
+            requireReserved();
+            if (manualOperator) return access.manualOperatorControl(bound.budget().identity());
+            return directFull ? access.manualRowsControl() : access.control();
         }
         ValidationRunSpec spec() { requireReserved(); return spec; }
         ValidationMemberResources.Run resources() { requireReserved(); return bound; }
@@ -727,10 +829,14 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             reportPending=false;
             if(completed&&bound!=null&&bound.fullyReleased())clearMetadata();
         }
-        synchronized void rememberTerminal(ValidationRunState state,boolean admitted,String code,boolean reportBorn){
+        synchronized void rememberTerminal(ValidationRunState state,boolean admitted,String code,boolean reportBorn,String cause){
             if(!state.terminal())throw new IllegalArgumentException("original terminal receipt needs a terminal state");
             if(terminal!=null){if(terminal!=state||terminalAdmitted!=admitted)throw new IllegalStateException("original terminal receipt changed");return;}
-            terminalAdmitted=admitted;terminalWithoutReport=!reportBorn;if(reason==null)reason=code;terminal=state;
+            stopReason=cause;
+            terminalAdmitted=admitted;
+            terminalWithoutReport=!reportBorn;
+            if (reason == null) reason = code;
+            terminal = state;
         }
         private boolean namesOriginal(ValidationReportAdmission.Start start){
             return start!=null&&bound!=null&&start.equals(new ValidationReportAdmission.Start(task(request),request.configurationRevision(),
