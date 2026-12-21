@@ -251,9 +251,9 @@ The Feature matrix includes setup and evidence in its 45-minute daily target and
 60-minute job cap. The planner adds a 210-second allowance to estimated test time
 and reports over-budget workers. Reaching the daily target emits a warning and
 lets tests continue. The job stops selected tests at minute 53 to retain available
-receipts and reports. Partial coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
-at two workers per lane and its native CLI matrix at three. With ten Connector
-workers per lane, this leaves three concurrent jobs for the image and gate branches.
+receipts and reports. Partial coverage still fails admission. A Basic + Feature
+batch allows nine Reactor workers per lane and caps its native CLI matrix at
+three. Each lane retains its ten Connector workers.
 
 For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
 branch with `connector-only=true` and the exact branch head. This mode uses
