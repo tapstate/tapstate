@@ -80,6 +80,10 @@ class WideStoredObservationIT {
                     sampled.set(observation);
                     destination.save(observation,epoch);
                 }
+                @Override
+                public Optional<LastIncrementalEvent> latestIncrementalEvent(String id) {
+                    return destination.latestIncrementalEvent(id);
+                }
                 public Optional<Observation> read(String id){throw new AssertionError("running publication must not load old observation");}
                 public void delete(String id){throw new AssertionError("not a deletion fixture");}
             };
@@ -90,11 +94,7 @@ class WideStoredObservationIT {
                 public Clock withZone(ZoneId ignored){return this;}
                 public Instant instant(){return at.get();}
             };
-            var publisher=new ObservationPublisher(state,capture,id->OptionalLong.empty(),id->Map.of(),
-                    id->SnapshotReading.NONE,id->Map.of(),id->Map.of(),
-                    new NestColdLayerWatch(NestColdLayerPressure.DEFAULT,NestColdLayerAlert.NONE),
-                    id->Map.of(),new FrontierStallWatch(FrontierStallPressure.DEFAULT,FrontierStallAlert.NONE),
-                    id->Map.of(),id->Map.of(),id->Map.of(),id->reading.get().capture,id->reading.get().delivery,clock);
+            var publisher = publisher(state, capture, reading, clock);
             Document key=null;
             for(int n:List.of(1,10,50,200,1000,2000,5000,6000)){
                 reading.set(inputs(n));
@@ -113,14 +113,7 @@ class WideStoredObservationIT {
                     assertThat(refusal).isEqualTo("NONE");
                     Observation raw=generated;
                     Observation stored=sampled.get();
-                    verifyFold(raw.facts(),stored.facts());
-                    assertThat(stored.metrics()).isEqualTo(raw.metrics());
-                    assertThat(stored.snapshot()).isEqualTo(raw.snapshot());
-                    assertThat(stored.positions()).isEqualTo(raw.positions());
-                    assertThat(stored.initialLoad()).isEqualTo(raw.initialLoad());
-                    assertThat(stored.failure()).isEqualTo(raw.failure());
-                    assertThat(stored.observedAt()).isEqualTo(raw.observedAt());
-                    assertThat(stored.state()).isEqualTo(raw.state());
+                    verifyStoredObservation(raw, stored);
                     int savedPoints=stored.facts().stream().mapToInt(f->f.points().size()).sum();
                     long savedOverflow=stored.facts().stream().flatMap(f->f.points().stream())
                             .filter(p->p.attributes().containsKey(MetricAttributes.OVERFLOW)).count();
@@ -129,11 +122,7 @@ class WideStoredObservationIT {
                     int points=raw.facts().stream().mapToInt(f->f.points().size()).sum();
                     long overflow=raw.facts().stream().flatMap(f->f.points().stream())
                             .filter(p->p.attributes().containsKey(MetricAttributes.OVERFLOW)).count();
-                    assertThat(points).isEqualTo(14*n);
-                    assertThat(raw.facts()).hasSize(4);
-                    assertThat(overflow).isZero();
-                    assertThat(raw.metrics().get("records.out")).isEqualTo(5L*n);
-                    assertThat(raw.metrics().get("records.in")).isEqualTo(5L*n);
+                    verifyRawObservation(raw, n, points, overflow);
                     Document after=collection.find().first();
                     if(key==null) key=(Document)after.get("_id");
                     var proposed=MongoObservationStore.toDocument(stored).append("_id",key).append("pipelineId",ID);
@@ -175,8 +164,7 @@ class WideStoredObservationIT {
             assertThat(EVIDENCE.stream().filter(e->!e.get("outcome").equals("NONE")).count()).isZero();
             assertThat(collection.countDocuments()).isEqualTo(1);
             Document retained=collection.find().first();
-            long rawPoints=((List<Document>)retained.get("facts")).stream().mapToLong(f->f.getList("points",Document.class).size()).sum();
-            assertThat(rawPoints).isEqualTo(14_014);
+            assertThat(storedPointCount(retained)).isEqualTo(14_014);
             var projectionFailure="";
             var candidate=reading.get();
             // The current flat reduction does not define a key when a folded LAG loses table identity.
@@ -192,8 +180,76 @@ class WideStoredObservationIT {
                     "method","actual publisher with supplied four-family facts -> current native CACHE save -> real Mongo BSON",
                     "dataPlaneThroughputMeasured",false,"flatOverflowRuleFailure",projectionFailure,"rows",EVIDENCE);
             Files.writeString(output.resolve("measurements.json"),JsonWriter.write(report)+"\n");
+            assertThat(retained).doesNotContainKey(MongoObservationStore.LAST_INCREMENTAL_EVENT);
+            assertThat(capture.latestIncrementalEvent(ID)).isEmpty();
+            verifyPublishedWatermark(publisher, scope, state, capture, reading, at, clock);
+            Document reloaded = collection.find(new Document("_id", key)).first();
+            assertThat(storedPointCount(reloaded)).isEqualTo(14_014);
             db.drop();
         }
+    }
+
+    private static ObservationPublisher publisher(StateStore state, ObservationStore capture,
+            AtomicReference<Inputs> reading, Clock clock) {
+        return new ObservationPublisher(state, capture, id -> OptionalLong.empty(), id -> Map.of(),
+                id -> SnapshotReading.NONE, id -> Map.of(), id -> Map.of(),
+                new NestColdLayerWatch(NestColdLayerPressure.DEFAULT, NestColdLayerAlert.NONE),
+                id -> Map.of(), new FrontierStallWatch(FrontierStallPressure.DEFAULT, FrontierStallAlert.NONE),
+                id -> Map.of(), id -> Map.of(), id -> Map.of(),
+                id -> reading.get().capture(), id -> reading.get().delivery(), clock);
+    }
+
+    private static void verifyPublishedWatermark(ObservationPublisher publisher, PipelineIntentScope scope,
+            StateStore state, ObservationStore capture, AtomicReference<Inputs> reading, AtomicReference<Instant> at,
+            Clock clock) {
+        var original = reading.get();
+        var delivery = original.delivery();
+        var withWatermark = new DeliveryReading(delivery.rowsByTableAndOp(), delivery.bytesByTable(),
+                delivery.newestEventTimeByTable(), delivery.countingSince(), delivery.deliveryDurationByTable(),
+                delivery.cdcDelivery(), delivery.pendingCdcWrite(), delivery.startupEvidence(),
+                Map.of("source", START.toEpochMilli()));
+        var watermark = new LastIncrementalEvent(START, Map.of("source", START));
+        reading.set(new Inputs(original.capture(), withWatermark));
+        at.set(at.get().plusSeconds(1));
+        assertThat(publisher.publishScoped(scope, state, capture, null))
+                .map(Observation::lastIncrementalEvent).contains(watermark);
+        assertThat(capture.latestIncrementalEvent(ID)).contains(watermark);
+
+        reading.set(original);
+        at.set(at.get().plusSeconds(1));
+        assertThat(publisher.publishScoped(scope, state, capture, null))
+                .map(Observation::lastIncrementalEvent).contains(watermark);
+        assertThat(capture.latestIncrementalEvent(ID)).contains(watermark);
+
+        at.set(at.get().plusSeconds(1));
+        var freshPublisher = publisher(state, capture, reading, clock);
+        assertThat(freshPublisher.publishScoped(scope, state, capture, null))
+                .map(Observation::lastIncrementalEvent).contains(watermark);
+        assertThat(capture.latestIncrementalEvent(ID)).contains(watermark);
+    }
+
+    private static long storedPointCount(Document row) {
+        return row.getList("facts", Document.class).stream()
+                .mapToLong(fact -> fact.getList("points", Document.class).size()).sum();
+    }
+
+    private static void verifyStoredObservation(Observation raw, Observation stored) {
+        verifyFold(raw.facts(), stored.facts());
+        assertThat(stored.metrics()).isEqualTo(raw.metrics());
+        assertThat(stored.snapshot()).isEqualTo(raw.snapshot());
+        assertThat(stored.positions()).isEqualTo(raw.positions());
+        assertThat(stored.initialLoad()).isEqualTo(raw.initialLoad());
+        assertThat(stored.failure()).isEqualTo(raw.failure());
+        assertThat(stored.observedAt()).isEqualTo(raw.observedAt());
+        assertThat(stored.state()).isEqualTo(raw.state());
+    }
+
+    private static void verifyRawObservation(Observation raw, int tables, int points, long overflow) {
+        assertThat(points).isEqualTo(14 * tables);
+        assertThat(raw.facts()).hasSize(4);
+        assertThat(overflow).isZero();
+        assertThat(raw.metrics()).containsEntry("records.out", 5L * tables)
+                .containsEntry("records.in", 5L * tables);
     }
 
     private static MetricFact rawLag(Inputs data,Instant at){
