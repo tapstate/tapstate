@@ -131,12 +131,16 @@ record MongoPipelineProofFacts(Document schema, Document checkpoint, Document cl
         return authority(SystemCollections.CACHE_IDENTITY.on(database).aggregate(session, stages).collation(SIMPLE).first());
     }
 
-    record CaptureBirth(Authority authority, java.util.Set<SystemCollections> populated) {}
+    record CaptureBirth(Authority authority, java.util.Set<SystemCollections> populated, boolean hasReceipts) {}
 
     /** Any row in a namespace retains that collection's own collation for the subsequent history check. */
     static CaptureBirth captureBirth(ClientSession session, MongoDatabase database, PipelineIntentScope scope,
             WorkloadClaimKey key, List<SystemCollections> historyTables) {
         var stages = authorityStages(scope, key);
+        if (!historyTables.isEmpty()) stages.add(new Document("$lookup",
+                new Document("from", SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS.collectionName())
+                        .append("as", "receipts").append("pipeline", List.of(new Document("$limit", 1),
+                                new Document("$project", new Document("_id", 1))))));
         for (var table : historyTables) {
             stages.add(new Document("$lookup", new Document("from", table.collectionName()).append("as", table.collectionName())
                     .append("pipeline", List.of(new Document("$limit", 1), new Document("$project",
@@ -147,7 +151,7 @@ record MongoPipelineProofFacts(Document schema, Document checkpoint, Document cl
         if (facts == null) return null;
         var populated = java.util.EnumSet.noneOf(SystemCollections.class);
         for (var table : historyTables) if (!row.getList(table.collectionName(), Document.class).isEmpty()) populated.add(table);
-        return new CaptureBirth(facts, populated);
+        return new CaptureBirth(facts, populated, !historyTables.isEmpty() && !row.getList("receipts", Document.class).isEmpty());
     }
 
     record SinkReceipt(Authority authority, Document row) {}

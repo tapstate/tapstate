@@ -150,6 +150,8 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         Document existing = scopes.find(session, byScope(owner)).first();
         if (existing == null) {
             refuseRetainedFacts(session, owner);
+            if (owner.kind() == RequiredNoteOwner.Kind.CHAIN && MongoCaptureCancellation.next(session, database, owner) != 1)
+                throw unavailable();
             existing = newScope(owner);
             scopes.insertOne(session, existing);
         }
@@ -162,12 +164,34 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
                 .append("outgoingCarries", 0L).append("incomingCarries", 0L).append("originGeneration", 0L);
     }
 
-    void reserveSharedCapture(ClientSession session, RequiredNoteOwner owner, boolean known) {
+    void reserveSharedCapture(ClientSession session, RequiredNoteOwner owner, boolean known, long generation) {
         inspectSharedOrigin(session, owner, known);
         if (!known) {
             cipherForWrite(session);
-            scopes.insertOne(session, newScope(owner));
+            scopes.insertOne(session, newScope(owner).append("generation", generation));
         }
+    }
+
+    void freezeUnopened(ClientSession session, RequiredNoteOwner owner, long generation) {
+        if (inspectSharedOrigin(session, owner, true).isPresent()) throw unavailable();
+        var empty = newScope(owner).append("generation", generation);
+        if (!empty.equals(scopes.find(session, byScope(owner)).first())
+                || scopes.updateOne(session, empty, new Document("$inc", new Document("writeFence", 1L)))
+                        .getMatchedCount() != 1) throw unavailable();
+    }
+
+    Document requireFrozen(ClientSession session, RequiredNoteOwner owner, long generation) {
+        requireOrdinary();
+        checkBinding(session, owner);
+        refuseRetainedFacts(session, owner);
+        var frozen = newScope(owner).append("generation", generation).append("writeFence", 1L);
+        if (!frozen.equals(scopes.find(session, byScope(owner)).first())) throw unavailable();
+        return frozen;
+    }
+
+    void withdrawUnopened(ClientSession session, RequiredNoteOwner owner, long generation) {
+        var frozen = requireFrozen(session, owner, generation);
+        if (scopes.deleteOne(session, frozen).getDeletedCount() != 1) throw unavailable();
     }
 
     /** CONFIG authoring may preserve or reserve a name, but this method never exposes its old values or origin. */
@@ -1096,7 +1120,7 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         var token=scopeOf(owner,metadata);var origin=retainedOrigin(session,token,metadata);
         outgoing(session,owner,metadata);
         if(origin!=null)return java.util.Optional.of(origin);
-        if(token.generation()!=1 || !Long.valueOf(0).equals(metadata.get("outgoingCarries")))throw unavailable();
+        if(token.generation()!=MongoCaptureCancellation.next(session, database, owner) || !Long.valueOf(0).equals(metadata.get("outgoingCarries")))throw unavailable();
         refuseRetainedFacts(session,owner);return java.util.Optional.empty();
     }
     private List<RequiredNoteScope> privateTokens(io.tapstate.spi.store.PipelineIntentScope original,String operationId) {
@@ -1686,6 +1710,11 @@ public final class MongoRequiredNoteStore implements RequiredNoteStore {
         Document document = scopes.find(session, byScope(scope.owner())).first();
         RequiredNoteScope observed = scopeOf(scope.owner(), document);
         if (observed.generation() != scope.generation()) throw unavailable();
+        // A first origin writer and cancellation both change this scope. On a retry use the
+        // cancellation record from the same snapshot before authorizing the empty namespace.
+        if (scope.owner().kind() == RequiredNoteOwner.Kind.CHAIN && document.getLong("originGeneration") == 0
+                && document.getLong("writeFence") > 0)
+            MongoCaptureCancellation.next(session, database, scope.owner());
         if (write) fencePhysicalScope(session, scope, document);
         return document;
     }

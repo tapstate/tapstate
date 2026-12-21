@@ -23,6 +23,11 @@ public interface CaptureStatePreparations {
 
     CaptureCreationResult issueFirstCreate(CapturePreparationRequest original);
 
+    /** Read-only proof of absent shared history across this binding's cache incarnations. Grants no creation right. */
+    default boolean isNewSharedCapture(CapturePreparationRequest original, String captureId) {
+        return false;
+    }
+
     /** Admits the independently enabled Source's original shared capture in the same CONFIG scope. */
     default CaptureCreationResult issueForSource(CacheBusinessScope scope, String sourceId, String sourceHash,
             String artifactHash, WorkloadClaimFence originalNode) {

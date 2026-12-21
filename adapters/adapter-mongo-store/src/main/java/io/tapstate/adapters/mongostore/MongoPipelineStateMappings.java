@@ -130,6 +130,7 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
         }
         replacement.remove("connectorBindings");
         replacement.remove("stateRebuild");
+        replacement.remove(MongoPipelineStateRebuilds.SHARED_CDC_START);
         replacement.remove("cacheRecovery");
         MongoPipelineSharedRecoveryFacts.removeOnVerifiedReplacement(prior,replacement,result.scope());
         if(mappings.replaceOne(session,new Document("_id",pipelineId).append("stateGeneration",state.stateGeneration()).append("phase","RETIRED")
