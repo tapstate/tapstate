@@ -368,6 +368,7 @@ class ThreeLayerClearingStartTest {
         when(configuration.preparations()).thenReturn(preparations);
         when(preparations.read("pipeline")).thenReturn(Optional.empty());
         when(intents.guardedBy(any())).thenReturn(intents);
+        when(bound.cache()).thenReturn(mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class));
         String hash = "f".repeat(64);
         var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
         var clearingRunning = new DesiredState("pipeline", PipelineState.RUNNING, hash, true);

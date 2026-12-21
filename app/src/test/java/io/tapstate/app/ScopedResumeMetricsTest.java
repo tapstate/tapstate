@@ -467,6 +467,12 @@ class ScopedResumeMetricsTest {
                 public CasOutcome compareAndSwap(String id, long epoch, String json, Instant at) {
                     return transitionMetrics(id, epoch, json, at, null);
                 }
+                public CasOutcome recordLeaseRecovery(String id, CheckpointDoc expected,
+                        CheckpointDoc.LeaseRecovery recovery, Instant at) {
+                    active.run();
+                    assertThat(original).isEqualTo(claim());
+                    return state.recordLeaseRecovery(id, expected, recovery, at);
+                }
                 public void create(String id, String json, Instant at) { throw new AssertionError("unexpected create"); }
                 public void delete(String id) { throw new AssertionError("unexpected delete"); }
             }

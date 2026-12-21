@@ -326,6 +326,12 @@ public final class ControlOperations {
     public static final Operation PIPELINE_LAYOUT_UPDATE = new Operation(
             "pipeline.layout.update", Scope.WRITE, false, null,
             "Replace editor-only node positions and viewport state for one Pipeline.", CLI_ONLY);
+    public static final Operation PIPELINE_REQUEST_JOIN_TARGET = new Operation(
+            "pipeline.request-join-target", Scope.WRITE, true, null,
+            "Export the pending allocation request for a stopped Pipeline's Join output.", REST_ONLY);
+    public static final Operation PIPELINE_SUBMIT_JOIN_RECEIPT = new Operation(
+            "pipeline.submit-join-receipt", Scope.WRITE, true, null,
+            "Verify and retain an offline Join receipt for admission at start.", REST_ONLY);
     public static final Operation PIPELINE_ID_AVAILABILITY = new Operation(
             "pipeline.id-availability", Scope.WRITE, false, null,
             "Check whether a new Pipeline ID is unoccupied, without reserving it.", REST_ONLY);
@@ -577,6 +583,8 @@ public final class ControlOperations {
             PIPELINE_LAYOUT_GET,
             PIPELINE_LAYOUT_UPDATE,
             PIPELINE_ID_AVAILABILITY,
+            PIPELINE_REQUEST_JOIN_TARGET,
+            PIPELINE_SUBMIT_JOIN_RECEIPT,
             PIPELINE_CREATE,
             PIPELINE_UPDATE,
             PIPELINE_DRAFT_LIST,

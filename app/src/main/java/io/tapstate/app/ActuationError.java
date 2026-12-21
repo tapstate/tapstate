@@ -228,6 +228,7 @@ enum ActuationError implements TapstateErrorCode {
     /** The selected key has no verified write plan for this sink. */
     SYNC_MATCH_PLAN_UNVERIFIED(ActuationErrorDefinitions.SYNC_MATCH_PLAN_UNVERIFIED),
     SYNC_MATCH_TABLE_UNKNOWN(ActuationErrorDefinitions.SYNC_MATCH_TABLE_UNKNOWN),
+    JOIN_APPEND_UNSUPPORTED(ActuationErrorDefinitions.JOIN_APPEND_UNSUPPORTED),
     SYNC_MATCH_FIELD_UNKNOWN(ActuationErrorDefinitions.SYNC_MATCH_FIELD_UNKNOWN),
 
     /**

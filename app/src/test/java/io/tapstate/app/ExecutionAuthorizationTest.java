@@ -900,6 +900,46 @@ class ExecutionAuthorizationTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"throw", "failed", "partial", "complete"})
+    void onlyACompleteTargetReceiptConfirmsSnapshotDispatch(String outcome) {
+        var fence = submittedRun();
+        var sink = mock(SinkWriter.class);
+        var load = mock(ScopedNestLoad.class);
+        var delivery = mock(ScopedNestLoad.Bound.class);
+        var confirm = mock(Runnable.class);
+        var batch = List.of(Envelope.read(1, "orders", Map.of("id", 1), null),
+                Envelope.read(2, "orders", Map.of("id", 2), null));
+        var failure = new TapstateException(ConnectorError.WRITE_FAILED,
+                Map.of("connector", "test", "detail", "response lost"), null);
+        var receipt = new WriteResult(outcome.equals("partial") ? 1 : 2);
+        when(delivery.dispatch(batch)).thenReturn(confirm);
+        switch (outcome) {
+            case "throw" -> when(sink.write(batch)).thenThrow(failure);
+            case "failed" -> when(sink.write(batch)).thenReturn(CompletableFuture.failedFuture(failure));
+            default -> when(sink.write(batch)).thenReturn(CompletableFuture.completedFuture(receipt));
+        }
+        try (var authorization = guard(claims);
+                var hazelcast = org.mockito.Mockito.mockStatic(com.hazelcast.core.Hazelcast.class)) {
+            var member = mock(HazelcastInstance.class);
+            when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>(Map.of(ExecutionAuthorization.USER_CONTEXT_KEY, authorization)));
+            hazelcast.when(com.hazelcast.core.Hazelcast::getAllHazelcastInstances).thenReturn(Set.of(member));
+            when(load.bind(member)).thenReturn(delivery);
+            try (var writer = FencedSinkWriterFactory.heldTo(() -> sink, fence, load).get()) {
+                switch (outcome) {
+                    case "throw" -> assertThatThrownBy(() -> writer.write(batch)).isSameAs(failure);
+                    case "failed" -> assertThatThrownBy(() -> writer.write(batch).toCompletableFuture().join()).hasCause(failure);
+                    default -> assertThat(writer.write(batch).toCompletableFuture().join()).isEqualTo(receipt);
+                }
+                var order = org.mockito.Mockito.inOrder(delivery, sink, confirm);
+                order.verify(delivery).dispatch(batch);
+                order.verify(sink).write(batch);
+                if (outcome.equals("complete")) order.verify(confirm).run();
+                else verify(confirm, never()).run();
+            }
+        }
+    }
+
     @Test
     void aCurrentRunOpensAndUsesItsSinkWriter() throws Exception {
         ExecutionFence fence = submittedRun();

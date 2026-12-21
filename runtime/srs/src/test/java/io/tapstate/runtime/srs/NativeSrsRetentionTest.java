@@ -282,7 +282,7 @@ class NativeSrsRetentionTest {
                     snapshotReads++;
                     var captured = members.stream().map(member -> new SrsConsumerStore.RetentionConsumer(
                             member, progress.get(member.context()).ringDoneThrough())).toList();
-                    yield Optional.of(new SrsConsumerStore.RetentionSnapshot(chainState(), captured, reclaimToken));
+                    yield Optional.of(new SrsConsumerStore.RetentionSnapshot(chainState(), captured, null, reclaimToken));
                 }
                 case "attached" -> {
                     if (coherentSnapshot) throw new AssertionError(name);

@@ -2,6 +2,8 @@ package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -9,6 +11,17 @@ import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.app.fixture.PreparedPinnedSnapshotSource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.NestRoot;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.runtime.engine.nest.NestTopology;
+import io.tapstate.runtime.engine.nest.NestTable;
+import io.tapstate.runtime.engine.nest.RootAssembly;
+import io.tapstate.runtime.engine.nest.ElementRef;
+import org.bson.Document;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -46,6 +59,247 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class PreparedSrsSnapshotIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
+        withFixture(f -> {
+            var run = f.run;
+            var cache = run.cacheScope();
+            var keys = new LinkedHashMap<String, SrsModelKey>();
+            for (String name : List.of("t1", "t2")) {
+                var key = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
+                var table = new SourceTable(name, List.of(new SourceField("id", "integer"),
+                        new SourceField("code", "integer")), List.of("id"), List.of());
+                f.stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(f.chain(), name), table, 0), f.capture);
+                keys.put(name, key);
+            }
+            var consumers = f.stores.consumers();
+            var before = consumers.progress(run.context()).orElseThrow();
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(), before.revision(),
+                    new SrsSnapshotPin(1, "snapshot-seam", keys), run.originalClaim())).isTrue();
+            var pinned = consumers.progress(run.context()).orElseThrow();
+            var source = new SourceResource("source", null, "fixture", Map.of(), null, null, null, null);
+            var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("t1", -1L, "t2", -1L));
+            var inputs = Map.of("o", new JoinReplicaPreparation.Input(binding, source, "t1", "t1"),
+                    "c", new JoinReplicaPreparation.Input(binding, source, "t2", "t2"));
+            var capture = f.stores.chains().load(f.chain()).orElseThrow().captureId();
+            var identity = NativeSrsManagement.identity(source, capture, "t2");
+            var settings = org.mockito.Mockito.mock(SrsReplicaSettingsStore.class);
+            var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("id"));
+            org.mockito.Mockito.when(settings.get(identity)).thenReturn(
+                    Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
+            var id = new SrsReplicaId(cache, "source", capture, "", "", "t2");
+            var controls = f.domain.srsReplicaControls(cache, () -> {});
+            var reserved = controls.reserveFirst(id, 1);
+            var point = new SrsTableCheckpoint(keys.get("t2"), -1);
+            var building = reserved.startBuild("job", 1, point);
+            assertThat(controls.replace(reserved, building)).isTrue();
+            var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
+                    io.tapstate.core.common.TapstateType.INT64, false));
+            var plan = io.tapstate.core.sql.SqlFrontEnd.derive("SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
+                    List.of(new io.tapstate.core.sql.SourceTable("t1", columns), new io.tapstate.core.sql.SourceTable("t2", columns)));
+            var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var authority = new io.tapstate.adapters.mongostore.JoinTargetAllocation(issuer.getPublic(), "principal");
+            var target = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+            var totals = new ArrayList<Long>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                invocation.getArgument(3, Runnable.class).run();
+                totals.add(invocation.getArgument(1, Long.class));
+                return null;
+            }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+            java.util.function.Supplier<Optional<JoinReplicaPreparation>> open = () ->
+                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, (replica, chain) -> {}, () -> {});
+            assertThat(open.get()).isEmpty();
+            org.mockito.Mockito.when(settings.get(identity)).thenReturn(Optional.empty());
+            assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+            org.mockito.Mockito.when(settings.get(identity)).thenReturn(
+                    Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
+            f.database.getCollection(reserved.collection()).insertMany(List.of(
+                    new org.bson.Document("_id", 1).append("code", 7),
+                    new org.bson.Document("_id", 2).append("code", 7)));
+            var caught = building.finishScan("job", point);
+            assertThat(controls.replace(building, caught)).isTrue();
+            assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
+            var preparing = open.get().orElseThrow();
+            var requestStore = preparing.results();
+            var challenge = requestStore.challenge();
+            long expires = Instant.now().plusSeconds(120).getEpochSecond();
+            var signer = java.security.Signature.getInstance("Ed25519");
+            signer.initSign(issuer.getPrivate());
+            var table = new io.tapstate.spi.sink.TargetTable("physical", List.of(
+                    new io.tapstate.spi.sink.TargetField("code", "integer", false)));
+            var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                    io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
+            var destination = new JoinReplicaPreparation.Target(config, table, "binding");
+            var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
+            org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
+            var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
+            signer.update(pending);
+            var onBlockedRead = new AtomicReference<Runnable>();
+            java.util.function.Supplier<JoinReplicaPreparation.Authorized> submitted = () ->
+                    JoinReplicaPreparation.submitted(f.domain, settings, "join", plan, inputs, destination,
+                            issuer.getPublic(), (replica, chain) -> {
+                                assertThat(replica).isEqualTo(id);
+                                assertThat(chain).isEqualTo(run.miningChainId());
+                                onBlockedRead.getAndSet(null).run();
+                            }, () -> {}).orElseThrow();
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            var signature = signer.sign();
+            requestStore.submit(destination.contract(), signature);
+            var admission = submitted.get();
+            var prepared = admission.prepared();
+            var results = prepared.results();
+            assertThat(results.pendingRequest().orElseThrow()).isEqualTo(pending);
+            assertThat(results.challenge()).isEqualTo(challenge);
+            var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signature);
+            var cleanup = new ArrayList<Runnable>();
+            var privateState = org.mockito.Mockito.spy(new io.tapstate.runtime.engine.join.MapJoinStores());
+            var load = admission.open(sinks, cleanup::add, privateState);
+            assertThat(results.pendingRequest()).isEmpty();
+            assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
+                    .isInstanceOf(TapstateException.class);
+            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
+            long scan = load.beginScan();
+            var fact = Map.<String, Object>of("code", 7);
+            org.mockito.Mockito.doThrow(new IllegalStateException("interrupt")).doCallRealMethod()
+                    .when(privateState).putFact("41", fact);
+            assertThatThrownBy(() -> load.fact("41", fact))
+                    .hasMessage("interrupt");
+            assertThatThrownBy(() -> results.finishScan(scan)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> prepared.acknowledge(scan, (chain, position) -> {}))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(consumers.progress(run.context())).contains(pinned);
+            assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(results.recoveryInput("41")))
+                    .isEqualTo(fact);
+            assertThat(load.beginScan()).isGreaterThan(scan);
+            assertThat(privateState.fact("41")).isEqualTo(fact);
+            var ready = controls.load(id).orElseThrow();
+            var concurrent = new SrsReplicaControl.Write("concurrent-write", 0);
+            var writing = ready.beginWrite("job", concurrent);
+            assertThat(controls.replace(ready, writing)).isTrue();
+            onBlockedRead.set(() -> {
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(controls.replace(writing, writing.rejectWrite("job", concurrent))).isTrue();
+            });
+            assertThat(load.fact("41", fact)).isTrue();
+            assertThat(onBlockedRead.get()).isNull();
+            assertThat(load.fact("42", fact)).isTrue();
+            assertThat(load.fact("43", Map.of("code", 99))).isTrue();
+            var reverse = prepared.matches().references(Map.of("code", 7.0), true).get("c");
+            var miss = prepared.matches().references(Map.of("code", 99L), true).get("c");
+            assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("41", "42");
+            assertThat(privateState.indexPage("c", miss, 0)).containsExactly("43");
+            long next = results.startScan().scan();
+            assertThat(load.fact("42", fact)).isTrue();
+            load.covered(next);
+            assertThat(privateState.fact("41")).isNull();
+            assertThat(privateState.fact("43")).isNull();
+            assertThat(privateState.fact("42")).isEqualTo(fact);
+            assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("42");
+            assertThat(privateState.indexPage("c", miss, 0)).isEmpty();
+            assertThat(totals).containsExactly(2L, 2L, 2L, 4L, 4L, 2L);
+            assertThat(consumers.progress(run.context())).contains(pinned);
+            var runId = "join-load";
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), runId,
+                    Map.of("t1", List.of("writer"), "t2", List.of("writer")), run.originalClaim())).isTrue();
+            var ack = new io.tapstate.runtime.engine.SinkAck() {
+                @Override public void advance(String chainName, ChainPosition position) {
+                    throw new AssertionError("unexpected CDC progress");
+                }
+
+                @Override public void bounded(String stream, SourceOrder order, WorkloadClaimFence claim) {
+                    assertThat(claim).isEqualTo(run.originalClaim());
+                    assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), runId, stream,
+                            "writer", new WriterProgress(order, null), claim)).isTrue();
+                }
+            };
+            prepared.acknowledge(next, ack);
+            assertThat(consumers.progress(run.context()).orElseThrow().cursor().snapshotCompletedTables())
+                    .containsExactlyInAnyOrder("t1", "t2");
+            load.close();
+            assertThat(cleanup).hasSize(1);
+            // Lose the first process after publishing the bound, before its cleanup can run.
+            var replay = io.tapstate.adapters.mongostore.SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+            assertThat(replay.countDocuments()).isPositive();
+            var renewed = open.get().orElseThrow().results();
+            signer.initSign(issuer.getPrivate());
+            signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+            renewed.submit(destination.contract(), signer.sign());
+            var restart = submitted.get();
+            var resumedCleanup = new ArrayList<Runnable>();
+            try (var resumed = restart.open(sinks, resumedCleanup::add, privateState)) {
+                assertThat(resumed.beginScan()).isEqualTo(next);
+                resumedCleanup.forEach(Runnable::run);
+                assertThat(replay.countDocuments()).isZero();
+                assertThat(restart.prepared().results().checkpoint().complete()).isTrue();
+                assertThat(restart.prepared().results().reclaim()).isZero();
+                assertThat(privateState.fact("42")).isEqualTo(fact);
+                verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals, id,
+                        f.database.getCollection(reserved.collection()));
+            }
+        });
+    }
+
+    private static void verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,
+            io.tapstate.runtime.engine.join.JoinStores state, List<Long> targetCounts, SrsReplicaId dimension,
+            com.mongodb.client.MongoCollection<Document> replicaRows) {
+        var change = new JoinReplicaChanges(prepared, resumed, state, "o", List.of("id"),
+                row -> row.get("id").toString(), () -> {});
+        var newRow = Map.<String, Object>of("id", 44, "code", 7, "unchanged", "kept", "scratch", "remove");
+        var inserted = Envelope.insert(1L, "t1", newRow, null).withOrder(new SourceOrder(1, 0));
+        change.accept(inserted);
+        assertThat(state.fact("44")).isEqualTo(newRow);
+        assertThat(targetCounts.getLast()).isEqualTo(4L);
+        int afterInsert = targetCounts.size();
+        change.accept(inserted);
+        assertThat(targetCounts).hasSize(afterInsert);
+
+        var key = Map.<String, Object>of("id", 44);
+        var sparse = Envelope.update(2L, "t1", key, Map.of("id", 44, "code", 99), null)
+                .withOrder(new SourceOrder(1, 1))
+                .withRowDelta(new io.tapstate.core.event.RowDelta("id", List.of("code"), List.of("scratch"), false));
+        change.accept(sparse);
+        assertThat(state.fact("44")).containsExactlyInAnyOrderEntriesOf(
+                Map.of("id", 44, "code", 99, "unchanged", "kept"));
+        assertThat(targetCounts.getLast()).isEqualTo(2L);
+
+        change.accept(Envelope.delete(3L, "t1", key, null).withOrder(new SourceOrder(1, 2)));
+        assertThat(state.fact("44")).isNull();
+        assertThat(state.fact("42")).containsEntry("code", 7);
+        assertThat(prepared.results().openEvent()).isEmpty();
+        var gap = Envelope.insert(5L, "t1", newRow, null).withOrder(new SourceOrder(1, 4));
+        assertThatThrownBy(() -> change.accept(gap)).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+        assertThat(state.fact("44")).isNull();
+        assertThat(targetCounts.getLast()).isEqualTo(2L);
+        verifyChangedDimension(change, prepared.controls(), dimension, replicaRows, targetCounts);
+    }
+
+    private static void verifyChangedDimension(JoinReplicaChanges change, SrsReplicaControlStore controls,
+            SrsReplicaId dimension, com.mongodb.client.MongoCollection<Document> replicaRows, List<Long> targetCounts) {
+        var ready = controls.load(dimension).orElseThrow();
+        var update = new SrsReplicaControl.Write("move-join-key", 0L);
+        var pending = ready.beginWrite(ready.writer(), update);
+        assertThat(controls.replace(ready, pending)).isTrue();
+        assertThat(replicaRows.updateOne(new Document("_id", 1),
+                new Document("$set", new Document("code", 99))).getModifiedCount()).isOne();
+        var applied = pending.confirmWrite(ready.writer(), update);
+        assertThat(controls.replace(pending, applied)).isTrue();
+        // The original event lacks the old join field. Full coverage-key replay must still retract its match.
+        change.accept(Envelope.update(6L, "t2", Map.of("id", 1), Map.of("id", 1, "code", 99), null)
+                .withOrder(new SourceOrder(1, 0)));
+        assertThat(targetCounts.getLast()).isEqualTo(1L);
+
+        var insert = new SrsReplicaControl.Write("join-key-returned", 1L);
+        var next = applied.beginWrite(ready.writer(), insert);
+        assertThat(controls.replace(applied, next)).isTrue();
+        replicaRows.insertOne(new Document("_id", 3).append("code", 7));
+        assertThat(controls.replace(next, next.confirmWrite(ready.writer(), insert))).isTrue();
+        change.accept(Envelope.insert(7L, "t2", Map.of("id", 3, "code", 7), null)
+                .withOrder(new SourceOrder(1, 1)));
+        assertThat(targetCounts.getLast()).isEqualTo(2L);
+    }
+
     @Test void aFreshArrivalReceiptSkipsItsDuplicateReadAndStillPinsBeforeRows() throws Exception {
         withFixture(f -> {
             var runtime = f.domain.runtimeSrs(f.run.cacheScope(), () -> {});
@@ -89,9 +343,24 @@ class PreparedSrsSnapshotIT {
         });
     }
 
-    @ParameterizedTest @ValueSource(strings = {"progress", "membership", "expired", "owner"})
-    void aChangedSuppliedArrivalCannotReadRowsOrPublishItsPin(String change) throws Exception {
-        withFixture(change.equals("owner"), f -> {
+    @Test void arrivalCannotReadWhenTheConsumerProgressHasAdvanced() throws Exception {
+        assertStaleArrivalRefused("progress");
+    }
+
+    @Test void arrivalCannotPinWhenTheTableMembershipHasChanged() throws Exception {
+        assertStaleArrivalRefused("membership");
+    }
+
+    @Test void arrivalCannotReadWithAnExpiredOwner() throws Exception {
+        assertStaleArrivalRefused("expired");
+    }
+
+    @Test void arrivalCannotReadAfterTheOwnerHasBeenReplaced() throws Exception {
+        assertStaleArrivalRefused("owner");
+    }
+
+    private void assertStaleArrivalRefused(String change) throws Exception {
+        withFixture(-1L, change.equals("owner"), f -> {
             var runtime = f.domain.runtimeSrs(f.run.cacheScope(), () -> {});
             SrsStoreViews views = (scope, guard) -> { guard.run(); return runtime; };
             var observed = runtime.consumers().progress(f.run.context()).orElseThrow();
@@ -307,6 +576,244 @@ class PreparedSrsSnapshotIT {
         });
     }
 
+    @Test void expiryAfterAnotherConsumerAdvancesRefusesTheOriginalWindowWithoutRetiringEvidence() throws Exception {
+        withFixture(f -> {
+            var run = f.run;
+            var cache = run.cacheScope();
+            f.domain.prepareSrsLogManagement(cache, () -> {});
+            var stores = f.domain.runtimeSrs(cache, () -> {});
+            var consumers = stores.consumers();
+            var table = "t2";
+            var ring = SrsRingbuffer.ringName(f.chain(), table);
+            var tables = Set.of("t1", table);
+            var models = new LinkedHashMap<String, SrsModelKey>();
+            stores.chains().requestTables(f.chain(), tables, f.capture);
+            for (var name : tables) {
+                var model = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
+                var shape = new SourceTable(name, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+                stores.models().publish(new SrsModel(model, SrsRingbuffer.ringName(f.chain(), name), shape, 0), f.capture);
+                models.put(name, model);
+            }
+            assertThat(stores.chains().publishServingTables(f.chain(), 1, tables, f.capture)).isTrue();
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(),
+                    consumers.progress(run.context()).orElseThrow().revision(),
+                    new SrsSnapshotPin(1, "seam", models), run.originalClaim())).isTrue();
+            var original = consumers.progress(run.context()).orElseThrow();
+            var holder = f.domain.nestFullLoad(run, "step", "t1", () -> {});
+            holder.pin("capture", original, Map.of(table, new io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica(1, 1)));
+            var keys = List.of("A");
+            var ordinal = holder.register("view", "id", keys);
+            holder.dispatch("view", "id", keys);
+            holder.targetConfirmed("view", "id", keys);
+            var inventory = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(f.database);
+            var batches = SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY.on(f.database);
+            var evidence = new Document("_id.ordinal", ordinal);
+            var pending = batches.find(evidence).first();
+            var before = inventory.find().first();
+            assertThat(before).containsEntry("settled", 0L);
+            assertThat(pending).containsEntry("state", false).containsEntry("confirmed", keys);
+            var peer = f.peer();
+            var now = Instant.parse("2026-12-13T08:00:00Z");
+            var log = stores.log();
+            log.storeAll(ring, 0, List.of(
+                    new SrsLogRecord("old", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                            null, Map.of("id", 42), 0, f.capture, 1),
+                    new SrsLogRecord("current", Op.INSERT, now.toEpochMilli(),
+                            null, Map.of("id", 43), 0, f.capture, 1)));
+            assertThat(consumers.beginWriterRun(peer.context(), peer.membershipRevision(), "peer-run",
+                    Map.of(table, List.of("target-b")), peer.originalClaim())).isTrue();
+            var ack = new io.tapstate.core.event.ChainPosition(new SourceOrder(1, 1), "current");
+            assertThat(consumers.advanceWriter(peer.context(), peer.membershipRevision(), "peer-run", table, "target-b",
+                    new WriterProgress(ack.order(), ack), peer.originalClaim())).isTrue();
+            var peerPosition = consumers.progress(peer.context()).orElseThrow();
+            assertThat(peerPosition.ringDoneThrough()).containsEntry(table, 1L);
+            log.trim(ring, 1, f.capture);
+            assertThat(log.bounds(ring).trimmedThrough()).isEqualTo(-1);
+            ScopedPipelineCaptureCoordinator.requireLoadWindow(log, ring, -1);
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, table, 1), false, f.capture).orElseThrow();
+            log.trimExpired(f.chain(), ring, table, policy.revision(), now, f.capture);
+            try (var cold = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "cold-nest-window")) {
+                var reopened = cold.runtimeSrs(cache, () -> {});
+                assertThat(reopened.log().bounds(ring).trimmedThrough()).isZero();
+                assertThat(reopened.log().load(ring, 1)).isPresent();
+                var through = reopened.consumers().progress(run.context()).orElseThrow().ringDoneThrough().get(table);
+                assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireLoadWindow(reopened.log(), ring, through))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(io.tapstate.runtime.srs.CaptureError.SRS_RESUME_WINDOW_EXPIRED);
+                            assertThat(error.args()).containsEntry("sequence", 0L).containsEntry("trimmedThrough", 0L);
+                        });
+                assertThat(reopened.consumers().progress(run.context())).contains(original);
+                assertThat(reopened.consumers().progress(peer.context())).contains(peerPosition);
+                assertThat(inventory.find().first()).isEqualTo(before);
+                assertThat(batches.find(evidence).first()).isEqualTo(pending);
+            }
+        });
+    }
+
+    @Test void aReadyChildAtNinetyCannotSupplyTheRootPinnedAtOneHundred() throws Exception {
+        withFixture(100L, false, f -> {
+            var run = f.run;
+            var cache = run.cacheScope();
+            var consumers = f.stores.consumers();
+            var table = "t2";
+            String ring = SrsRingbuffer.ringName(f.chain(), table);
+            var models = new LinkedHashMap<String, SrsModelKey>();
+            for (String name : List.of("t1", table)) {
+                var key = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
+                var shape = new SourceTable(name, List.of(new SourceField("_id", "integer")), List.of("_id"), List.of());
+                f.stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(f.chain(), name), shape, 0), f.capture);
+                models.put(name, key);
+            }
+            var initial = consumers.progress(run.context()).orElseThrow();
+            assertThat(initial.ringDoneThrough()).containsEntry(table, 100L);
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(), initial.revision(),
+                    new SrsSnapshotPin(1, "seam", models), run.originalClaim())).isTrue();
+            var controls = f.domain.srsReplicaControls(cache, () -> {});
+            var input = new ScopedNestReplicaLookups.Input(run, "source", f.chain(), "sales", "", table,
+                    initial.ringDoneThrough().get(table), 1, List.of("_id"), "_original_id");
+            var id = input.id();
+            var anchor = new SrsTableCheckpoint(models.get(table), 90);
+            var reserved = controls.reserveFirst(id, 1);
+            var build = reserved.startBuild("job", 1, anchor);
+            assertThat(controls.replace(reserved, build)).isTrue();
+            var rows = f.database.getCollection(reserved.collection());
+            rows.createIndex(new Document("order_id", 1));
+            rows.insertOne(new Document("_id", 42).append("order_id", 101).append("qty", 1));
+            var chasing = build.finishScan("job", anchor);
+            assertThat(controls.replace(build, chasing)).isTrue();
+            var ready = chasing.publishReady("job");
+            assertThat(controls.replace(chasing, ready)).isTrue();
+            var log = f.stores.log();
+            var updated = Map.<String, Object>of("_id", 42, "order_id", 101, "qty", 2);
+            log.storeAll(ring, 91, java.util.stream.IntStream.rangeClosed(91, 100).mapToObj(seq ->
+                    new SrsLogRecord("event-" + seq, seq == 95 ? Op.UPDATE : Op.INSERT, seq,
+                            seq == 95 ? Map.<String, Object>of("_id", 42, "order_id", 101, "qty", 1) : null,
+                            seq == 95 ? updated : Map.<String, Object>of("_id", seq, "order_id", 102, "qty", 1),
+                            0, f.capture, 1)).toList());
+            ScopedPipelineCaptureCoordinator.requireLoadWindow(log, ring, 100);
+            var child = new Embed("t2", Map.of("order_id", "_id"), EmbedAs.ARRAY, "items", List.of("_id"), null, null, null);
+            var spec = new TransformBody.Nest(null, null, new NestRoot("t1", List.of("_id"), null, null, List.of(child)));
+            var tree = NestTopology.compile("pipeline", "step", spec, name -> new NestTable(name, List.of("_id")));
+            String owner = tree.assembler().name();
+            var selection = new ScopedNestReplicaLookups.SnapshotInput(input, 1, table, ready.generation(), 1, 16, 8192);
+            var lookups = new ScopedNestReplicaLookups(Map.of(), Map.of(owner, List.of(selection)), null,
+                    Map.of(owner, tree.snapshotBranches()), Map.of(owner, 1));
+            var attempts = new java.util.concurrent.CountDownLatch(2);
+            var observed = org.mockito.Mockito.mock(SrsReplicaControlStore.class);
+            org.mockito.Mockito.when(observed.load(id)).thenAnswer(invocation -> {
+                var current = controls.load(id);
+                if (current.orElseThrow().acknowledgedThrough() == 90) attempts.countDown();
+                return current;
+            });
+            var hz = member(log);
+            try (var authorization = ExecutionAuthorization.scoped(cache, f.domain.workloadClaims(cache), Duration.ofSeconds(2),
+                    System::nanoTime, () -> true)) {
+                hz.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+                hz.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
+                var afterBlockedLookup = new AtomicReference<Runnable>();
+                var actualRows = f.domain.srsReplicaLookup(cache, () -> {});
+                var lookup = org.mockito.Mockito.mock(io.tapstate.spi.store.SrsReplicaLookup.Bounded.class,
+                        org.mockito.AdditionalAnswers.delegatesTo(actualRows));
+                org.mockito.Mockito.doAnswer(invocation -> {
+                    var result = actualRows.matching(id, ready.generation(), 1, 100, List.of("_id"),
+                            List.of(Map.of("_id", 42)));
+                    if (result.isEmpty()) afterBlockedLookup.getAndSet(null).run();
+                    return result;
+                }).when(lookup).matching(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList());
+                org.mockito.Mockito.doAnswer(invocation -> {
+                    var result = ((io.tapstate.spi.store.SrsReplicaLookup.Bounded) actualRows).matchingWithin(
+                            invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2),
+                            invocation.getArgument(3), invocation.getArgument(4), invocation.getArgument(5),
+                            invocation.getArgument(6), invocation.getArgument(7));
+                    if (result.isEmpty()) {
+                        var settle = afterBlockedLookup.getAndSet(null);
+                        if (settle != null) settle.run();
+                    }
+                    return result;
+                }).when(lookup).matchingWithin(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyLong());
+                var terminalFailure = new AtomicReference<TapstateException>();
+                hz.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores)
+                        (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, lookup, (replica, chain) -> {
+                            assertThat(replica).isEqualTo(id);
+                            assertThat(chain).isEqualTo(f.chain());
+                            var failure = terminalFailure.get();
+                            if (failure != null) throw failure;
+                        }));
+                var reader = lookups.bindSnapshot(hz, tree.assembler());
+                var root = Envelope.read(1, "t1", Map.of("_id", 101), null).withOrder(SourceOrder.snapshotRow(1));
+                var read = new java.util.concurrent.FutureTask<>(() -> reader.read(List.of(root)).orElseThrow());
+                Thread.ofVirtual().start(read);
+                try {
+                    assertThat(attempts.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(read.isDone()).isFalse();
+                    var write = new SrsReplicaControl.Write("apply-through-100", 100);
+                    var pending = ready.beginWrite("job", write);
+                    assertThat(controls.replace(ready, pending)).isTrue();
+                    for (long seq = 91; seq <= 100; seq++) {
+                        var image = new Document(log.load(ring, seq).orElseThrow().after());
+                        if (seq == 95) assertThat(rows.replaceOne(new Document("_id", 42), image).getModifiedCount()).isOne();
+                        else rows.insertOne(image);
+                    }
+                    assertThat(read.isDone()).isFalse();
+                    assertThat(controls.replace(pending, pending.confirmWrite("job", write))).isTrue();
+                    var batch = read.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(batch).singleElement().satisfies(item -> assertThat(item.row().after()).isEqualTo(updated));
+                    var assembly = new RootAssembly();
+                    assembly.applyRoot(root.after(), SourceOrder.snapshotRow(1));
+                    assembly.applyElement(new ElementRef(List.of("items"), null, List.of(42), null),
+                            batch.getFirst().row().after(), SourceOrder.snapshotRow(1), batch.getFirst().row().positions());
+                    assertThat(assembly.render(tree.slots())).contains(Map.of("_id", 101, "items", List.of(updated)));
+
+                    var current = controls.load(id).orElseThrow();
+                    var nextWrite = new SrsReplicaControl.Write("apply-through-101", 101);
+                    var pendingLookup = current.beginWrite("job", nextWrite);
+                    assertThat(controls.replace(current, pendingLookup)).isTrue();
+                    var latest = Map.<String, Object>of("_id", 42, "order_id", 101, "qty", 3);
+                    afterBlockedLookup.set(() -> {
+                        assertThat(rows.replaceOne(new Document("_id", 42), new Document(latest)).getModifiedCount()).isOne();
+                        assertThat(controls.replace(pendingLookup, pendingLookup.confirmWrite("job", nextWrite))).isTrue();
+                    });
+                    assertThat(reader.selected(1, Map.of(42, Map.of("_id", 42)))).containsEntry(42, latest);
+                    assertThat(afterBlockedLookup.get()).isNull();
+
+                    var beforeMatch = controls.load(id).orElseThrow();
+                    var matchWrite = new SrsReplicaControl.Write("apply-through-102", 102);
+                    var pendingMatch = beforeMatch.beginWrite("job", matchWrite);
+                    assertThat(controls.replace(beforeMatch, pendingMatch)).isTrue();
+                    afterBlockedLookup.set(() -> assertThat(controls.replace(
+                            pendingMatch, pendingMatch.confirmWrite("job", matchWrite))).isTrue());
+                    assertThat(reader.read(List.of(root)).orElseThrow()).singleElement()
+                            .satisfies(item -> assertThat(item.row().after()).isEqualTo(latest));
+                    assertThat(afterBlockedLookup.get()).isNull();
+
+                    var beforeFailure = controls.load(id).orElseThrow();
+                    var orphaned = beforeFailure.beginWrite("job", new SrsReplicaControl.Write("orphaned", 103));
+                    assertThat(controls.replace(beforeFailure, orphaned)).isTrue();
+                    var blocked = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
+                    terminalFailure.set(blocked);
+                    assertThatThrownBy(() -> reader.read(List.of(root))).isSameAs(blocked);
+                    assertThat(controls.load(id)).contains(orphaned);
+                } finally {
+                    read.cancel(true);
+                }
+            } finally {
+                hz.shutdown();
+            }
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), "writer",
+                    Map.of("t1", List.of("target"), table, List.of("target")), run.originalClaim())).isTrue();
+            for (String name : List.of("t1", table)) assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(),
+                    "writer", name, "target", new WriterProgress(SourceOrder.snapshotRow(1), null), run.originalClaim())).isTrue();
+            assertThat(consumers.progress(run.context()).orElseThrow().cursor().snapshotCompletedTables())
+                    .containsExactlyInAnyOrder("t1", table);
+            assertThat(nextSequenceAfterRestart(f, table)).isEqualTo(101);
+        });
+    }
+
     @Test void aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog() throws Exception {
         withFixture(f -> {
             String chain = f.chain();
@@ -351,9 +858,15 @@ class PreparedSrsSnapshotIT {
         });
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void recoveryStartsAfterThePhysicalCeilingInEitherWriterReportOrder(boolean ceilingFirst) throws Exception {
+    @Test void recoveryStartsPastCeilingAfterTheCeilingReportArrivesFirst() throws Exception {
+        assertRecoveryStartsPastCeiling(true);
+    }
+
+    @Test void recoveryStartsPastCeilingAfterTheEpochEndReportArrivesFirst() throws Exception {
+        assertRecoveryStartsPastCeiling(false);
+    }
+
+    private void assertRecoveryStartsPastCeiling(boolean ceilingFirst) throws Exception {
         withFixture(f -> {
             var run = f.run;
             String table = "t1";
@@ -458,9 +971,10 @@ class PreparedSrsSnapshotIT {
                 .setTypeClass(io.tapstate.runtime.srs.SrsItem.class).setImplementation(new io.tapstate.runtime.srs.SrsItemSerializer()));
         return com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
     }
-    private static void withFixture(Scenario scenario) throws Exception { withFixture(false, scenario); }
-
-    private static void withFixture(boolean publishClusterHistory, Scenario scenario) throws Exception {
+    private static void withFixture(Scenario scenario) throws Exception {
+        withFixture(-1L, false, scenario);
+    }
+    private static void withFixture(long childThrough, boolean transferOwner, Scenario scenario) throws Exception {
         var state = new ConcurrentHashMap<String,Object>();
         for (String key : List.of("reads","earlyReads","inits","discoveries","stops","streams")) state.put(key,new AtomicInteger());
         state.put("streamEnded",new java.util.concurrent.CountDownLatch(1)); state.put("streamOffset",new AtomicReference<>());
@@ -472,10 +986,14 @@ class PreparedSrsSnapshotIT {
             try (var configuration = MongoConfigurationBootstrap.prepare(settings,"cluster","installation","setup",1);
                  var domain = MongoCacheDomain.connect(endpoint,Duration.ofSeconds(5),"pdk-prepared-it")) {
                 var target = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
-                var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,endpoint,target);
+                var setup = new StorageSetupScope("cluster","installation","setup",1);
+                var binding = configuration.bindings().commitWithFirstCache(setup,StorageBinding.Mode.OP,endpoint,target);
                 domain.prepareFirstAuth(binding.firstCreation().orElseThrow()); var scope = domain.prepareInitialBusiness(binding.preparation(),() -> {});
-                if (publishClusterHistory) {
+                if (transferOwner) {
+                    // Releasing an executed claim records its final authorization in the prepared capacity ledger.
                     configuration.bindings().complete(binding.binding().setup());
+                    configuration.firstAdmin().create(configuration.firstAdmin().load().orElseThrow().scope(),
+                            new User("admin", "fixture-hash", "admin"));
                     configuration.prepareClusterRecoveryStorage(binding.preparation(), domain, () -> {});
                 }
                 var claims = domain.workloadClaims(scope); var owner = new WorkloadOwner("node","boot");
@@ -505,13 +1023,34 @@ class PreparedSrsSnapshotIT {
                 var context = new SrsConsumerContext(new SrsConsumerKey(chain,"pipeline","source"),1);
                 var member = stores.consumers().attach(context,0,Set.of("t1","t2"),pipelineFence).orElseThrow();
                 stores.consumers().startReadingAfter(context,member.revision(),0,"t1",-1,pipelineFence);
-                stores.consumers().startReadingAfter(context,member.revision(),1,"t2",-1,pipelineFence);
-                scenario.run(new Fixture(domain,stores,SrsConsumerRun.of(physical,member),capture,state));
+                stores.consumers().startReadingAfter(context,member.revision(),1,"t2",childThrough,pipelineFence);
+                scenario.run(new Fixture(domain,stores,SrsConsumerRun.of(physical,member),capture,state,observer.getDatabase(cache), configuration, node, source, endpoint));
                 assertThat(observer.getDatabase(config).listCollectionNames()).doesNotContain("srs_models","srs_consumer_offsets");
             } finally { observer.getDatabase(cache).drop(); observer.getDatabase(config).drop(); }
         } finally { System.getProperties().remove(PreparedPinnedSnapshotSource.STATE); }
     }
-    private record Fixture(MongoCacheDomain domain,SrsStores stores,SrsConsumerRun run,WorkloadClaimFence capture,Map<String,Object> state) {
+    private record Fixture(MongoCacheDomain domain,SrsStores stores,SrsConsumerRun run,WorkloadClaimFence capture,Map<String,Object> state,com.mongodb.client.MongoDatabase database,
+            MongoConfigurationDomain configuration, WorkloadClaimFence node, SourceResource source, StorageBinding.Connection endpoint) {
+        SrsConsumerRun peer() {
+            var cache = run.cacheScope();
+            var peer = new PipelineResource("peer", null, List.of(io.tapstate.core.model.SourceRef.spec("source", true)),
+                    null, null, null, null, null);
+            configuration.artifacts().create(peer);
+            var scope = new PipelineIntentScope("cluster", cache.bindingVersion(), cache.cacheIncarnation(), "peer", 1);
+            configuration.intents().compareAndSet(scope, 0, new DesiredState("peer", PipelineState.RUNNING, CanonicalHash.of(peer), false));
+            var inputs = PipelinePreparationInputs.of(scope, peer, Map.of("source", source), Map.of("source", Set.of("t2")));
+            var grant = ((FirstPipelineCreationResult.Issued) configuration.preparations().issueFirstCreate(scope, node, inputs)).creation();
+            var preparations = domain.pipelinePreparations(cache, () -> {});
+            var receipt = preparations.seed(preparations.reserveFirst(grant, Duration.ofMinutes(2)),
+                    configuration.preparations(), Instant.parse("2026-10-19T00:00:00Z"));
+            configuration.preparations().complete(receipt);
+            var claims = domain.workloadClaims(cache);
+            var held = claims.acquirePipeline(scope, node.owner(), 1, Duration.ofMinutes(2)).claim();
+            var fence = WorkloadClaimFence.from(claims.advanceExecution(held, 1, Set.of(node.owner().nodeId())).orElseThrow());
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain(), "peer", "source"), 1);
+            return SrsConsumerRun.of(scope, stores.consumers().attach(context, 0, Set.of("t2"), fence).orElseThrow());
+        }
+
         String chain() { return run.miningChainId(); }
         SrsSnapshotPreparation owner() { return new SrsSnapshotPreparation(domain,run,Map.of("t1","ring-t1","t2","ring-t2"),7,() -> {}); }
         CaptureConfig config() { return new CaptureConfig("prepared-native",Map.of(),List.of("t1","t2")).at(new PipelineNode("pipeline","source")); }

@@ -71,14 +71,20 @@ final class PdkConnector implements AutoCloseable {
     private final ConnectorTrustMaterial trust;
     private final Runnable driveGuard;
     private final String specification;
+    private final boolean sharedMongoUpdateEvidence;
+    private final String sharedArtifact;
+    private final boolean verifiedMongoArtifact;
     private PdkRuntimeDiagnostic runtimeDiagnostic;
 
     private PdkConnector(String connectorId, ConnectorClassLoader.SharedUse loaderUse, TapConnector connector,
                          ConnectorFunctions functions, TapConnectorContext context,
                          TapCodecsRegistry codecs, String stateNamespace, String pipelineId, long logStateGeneration,
                          Runnable closeNotes, Runnable driveGuard, ConnectorTrustMaterial trust,
-                         String specification) {
+                         String specification, boolean sharedMongoUpdateEvidence, boolean verifiedMongoArtifact, String sharedArtifact) {
+        this.sharedArtifact = sharedArtifact;
         this.specification=specification;
+        this.verifiedMongoArtifact = verifiedMongoArtifact;
+        this.sharedMongoUpdateEvidence = sharedMongoUpdateEvidence;
         this.trust = trust;
         this.connectorId = connectorId;
         this.loaderUse = loaderUse;
@@ -320,7 +326,9 @@ final class PdkConnector implements AutoCloseable {
             context.setConnectorCapabilities(ConnectorCapabilities.create());
             PdkConnector result = new PdkConnector(
                     connectorId, loaderUse, connector, functions, context, codecs, stateNamespace, pipelineId, logGeneration,
-                    () -> notesActive.set(false), driveGuard, material, ref.spec());
+                    () -> notesActive.set(false), driveGuard, material, ref.spec(),
+                    notes != null && MongoUpdateEvidence.usesMongoEvents(connectorId, ref),
+                    MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref), notes == null ? null : ref.contentHash());
             result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose, connector.getClass().getClassLoader());
             try {
                 result.requireActive();
@@ -340,6 +348,16 @@ final class PdkConnector implements AutoCloseable {
                 if (material != null) material.close();
             }
         }
+    }
+
+    String sharedArtifact() { return sharedArtifact; }
+
+    boolean sharedMongoUpdateEvidence() {
+        return sharedMongoUpdateEvidence;
+    }
+
+    boolean verifiedMongoArtifact() {
+        return verifiedMongoArtifact;
     }
 
     /**

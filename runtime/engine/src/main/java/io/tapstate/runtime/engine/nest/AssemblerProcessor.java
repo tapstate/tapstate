@@ -92,6 +92,25 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * what lets it reach outside its own partition for one at all.
      */
     private final Map<String, NestStore<Map<String, Object>>> referenced;
+    private Map<String, NestBinding.ReplicaLookup> replicaLookups = Map.of();
+    private NestBinding.ReplicaSnapshotRows replicaSnapshotRows;
+    private NestSnapshotBatch prepared;
+    private NestInbound preparedEdge;
+    private long preparedAt;
+    private final Deque<PendingSnapshot> pendingSnapshots = new ArrayDeque<>();
+    private record PendingSnapshot(Set<Object> keys, java.util.concurrent.CompletableFuture<Void> saved,
+            Runnable publish) {}
+    private Set<Integer> coveredSnapshotOrdinals = Set.of();
+    private List<NestTopology.Branch> snapshotBranches = List.of();
+    private final Map<Integer, List<String>> retainedChildKeys = new LinkedHashMap<>();
+    private final Set<String> snapshotInputs;
+    private final Map<String, Watermark> preparedBounds = new LinkedHashMap<>();
+    private final String rootInput;
+    private final Map<Integer, Watermark> coveredSnapshotBounds = new LinkedHashMap<>();
+    private Watermark replicaRootSnapshotBound;
+    private Watermark heldReplicaRootBound;
+    private boolean replicaSnapshotGroupReady;
+    private long releasedReplicaSnapshotEpoch;
     private final NestStore<RootAssembly> store;
     private final RootStateBatch rootBatch;
     private final boolean batchDeepSnapshots;
@@ -407,6 +426,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             Map<String, NestStore<Map<String, Object>>> referenced, boolean settleMissingReferencesOnComplete,
             Map<String, LookupSnapshot> lookupSnapshots) {
         this.snapshotAxes = axes;
+        this.snapshotInputs = axes == null ? Set.of() : chainsByOrdinal.values().stream()
+                .flatMap(List::stream).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        this.rootInput = axes == null || chainsByOrdinal.getOrDefault(0, List.of()).isEmpty()
+                ? null : chainsByOrdinal.get(0).getFirst();
         this.lookupSnapshots = Map.copyOf(lookupSnapshots);
         this.referenced = Map.copyOf(referenced);
         this.parking = parking;
@@ -471,6 +494,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private boolean tryProcessRecording() {
+        if (prepared != null) {
+            if (!preparedDue()) return true;
+            if (!flushPrepared()) return false;
+        }
+        if (!pendingSnapshots.isEmpty() && pendingSnapshots.peekFirst().saved().isDone()) drainSnapshotWrites();
         if (rootBatch != null && rootBatch.pending() && !rootBatch.due()) return true;
         if (!flush()) {
             return false;
@@ -490,7 +518,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         forgetDeletionsReplayCannotReach();
         // Only after the documents above have gone out, for the usual reason: a bound offered ahead of what is
         // queued behind it would say it had left.
-        return !forgetHandOversThatHaveLanded() || bounds == null || bounds.release(this::tryEmit);
+        return (!forgetHandOversThatHaveLanded() || bounds == null || bounds.release(this::offerBound))
+                && releaseReplicaSnapshotBounds();
     }
 
     /**
@@ -748,8 +777,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     @Override public void close() {
-        if (observation.get() != null) observation.get().stop();
-        outputStages.forEach(TransformPort::close);
+        try {
+            drainSnapshotWrites();
+        } finally {
+            if (observation.get() != null) observation.get().stop();
+            outputStages.forEach(TransformPort::close);
+        }
     }
 
     AssemblerProcessor withOutputTargets(List<NestBinding.OutputTarget> targets) {
@@ -777,6 +810,34 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         var change = history(assembly).emit(vertex, document, projected);
         assembly.outputHistory(change.next());
         return change.row();
+    }
+
+    AssemblerProcessor withReplicaLookups(Map<String, NestBinding.ReplicaLookup> lookups) {
+        replicaLookups = Map.copyOf(lookups);
+        return this;
+    }
+
+    AssemblerProcessor withReplicaSnapshotRows(NestBinding.ReplicaSnapshotRows snapshotRows) {
+        replicaSnapshotRows = snapshotRows;
+        retainedChildKeys.clear();
+        if (snapshotRows == null) {
+            snapshotBranches = List.of();
+            coveredSnapshotOrdinals = Set.of();
+            return this;
+        }
+        snapshotBranches = snapshotRows.branches();
+        for (var branch : snapshotBranches) {
+            if (branch.lookup() != null) continue;
+            var fields = new LinkedHashSet<>(snapshotRows.rowKey(branch.ordinal()));
+            fields.addAll(branch.identity());
+            for (var child : snapshotBranches) {
+                if (child.parentPath().equals(branch.edge().pathId())) fields.addAll(child.parentFields());
+            }
+            retainedChildKeys.put(branch.ordinal(), List.copyOf(fields));
+        }
+        coveredSnapshotOrdinals = !snapshotBranches.isEmpty()
+                ? Set.of() : Set.copyOf(snapshotRows.coveredOrdinals());
+        return this;
     }
 
     AssemblerProcessor withRootHandoverTransport(com.hazelcast.core.HazelcastInstance originalMember) {
@@ -808,6 +869,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return;
         }
         NestInbound edge = vertex.inbound().get(ordinal);
+        if (prepared != null && (preparedEdge != edge || preparedDue() || !(inbox.peek() instanceof NestSnapshotBatch))
+                && !flushPrepared()) return;
+        if (!pendingSnapshots.isEmpty() && (ordinal != 0 || !containsOnlyReads(inbox))) drainSnapshotWrites();
         Map<Object, Touched> touched = new LinkedHashMap<>();
         boolean snapshotWaves = canUseSnapshotWaves(edge);
         boolean childSnapshotWaves = canUseChildSnapshotWaves(edge);
@@ -820,7 +884,41 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Map<String, Map<Object, Map<String, Object>>> leafReferences = null;
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
-                Object leafRoot = independentLeafRoot(edge, item);
+                if (item instanceof NestSnapshotBatch batch) {
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
+                    if (prepared != null && (preparedDue() || !prepared.canAppend(batch)) && !flushPrepared()) return;
+                    if (prepared == null) {
+                        prepared = batch;
+                        preparedEdge = edge;
+                        preparedAt = clock.millis();
+                    } else {
+                        prepared.append(batch);
+                    }
+                    inbox.remove();
+                    if (!prepared.more() && !flushPrepared()) return;
+                    continue;
+                }
+                if (prepared != null && !flushPrepared()) return;
+                if (item instanceof Tuple2<?, ?> pair && pair.f1() instanceof NestSnapshotProcessor.Tree) {
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
+                    int consumed = processPrepared(edge, inbox, (Envelope) pair.f0());
+                    while (consumed-- > 0) inbox.remove();
+                    if (!flush()) return;
+                    continue;
+                }
+                if (!pendingSnapshots.isEmpty() && !(item instanceof Envelope read && read.op() == Op.READ)) {
+                    drainSnapshotWrites();
+                }
+                // A replica drain needs all of its new images before selecting missing siblings.
+                Object leafRoot = replicaSnapshotRows == null ? independentLeafRoot(edge, item) : null;
                 if (leafRoot != null) {
                     if (!touched.isEmpty()) {
                         settle(touched, false, false, null, ownedChildSnapshotWrites);
@@ -835,6 +933,18 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     continue;
                 }
                 if (rootBatch != null && rootBatch.pending() && !flush()) return;
+                if (replicaSnapshotRows != null && edge.pathId().isEmpty()
+                        && !edge.carriesDepartures() && !edge.carriesTouches()
+                        && item instanceof Envelope event && event.op() == io.tapstate.core.event.Op.READ) {
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
+                    processReplicaSnapshotWave(edge, inbox);
+                    if (!flush()) return;
+                    continue;
+                }
                 if (guardedTouchReadAhead && prefetchedRoots.isEmpty()) {
                     guardedTouchReadAhead = prefetchGuardedTouches(inbox, touched);
                 }
@@ -865,7 +975,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         } catch (RuntimeException failure) {
             // A refused transfer may already have applied the incoming root to its working copy.
             // Leave the uncommitted drain for replay instead of settling that partial document.
-            if (initialOutputs != null) touched.clear();
+            if (initialOutputs != null || replicaSnapshotRows != null) touched.clear();
             throw failure;
         } finally {
             // Never carry unused state across another edge, an idle callback, or a failed drain.
@@ -941,9 +1051,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         inbox.remove();
         // Append settles each version; folding keeps at most one bounded drain of distinct roots.
-        if (!sending.foldingAllowed() || touched.size() >= DrainFolding.MAX_KEYS_HELD
-                || item instanceof Envelope event && event.op() == Op.DELETE
-                        && touched.values().stream().anyMatch(document -> document.replayDelete)) {
+        // A recaptured delete may have another ring position. Preserve the original
+        // unconfirmed effect before a later delivery can replace its tombstone.
+        boolean replay = initialOutputs != null && item instanceof Envelope change && change.op() == Op.DELETE
+                && touched.values().stream().anyMatch(root -> root.replayDelete);
+        if (replay || !sending.foldingAllowed() || touched.size() >= (replicaSnapshotRows == null
+                ? DrainFolding.MAX_KEYS_HELD : RootWrites.KEYS)) {
             settleInput(touched, ownedSnapshot, batchSnapshotSettlement);
             touched.clear();
             return flush();
@@ -984,7 +1097,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settleInput(Map<Object, Touched> touched, boolean ownedSnapshot, boolean batchSnapshotSettlement) {
         if (!batchSnapshotSettlement || touched.size() < 2) {
-            settle(touched, false, false, null, ownedSnapshot);
+            settle(touched, false, false, null, ownedSnapshot || replicaSnapshotRows != null && rootBatch != null);
             return;
         }
         // Group the distinct roots of the existing settlement and keep its output order.
@@ -1050,6 +1163,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     /** Only a pure snapshot drain may group ordinary child settlements; append retains every version. */
     private boolean containsOnlyReads(Inbox inbox) {
         for (Object item : inbox) {
+            if (item instanceof NestSnapshotBatch) continue;
             if (!(item instanceof Envelope row) || row.op() != io.tapstate.core.event.Op.READ) return false;
         }
         return true;
@@ -1309,11 +1423,15 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private Map<Object, Envelope> nextSnapshotRoots(Inbox inbox) {
+        return nextSnapshotRoots(inbox, RootWrites.KEYS);
+    }
+
+    private Map<Object, Envelope> nextSnapshotRoots(Inbox inbox, int limit) {
         Map<Object, Envelope> rows = new LinkedHashMap<>();
         long bytes = 0;
         for (Object item : inbox) {
             if (!(item instanceof Envelope event) || event.op() != io.tapstate.core.event.Op.READ
-                    || rows.size() == RootWrites.KEYS) return rows;
+                    || rows.size() == limit) return rows;
             Object key = NestKeys.stateKeyOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
             if (rows.containsKey(key)) return rows;
             long weight = PayloadBytes.of(event);
@@ -1322,6 +1440,99 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             bytes += weight;
         }
         return rows;
+    }
+
+    // A partition owner may never receive the last row of a wave. Always release its
+    // partial batch at the deadline, a change of observation or any input boundary.
+    private boolean preparedDue() {
+        return clock.millis() - preparedAt >= RootStateBatch.WAIT_MILLIS;
+    }
+
+    private boolean flushPrepared() {
+        if (prepared != null) {
+            var batch = prepared;
+            prepared = null;
+            int count = processPrepared(preparedEdge, batch.roots(), batch.first());
+            if (count != batch.roots().size()) throw RootMoveAcks.unconfirmed(vertex);
+        }
+        return flush();
+    }
+
+    private boolean finishPreparedInput() {
+        if (prepared == null && pendingSnapshots.isEmpty() && rootBatch == null) return true;
+        if (!flushPrepared()) return false;
+        drainSnapshotWrites();
+        return true;
+    }
+
+    private int processPrepared(NestInbound edge, Iterable<?> inbox, Envelope first) {
+        var wave = new LinkedHashMap<Object, Touched>();
+        var resolved = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
+        int consumed = 0;
+        long bytes = 0;
+        java.util.UUID observation = null;
+        for (var item : inbox) {
+            if (!(item instanceof Tuple2<?, ?> pair) || !(pair.f1() instanceof NestSnapshotProcessor.Tree tree)
+                    || !(pair.f0() instanceof Envelope event) || event.op() != first.op()) break;
+            if (observation != null && !observation.equals(tree.wave())) break;
+            observation = tree.wave();
+            var key = NestKeys.stateKeyOf(event.after(), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+            if (wave.containsKey(key) || consumed == RootWrites.KEYS || bytes >= RootWrites.BYTES) break;
+            if (pendingSnapshots.size() >= 2 || pendingSnapshots.stream().anyMatch(batch -> batch.keys().contains(key))) {
+                drainSnapshotWrites();
+            }
+            handle(edge, event, wave);
+            var document = wave.get(key);
+            for (var element : tree.elements()) {
+                document.assembly.take(element);
+                bytes += PayloadBytes.ofRow(element.fields());
+            }
+            tree.references().forEach((name, values) -> resolved.computeIfAbsent(name, n -> new LinkedHashMap<>()).putAll(values));
+            bytes += PayloadBytes.of(event);
+            consumed++;
+        }
+        if (first.op() == Op.READ) {
+            var writes = new RootWrites(replicaSnapshotRows.writes());
+            settle(wave, true, true, resolved, false, writes);
+        } else {
+            settle(wave);
+        }
+        return consumed;
+    }
+
+    /** Apply each child in cursor order and settle its complete root as one state replacement. */
+    private void processReplicaSnapshotWave(NestInbound rootEdge, Inbox inbox) {
+        var roots = nextSnapshotRoots(inbox);
+        var incoming = roots.keySet();
+        if (pendingSnapshots.size() >= 2 || pendingSnapshots.stream()
+                .anyMatch(batch -> !java.util.Collections.disjoint(batch.keys(), incoming))) drainSnapshotWrites();
+        var observed = replicaSnapshotRows.read(List.copyOf(roots.values()));
+        while (observed.isEmpty()) {
+            if (roots.size() == 1) throw new IllegalStateException("replica reader did not diagnose an oversized root");
+            roots = nextSnapshotRoots(inbox, roots.size() / 2);
+            observed = replicaSnapshotRows.read(List.copyOf(roots.values()));
+        }
+        var children = new ArrayList<NestBinding.SnapshotChild>();
+        for (var child : observed.orElseThrow()) {
+            var edge = vertex.inbound().get(child.inboundOrdinal());
+            if (edge.pathId().isEmpty() || edge.isCascade() || edge.carriesDepartures() || edge.carriesTouches()) {
+                throw new IllegalStateException("replica snapshot row requires a direct child edge");
+            }
+            var row = child.row();
+            var key = NestKeys.stateKeyOf(NestKeys.rowOf(row), edge.keyFields(), vertex.mapName(), row.src(), "parent link");
+            // Store equality can be broader than NEST's typed routing equality.
+            if (roots.containsKey(key)) children.add(child);
+        }
+        var wave = new LinkedHashMap<Object, Touched>();
+        roots.values().forEach(event -> handle(rootEdge, event, wave));
+        children.forEach(child -> handle(vertex.inbound().get(child.inboundOrdinal()), child.row(), wave));
+        var receipts = replicaSnapshotRows.writes();
+        if (receipts == null) {
+            settle(wave, false, false, null, true);
+        } else {
+            settle(wave, false, false, null, false, new RootWrites(receipts));
+        }
+        removeAcknowledgedSnapshotRows(inbox, roots.values());
     }
 
     /** Distinct first snapshot roots may share I/O without merging any version of one key. */
@@ -1400,7 +1611,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             unread.removeAll(seen);
             if (!unread.isEmpty()) {
                 snapshots.computeIfAbsent(namespace, ignored -> new LinkedHashMap<>())
-                        .putAll(storeOf(namespace).loadAll(unread));
+                        .putAll(readReferences(namespace, unread));
                 seen.addAll(unread);
             }
         });
@@ -1415,7 +1626,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     @Override
     public boolean tryProcessWatermark(int ordinal, Watermark watermark) {
-        if ((rootBatch != null || batchDeepSnapshots) && !flush()) return false;
+        if ((prepared != null || rootBatch != null || batchDeepSnapshots || !pendingSnapshots.isEmpty())
+                && !flushPrepared()) return false;
+        drainSnapshotWrites();
         observeLookupSnapshots(ordinal, watermark);
         if (!settleSnapshotWaiters()) {
             return false;
@@ -1434,7 +1647,75 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (bounds == null) {
             return true;
         }
-        return bounds.advance(ordinal, watermark, this::tryEmit);
+        SourceOrder order = io.tapstate.runtime.engine.FrontierOrders.unpack(watermark.timestamp());
+        if (!coveredSnapshotOrdinals.isEmpty() && order.seq() == SourceOrder.SNAPSHOT_SEQ
+                && order.epoch() > releasedReplicaSnapshotEpoch) {
+            if (coveredSnapshotOrdinals.contains(ordinal)) {
+                coveredSnapshotBounds.put(ordinal, watermark);
+                return releaseReplicaSnapshotBounds();
+            }
+            var edge = vertex.inbound().get(ordinal);
+            if (edge.pathId().isEmpty() && !edge.carriesDepartures() && !edge.carriesTouches()) {
+                replicaRootSnapshotBound = watermark;
+            }
+        }
+        return bounds.advance(ordinal, watermark, this::offerBound) && releaseReplicaSnapshotBounds();
+    }
+
+    private boolean offerBound(Watermark watermark) {
+        if (!snapshotBranches.isEmpty() && releasedReplicaSnapshotEpoch == 0
+                && io.tapstate.runtime.engine.FrontierOrders.unpack(watermark.timestamp()).seq() == SourceOrder.SNAPSHOT_SEQ) {
+            preparedBounds.put(snapshotAxes.chainOn(watermark.key()), watermark);
+            return true;
+        }
+        if (replicaRootSnapshotBound != null && watermark.key() == replicaRootSnapshotBound.key()
+                && watermark.timestamp() == replicaRootSnapshotBound.timestamp()) {
+            heldReplicaRootBound = watermark;
+            return true;
+        }
+        return tryEmit(watermark);
+    }
+
+    /** Keep the root owed if a stop occurs between durable acknowledgements of the covered tables. */
+    private boolean releaseReplicaSnapshotBounds() {
+        if (!snapshotBranches.isEmpty()) {
+            if (releasedReplicaSnapshotEpoch != 0) return true;
+            if (!replicaSnapshotGroupReady && !preparedBounds.keySet().containsAll(snapshotInputs)) return true;
+            replicaSnapshotGroupReady = true;
+            var iterator = preparedBounds.entrySet().iterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                if (entry.getKey().equals(rootInput)) continue;
+                if (!tryEmit(entry.getValue())) return false;
+                iterator.remove();
+            }
+            var last = preparedBounds.get(rootInput);
+            if (!tryEmit(last)) return false;
+            releasedReplicaSnapshotEpoch = io.tapstate.runtime.engine.FrontierOrders.unpack(last.timestamp()).epoch();
+            preparedBounds.clear();
+            return true;
+        }
+        if (replicaRootSnapshotBound == null) return true;
+        if (!bounds.release(this::offerBound)) return false;
+        if (heldReplicaRootBound == null) return true;
+        if (!replicaSnapshotGroupReady) {
+            if (!coveredSnapshotBounds.keySet().containsAll(coveredSnapshotOrdinals)) return true;
+            replicaSnapshotGroupReady = true;
+        }
+        var pending = coveredSnapshotBounds.entrySet().iterator();
+        while (pending.hasNext()) {
+            var child = pending.next();
+            if (!bounds.advance(child.getKey(), child.getValue(), this::offerBound)) return false;
+            if (!bounds.hasPassed(snapshotAxes.chainOn(child.getValue().key()),
+                    io.tapstate.runtime.engine.FrontierOrders.unpack(child.getValue().timestamp()))) return true;
+            pending.remove();
+        }
+        if (!tryEmit(heldReplicaRootBound)) return false;
+        releasedReplicaSnapshotEpoch = io.tapstate.runtime.engine.FrontierOrders.unpack(heldReplicaRootBound.timestamp()).epoch();
+        heldReplicaRootBound = null;
+        replicaRootSnapshotBound = null;
+        replicaSnapshotGroupReady = false;
+        return true;
     }
 
     private void observeLookupSnapshots(int ordinal, Watermark watermark) {
@@ -1495,7 +1776,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return false;
         }
         snapshotWaiters = null;
-        return bounds == null || bounds.release(this::tryEmit);
+        return bounds == null || bounds.release(this::offerBound);
     }
 
     /**
@@ -1508,17 +1789,17 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     @Override
     public boolean tryProcessWatermark(Watermark watermark) {
-        return rootBatch == null || flush();
+        return finishPreparedInput();
     }
 
     @Override
     public boolean saveToSnapshot() {
-        return rootBatch == null || flush();
+        return finishPreparedInput();
     }
 
     @Override
     public boolean completeEdge(int ordinal) {
-        return rootBatch == null || flush();
+        return finishPreparedInput();
     }
 
     private void handle(NestInbound edge, Object item, Map<Object, Touched> touched) {
@@ -1575,9 +1856,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         if (edge.isCascade()) {
             KeyedElement arrived = (KeyedElement) item;
-            Touched document = touched(arrived.key(), touched);
-            document.ts = arrived.ts();
-            settle(arrived.key(), document, arrived.element());
+            var change = arrived.element();
+            for (var branch : snapshotBranches) {
+                if (branch.lookup() == null && branch.edge().pathId().equals(change.ref().pathId())) {
+                    replicaSnapshotRows.awaitCascade(branch.ordinal(), change.positions());
+                }
+            }
+            settle(arrived.key(), touched, change, arrived.ts(), -1);
             return;
         }
         boolean rootDeparture = item instanceof Tuple2<?, ?>;
@@ -1588,6 +1873,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (edge.pathId().isEmpty()) {
             handleRoot(edge, rootDeparture || edge.carriesDepartures(), event, row, order, touched);
             return;
+        }
+        if (event.op() != Op.READ && !edge.carriesDepartures()) {
+            for (var branch : snapshotBranches) {
+                if (branch.lookup() == null && branch.edge().pathId().equals(edge.pathId())) {
+                    replicaSnapshotRows.await(branch.ordinal(), event);
+                }
+            }
+        }
+        if (event.op() != Op.READ && coveredSnapshotOrdinals.contains(edge.ordinal())) {
+            replicaSnapshotRows.await(edge.ordinal(), event);
         }
         ElementRef ref = new ElementRef(edge.pathId(), null,
                 NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName()), null);
@@ -1605,6 +1900,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // Leaving nowhere: this copy landed beside its twin, which has the row in hand already.
             return;
         }
+        boolean first = !touched.containsKey(key);
         Touched document = touched(key, touched);
         document.ts = event.ts();
         document.inputBytes = Math.max(0, document.inputBytes) + PayloadBytes.of(event);
@@ -1614,10 +1910,32 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // The old slot belongs to the old root on a cross-root move. A same-root rekey can move it here.
             var arrival = new NestElement(ref, NestKeys.isDeletion(event) ? null : row, order,
                     event.positions(), departed ? null : from);
-            if (edge.tracksKeyChanges()) document.assembly.takeTrackedLeaf(arrival);
-            else document.assembly.take(arrival);
+            boolean changed = edge.tracksKeyChanges()
+                    ? document.assembly.takeTrackedLeaf(arrival) : document.assembly.take(arrival);
+            if (first && !changed && !arrival.moves() && confirmedReplay(arrival.positions())) {
+                touched.remove(key);
+                return;
+            }
         }
         refuseTooManyLeafDepartures(key, document.assembly, touched);
+    }
+
+    // A persisted assembly can precede the target receipt. Consult the durable floor only
+    // after the ordering check rejected a replay, never for an ordinary new row.
+    private boolean confirmedReplay(Map<String, ChainPosition> positions) {
+        return replicaSnapshotRows != null && confirmedPositions(positions);
+    }
+
+    private boolean confirmedPositions(Map<String, ChainPosition> positions) {
+        if (positions.isEmpty()) return false;
+        for (var entry : positions.entrySet()) {
+            var order = entry.getValue().order();
+            if (order.seq() < 0 || floor.of(entry.getKey()).filter(resume -> order.compareTo(resume) < 0).isEmpty()) {
+                return false;
+            }
+        }
+        SettledPositions.fold(settledAhead, positions);
+        return true;
     }
 
     /**
@@ -1643,16 +1961,52 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
             return;
         }
+        boolean first = !touched.containsKey(key);
         Touched document = movedKey ? movedRoot(key, event, order, touched) : touched(key, touched);
         if (document == null) return;
+        if (first && !movedKey && event.op() == Op.UPDATE
+                && (document.assembly.rootSentAt(order) || document.assembly.rootHasPassed(order))
+                && confirmedReplay(event.positions())) {
+            touched.remove(key);
+            return;
+        }
         document.inputBytes = Math.max(document.inputBytes, PayloadBytes.of(event));
         document.ts = event.ts();
         if (NestKeys.isDeletion(event)) {
-            handleRootDelete(document, event.positions(), order);
+            if (initialOutputs != null && !document.rootDeleted) {
+                var retained = document.assembly.rootDeletion();
+                var legacy = document.assembly.pendingDelete();
+                var prior = retained != null && retained.previous().outputs().values().stream().anyMatch(NestOutputHistory.Last::visible)
+                        ? retained.coverage() : legacy != null && !legacy.before().isEmpty() ? legacy.covered() : null;
+                if (prior != null && !document.assembly.rootDeletedAt(order) && !document.assembly.rootHasPassed(order)) {
+                    // Recapture can assign a different sequence to the same unconfirmed deletion.
+                    if (prior.equals(deleted.get(key))) {
+                        if (first) touched.remove(key);
+                        SettledPositions.fold(settledAhead, event.positions());
+                        return;
+                    }
+                    if (!confirmedPositions(prior)) throw RootMoveAcks.unconfirmed(vertex);
+                }
+                if ((document.assembly.rootDeletedAt(order) || document.assembly.rootHasPassed(order))
+                        && confirmedPositions(event.positions())) {
+                    if (first) touched.remove(key);
+                    return;
+                }
+                if (document.assembly.rootHasPassed(order)) throw RootMoveAcks.unconfirmed(vertex);
+            }
+            handleRootDelete(key, document, event.positions(), order);
             return;
         }
         boolean previouslySent = movedKey && document.assembly.rootSentAt(order);
+        boolean discover = replicaSnapshotRows != null && snapshotBranches.isEmpty() && event.op() != Op.READ && !document.assembly.rootPresent() && !movedKey;
         document.assembly.applyRoot(row, order, event.positions());
+        if (discover && document.assembly.rootPresent()) {
+            var observed = replicaSnapshotRows.read(List.of(event)).orElseThrow();
+            for (var child : observed) {
+                var inbound = vertex.inbound().get(child.inboundOrdinal());
+                if (key.equals(NestKeys.valuesOf(child.row().after(), inbound.keyFields()))) handle(inbound, child.row(), touched);
+            }
+        }
         if (!movedKey || parking == null) return;
         // The half that has never seen this document before. What it was is somewhere both halves can
         // reach, addressed by the key that arrived - which is the only thing this side knows.
@@ -1672,7 +2026,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 event.src(), "root identity"))) throw RootMoveAcks.unconfirmed(vertex);
     }
 
-    private void handleRootDelete(Touched document, Map<String, ChainPosition> positions, SourceOrder order) {
+    private void handleRootDelete(List<Object> key, Touched document, Map<String, ChainPosition> positions, SourceOrder order) {
         if (document.assembly.deleteRoot(order, positions)) {
             document.deleteInput = positions;
             document.rootDeleted = true;
@@ -1680,11 +2034,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             document.rootDeleted = true;
         } else if (!belowReplayFloor(positions)) {
             if (document.rootDeleted && positions.equals(document.deleteInput)) return;
-            // A newer root state has already superseded this stale deletion; rendering that state is enough.
-            if (document.assembly.rootHasPassed(order)) return;
             var deletion = document.assembly.rootDeletion();
             if (!document.assembly.rootDeletedAt(order) || deletion == null
-                    || !deletion.input().equals(positions)
+                    || positions.isEmpty() || !deletion.input().equals(positions)
+                    || !key.equals(deletion.root())
+                    || !deletion.coverage().entrySet().containsAll(positions.entrySet())
                     || !deletion.previous().outputs().keySet().equals(initialOutputs.outputs().keySet())) {
                 throw unprovenRootDelete();
             }
@@ -1720,6 +2074,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         } else {
             var move = moveIdentity(document, leaving, arriving, order);
             var transfer = move == null ? null : new ParkedSubtree.Transfer(move, history(document.assembly));
+            resolveChildren(List.of(document.assembly), null, true);
             hand(ParkedSubtree.At.ofRoot(arriving), document.assembly.detachEverything(), event.positions(), transfer);
             if (transfer != null) document.assembly.outputHistory(initialOutputs);
             document.assembly.deleteRoot(order, event.positions());
@@ -1747,18 +2102,27 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * <p>Order between the two does not matter for what is parked: an arrival that finds nothing simply
      * finds nothing, and the subtree it is owed is collected when it is looked for again.
      */
-    private void settle(Object key, Touched document, NestElement change) {
+    private void settle(Object key, Map<Object, Touched> touched, NestElement change, long ts, long inputBytes) {
+        boolean first = !touched.containsKey(key);
+        Touched document = touched(key, touched);
+        document.ts = ts;
+        if (inputBytes >= 0) document.inputBytes = Math.max(0, document.inputBytes) + inputBytes;
         RootAssembly assembly = document.assembly;
         if (parking != null && change.departure() && assembly.holdsSubtreeAt(change.movedFrom())) {
             // Published before the document gives it up. Detaching first and then failing to park stores a
             // document without rows that reached nowhere else, and the replay that would move them again
             // resumes above the change that moved them - so nothing looks for them ever again. A failure
             // here costs a retry that parks the same rows twice, which their identities make harmless.
+            resolveChildren(List.of(assembly), change.movedFrom(), true);
             hand(ParkedSubtree.At.of(change), assembly.subtreeAt(change.movedFrom()), change.positions(), null);
             assembly.detachSubtree(change.movedFrom());
             return;
         }
-        assembly.take(change);
+        boolean changed = assembly.take(change);
+        if (first && !changed && !change.departed() && !change.moves() && confirmedReplay(change.positions())) {
+            touched.remove(key);
+            return;
+        }
         if (parking == null || !change.departed() || change.deletion()) {
             return;
         }
@@ -1986,36 +2350,70 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             assembly.referencesNeeded(slots).forEach((namespace, keys) ->
                     needed.computeIfAbsent(namespace, name -> new LinkedHashSet<>()).addAll(keys));
         }
-        Map<String, Map<Object, Map<String, Object>>> resolved = new LinkedHashMap<>();
-        needed.forEach((namespace, keys) ->
-                resolved.put(namespace, storeOf(namespace).loadAll(new LinkedHashSet<>(keys))));
+        var resolved = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
+        var groups = new LinkedHashMap<Object, ReferenceReads>();
+        needed.forEach((namespace, keys) -> {
+            if (replicaLookups.get(namespace) instanceof NestBinding.SharedLookup reader) {
+                var selected = referenced.get(namespace).loadAll(new LinkedHashSet<>(keys));
+                var result = new LinkedHashMap<Object, Map<String, Object>>();
+                resolved.put(namespace, result);
+                ReferenceReads group = null;
+                for (var entry : selected.entrySet()) {
+                    if (entry.getValue().isEmpty()) {
+                        result.put(entry.getKey(), Map.of());
+                        continue;
+                    }
+                    if (group == null) group = groups.computeIfAbsent(reader.readScope(), ignored -> new ReferenceReads(reader));
+                    group.add(reader, entry.getKey(), entry.getValue(), result);
+                }
+            } else {
+                resolved.put(namespace, readReferences(namespace, new LinkedHashSet<>(keys)));
+            }
+        });
+        groups.values().forEach(ReferenceReads::resolve);
         return resolved;
     }
 
-    /** The rows one document points at, for the places a single document is rendered on its own. */
-    private Map<String, Map<Object, Map<String, Object>>> referencesFor(RootAssembly assembly) {
-        if (referenced.isEmpty()) {
-            return Map.of();
+    private static final class ReferenceReads {
+        private final NestBinding.SharedLookup table;
+        private final Map<Object, Map<String, Object>> missing = new LinkedHashMap<>();
+        private final List<java.util.function.Consumer<Map<Object, Map<String, Object>>>> consumers = new ArrayList<>();
+
+        ReferenceReads(NestBinding.SharedLookup table) { this.table = table; }
+
+        void add(NestBinding.SharedLookup reader, Object key, Map<String, Object> selection,
+                Map<Object, Map<String, Object>> result) {
+            var id = reader.identity(selection);
+            missing.putIfAbsent(id, selection);
+            consumers.add(found -> {
+                var row = found.get(id);
+                result.put(key, row != null && reader.matches(key, row) ? row : Map.of());
+            });
         }
-        Map<String, Map<Object, Map<String, Object>>> resolved = new LinkedHashMap<>();
-        assembly.referencesNeeded(slots).forEach((namespace, keys) ->
-                resolved.put(namespace, storeOf(namespace).loadAll(new LinkedHashSet<>(keys))));
-        return resolved;
+
+        void resolve() {
+            var found = table.readPhysical(missing);
+            consumers.forEach(consumer -> consumer.accept(found));
+        }
+    }
+
+    private Map<String, Map<Object, Map<String, Object>>> referencesFor(RootAssembly assembly) {
+        resolveChildren(assembly);
+        return resolveReferences(List.of(assembly), Function.identity());
     }
 
     /**
-     * Where the rows of one namespace are read from. Named rather than dereferenced at each call site,
-     * because the two callers had two different failures for the same wiring mistake - one said which
-     * namespace had no store and the other dereferenced null, on a path a window reaches and a drain
-     * does not.
+     * Reads the lookup owner's selection before asking the replica for the selected business rows.
      */
-    private NestStore<Map<String, Object>> storeOf(String namespace) {
+    private Map<Object, Map<String, Object>> readReferences(String namespace, Collection<Object> keys) {
         NestStore<Map<String, Object>> store = referenced.get(namespace);
         if (store == null) {
             throw new IllegalStateException(
                     "a slot points at " + namespace + ", which this vertex was given no store for");
         }
-        return store;
+        var selected = store.loadAll(keys);
+        var replica = replicaLookups.get(namespace);
+        return replica == null ? selected : replica.read(selected);
     }
 
     /**
@@ -2081,16 +2479,21 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
+        if (replicaSnapshotRows != null) {
+            resolveChildren(touched.values().stream().map(document -> document.assembly).toList(), null, false);
+        }
         Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null
                 ? resolveReferences(touched) : snapshots;
         touched.forEach((key, document) -> {
             document.emissionBytes = -1;
+            document.snapshotOutput = null;
             recentReferenceStates.remove(key);
             document.assembly.reconcileMissingObjects(slots);
             document.assembly.render(slots, resolved, String.valueOf(key), store::folded).ifPresentOrElse(
                     rendered -> settleRendered(key, document, rendered, resolved,
                             allowMissingReferences, allowMissingObjects, writes),
                     () -> settleDeleted(key, document));
+            compactChildren(document);
             if (batchLeaf && document.assembly.tombstones() <= tombstoneLimit) {
                 rootBatch.add(key, document.assembly);
                 weighStoredRoot(key, document);
@@ -2101,6 +2504,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 if (batchLeaf) rootBatch.flush();
                 saveRoot(key, document);
                 weighStoredRoot(key, document);
+                if (document.snapshotOutput != null) outgoing.add(document.snapshotOutput);
             }
         });
         writes.flush();
@@ -2110,6 +2514,36 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 document.handover = null;
             }
         }
+    }
+
+    private void resolveChildren(RootAssembly assembly) {
+        resolveChildren(List.of(assembly), null, false);
+    }
+
+    private void resolveChildren(Collection<RootAssembly> roots, ElementRef subtree, boolean transferring) {
+        if (replicaSnapshotRows == null || roots.isEmpty()) return;
+        for (var branch : snapshotBranches) {
+            if (branch.lookup() == null) {
+                RootAssembly.resolveChildren(roots, branch.edge(), replicaSnapshotRows, subtree, transferring);
+            }
+        }
+        for (var ordinal : coveredSnapshotOrdinals) {
+            RootAssembly.resolveChildren(roots, vertex.inbound().get(ordinal), replicaSnapshotRows, subtree, transferring);
+        }
+    }
+
+    private void compactChildren(Touched document) {
+        if (coveredSnapshotOrdinals.isEmpty() && snapshotBranches.isEmpty()) return;
+        for (var branch : snapshotBranches) {
+            if (branch.lookup() == null) {
+                document.assembly.compactChildren(branch.edge(), replicaSnapshotRows.rowKey(branch.ordinal()),
+                        retainedChildKeys.get(branch.ordinal()));
+            }
+        }
+        for (var ordinal : coveredSnapshotOrdinals) {
+            document.assembly.compactChildren(vertex.inbound().get(ordinal), replicaSnapshotRows.rowKey(ordinal));
+        }
+        document.encoded = null;
     }
 
     private void settleRendered(Object key, Touched document, Map<String, Object> rendered,
@@ -2129,7 +2563,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (mayGoOutNow(key, unsent)) {
             var output = recordOutput(document.assembly, emission);
             if (output == null) SettledPositions.fold(settledAhead, emission.positions());
-            else writes.emit(output);
+            else writes.emit(document, output);
             rememberOutputReferences(document.assembly, resolved);
             documentSent(key, document.assembly);
         } else {
@@ -2140,7 +2574,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     boolean waitsForOutputReferences(RootAssembly assembly,
             Map<String, Map<Object, Map<String, Object>>> resolved, boolean allowMissingObjects) {
         return hasReferenceSlots && assembly.waitsForARowItPointsAt(slots, resolved,
-                allowMissingObjects, completedObjectLookups);
+                allowMissingObjects, snapshotBranches.isEmpty() ? completedObjectLookups : Set.of());
     }
 
     void rememberOutputReferences(RootAssembly assembly, Map<String, Map<Object, Map<String, Object>>> resolved) {
@@ -2156,7 +2590,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private long stateBytes(Touched document) {
         if (store instanceof MapNestStore<?> map && map.batchesRoots()) {
-            if (document.encoded == null) document.encoded = StateWaveSize.encode(document.assembly);
+            if (document.encoded == null) document.encoded = NestStateEncoding.encode(document.assembly);
             return document.encoded.length;
         }
         return StateWaveSize.of(document.assembly);
@@ -2182,7 +2616,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void emitRootDelete(Object key, Touched document, Envelope output) {
         if (deleteNamespace == null || initialOutputs == null || document.rootDeparture) {
-            outgoing.add(output);
+            outgoing.add(document.replayDelete && vertex.partitionKey().stream().allMatch(output.before()::containsKey)
+                    ? replayDeletion(key, document, output.before(), output.positions()) : output);
         } else {
             var owner = keyRow(key);
             var fields = outputStages.isEmpty() && owner.entrySet().stream().allMatch(field -> Objects.equals(field.getValue(),
@@ -2219,7 +2654,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         var output = document.replayDelete ? retained.previous().emit(vertex, deletion, null).row()
                 : recordOutput(document.assembly, deletion);
         if (initialOutputs != null && !document.rootDeparture && !document.replayDelete) {
-            document.assembly.retainRootDeletion(previous, document.deleteInput, covered);
+            document.assembly.retainRootDeletion(previous, document.deleteInput, covered, new ArrayList<>((List<?>) key));
         }
         if (output != null) emitRootDelete(key, document, output);
         else if (!document.rootDeparture) SettledPositions.fold(settledAhead, covered);
@@ -2228,6 +2663,18 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // A removed root has no window left to hold a later arrival back.
         windows.remove(key);
         stopWaitingForReference(key);
+    }
+
+    private Envelope replayDeletion(Object key, Touched document, Map<String, Object> before,
+            Map<String, ChainPosition> covered) {
+        if (!outputStages.isEmpty() || vertex.partitionKey().stream().anyMatch(field -> before.get(field) == null)
+                || !key.equals(NestKeys.valuesOf(before, vertex.partitionKey()))
+                || initialOutputs.outputs().keySet().stream().anyMatch(target ->
+                        target.key().stream().anyMatch(field -> before.get(field) == null))) {
+            throw RootMoveAcks.unconfirmed(vertex);
+        }
+        return Envelope.delete(document.ts, outputStream, before, null).withPositions(covered)
+                .withDeleteOwnerFields(vertex.partitionKey());
     }
 
     private void weighStoredRoot(Object key, Touched document) {
@@ -2239,6 +2686,20 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (refuseToKeepMoreDeletionsThanAllowed(key, document.assembly) > 0
                 || hasSweepableLeafDepartures(document.assembly)) keeping.add(key);
         else keeping.remove(key);
+    }
+
+    private void drainSnapshotWrites() {
+        while (!pendingSnapshots.isEmpty()) {
+            try {
+                var batch = pendingSnapshots.removeFirst();
+                batch.saved().join();
+                batch.publish().run();
+            } catch (java.util.concurrent.CompletionException failed) {
+                if (failed.getCause() instanceof RuntimeException cause) throw cause;
+                if (failed.getCause() instanceof Error cause) throw cause;
+                throw failed;
+            }
+        }
     }
 
     private void refuseTooManyLeafDepartures(Object key, RootAssembly assembly, Map<Object, Touched> touched) {
@@ -2258,7 +2719,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** Bounded replacement writes for independent roots ready to be saved together. */
     private final class RootWrites {
-        private static final int KEYS = 16;
+        private final NestBinding.SnapshotWrites replicaReceipts;
+        private static final int KEYS = NestSnapshotBatch.MAX_ROOTS;
         private static final long BYTES = 8L * 1024 * 1024;
         private final Map<Object, Touched> pending = new LinkedHashMap<>();
         private final boolean referenceOnly = referenceOnlyRootShape();
@@ -2268,15 +2730,24 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         private final long byteLimit;
         private long pendingBytes;
 
+        RootWrites(NestBinding.SnapshotWrites receipts) {
+            this(true, false, null, receipts);
+        }
         RootWrites(boolean ownedSnapshot) { this(ownedSnapshot, false); }
         RootWrites(boolean ownedSnapshot, boolean expiringWindows) {
             this(ownedSnapshot, expiringWindows, null);
         }
         RootWrites(boolean ownedSnapshot, boolean expiringWindows, List<Envelope> stagedOutputs) {
+            this(ownedSnapshot, expiringWindows, stagedOutputs, null);
+        }
+        RootWrites(boolean ownedSnapshot, boolean expiringWindows, List<Envelope> stagedOutputs,
+                NestBinding.SnapshotWrites receipts) {
+            this.replicaReceipts = receipts;
             this.ownedSnapshot = ownedSnapshot;
             this.stagedOutputs = stagedOutputs;
             this.expiredOwnedWindow = expiringWindows && rootBatch != null && !referenceOnly;
-            this.byteLimit = expiredOwnedWindow || stagedOutputs != null ? RootStateBatch.MAX_BYTES : BYTES;
+            this.byteLimit = expiredOwnedWindow || stagedOutputs != null || receipts != null
+                    ? RootStateBatch.MAX_BYTES : BYTES;
         }
 
         void weigh(Touched document, Envelope emission) {
@@ -2288,12 +2759,24 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
         }
 
-        void emit(Envelope emission) {
-            if (stagedOutputs == null) outgoing.add(emission);
+        void emit(Touched document, Envelope emission) {
+            if (replicaReceipts != null) document.snapshotOutput = emission;
+            else if (stagedOutputs == null) outgoing.add(emission);
             else stagedOutputs.add(emission);
         }
 
         boolean canGroup(Object key, Touched document) {
+            if (replicaReceipts != null) {
+                // A filtered or waiting root has only state to save. Mixed coverage also needs
+                // state first because it cannot receive a full-load target acknowledgement.
+                var output = document.snapshotOutput;
+                if (output == null || !replicaReceipts.covers(output)) return false;
+                if (document.emissionBytes < 0 || document.rootDeleted || document.handover != null) {
+                    throw RootMoveAcks.unconfirmed(vertex);
+                }
+                document.emissionBytes = Math.max(document.emissionBytes, stateBytes(document));
+                return true;
+            }
             if (expiredOwnedWindow) return document.emissionBytes >= 0 && document.emissionBytes <= byteLimit;
             if (stagedOutputs != null && isOwedAHandOver(key)) return false;
             // A deep snapshot can save a child waiting for its parent without publishing a root.
@@ -2316,6 +2799,38 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
         void flush() {
             if (pending.isEmpty()) return;
+            if (replicaReceipts != null) {
+                var documents = pending.values().stream().map(document -> document.snapshotOutput).toList();
+                var states = new LinkedHashMap<Object, RootAssembly>();
+                var encoded = new LinkedHashMap<Object, byte[]>();
+                var first = new LinkedHashSet<Object>();
+                pending.forEach((key, document) -> {
+                    weighStoredRoot(key, document);
+                    states.put(key, document.assembly);
+                    if (document.heldNothing) first.add(key);
+                    if (document.encoded != null) encoded.put(key, document.encoded);
+                });
+                if (pendingSnapshots.size() >= 2) drainSnapshotWrites();
+                var confirmed = replicaReceipts.protect(documents);
+                Runnable persist;
+                Runnable publish;
+                if (store instanceof MapNestStore<RootAssembly> map && map.batchesRoots()) {
+                    persist = () -> map.persistSnapshot(states, encoded);
+                    publish = () -> map.publishSnapshot(states);
+                } else {
+                    persist = () -> store.saveAllEncoded(states, first, encoded);
+                    publish = () -> {};
+                }
+                var saved = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    persist.run();
+                    confirmed.run();
+                }, task -> Thread.ofVirtual().name("nest-snapshot-state").start(task));
+                pendingSnapshots.addLast(new PendingSnapshot(Set.copyOf(states.keySet()), saved, publish));
+                outgoing.addAll(documents);
+                pending.clear();
+                pendingBytes = 0;
+                return;
+            }
             if (pending.size() == 1) {
                 var only = pending.entrySet().iterator().next();
                 saveRoot(only.getKey(), only.getValue());
@@ -2439,6 +2954,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     @Override
     public boolean complete() {
+        if (prepared != null && !flushPrepared()) return false;
+        drainSnapshotWrites();
         if (!flush()) {
             return false;
         }
@@ -2475,7 +2992,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         flushingCompletedReferenceBatch = false;
         // Flush each bounded batch before taking in another. The last send can clear a window's hold
         // without going through sendFolded, so release its bound here too, retrying a refused offer.
-        return settledMissingReferencesOnComplete && (bounds == null || bounds.release(this::tryEmit));
+        return settledMissingReferencesOnComplete && (bounds == null || bounds.release(this::offerBound));
     }
 
     private void waitForReference(Object key, long ts, RootAssembly assembly,
@@ -2484,7 +3001,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         waitingTimestamps.put(key, ts);
         Set<String> incomplete = new LinkedHashSet<>(lookupSnapshots.keySet());
         incomplete.removeAll(completedObjectLookups);
-        if (!incomplete.isEmpty() && assembly.waitsForObjectSnapshot(slots, resolved, incomplete)) {
+        if (!snapshotBranches.isEmpty()
+                || !incomplete.isEmpty() && assembly.waitsForObjectSnapshot(slots, resolved, incomplete)) {
             waitingPositions.put(key, assembly.lowestUnsentByChain());
         } else {
             waitingPositions.remove(key);
@@ -2536,7 +3054,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         if (!flush()) return false;
         // A bound follows the actual output; queued documents must never be overtaken.
-        return !letGo || bounds == null || bounds.release(this::tryEmit);
+        return !letGo || bounds == null || bounds.release(this::offerBound);
     }
 
     private boolean sendWindow(Map.Entry<Object, Window> entry, Iterator<Map.Entry<Object, Window>> open,
@@ -2571,6 +3089,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         rememberOutputReferences(assembly, references);
         documentSent(entry.getKey(), assembly);
         Touched document = new Touched(assembly, false);
+        compactChildren(document);
         writes.weigh(document, emission);
         if (writes.canGroup(entry.getKey(), document)) {
             writes.add(entry.getKey(), document);
@@ -2832,6 +3351,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         private final boolean heldNothing;
 
         private boolean rootDeleted;
+        private Envelope snapshotOutput;
         private boolean rootDeparture;
         private boolean replayDelete;
         private Map<String, ChainPosition> deleteInput = Map.of();

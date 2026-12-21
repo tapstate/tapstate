@@ -54,6 +54,21 @@ class MongoCacheMetadataStructureIT {
         });
     }
 
+    @Test void joinPreparationDistinguishesAbsentCompleteAndDamagedMetadata() {
+        withFixture(f -> {
+            var structure = f.structure();
+            assertThat(structure.hasJoinResults()).isFalse();
+            try (var session = f.client.startSession()) {
+                session.withTransaction(() -> { structure.prepareJoinResults(session, () -> {}); return null; }, DDL);
+            }
+            assertThat(structure.hasJoinResults()).isTrue();
+            SystemCollections.CACHE_JOIN_RESULTS.on(f.database).drop();
+            var remaining = f.names();
+            assertUnreadable(structure::hasJoinResults, "join-results");
+            assertThat(f.names()).containsExactlyInAnyOrderElementsOf(remaining);
+        });
+    }
+
     @Test void ordinaryVerificationNeverCreatesMissingCollections() {
         withFixture(f -> {
             assertUnreadable(f.structure()::verify);

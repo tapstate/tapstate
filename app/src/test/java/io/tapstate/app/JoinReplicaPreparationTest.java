@@ -1,0 +1,113 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.mongostore.JoinTargetAllocation;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.sql.SourceColumn;
+import io.tapstate.core.sql.SqlFrontEnd;
+import io.tapstate.spi.store.*;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.BiConsumer;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
+
+class JoinReplicaPreparationTest {
+    @Test
+    void anUnavailableLookupIndexReportsTheDimensionChain() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var fact = run(scope, "fact");
+        var dimension = run(scope, "dimension");
+        Runnable active = () -> {};
+        var cache = mock(MongoCacheDomain.class);
+        var stores = mock(SrsStores.class);
+        var consumers = mock(SrsConsumerStore.class);
+        var chains = mock(SrsChainStore.class);
+        var models = mock(SrsModelStore.class);
+        when(stores.consumers()).thenReturn(consumers);
+        when(stores.chains()).thenReturn(chains);
+        when(stores.models()).thenReturn(models);
+        when(cache.runtimeSrs(fact.cacheScope(), active)).thenReturn(stores);
+        var authority = mock(JoinTargetAllocation.class);
+        var results = mock(MongoJoinResultStore.class);
+        when(cache.joinResults(scope, fact.originalClaim(), "step", "output", authority, active)).thenReturn(results);
+        when(results.completedAnchors()).thenReturn(Map.of());
+
+        var factInput = input(fact, consumers, chains, models);
+        var dimensionInput = input(dimension, consumers, chains, models);
+        var identity = dimensionInput.identity();
+        var id = new SrsReplicaId(fact.cacheScope(), identity.sourceId(), identity.binding(),
+                identity.database(), identity.schema(), identity.table());
+        var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("id"));
+        var settings = mock(SrsReplicaSettingsStore.class);
+        when(settings.get(identity)).thenReturn(Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
+        var controls = mock(SrsReplicaControlStore.class);
+        when(cache.srsReplicaControls(fact.cacheScope(), active)).thenReturn(controls);
+        var anchor = new SrsTableCheckpoint(modelKey(dimension), -1);
+        var ready = SrsReplicaControl.reserved(id, id.shortName(0), 1).startBuild("writer", 1, anchor)
+                .finishScan("writer", anchor).publishReady("writer");
+        when(controls.load(id)).thenReturn(Optional.of(ready));
+        var lookup = mock(SrsReplicaLookup.class, withSettings().extraInterfaces(SrsReplicaScan.class));
+        when(cache.srsReplicaLookup(fact.cacheScope(), active)).thenReturn(lookup);
+        var columns = List.of(new SourceColumn("id", TapstateType.INT64, false));
+        var plan = SqlFrontEnd.derive("SELECT f.id FROM fact f JOIN dimension d ON f.id=d.id", List.of(
+                new io.tapstate.core.sql.SourceTable("fact", columns), new io.tapstate.core.sql.SourceTable("dimension", columns)));
+        @SuppressWarnings("unchecked")
+        var health = (BiConsumer<SrsReplicaId, String>) mock(BiConsumer.class);
+
+        assertThat(JoinReplicaPreparation.prepare(cache, settings, "step", plan,
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active)).isEmpty();
+        verify(health).accept(id, dimension.miningChainId());
+
+        when(((SrsReplicaScan) lookup).prepare(any())).thenReturn(true);
+        var prepared = JoinReplicaPreparation.prepare(cache, settings, "step", plan,
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active).orElseThrow();
+        var failure = new io.tapstate.core.common.TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
+                Map.of("chain", dimension.miningChainId()), null);
+        doThrow(failure).when(health).accept(id, dimension.miningChainId());
+        var writing = ready.beginWrite("writer", new SrsReplicaControl.Write("unconfirmed", 0));
+        when(controls.load(id)).thenReturn(Optional.of(writing));
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                prepared.matches().awaitApplied(java.util.Set.of("d"), 0, () -> {
+                    if (attempts.incrementAndGet() > 1) throw new AssertionError("waited after terminal failure");
+                })).isSameAs(failure);
+        when(controls.load(id)).thenReturn(Optional.empty());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                prepared.matches().awaitApplied(java.util.Set.of("d"), 0, active))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
+                        assertThat(error.args()).containsEntry("chain", dimension.miningChainId()));
+    }
+
+    private static SrsConsumerRun run(PipelineIntentScope scope, String source) {
+        return new SrsConsumerRun(scope, source + "-chain", source, 1, "owner", "boot", 1, 1, 0);
+    }
+
+    private static SrsModelKey modelKey(SrsConsumerRun run) {
+        return new SrsModelKey(run.miningChainId(), run.sourceId(), "cache", 1, 0);
+    }
+
+    private static JoinReplicaPreparation.Input input(SrsConsumerRun run, SrsConsumerStore consumers,
+            SrsChainStore chains, SrsModelStore models) {
+        String table = run.sourceId();
+        String capture = table + "-capture";
+        var chain = mock(SrsChainState.class);
+        when(chain.captureId()).thenReturn(capture);
+        when(chains.load(run.miningChainId())).thenReturn(Optional.of(chain));
+        when(consumers.attached(run, table)).thenReturn(true);
+        var progress = mock(SrsConsumerProgress.class);
+        when(progress.membershipRevision()).thenReturn(run.membershipRevision());
+        var key = modelKey(run);
+        when(progress.snapshot()).thenReturn(new SrsSnapshotPin(1, "seam", Map.of(table, key)));
+        when(consumers.snapshotResumeProgress(run.context())).thenReturn(Optional.of(progress));
+        when(models.require(key)).thenReturn(new SrsModel(key, table,
+                new SourceTable(table, List.of(new SourceField("id", "integer")), List.of("id"), List.of()), 0));
+        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of(table, -1L), run.miningChainId(), capture);
+        return new JoinReplicaPreparation.Input(binding, table, "database", "", table, table);
+    }
+}

@@ -245,6 +245,31 @@ class PipelineDagBuilderNestTest {
 
     // ---- doubles ----------------------------------------------------------------------
 
+    private static final class PreparedReads implements NestBinding.ReplicaLookups {
+        private static final long serialVersionUID = 1L;
+        @Override public int snapshotWidth(String owner) { return 2; }
+        @Override public NestBinding.ReplicaLookup bind(com.hazelcast.core.HazelcastInstance member,
+                io.tapstate.runtime.engine.nest.NestLookup lookup) { throw new AssertionError(); }
+    }
+
+    @Test void anIndependentLookupUsesTheClusterSizeEvenWhenTheAssemblerIsASingleton() throws Exception {
+        var step = nestStep("doc", tree(), "customer", "customers", "policy", "policies", "claim", "claims", "profile", "profiles");
+        var pipeline = new PipelineResource("p", null,
+                List.of(SourceRef.bare("customers"), SourceRef.bare("policies"), SourceRef.bare("claims"), SourceRef.bare("profiles")),
+                List.of(step), null, new ServeBlock.Inline("serve", FromRef.literal("doc"),
+                        List.of(new SyncElement("sync_1", "dest", null, null, null)), null, null), null, null);
+        var base = bindings();
+        var selected = new DagBindings(base.sourceVertices(), base.transformPorts(), base.sinkWriters(), base.upstreams(),
+                base.nest().withReplicaLookups(new PreparedReads()));
+        var dag = PipelineDagBuilder.build(pipeline, selected, null, null, new ExecutionShape(2, Map.of(), Map.of()));
+        var stage = dag.getVertex("nest:doc:snapshot-lookup");
+        assertThat(stage.getLocalParallelism()).isEqualTo(2);
+        var context = new com.hazelcast.jet.core.test.TestProcessorMetaSupplierContext()
+                .setJobConfig(new com.hazelcast.jet.config.JobConfig().setName("p"))
+                .setLocalParallelism(2).setTotalParallelism(4);
+        stage.getMetaSupplier().init(context);
+    }
+
     private static DagBindings bindings() {
         Map<String, NestTable> tables = new LinkedHashMap<>();
         tables.put("customer", new NestTable("customers", List.of("customer_id")));

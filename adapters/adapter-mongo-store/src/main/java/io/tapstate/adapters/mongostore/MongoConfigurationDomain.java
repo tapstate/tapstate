@@ -329,6 +329,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public boolean startAdmissionEnabled() { return schemaVersion() == MongoStartAdmissionSchema.VERSION; }
     public boolean durableStopCompletionEnabled() { requireOpen(); return durableStopCompletion; }
 
+    public io.tapstate.spi.store.SrsReplicaSettingsStore srsReplicaSettings() {
+        requireOpen();
+        return new MongoSrsReplicaSettingsStore(connection.client(), connection.database(), this::requireOpen, artifacts);
+    }
+
+    public void prepareSrsReplicaSettings() {
+        requireOpen();
+        new MongoSrsReplicaSettingsStore(connection.client(), connection.database(), this::requireOpen, artifacts).prepare();
+    }
+
     /** Catalog-only inspection. On-demand collections are inspected when present, not treated as missing. */
     public java.util.List<MongoStructureInspection.Difference> inspectStructure(MongoReadBudget budget) {
         requireOpen();
@@ -343,6 +353,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 .find(new Document("_id", "config")).first());
         var skipped = java.util.EnumSet.noneOf(SystemCollections.class);
         if (schema != null) {
+            if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
+                required.add(SystemCollections.SRS_REPLICA_SETTINGS);
+            }
             var installed = MongoFirstClearingStopSchema.componentVersion(schema);
             if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
                     || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
@@ -485,8 +498,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public io.tapstate.spi.store.AlertStore alertsForBoundRuntime(io.tapstate.spi.store.AlertStore.Host host,
             io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
         var coordinator = alertCoordinator(host, catalog, clock);
-        if (catalog.types().stream().anyMatch(type -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(type.id()))) {
-            coordinator.ensureCacheRttRule();
+        for (String typeId : java.util.List.of(io.tapstate.core.alerting.CacheRtt.TYPE,
+                io.tapstate.core.alerting.BuiltinAlarmTypes.SRS_LOG_GAP)) {
+            if (catalog.types().stream().anyMatch(type -> typeId.equals(type.id()))) coordinator.ensureBuiltinRule(typeId);
         }
         return coordinator;
     }
@@ -983,6 +997,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     public ArtifactStore artifacts() {
         return artifacts;
+    }
+
+    public boolean mayReadSharedSource(String pipeline, String source) {
+        requireOpen();
+        return artifacts.mayReadSharedSource(pipeline, source);
     }
 
     public CatalogStore catalog() {
@@ -2144,8 +2163,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     /** HTTP admission reads authentication authority without auditing business configuration. */
-    public void requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
-        requireOpen(); bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
+    public boolean requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
+        requireOpen();
+        return bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
     }
 
     /** Retains the current setup generation from the request's existing authority snapshot. */

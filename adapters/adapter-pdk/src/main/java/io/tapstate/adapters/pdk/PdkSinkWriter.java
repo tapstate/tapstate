@@ -1,6 +1,7 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -10,6 +11,7 @@ import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapstate.spi.sink.SinkWriter;
+import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapdata.pdk.apis.functions.connector.target.CreateIndexFunction;
@@ -24,6 +26,7 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.value.ByteData;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.entity.FilterResults;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
@@ -239,6 +242,13 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         return connector;
     }
 
+    private boolean replicaWriteEvidence;
+
+    PdkSinkWriter withReplicaWriteEvidence() {
+        replicaWriteEvidence = connector.verifiedMongoArtifact();
+        return this;
+    }
+
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     PdkSinkWriter withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=java.util.Objects.requireNonNull(observer);preparation.withOperationObserver(observer);return this;}
     PdkSinkWriter withCatalogFallback(MongoCatalogFallback fallback){catalogFallback=fallback;return this;}
@@ -406,10 +416,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     private record PreparedRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
             TapRecordEvent encoded, UniqueMove move) { }
 
-    private sealed interface BatchOp permits WriteChunk, MoveOp { }
+    private sealed interface BatchOp permits WriteChunk, MoveOp, GuardedDelete { }
 
     private record WriteChunk(String stream, TargetTable target, TapTable table,
             List<TapRecordEvent> rows, int logicalRows) implements BatchOp { }
+
+    private record GuardedDelete(WriteChunk chunk, TapTable lookup, Map<String, Object> before) implements BatchOp { }
 
     private record MoveOp(PreparedRow item, TapTable table, WriteChunk preFlush) implements BatchOp { }
 
@@ -447,6 +459,13 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
         TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
         PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
+        if (!env.deleteOwnerFields().isEmpty()) {
+            if (target == null) throw identityCheckFailed(env.src(), "delete replay requires a resolved target");
+            if (mode != WriteMode.UPSERT || !target.uniqueMatchKey() || row != env
+                    || connector.functions().getQueryByAdvanceFilterFunction() == null) {
+                throw identityCheckFailed(target, "delete replay requires a queryable unique direct upsert target");
+            }
+        }
         if (mode == WriteMode.APPEND) {
             TapRecordEvent encoded = encode(asInsert(row), target);
             verifyDocumentKeys(identity, row, encoded);
@@ -521,6 +540,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         for (PreparedRow item : prepared) {
             Envelope row = item.row();
             String stream = row.src();
+            if (!row.deleteOwnerFields().isEmpty()) {
+                var previous = drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable);
+                if (previous != null) plan.add(previous);
+                plan.add(prepareGuardedDelete(item));
+                continue;
+            }
             if (item.move() != null) {
                 WriteChunk preFlush = drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable);
                 TapTable moveTable = prepareTargetTableForWrite(
@@ -552,13 +577,81 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         return new WriteChunk(stream, target, table, buffered, envelopes.size());
     }
 
+    private GuardedDelete prepareGuardedDelete(PreparedRow item) throws Throwable {
+        var target = item.target();
+        var row = item.row();
+        var before = ((TapDeleteRecordEvent) item.encoded()).getBefore();
+        var names = new LinkedHashSet<>(target.matchFields());
+        names.addAll(row.deleteOwnerFields());
+        if (names.stream().anyMatch(field -> before.get(field) == null)
+                || !target.fields().stream().map(TargetField::name).toList().containsAll(names)) {
+            throw identityCheckFailed(target, "delete replay is missing key or owner fields");
+        }
+        var lookup = prepareTargetTableForWrite(row.src(), target, List.of(row));
+        // The read diagnoses reuse. The delete itself must still match the owner if it changes after the read.
+        // Keep the extra predicate local to this write, never on the cached table or the target schema.
+        var guarded = new TargetTable(target.name(), target.fields(), target.indexes(), target.unwindIdentity(),
+                List.copyOf(names), target.matchOriginHash(), true, false);
+        var table = TargetTapTable.buildForWrite(guarded);
+        connector.resolveTargetTypes(table);
+        table = PdkDeferredDecimal.writeTable(guarded, table, List.of(row), connector::resolveTargetTypes);
+        return new GuardedDelete(new WriteChunk(row.src(), target, table, List.of(item.encoded()), 1),
+                lookup, new LinkedHashMap<>(before));
+    }
+
+    private WriteResult executeGuardedDelete(GuardedDelete op) throws Throwable {
+        var target = op.chunk().target();
+        var query = connector.functions().getQueryByAdvanceFilterFunction();
+        var found = lookupStoredRows(op.lookup(), target.matchFields(), op.before(), query);
+        if (found.size() > 1 || !found.isEmpty()
+                && !op.chunk().table().primaryKeys(true).stream().allMatch(field ->
+                        sameDeleteField(field, found.getFirst().get(field), op.before().get(field)))) {
+            throw identityCheckFailed(target, "delete replay cannot verify original owner");
+        }
+        WriteResult result = writeChunk(op.chunk(), false);
+        if (result.acknowledgedRows() != 1
+                || !lookupStoredRows(op.lookup(), target.matchFields(), op.before(), query).isEmpty()) {
+            throw identityCheckFailed(target, "delete replay could not confirm removal");
+        }
+        return result;
+    }
+
+    // Only compare representations that retain the full owner identity. In particular,
+    // decoding every scalar to its portable payload could equate an ObjectId with text.
+    private boolean sameDeleteField(String field, Object stored, Object encoded) {
+        if (stored == null || encoded == null) return false;
+        if (encoded instanceof ByteData || encoded instanceof Bytes) {
+            var expected = binaryValue(encoded);
+            if (stored instanceof ByteData || stored instanceof Bytes) return expected.equals(binaryValue(stored));
+            var decoded = TapEventCodec.row(Map.of(field, stored), connector.conversions(), PdkRowSchema.EMPTY);
+            return expected.equals(ConvertedValue.unwrap(decoded.get(field)));
+        }
+        if (encoded instanceof java.math.BigDecimal amount && stored instanceof java.math.BigDecimal actual)
+            return amount.compareTo(actual) == 0;
+        return Objects.deepEquals(deleteScalar(stored), deleteScalar(encoded));
+    }
+
+    private static Bytes binaryValue(Object value) {
+        if (value instanceof Bytes bytes) return bytes;
+        var data = (ByteData) value;
+        return new Bytes(data.getType(), data.getValue());
+    }
+
+    private static Object deleteScalar(Object value) {
+        if (value instanceof java.util.Date date
+                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
+            return date.toInstant();
+        return normalizeKeyComponent(value);
+    }
+
     private WriteResult executeBatchPlan(List<BatchOp> plan) throws Throwable {
         long written = 0;
         long acknowledgedRows = 0;
         for (BatchOp op : plan) {
             WriteResult step = switch (op) {
-                case WriteChunk chunk -> writeChunk(chunk);
+                case WriteChunk chunk -> writeChunk(chunk, replicaWriteEvidence && plan.size() == 1);
                 case MoveOp move -> executeUniqueKeyMove(move);
+                case GuardedDelete deletion -> executeGuardedDelete(deletion);
             };
             written += step.written();
             acknowledgedRows += step.acknowledgedRows();
@@ -651,7 +744,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
                             "unique match_fields key move cannot delete occupied destination when source row is absent");
                 }
             }
-            WriteResult partial = writeChunk(preFlush);
+            WriteResult partial = writeChunk(preFlush, false);
             if (partial.acknowledgedRows() != preFlush.logicalRows()) {
                 throw identityCheckFailed(target,
                         "prior batch writes were not acknowledged before key move lookup");
@@ -710,7 +803,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             connector.requireActive();
             begin.begin(connector.context());
             try {
-                WriteResult partial = writeChunk(moveChunk);
+                WriteResult partial = writeChunk(moveChunk, false);
                 if (partial.acknowledgedRows() != 1L) {
                     throw identityCheckFailed(target,
                             "unique match_fields key move was not acknowledged by target");
@@ -728,7 +821,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             }
         }
         try {
-            WriteResult partial = writeChunk(moveChunk);
+            WriteResult partial = writeChunk(moveChunk, false);
             if (partial.acknowledgedRows() != 1L) {
                 throw identityCheckFailed(target,
                         "unique match_fields key move was not acknowledged by target");
@@ -887,8 +980,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private TapstateException identityCheckFailed(TargetTable target, String detail) {
+        return identityCheckFailed(target.name(), detail);
+    }
+
+    private TapstateException identityCheckFailed(String table, String detail) {
         return new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, table,
                         PARAM_DETAIL, detail), null);
     }
 
@@ -908,7 +1005,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         if (identity != null && documentIdentity(identity)) MongoIdentityKeys.verifyEncoded(connector.conversions(), identity, row, encoded);
     }
 
-    private WriteResult writeChunk(WriteChunk chunk) throws Throwable {
+    private WriteResult writeChunk(WriteChunk chunk, boolean allowNegativeReceipt) throws Throwable {
         List<TapRecordEvent> rows = chunk.rows();
         TargetTable target = chunk.target();
         TapTable table = chunk.table();
@@ -927,6 +1024,10 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             if (outcome.failure != null) throw outcome.failure;
         } catch (Throwable failure) {
             operation(table.getId(), failure);
+            if (allowNegativeReceipt && rows.size() == 1 && !outcome.reported
+                    && MongoNoWriteEvidence.isSettledRejection(rows.getFirst(), failure)) {
+                throw new SinkWriteNotApplied(writeFailed(connector.connectorId(), failure));
+            }
             throw failure;
         }
         operation(table.getId(), null);

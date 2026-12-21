@@ -53,7 +53,7 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
 
         @Override
         public void save(Object key, RootAssembly state) {
-            cold.put(key, StateWaveSize.encode(state));
+            cold.put(key, NestStateEncoding.encode(state));
         }
 
         @Override

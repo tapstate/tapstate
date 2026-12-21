@@ -94,11 +94,15 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private SourceKeyMovePreflight.Check sourceImages;
     private SourceKeyMovePreflight.PreparedRows preparedRows;
     private Object pendingEmission;
+    private boolean copyDeltaAllowed;
 
     @Override public void withKeyMovePreflight(SourceKeyMovePreflight.Check check) {
         preflight = Objects.requireNonNull(check);
         sourceImages = check.sourceImages();
         if (check instanceof SourceKeyMovePreflight.PreparedRows rows) preparedRows = rows;
+        if (ringTail != null && ringTail.copyDeltaKey() != null) {
+            copyDeltaAllowed = check.permitsKeyOnlyUpdate(src, ringTail.copyDeltaKey());
+        }
     }
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
@@ -171,6 +175,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         this.epoch = epoch;
         this.stamp = stamp;
         this.ringTail = ringTail;
+        this.copyDeltaAllowed = ringTail != null && ringTail.copyDeltaKey() != null;
         this.bounded = bounded;
         this.readBatch = readBatch;
     }
@@ -355,7 +360,14 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     Envelope row = SrsProjection.toEnvelope(item, src, order);
                     arrivals.received(src, row);
                     timer.sourceRead(row);
-                    pending.add(row);
+                    var delta = item.rowDelta();
+                    if (ringTail.nest() != null && delta != null) {
+                        pending.add(SrsProjection.nestUpdate(row, delta, ringTail.nest()));
+                    } else {
+                        pending.add(delta != null && (copyDeltaAllowed && !delta.removals().isEmpty()
+                                || changeGuard != null && changeGuard.needsUpdateEvidence())
+                                ? row.withRowDelta(delta) : row);
+                    }
                     read = order;
                 }, readBatch);
                 refused = false;
@@ -652,10 +664,10 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         while (admittedRows > 0) {
             Envelope row = pending.peek();
             if (preparedRows != null) {
-                if (pendingEmission == null) pendingEmission = preparedRows.emission(row);
+                if (pendingEmission == null) pendingEmission = preparedRows.emission(projectForCopy(row));
                 if (!offerRow(row, pendingEmission)) return false;
                 pendingEmission = null;
-            } else if (!offerRow(row, row)) return false;
+            } else if (!offerRow(row, projectForCopy(row))) return false;
             pending.remove();
             admittedRows--;
             boolean epochEnded = admittedRows == 0 && !pending.isEmpty();
@@ -668,6 +680,11 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         directRowsSinceBound = 0;
         stampWhatHasLeft();
         return announce();
+    }
+
+    // The source preflight sees the original images. The pure Copy gets the sparse write afterward.
+    private Envelope projectForCopy(Envelope row) {
+        return copyDeltaAllowed ? SrsProjection.copyWithVerifiedRemovals(row, ringTail.copyDeltaKey()) : row;
     }
 
     private boolean offerRow(Envelope row, Object item) {
@@ -761,6 +778,25 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     public static ProcessorMetaSupplier metaSupplier(String pipelineId, String ringName, String src,
             StartFrom start, Long resumeAfter, long epoch, SrsReadCursorPublisherFactory publisherFactory,
             SourceBoundStamp stamp, SourcePlacement placement, int readBatch, SourceChangeGuard.Factory guard) {
+        return metaSupplier(pipelineId, ringName, src, start, resumeAfter, epoch, publisherFactory,
+                stamp, placement, readBatch, guard, null);
+    }
+
+    public static ProcessorMetaSupplier metaSupplier(String pipelineId, String ringName, String src,
+            StartFrom start, Long resumeAfter, long epoch, SrsReadCursorPublisherFactory publisherFactory,
+            SourceBoundStamp stamp, SourcePlacement placement, int readBatch, SourceChangeGuard.Factory guard,
+            String copyDeltaKey) {
+        return metaSupplier(pipelineId, ringName, src, start, resumeAfter, epoch, publisherFactory,
+                stamp, placement, readBatch, guard, copyDeltaKey, null);
+    }
+
+    /** Only an exclusive replica-backed Nest stream can replace its raw image before routing. */
+    public record NestInput(String source, String table, boolean preImage) implements java.io.Serializable {}
+
+    public static ProcessorMetaSupplier metaSupplier(String pipelineId, String ringName, String src,
+            StartFrom start, Long resumeAfter, long epoch, SrsReadCursorPublisherFactory publisherFactory,
+            SourceBoundStamp stamp, SourcePlacement placement, int readBatch, SourceChangeGuard.Factory guard,
+            String copyDeltaKey, NestInput nest) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(ringName, "ringName");
         Objects.requireNonNull(src, "src");
@@ -774,7 +810,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             throw new IllegalArgumentException("a source reads at least one change a pass, got " + readBatch);
         }
         SupplierEx<Processor> supplier = () -> new SrsSourceProcessor(pipelineId, ringName, src, epoch, stamp,
-                new RingTail(start, resumeAfter, publisherFactory), readBatch, false, guard);
+                new RingTail(start, resumeAfter, publisherFactory, copyDeltaKey, nest), readBatch, false, guard);
         return placement.place(ProcessorSupplier.of(supplier));
     }
 
@@ -825,6 +861,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     }
 
     /** Present only on the source shape that follows a shared ring and publishes its read cursor. */
-    private record RingTail(StartFrom start, Long resumeAfter, SrsReadCursorPublisherFactory publisherFactory) {
+    private record RingTail(StartFrom start, Long resumeAfter, SrsReadCursorPublisherFactory publisherFactory,
+            String copyDeltaKey, NestInput nest) {
     }
 }
