@@ -209,5 +209,34 @@ with tempfile.TemporaryDirectory() as tmp:
             assert all((outside/name).is_file() and (outside/name).read_text()==value for name,value in foreign.items()), 'wrapper modified external evidence before preflight'
         finally:
             target.unlink(); backup_target.rename(target)
-print('connector-witnesses smoke: explicit Atlas deferral/restoration, policy binding, XML preservation and 28 adverse admission/run scenario types passed')
+    # Opt-in SRS measurements are visible in the Feature plan without masking other skips.
+    measurements = ['SrsExpansionCapacityIT', 'SrsKeyedReplicaCostIT', 'SrsReaderWindowCostIT']
+    measurement_classes = {'io.tapstate.e2e.' + name for name in measurements}
+    for name in measurements:
+        put('e2e/src/test/java/io/tapstate/e2e/' + name + '.java',
+            'package io.tapstate.e2e; class ' + name + ' { void run() { RealConnectorGate.require("mongodb"); } }')
+    assignments = []
+    for path in sorted((root/'e2e/src/test/java').rglob('*.java')):
+        name = '.'.join(path.relative_to(root/'e2e/src/test/java').with_suffix('').parts)
+        if name != 'sample.PublishedExamplesIT':
+            assignments.append({'module': 'e2e', 'class': name, 'nightly': 'feature', 'reason': 'R-FEATURE: fixture'})
+    for example in sorted((root/'e2e/examples').rglob('*.e2e.yml')):
+        assignments.append({'module': 'e2e', 'class': 'sample.PublishedExamplesIT', 'nightly': 'feature',
+                            'example': example.relative_to(root/'e2e').as_posix(), 'reason': 'R-FEATURE: fixture'})
+    put('.github/ci-test-classification.json', json.dumps({'schema': 1, 'rules_revision': 'fixture', 'assignments': assignments}))
+    put('.github/connector-feature-test-durations.json', json.dumps({'durations_seconds': {
+        '#'.join([t['class'], *([t['example']] if 'example' in t else [])]): 1 for t in plan['expected']},
+        'default_fork_classes': []}))
+    call('plan', '--output', root/'full-with-measurements.json')
+    call('plan', '--nightly', 'feature', '--output', root/'feature.json')
+    full = json.loads((root/'full-with-measurements.json').read_text())
+    feature = json.loads((root/'feature.json').read_text())
+    assert {t['class'] for t in full['expected']} - {t['class'] for t in feature['expected']} == measurement_classes
+    assert set(feature['manual_srs_measurements']) == measurement_classes
+    feature['manual_srs_measurements'].pop('io.tapstate.e2e.SrsExpansionCapacityIT')
+    put('feature.json', json.dumps(feature))
+    rejected = call('verify', '--nightly', 'feature', '--plan', root/'feature.json', '--artifacts', artifacts,
+                    '--restore', root/'untouched', ok=False)
+    assert 'manual SRS measurement assignments differ from plan' in rejected.stderr
+print('connector-witnesses smoke: explicit deferrals, manual SRS assignments, XML preservation and adverse admission/run scenarios passed')
 PY

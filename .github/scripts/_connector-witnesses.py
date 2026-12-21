@@ -37,6 +37,12 @@ AUTHORIZED_DEFERRALS = frozenset({
     'io.tapstate.e2e.RealAtlasToAtlasPipelineIT',
     'io.tapstate.e2e.RealMySqlToAtlasPipelineIT',
 })
+MANUAL_SRS_MEASUREMENTS = {
+    'io.tapstate.e2e.SrsExpansionCapacityIT':
+        '-Dtapstate.e2e.srs-expansion-capacity=true -Dtapstate.e2e.srs-expansion-fault-capacity=true',
+    'io.tapstate.e2e.SrsKeyedReplicaCostIT': '-Dtapstate.e2e.srs-keyed-replica-cost=true',
+    'io.tapstate.e2e.SrsReaderWindowCostIT': '-Dtapstate.e2e.srs-reader-window-cost=true',
+}
 JAVA_NON_CODE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*[\s\S]*?\*/|//[^\n]*')
 
 
@@ -199,8 +205,13 @@ def main():
     args.root = args.root.resolve()
     tests, deferrals, requires_atlas = active_inventory(args.root)
     classification = None
+    manual_measurements = {}
     if args.nightly:
         tests, classification = shards.nightly_tests(args.root, tests, args.nightly)
+        if args.nightly == 'feature':
+            manual_measurements = {test['class']: MANUAL_SRS_MEASUREMENTS[test['class']] for test in tests
+                                   if test['class'] in MANUAL_SRS_MEASUREMENTS}
+            tests = [test for test in tests if test['class'] not in manual_measurements]
         requires_atlas = any(external_atlas_input((args.root / 'e2e/src/test/java' /
                              (test['class'].replace('.', '/') + '.java')).read_text()) for test in tests)
         shards.require(tests, 'nightly connector selection is empty')
@@ -213,6 +224,8 @@ def main():
         plan = shards.read(args.output)
         if args.nightly == 'feature':
             feature_balance(args.root, plan)
+        if manual_measurements:
+            plan['manual_srs_measurements'] = manual_measurements
         plan.update(connector_deferrals=deferrals, requires_atlas_fixtures=requires_atlas, connector_input_mode=args.input_mode, nightly_lane=args.nightly, classification=classification)
         shards.write(args.output, plan)
         for name in deferrals['classes']:
@@ -221,6 +234,8 @@ def main():
     plan = shards.load_plan(args, args.root)
     shards.require(plan.get('nightly_lane') == args.nightly and plan.get('classification') == classification,
                    'nightly connector classification differs from plan')
+    shards.require(plan.get('manual_srs_measurements', {}) == manual_measurements,
+                   'manual SRS measurement assignments differ from plan')
     shards.require(plan.get('connector_input_mode', 'upstream') == args.input_mode, 'connector input mode differs from plan')
     shards.require(args.inputs is not None or args.input_mode == 'upstream', 'Release witnesses require an input identity')
     input_identity = None

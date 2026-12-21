@@ -73,6 +73,12 @@ final class ConnectorJars {
         catch (IOException failure) { throw new UncheckedIOException("cannot read the managed Mongo connector at " + supplied, failure); }
     }
 
+    /** SRS release witnesses can use the locked connector without replacing the shard's upstream input. */
+    static byte[] srsReleaseMongoBytes() throws IOException {
+        String supplied = System.getProperty("tapstate.e2e.srs-release-mongo-jar");
+        return supplied == null ? bytesFor("mongodb") : Files.readAllBytes(Path.of(supplied));
+    }
+
     private static Path directory() {
         String configured = System.getProperty(DIRECTORY_PROPERTY);
         if (configured == null || configured.isBlank()) {

@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.bson.Document;
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -44,7 +45,8 @@ class SrsPublishedCaptureUpgradeIT {
 
     @ParameterizedTest(name = "{0}")
     @EnumSource(Interruption.class)
-    void publishedSharedCaptureKeepsItsChainAndBothDurableReadersAcrossTheUpgrade(Interruption interruption) throws Exception {
+    void publishedSharedCaptureKeepsItsChainAndBothDurableReadersAcrossTheUpgrade(
+            Interruption interruption, @TempDir Path directory) throws Exception {
         String binary = System.getProperty("tapstate.e2e.srs-predecessor-jar");
         Assumptions.assumeTrue(binary != null && !binary.isBlank(), "requires a pinned preceding release artifact");
         Path originalJar = Path.of(binary);
@@ -76,7 +78,7 @@ class SrsPublishedCaptureUpgradeIT {
         addCopy(workspace, "copy_a", "output_a", outputA);
         addCopy(workspace, "copy_b", "output_b", outputB);
 
-        try (var storage = PreparedNativeStore.create().retainingConnectorDirectory();
+        try (var storage = PreparedNativeStore.createFromRelease(originalJar, directory).retainingConnectorDirectory();
                 var source = MongoClients.create(input);
                 var targetA = MongoClients.create(outputA);
                 var targetB = MongoClients.create(outputB);
@@ -88,7 +90,7 @@ class SrsPublishedCaptureUpgradeIT {
             rows.insertOne(new Document("_id", 1).append("oid", 1).append("name", "initial"));
             var config = metadata.getDatabase(storage.configurationDatabase());
             var cache = metadata.getDatabase(storage.cacheDatabase());
-            removeCandidateBootstrapFacets(config, cache);
+            assertPrepared(config, cache, false, false);
             String chain;
             String capture;
             var confirmed = new LinkedHashMap<String, Long>();
@@ -97,7 +99,7 @@ class SrsPublishedCaptureUpgradeIT {
                             "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"))) {
                 var control = new ControlPlane(old.baseUrl());
                 storage.loginAndAwaitBusiness(control);
-                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.registerConnector("mongodb", ConnectorJars.srsReleaseMongoBytes());
                 control.apply(workspace);
                 control.discoverSchema(SOURCE, "mongodb", Map.of("uri", input, "database", inputDb));
                 control.lifecycle("copy_a", LifecycleVerb.START);
@@ -162,19 +164,6 @@ class SrsPublishedCaptureUpgradeIT {
 
     private static org.assertj.core.groups.Tuple identity(Document row) {
         return org.assertj.core.groups.Tuple.tuple(((Number) row.get("oid")).longValue(), row.getString("name"));
-    }
-
-    private static void removeCandidateBootstrapFacets(MongoDatabase config, MongoDatabase cache) {
-        // PreparedNativeStore provisions with the candidate. Only remove the empty facets absent in v0.9.0.
-        for (String collection : CACHE_FACETS) {
-            assertThat(cache.getCollection(collection).countDocuments()).isZero();
-            cache.getCollection(collection).drop();
-        }
-        var settings = config.getCollection("srs_replica_settings");
-        assertThat(settings.countDocuments()).isZero();
-        settings.drop();
-        assertThat(config.getCollection("schema_migrations").updateOne(new Document("_id", "config"),
-                new Document("$unset", new Document("srsReplicaSettings", ""))).getModifiedCount()).isOne();
     }
 
     private static void assertPrepared(MongoDatabase config, MongoDatabase cache, boolean configReady, boolean cacheReady) {
