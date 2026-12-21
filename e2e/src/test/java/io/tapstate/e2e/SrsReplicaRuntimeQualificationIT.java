@@ -327,7 +327,14 @@ class SrsReplicaRuntimeQualificationIT {
             var sourceFile = SOURCE + ".tap.yml";
             var blockedDefinitions = new LinkedHashMap<>(definitions);
             blockedDefinitions.put(sourceFile, definitions.get(sourceFile) + "srs: { enabled: false }\n");
-            control.apply(blockedDefinitions);
+            var publication = control.applyExpectingRefusal(blockedDefinitions);
+            assertThat(publication.status()).isEqualTo(400);
+            assertThat(publication.code()).isEqualTo("TS0350019");
+            assertThat(publication.params()).isEqualTo(Map.of("pipeline", PIPELINE, "source", SOURCE,
+                    "node", SOURCE, "operator", "aggregate"));
+            // A previously published aggregate can still encounter a disabled Source at start.
+            control.apply(definitions);
+            control.apply(Map.of(sourceFile, blockedDefinitions.get(sourceFile)));
             control.discoverSchema(SOURCE, "mongodb", Map.of("uri", inputUri, "database", inputDatabase));
             String sourcePath = "/api/sources/" + SOURCE;
             var configuration = control.sourceResponse("GET", sourcePath, Map.of(), null);
