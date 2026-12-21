@@ -502,6 +502,74 @@ class MongoValidationReportsIT {
             assertThat(reports.history("flow",create.task().taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,20)).items()).hasSize(1);
         }
     }
+
+    @Test void multiTaskListAndLatestSummariesStayBoundedAcrossPageSizeAndUnrelatedPipelines(){
+        try(var f=new MongoValidationTaskStoreIT.Fixture()){
+            f.addPipeline("other-flow");
+            var created=new ArrayList<ValidationTaskStore.Create>();
+            for(int index=0;index<5;index++){
+                var spec=f.comparison("flow");
+                var task=new ValidationReportAdmission.Task("cluster","flow","task-"+index,UUID.randomUUID());
+                var cmd=new ValidationTaskStore.Create(task,spec,ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),UUID.randomUUID());
+                assertThat(f.tasks.create(cmd)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+                created.add(cmd);
+            }
+            var closedSpec=f.comparison("flow");
+            var closedTask=new ValidationReportAdmission.Task("cluster","flow","task-closed",UUID.randomUUID());
+            assertThat(f.tasks.create(new ValidationTaskStore.Create(closedTask,closedSpec,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),UUID.randomUUID()))).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            assertThat(f.tasks.close(closedTask)).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+
+            for(int index=0;index<3;index++){
+                var task=created.get(index).task();
+                for(int runNo=1;runNo<=2;runNo++){
+                    var original=open(f,task,"run-"+index+"-"+runNo);
+                    var read=new ValidationCheckEvent.ReadBoundary("count","v1",Instant.EPOCH,Instant.EPOCH);
+                    original.reservation().access().results().publishCount(new ValidationResultStore.CountWrite(
+                            original.run().report(),original.run().snapshot(),
+                            new ValidationCountCheck(original.run().identity(),"mapping","out",10,runNo==2?9:10,read,read)));
+                    var known=retire(original,ValidationRunState.COMPLETED);
+                    original.reservation().access().reports().mirror(new ValidationReports.TerminalMirror(known,Instant.EPOCH.plusSeconds(runNo*10L+index),null,null));
+                }
+            }
+            var reports=f.configuration.validationReports(()->{});
+            var smallCommands=new ArrayList<String>();
+            MongoCommandObservation.CURRENT.set(smallCommands::add);
+            try{
+                var smallPage=f.tasks.list("flow",0,1,false);
+                assertThat(smallPage.total()).isEqualTo(5);
+                assertThat(smallPage.items()).singleElement().extracting(row->row.task().taskId()).isEqualTo("task-0");
+                var smallLatest=reports.latestSummaries("flow",List.of("task-0"),ValidationMode.FULL);
+                assertThat(smallLatest).containsOnlyKeys("task-0");
+                assertThat(smallLatest.get("task-0").reference().runId()).isEqualTo("run-0-2");
+                assertThat(smallLatest.get("task-0").mismatchedTables()).isOne();
+            }finally{MongoCommandObservation.CURRENT.remove();}
+
+            for(int extra=0;extra<4;extra++){
+                var other=new ValidationReportAdmission.Task("cluster","other-flow","other-"+extra,UUID.randomUUID());
+                assertThat(f.tasks.create(new ValidationTaskStore.Create(other,f.comparison("other-flow"),
+                        ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),UUID.randomUUID()))).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            }
+
+            var fullCommands=new ArrayList<String>();
+            MongoCommandObservation.CURRENT.set(fullCommands::add);
+            try{
+                var activePage=f.tasks.list("flow",0,20,false);
+                assertThat(activePage.total()).isEqualTo(5);
+                assertThat(activePage.items()).extracting(row->row.task().taskId())
+                        .containsExactly("task-0","task-1","task-2","task-3","task-4");
+                var ids=activePage.items().stream().map(row->row.task().taskId()).toList();
+                var fullLatest=reports.latestSummaries("flow",ids,ValidationMode.FULL);
+                assertThat(fullLatest).containsOnlyKeys("task-0","task-1","task-2");
+                assertThat(fullLatest.get("task-1").reference().runId()).isEqualTo("run-1-2");
+                assertThat(fullLatest.get("task-2").reference().runId()).isEqualTo("run-2-2");
+            }finally{MongoCommandObservation.CURRENT.remove();}
+
+            assertThat(fullCommands).as("list + batch latestSummaries stays constant across page size and unrelated data")
+                    .hasSameSizeAs(smallCommands);
+            assertThat(f.tasks.list("flow",0,20,true).total()).isEqualTo(6);
+        }
+    }
     private static int bsonBytes(Document value){
         try(var output=new org.bson.io.BasicOutputBuffer();var writer=new org.bson.BsonBinaryWriter(output)){
             new org.bson.codecs.DocumentCodec().encode(writer,value,org.bson.codecs.EncoderContext.builder().build());return output.getSize();

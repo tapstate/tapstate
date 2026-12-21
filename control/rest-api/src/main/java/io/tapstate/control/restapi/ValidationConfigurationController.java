@@ -49,10 +49,23 @@ class ValidationConfigurationController {
         return ResponseEntity.status(switch(result.outcome()){case "APPLIED","DUPLICATE"->HttpStatus.OK;default->HttpStatus.CONFLICT;})
                 .cacheControl(CacheControl.noStore()).body(result);
     }
+    @Verb("validation.list") @GetMapping("/pipelines/{pipeline}/validation-tasks")
+    ResponseEntity<ValidationConfigurationService.TaskPage> list(@PathVariable("pipeline") String pipeline,
+            @RequestParam(value="offset",defaultValue="0") String offset,@RequestParam(value="limit",defaultValue="20") String limit,
+            @RequestParam(value="includeClosed",defaultValue="false") boolean includeClosed){
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(input(()->service().list(pipeline,offset,limit,includeClosed)));
+    }
     @Verb("validation.get") @GetMapping("/pipelines/{pipeline}/validation-tasks/{task}")
     ResponseEntity<ValidationConfigurationService.Task> read(@PathVariable("pipeline") String pipeline,@PathVariable("task") String task){
         return service().read(pipeline,task).map(value->ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(value))
                 .orElseGet(()->ResponseEntity.notFound().header(HttpHeaders.CACHE_CONTROL,"no-store").build());
+    }
+    @Verb("validation.close") @PostMapping(value="/validation:close",consumes="application/json",produces="application/json")
+    ResponseEntity<ValidationConfigurationService.Closed> close(HttpServletRequest request)throws IOException{
+        var command=body(request,ValidationConfigurationService.Close.class);
+        var result=input(()->service().close(AuthenticatedCaller.subject(),command));
+        return ResponseEntity.status(switch(result.outcome()){case "CLOSED","ALREADY_CLOSED"->HttpStatus.OK;default->HttpStatus.CONFLICT;})
+                .cacheControl(CacheControl.noStore()).body(result);
     }
     record PreviewRequest(ValidationConfigurationService.Schedule schedule,String inputRevision){}
     @Verb("validation.schedule-preview") @PostMapping(value="/validation:schedule-preview",consumes="application/json",produces="application/json")

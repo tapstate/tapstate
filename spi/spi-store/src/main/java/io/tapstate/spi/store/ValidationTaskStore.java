@@ -166,6 +166,7 @@ public interface ValidationTaskStore {
     }
     /** Bounded CONFIG browsing; these descriptors confer no execution or model-reading authority. */
     default Page list(String pipelineId,int offset,int limit){throw invalid("task.listUnsupported");}
+    default Page list(String pipelineId,int offset,int limit,boolean includeClosed){return list(pipelineId,offset,limit);}
     default java.util.List<String> pipelines(String afterPipeline,int limit){throw invalid("task.pipelineListUnsupported");}
     /** Identity-only cursor lets maintenance preserve a damaged definition without starving later tasks. */
     default java.util.List<String> taskIds(String pipelineId,String afterTask,int limit){throw invalid("task.idListUnsupported");}

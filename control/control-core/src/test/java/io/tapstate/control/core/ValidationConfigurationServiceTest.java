@@ -29,6 +29,15 @@ class ValidationConfigurationServiceTest {
         @Override public Write update(Update command){updates++;return Write.APPLIED;}
         @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task){throw new AssertionError("close not called");}
     }
+    private static ValidationConfigurationService service(Store store,Probe probe,AuditStore audit,
+            ValidationOperation.Context context,
+            java.util.function.Function<ValidationTaskStore.Snapshot,ValidationOperation.OwnerLease> leases,
+            ValidationReports reports,ValidationStopProbe stops){
+        return new ValidationConfigurationService("cluster",store,probe,new ValidationSchedule.Calculator(){
+            @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){throw new AssertionError("no schedule");}
+            @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw new AssertionError("no scheduler");}
+        },new AuditGate(audit,CLOCK),CLOCK,context,ValidationScheduleObservations.EMPTY,leases,reports,stops);
+    }
     private static final class Probe implements ValidationEvaluationProbe {
         ValidationEvaluation.Request last;
         int calls,closes;boolean active;String fingerprint="a".repeat(64);ValidationTaskSpec spec=comparison("a".repeat(64));
@@ -206,5 +215,181 @@ class ValidationConfigurationServiceTest {
         var probe=new Probe();var store=new Store();var service=service(store,probe,ignored->{});
         for(var revision:List.of("01","-1","1.0","9223372036854775808"))assertThatThrownBy(()->service.evaluate(input(revision))).isInstanceOf(TapstateException.class);
         assertThat(probe.calls).isZero();
+    }
+    @Test void listProjectsPageWithBatchLatestReportsAndMemoizedOwnerLeases(){
+        var comparison=comparison("a".repeat(64));
+        var keyParts=List.of(new ValidationKeyBinding.Component(List.of("id"),ValidationKey.Kind.EXACT_NUMBER,Set.of("number")));
+        var rowComparison=new ValidationTaskSpec("flow",Map.of("flow","a".repeat(64),"source","b".repeat(64),"target","c".repeat(64)),1,"direct-full-v1",
+                List.of(new ValidationTaskSpec.Mapping("orders",ValidationTaskSpec.OutputKind.SYNC,"out",
+                        new ValidationTaskSpec.Table("source","source",null,null,"orders","m1","c1"),
+                        new ValidationTaskSpec.Table("out","target",null,null,"checked_orders","m1","c1"),
+                        new ValidationTaskSpec.Keys(UUID.randomUUID().toString(),keyParts,keyParts))));
+        var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
+        var genA=UUID.randomUUID();var genB=UUID.randomUUID();
+        var taskA=new ValidationReportAdmission.Task("cluster","flow","count-check",genA);
+        var taskB=new ValidationReportAdmission.Task("cluster","flow","row-check",genB);
+        var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,ValidationMethod.COUNT);
+        var rowSpec=new ValidationRunSpec(rowComparison,ValidationMode.FULL,ValidationMethod.FULL_COLUMN);
+        var runA=new ValidationRunIdentity(owner,"count-check","run-a",ValidationMode.FULL,spec.fingerprint(),1,comparison.comparisonRulesVersion());
+        var runB=new ValidationRunIdentity(owner,"row-check","run-b",ValidationMode.FULL,rowSpec.fingerprint(),1,rowComparison.comparisonRulesVersion());
+        var snapA=new ValidationTaskStore.Snapshot(taskA,1,UUID.randomUUID(),comparison,ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),1,UUID.randomUUID(),false,
+                new ValidationTaskStore.Mode(2,new ValidationTaskStore.Permission(new ValidationReportAdmission.Start(taskA,1,1,UUID.randomUUID().toString(),runA),ValidationTaskStore.Phase.OPEN)),
+                new ValidationTaskStore.Mode(1,null));
+        var snapB=new ValidationTaskStore.Snapshot(taskB,1,UUID.randomUUID(),rowComparison,ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN,10),1,UUID.randomUUID(),false,
+                new ValidationTaskStore.Mode(2,new ValidationTaskStore.Permission(new ValidationReportAdmission.Start(taskB,1,1,UUID.randomUUID().toString(),runB),ValidationTaskStore.Phase.OPEN)),
+                new ValidationTaskStore.Mode(1,null));
+        var includeClosedSeen=new ArrayList<Boolean>();
+        var store=new Store(){
+            @Override public Page list(String pipeline,int offset,int limit,boolean includeClosed){
+                includeClosedSeen.add(includeClosed);
+                return new Page(List.of(snapA,snapB),2,offset,limit);
+            }
+        };
+        var reportCalls=new AtomicInteger();
+        var reports=new ValidationReports(){
+            @Override public Page<Summary> history(String pipeline,String task,ValidationMode mode,Paging page){throw new AssertionError("per-row history forbidden");}
+            @Override public Map<String,Summary> latestSummaries(String pipeline,Collection<String> taskIds,ValidationMode mode){
+                reportCalls.incrementAndGet();
+                assertThat(taskIds).containsExactly("count-check","row-check");
+                return Map.of("count-check",new Summary(new Reference("flow","count-check",ValidationMode.FULL,"run-a",genA,1),
+                        ValidationMethod.COUNT,true,ValidationRunState.COMPLETED,Instant.EPOCH,Instant.EPOCH.plusSeconds(5),null,0,128,3,1));
+            }
+            @Override public Optional<Snapshot> find(Reference reference){throw new AssertionError("unused");}
+            @Override public Page<RootSummary> roots(Reference reference,Paging page){throw new AssertionError("unused");}
+            @Override public Optional<RootDetail> root(Reference reference,String hash){throw new AssertionError("unused");}
+            @Override public Mirror mirror(TerminalMirror command){throw new AssertionError("unused");}
+            @Override public Mirror observe(Observation command){throw new AssertionError("unused");}
+            @Override public Cleanup retain(Retention command){throw new AssertionError("unused");}
+        };
+        var leaseCalls=new AtomicInteger();
+        var service=service(store,new Probe(),ignored->{},null,snapshot->{leaseCalls.incrementAndGet();return ValidationOperation.OwnerLease.LIVE;},reports,null);
+        var page=service.list("flow","0","20",false);
+        assertThat(includeClosedSeen).containsExactly(false);
+        assertThat(page.total()).isEqualTo("2");
+        assertThat(page.items()).hasSize(2);
+        assertThat(page.items().getFirst().task().taskId()).isEqualTo("count-check");
+        assertThat(page.items().getFirst().latestReport()).satisfies(latest->{
+            assertThat(latest.runId()).isEqualTo("run-a");
+            assertThat(latest.terminal()).isEqualTo("COMPLETED");
+            assertThat(latest.countedTables()).isEqualTo("3");
+            assertThat(latest.mismatchedTables()).isEqualTo("1");
+        });
+        assertThat(page.items().getLast().latestReport()).isNull();
+        assertThat(reportCalls).hasValue(1);
+        assertThat(leaseCalls).as("same owner memoized across rows in one list call").hasValue(1);
+        assertThatThrownBy(()->service.list("flow","0","21",false)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(()->service.list("flow","1025","10",false)).isInstanceOf(TapstateException.class);
+    }
+    @Test void listMasksCountsForHiddenTerminalReports(){
+        var comparison=comparison("a".repeat(64));
+        var genFailed=UUID.randomUUID();
+        var genStopped=UUID.randomUUID();
+        var snapFailed=new ValidationTaskStore.Snapshot(new ValidationReportAdmission.Task("cluster","flow","failed-task",genFailed),1,UUID.randomUUID(),comparison,
+                ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),1,UUID.randomUUID(),false,new ValidationTaskStore.Mode(1,null),new ValidationTaskStore.Mode(1,null));
+        var snapStopped=new ValidationTaskStore.Snapshot(new ValidationReportAdmission.Task("cluster","flow","stopped-task",genStopped),1,UUID.randomUUID(),comparison,
+                ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),1,UUID.randomUUID(),false,new ValidationTaskStore.Mode(1,null),new ValidationTaskStore.Mode(1,null));
+        var store=new Store(){
+            @Override public Page list(String pipeline,int offset,int limit,boolean includeClosed){
+                return new Page(List.of(snapFailed,snapStopped),2,offset,limit);
+            }
+        };
+        var reports=new ValidationReports(){
+            @Override public Page<Summary> history(String pipeline,String task,ValidationMode mode,Paging page){throw new AssertionError("unused");}
+            @Override public Map<String,Summary> latestSummaries(String pipeline,Collection<String> taskIds,ValidationMode mode){
+                return Map.of(
+                        "failed-task",new Summary(new Reference("flow","failed-task",ValidationMode.FULL,"run-f",genFailed,1),
+                                ValidationMethod.COUNT,true,ValidationRunState.FAILED,Instant.EPOCH,Instant.EPOCH.plusSeconds(2),null,7,128,3,2),
+                        "stopped-task",new Summary(new Reference("flow","stopped-task",ValidationMode.FULL,"run-s",genStopped,1),
+                                ValidationMethod.COUNT,true,ValidationRunState.STOPPED,Instant.EPOCH,Instant.EPOCH.plusSeconds(3),null,5,128,2,1,
+                                io.tapstate.spi.store.ValidationControlStore.StopReason.MANUAL));
+            }
+            @Override public Optional<Snapshot> find(Reference reference){throw new AssertionError("unused");}
+            @Override public Page<RootSummary> roots(Reference reference,Paging page){throw new AssertionError("unused");}
+            @Override public Optional<RootDetail> root(Reference reference,String hash){throw new AssertionError("unused");}
+            @Override public Mirror mirror(TerminalMirror command){throw new AssertionError("unused");}
+            @Override public Mirror observe(Observation command){throw new AssertionError("unused");}
+            @Override public Cleanup retain(Retention command){throw new AssertionError("unused");}
+        };
+        var page=service(store,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,reports,null).list("flow","0","20",false);
+        assertThat(page.items()).allSatisfy(item->assertThat(item.latestReport()).satisfies(latest->{
+            assertThat(latest.rootCount()).isEqualTo("0");
+            assertThat(latest.countedTables()).isEqualTo("0");
+            assertThat(latest.mismatchedTables()).isEqualTo("0");
+        }));
+    }
+    @Test void closeClosesIdleTaskAuditsAndReturnsAlreadyClosedIdempotently(){
+        var comparison=comparison("a".repeat(64));
+        var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);
+        var closedFlag=new java.util.concurrent.atomic.AtomicBoolean(false);
+        var store=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                return Optional.of(new Snapshot(task,3,UUID.randomUUID(),comparison,ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),
+                        1,UUID.randomUUID(),closedFlag.get(),new Mode(1,null),new Mode(1,null)));
+            }
+            @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task target){
+                assertThat(target).isEqualTo(task);closedFlag.set(true);return ValidationReportAdmission.Closure.CLOSED;
+            }
+        };
+        var audits=new ArrayList<AuditRecord>();
+        var service=service(store,new Probe(),audits::add,null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null);
+        var cmd=UUID.randomUUID().toString();
+        assertThat(service.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"2",cmd)).outcome()).isEqualTo("CONFLICT");
+        var first=service.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"3",cmd));
+        assertThat(first.outcome()).isEqualTo("CLOSED");assertThat(first.closed()).isTrue();assertThat(first.revision()).isEqualTo("3");
+        var second=service.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"3",cmd));
+        assertThat(second.outcome()).isEqualTo("ALREADY_CLOSED");assertThat(second.closed()).isTrue();
+        assertThat(audits).hasSize(3).allSatisfy(record->assertThat(record.operationId()).isEqualTo("validation.close"));
+    }
+    @Test void closeStopsActiveRunDisablesScheduleAndClosesOnlyOnceDrained(){
+        var comparison=comparison("a".repeat(64));
+        var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);
+        var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
+        var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,ValidationMethod.COUNT);
+        var run=new ValidationRunIdentity(owner,"task","active-run",ValidationMode.FULL,spec.fingerprint(),1,comparison.comparisonRulesVersion());
+        var startCmd=UUID.randomUUID().toString();
+        var activePermission=new ValidationTaskStore.Permission(new ValidationReportAdmission.Start(task,4,1,startCmd,run),ValidationTaskStore.Phase.OPEN);
+        var scheduleOn=new java.util.concurrent.atomic.AtomicBoolean(true);
+        var currentRevision=new java.util.concurrent.atomic.AtomicLong(4);
+        var lastCmd=new java.util.concurrent.atomic.AtomicReference<>(UUID.randomUUID());
+        var closeCalls=new AtomicInteger();
+        var store=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                var fullSettings=new ValidationTaskStore.Full(ValidationMethod.COUNT,1,
+                        new ValidationSchedule.Interval(10,ValidationSchedule.Unit.MINUTES,Instant.EPOCH,"UTC"),scheduleOn.get(),10);
+                var settings=new ValidationTaskStore.Settings(fullSettings,new ValidationTaskStore.Incremental(0,10));
+                return Optional.of(new Snapshot(task,currentRevision.get(),lastCmd.get(),comparison,settings,
+                        1,UUID.randomUUID(),false,new Mode(2,activePermission),new Mode(1,null)));
+            }
+            @Override public Write disableSchedule(DisableSchedule command){
+                scheduleOn.set(false);currentRevision.set(command.expectedRevision()+1);lastCmd.set(command.commandId());return Write.APPLIED;
+            }
+            @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task target){
+                closeCalls.incrementAndGet();return ValidationReportAdmission.Closure.CLOSED;
+            }
+        };
+        var drain=new java.util.concurrent.atomic.AtomicReference<>(ValidationOperation.Drain.NOT_DRAINED);
+        ValidationStopProbe stops=operation->new ValidationOperation.Response(){
+            @Override public ValidationOperation.Status value(){
+                return new ValidationOperation.Status(operation,"active-run",ValidationOperation.Outcome.PENDING,"STOPPING",
+                        true,false,false,drain.get()==ValidationOperation.Drain.DRAINED,drain.get(),null,List.of());
+            }
+            @Override public void close(){}
+        };
+        var ctx=new ValidationOperation.Context("cluster","node","boot",UUID.randomUUID(),UUID.randomUUID());
+        var service=service(store,new Probe(),ignored->{},ctx,ignored->ValidationOperation.OwnerLease.LIVE,null,stops);
+        var closeCmd=UUID.randomUUID().toString();
+        var stopping=service.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",closeCmd));
+        assertThat(stopping.outcome()).isEqualTo("STOPPING");
+        assertThat(stopping.closed()).isFalse();
+        assertThat(stopping.revision()).isEqualTo("5");
+        assertThat(scheduleOn).isFalse();
+        assertThat(closeCalls).hasValue(0);
+
+        drain.set(ValidationOperation.Drain.DRAINED);
+        var closed=service.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",closeCmd));
+        assertThat(closed.outcome()).isEqualTo("CLOSED");
+        assertThat(closed.closed()).isTrue();
+        assertThat(closed.revision()).isEqualTo("5");
+        assertThat(closeCalls).hasValue(1);
     }
 }

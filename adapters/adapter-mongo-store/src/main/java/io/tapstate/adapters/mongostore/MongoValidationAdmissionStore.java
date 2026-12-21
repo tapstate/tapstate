@@ -230,11 +230,21 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         }
 
         @Override public Page list(String pipeline,int offset,int limit){
+            return list(pipeline,offset,limit,true);
+        }
+        @Override public Page list(String pipeline,int offset,int limit,boolean includeClosed){
             identifier(pipeline);if(offset<0||offset>MAX_TASKS_PER_PIPELINE||limit<1||limit>20)throw taskLimit("validation.taskPage");
             return call(session->{
-                var filter=new Document("_id.clusterId",owner.clusterId).append("_id.pipelineId",pipeline);var result=new java.util.ArrayList<Snapshot>();
+                boolean covered=MongoValidationSchema.scheduledReady(owner.database,session);
+                var filter=new Document("_id.clusterId",owner.clusterId).append("_id.pipelineId",pipeline);
+                if(!includeClosed)filter.append("closed",new Document("$ne",true));
+                var result=new java.util.ArrayList<Snapshot>();
                 try(var cursor=owner.tasks.find(session,filter).sort(new Document("_id.taskId",1)).skip(offset).limit(limit).iterator()){
-                    while(cursor.hasNext()){var row=cursor.next();MongoValidationSchema.requireTaskCoverage(owner.database,session,row);result.add(MongoValidationTaskCodec.snapshot(row,owner.clusterId));}
+                    while(cursor.hasNext()){
+                        var row=cursor.next();
+                        if(covered!=Integer.valueOf(2).equals(row.get("formatVersion")))throw MongoValidationSchema.unreadable("scheduled-task-coverage");
+                        result.add(MongoValidationTaskCodec.snapshot(row,owner.clusterId));
+                    }
                 }
                 long total=owner.tasks.countDocuments(session,filter);if(total>MAX_TASKS_PER_PIPELINE)throw taskLimit("validation.taskCount");
                 return new Page(result,total,offset,limit);

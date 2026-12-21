@@ -65,6 +65,35 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return new Page<>(items,reports.countDocuments(session,filter),page);
         });
     }
+    @Override public Map<String,Summary> latestSummaries(String pipeline,java.util.Collection<String> taskIds,ValidationMode mode){
+        Objects.requireNonNull(mode);Objects.requireNonNull(taskIds);
+        ValidationError.fieldName(pipeline,"report.pipeline");
+        if(taskIds.isEmpty())return Map.of();
+        var ids=new java.util.LinkedHashSet<String>();
+        for(var id:taskIds){if(id==null||id.isBlank())throw invalid("report.task");ValidationError.fieldName(id,"report.task");ids.add(id);}
+        if(ids.size()>20)throw invalid("report.taskIds");
+        admission.requirePipeline(pipeline);
+        return admission.transaction(session->{
+            var match=new Document("_id.clusterId",clusterId).append("_id.pipelineId",pipeline)
+                    .append("_id.taskId",new Document("$in",List.copyOf(ids))).append("admission.mode",mode.name());
+            var stages=List.of(
+                    new Document("$match",match),
+                    new Document("$sort",new Document("_id.taskId",1).append("terminalMetadata.endedAt.seconds",-1).append("terminalMetadata.endedAt.nanos",-1).append("_id.runId",1)),
+                    new Document("$group",new Document("_id","$_id.taskId").append("latest",new Document("$first","$$ROOT"))),
+                    new Document("$replaceRoot",new Document("newRoot","$latest")));
+            var result=new java.util.LinkedHashMap<String,Summary>();
+            try(var cursor=reports.withDocumentClass(RawBsonDocument.class).aggregate(session,stages).batchSize(ids.size()+1).iterator()){
+                while(cursor.hasNext()){
+                    var value=snapshot(decodeBounded(cursor.next(),reports.getCodecRegistry().get(Document.class),MAX_REPORT_HEADER_BYTES,"report-bson-size"));
+                    int mismatches=(int)value.counts().stream().filter(count->count.sourceCount()!=count.targetCount()).count();
+                    var summary=new Summary(value.reference(),value.specification().method(),value.closed(),value.terminal(),value.terminalKnownAt(),
+                            value.endedAt(),value.window(),value.rootCount(),value.retainedBytes(),value.counts().size(),mismatches,value.stopReason());
+                    result.put(value.reference().taskId(),summary);
+                }
+            }
+            return Map.copyOf(result);
+        });
+    }
     @Override public java.util.Optional<Snapshot> find(Reference reference){
         Objects.requireNonNull(reference);admission.requirePipeline(reference.pipelineId());
         return admission.transaction(session->java.util.Optional.ofNullable(referenced(session,reference)).map(this::snapshot));
