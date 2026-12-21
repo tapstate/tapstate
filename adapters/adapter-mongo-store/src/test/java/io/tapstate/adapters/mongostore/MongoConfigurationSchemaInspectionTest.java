@@ -16,6 +16,7 @@ import java.util.stream.Stream;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,14 +33,16 @@ class MongoConfigurationSchemaInspectionTest {
         assertThat(inspect(identity(), schema)).isEqualTo(new MongoConfigurationDomain.SchemaVersions(4, 6));
     }
 
-    static Stream<Document> invalidIdentities() {
-        return Stream.of(null, identity().append("clusterId", "foreign"), identity().append("layoutId", "other"),
-                identity().append("bindingVersion", 1), identity().append("bindingVersion", -1L));
+    static Stream<Arguments> invalidIdentities() {
+        return Stream.of(Arguments.of(null, null), Arguments.of("clusterId", "foreign"),
+                Arguments.of("layoutId", "other"), Arguments.of("bindingVersion", 1),
+                Arguments.of("bindingVersion", -1L));
     }
 
     @ParameterizedTest
     @MethodSource("invalidIdentities")
-    void refusesUnverifiedInstallations(Document identity) {
+    void refusesUnverifiedInstallations(String field, Object value) {
+        Document identity = field == null ? null : identity().append(field, value);
         assertUnreadable(identity, new Document("installedVersion", 3), "cluster", "identity");
     }
 
