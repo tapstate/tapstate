@@ -24,6 +24,7 @@ import java.util.*;
 import java.util.concurrent.atomic.*;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 @RequiresDocker
@@ -80,9 +81,14 @@ class WideStoredObservationIT {
                     sampled.set(observation);
                     destination.save(observation,epoch);
                 }
+                @Override
+                public Optional<LastIncrementalEvent> latestIncrementalEvent(String id) {
+                    return destination.latestIncrementalEvent(id);
+                }
                 public Optional<Observation> read(String id){throw new AssertionError("running publication must not load old observation");}
                 public void delete(String id){throw new AssertionError("not a deletion fixture");}
             };
+            assertThat(capture.latestIncrementalEvent(ID)).isEmpty();
             var reading=new AtomicReference<>(inputs(1));
             var at=new AtomicReference<>(START.plusSeconds(1));
             var clock=new Clock(){
@@ -192,6 +198,12 @@ class WideStoredObservationIT {
                     "method","actual publisher with supplied four-family facts -> current native CACHE save -> real Mongo BSON",
                     "dataPlaneThroughputMeasured",false,"flatOverflowRuleFailure",projectionFailure,"rows",EVIDENCE);
             Files.writeString(output.resolve("measurements.json"),JsonWriter.write(report)+"\n");
+            var watermark = new LastIncrementalEvent(START, Map.of("source", START));
+            destination.save(new Observation(ID, PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null,
+                    at.get().plusSeconds(1), List.of(), null, watermark), checkpoint.epoch());
+            assertThat(capture.latestIncrementalEvent(ID)).contains(watermark);
+            assertThatThrownBy(() -> capture.read(ID)).isInstanceOf(AssertionError.class)
+                    .hasMessage("running publication must not load old observation");
             db.drop();
         }
     }

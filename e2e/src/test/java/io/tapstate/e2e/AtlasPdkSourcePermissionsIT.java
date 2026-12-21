@@ -270,9 +270,10 @@ class AtlasPdkSourcePermissionsIT {
                     "snapshot_and_cdc"));
             control.discoverSchema(source, CONNECTOR, cdcSettings);
             control.lifecycle(cdc, LifecycleVerb.START);
-            // The connector's stream reader uses its shared write-privilege exception collector.
-            // The successful snapshot and refused watch above identify this as a CDC permission failure.
+            // The successful snapshot and refused watch identify the operation. Atlas inputs can
+            // report the same watch denial through their read or shared write privilege diagnostics.
             assertSafeCaptureFailure(control, cdc, fixture.sourceUri(),
+                    "Missing privileges when read data on mongodb.",
                     "Missing privileges when write data on mongodb.");
 
             fixture.permissions(true, true);
@@ -411,7 +412,7 @@ class AtlasPdkSourcePermissionsIT {
     }
 
     private static void assertSafeCaptureFailure(ControlPlane control, String pipeline, String sourceUri,
-            String expectedDetail) {
+            String... expectedDetails) {
         awaitState(control, pipeline, PipelineState.FAILED);
         Await.until(pipeline + " to publish its connector failure", TIMEOUT,
                 () -> control.failureCode(pipeline).isPresent(), () -> control.logs(pipeline));
@@ -422,11 +423,12 @@ class AtlasPdkSourcePermissionsIT {
         assertThat(parsed).isInstanceOf(Map.class);
         Map<?, ?> failure = (Map<?, ?>) ((Map<?, ?>) parsed).get("failure");
         assertThat(failure).isNotNull();
+        assertThat(failure.get("code")).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
         assertThat(failure.get("params")).isInstanceOf(Map.class);
         Map<?, ?> params = (Map<?, ?>) failure.get("params");
         assertThat(params.get("connector")).isEqualTo(CONNECTOR);
         assertThat(params.get("detail")).isInstanceOf(String.class);
-        assertThat((String) params.get("detail")).startsWith(expectedDetail);
+        assertThat(expectedDetails).anySatisfy(prefix -> assertThat((String) params.get("detail")).startsWith(prefix));
         assertThat(control.logs(pipeline)).doesNotContain(PASSWORD, sourceUri);
         System.out.println("PERMISSION_DIAGNOSTIC " + JsonWriter.write(Map.of(
                 "pipeline", pipeline, "code", failure.get("code"), "detail", params.get("detail"))));
