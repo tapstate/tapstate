@@ -261,6 +261,8 @@ final class MongoCacheMetadataStructure {
 
     void verifyBusiness() { verify(BUSINESS_TABLES); }
 
+    void verifyRetainedBusiness() { verify(BUSINESS_TABLES, null, true); }
+
     void verifyLegacyBusiness() {
         var nestFences = SystemCollections.CACHE_NEST_WRITE_FENCES;
         if (collections(Set.of(nestFences.collectionName())).isEmpty())
@@ -323,6 +325,10 @@ final class MongoCacheMetadataStructure {
     private void verify(List<SystemCollections> tables) { verify(tables, null); }
 
     private void verify(List<SystemCollections> tables, LongSupplier remainingMillis) {
+        verify(tables, remainingMillis, false);
+    }
+
+    private void verify(List<SystemCollections> tables, LongSupplier remainingMillis, boolean retainedStartup) {
         StoreIo.run(() -> {
             var required = names(tables);
             var existing = collections(required, remainingMillis);
@@ -331,15 +337,19 @@ final class MongoCacheMetadataStructure {
                 var rows = readIndexes(table.indexTargetOn(metadataDatabase(remainingMillis)), remainingMillis != null);
                 verifyId(rows);
                 var declaredIndexes = indexes(table);
-                for (var index : declaredIndexes) verifyIndex(rows, index);
+                for (var index : declaredIndexes) {
+                    boolean deferRetention = retainedStartup && table == SystemCollections.CACHE_PIPELINE_RATE_HISTORY
+                            && index.keys().equals(List.of("observedAt"));
+                    verifyIndex(rows, index, deferRetention);
+                }
                 var declaredTtl = declaredIndexes.stream().filter(index -> index.expireAfterSeconds() != null)
                         .map(SystemCollections.IndexSpec::indexName).toList();
                 if (rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds")
                         && !declaredTtl.contains(row.get("name")))) throw unreadable("ttl-index");
                 if (table == SystemCollections.CACHE_CONNECTOR_ARTIFACTS) {
-                    verifyIndex(rows, FILE_NAMES);
+                    verifyIndex(rows, FILE_NAMES, false);
                     var chunks = readIndexes(table.chunksOn(metadataDatabase(remainingMillis)), remainingMillis != null);
-                    verifyId(chunks); verifyIndex(chunks, CHUNK_ORDER);
+                    verifyId(chunks); verifyIndex(chunks, CHUNK_ORDER, false);
                     if (chunks.stream().anyMatch(row -> row.containsKey("expireAfterSeconds"))) throw unreadable("ttl-index");
                 }
             }
@@ -382,7 +392,7 @@ final class MongoCacheMetadataStructure {
         if (!new Document("_id", 1).equals(id.get("key")) || Boolean.TRUE.equals(id.get("hidden")) || Boolean.TRUE.equals(id.get("sparse"))
                 || id.containsKey("partialFilterExpression") || id.containsKey("expireAfterSeconds")) throw unreadable("id-index");
     }
-    private static void verifyIndex(List<Document> rows, SystemCollections.IndexSpec index) {
+    private static void verifyIndex(List<Document> rows, SystemCollections.IndexSpec index, boolean deferRetention) {
         Document found = rows.stream().filter(row -> index.indexName().equals(row.get("name"))).findFirst().orElseThrow(() -> unreadable("index"));
         var keys = new Document(); index.keys().forEach(key -> keys.append(key, 1));
         Object ttl = found.get("expireAfterSeconds");
@@ -393,8 +403,10 @@ final class MongoCacheMetadataStructure {
         if (index.expireAfterSeconds() == null) { if (ttl != null) throw unreadable("index"); }
         else {
             if (!(ttl instanceof Long || ttl instanceof Integer)) throw unreadable("index");
-            if (((Number) ttl).longValue() != index.expireAfterSeconds()) throw new TapstateException(StoreError.HISTORY_RETENTION_MISMATCH,
-                    Map.of("configuredSeconds", index.expireAfterSeconds(), "storedSeconds", ((Number) ttl).longValue()), null);
+            long seconds = ((Number) ttl).longValue();
+            if (deferRetention && seconds > 0) return;
+            if (seconds != index.expireAfterSeconds()) throw new TapstateException(StoreError.HISTORY_RETENTION_MISMATCH,
+                    Map.of("configuredSeconds", index.expireAfterSeconds(), "storedSeconds", seconds), null);
         }
     }
     private static TapstateException unreadable(String field) { return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "cache-metadata", "field", field), null); }

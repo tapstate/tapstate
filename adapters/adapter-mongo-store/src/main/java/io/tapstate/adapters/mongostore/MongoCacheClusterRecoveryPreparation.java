@@ -67,13 +67,18 @@ final class MongoCacheClusterRecoveryPreparation {
     }
 
     void prepare(Function<String, Page> configuration) {
+        prepare(configuration, false);
+    }
+
+    void prepare(Function<String, Page> configuration, boolean retainedStartup) {
         for (;;) {
             active.run();
             Document before = schema();
             if (Integer.valueOf(VERSION).equals(before.get(VERSION_FIELD))) {
-                verifyRetained(before, configuration);
+                verifyRetained(before, configuration, retainedStartup);
                 return;
             }
+            retainedStartup = false;
             if (!before.containsKey(MARKER)) {
                 long revision = verifyPipelines(configuration, null, Check.SOURCE).revision();
                 begin(before, revision);
@@ -148,9 +153,10 @@ final class MongoCacheClusterRecoveryPreparation {
         });
     }
 
-    private void verifyRetained(Document retained, Function<String, Page> configuration) {
+    private void verifyRetained(Document retained, Function<String, Page> configuration, boolean retainedStartup) {
         requireMarker(retained, scope, READY);
-        structure.verifyBusiness();
+        if (retainedStartup) structure.verifyRetainedBusiness();
+        else structure.verifyBusiness();
         structure.verifyClusterHistory();
         transaction(session -> {
             String businessPreparation = verifyOriginal(session, schema(session), false);

@@ -170,32 +170,38 @@ final class StorageRuntime implements AutoCloseable {
         });
     }
 
+    private enum Startup { RETAINED, INITIAL, RECOVERY }
+
     /** The caller passes the original owner, so a late callback cannot activate or close its successor. */
     void startBusiness(Bound original, Function<Bound, ? extends Business> assembly) {
-        startRecoveredBusiness(original, assembly, null, () -> {});
+        startBusinessOwned(original, assembly, null, () -> {}, Startup.RETAINED);
     }
 
     void startRecoveredBusiness(Bound original, Function<Bound, ? extends Business> assembly,
             io.tapstate.spi.store.StorageRecoveryCommands.Plan running, Runnable beforePublication) {
-        lifecycle(()->{startBusinessOwned(original, assembly, running, beforePublication, running != null);return null;});
+        startBusinessOwned(original, assembly, running, beforePublication, Startup.RECOVERY);
     }
 
     void startInitialBusiness(Bound original, Function<Bound, ? extends Business> assembly) {
-        lifecycle(()->{startBusinessOwned(original, assembly, null, () -> {}, true);return null;});
+        startBusinessOwned(original, assembly, null, () -> {}, Startup.INITIAL);
     }
 
     private void startBusinessOwned(Bound original, Function<Bound, ? extends Business> assembly,
-            io.tapstate.spi.store.StorageRecoveryCommands.Plan running, Runnable beforePublication, boolean awaitReady) {
-        var opening = new java.util.concurrent.CompletableFuture<Void>();
-        businessOpening.set(opening);
-        try { startBusinessAttempt(original, assembly, running, beforePublication, awaitReady); }
-        finally { opening.complete(null); }
+            io.tapstate.spi.store.StorageRecoveryCommands.Plan running, Runnable beforePublication, Startup startup) {
+        lifecycle(() -> {
+            var opening = new CompletableFuture<Void>();
+            businessOpening.set(opening);
+            try { startBusinessAttempt(original, assembly, running, beforePublication, startup); }
+            finally { opening.complete(null); }
+            return null;
+        });
     }
 
     private void startBusinessAttempt(Bound original, Function<Bound, ? extends Business> assembly,
-            io.tapstate.spi.store.StorageRecoveryCommands.Plan running, Runnable beforePublication, boolean awaitReady) {
+            io.tapstate.spi.store.StorageRecoveryCommands.Plan running, Runnable beforePublication, Startup startup) {
         requireOriginal(original);
         if (cleanupUnknown) throw unavailable();
+        boolean awaitReady = startup == Startup.INITIAL || running != null;
         if (business != null) {
             if (awaitReady && !businessStarted()) throw unavailable();
             return;
@@ -204,7 +210,9 @@ final class StorageRuntime implements AutoCloseable {
         verifyCompletedSetup(original);
         verifyRecoveryPublication(original, running);
         original.requireAuthentication();
-        configuration.prepareClusterRecoveryStorage(original.preparation, original.cache, () -> requireOriginal(original));
+        Runnable active = () -> requireOriginal(original);
+        if (startup == Startup.RETAINED) configuration.openClusterRecoveryStorage(original.preparation, original.cache, active);
+        else configuration.prepareClusterRecoveryStorage(original.preparation, original.cache, active);
         original.verifyRetainedBusiness();
         Business candidate = Objects.requireNonNull(Objects.requireNonNull(assembly, "assembly").apply(original), "business assembly");
         creatingBusiness.set(candidate);

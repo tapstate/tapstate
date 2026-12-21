@@ -233,6 +233,8 @@ class MongoCacheClusterHistoryIT {
                             .isInstanceOfSatisfying(TapstateException.class,
                                     failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
 
+                    boolean published = cache.prepareLegacyClusterRecoveryInputs(original, null, active);
+                    assertThat(published).isFalse();
                     preparation.prepare(cursor -> page(pipeline, cursor));
                     var completed = schemas.find(schemaId).first();
                     assertThat(completed).containsEntry("installedVersion", 3).containsEntry("phase", "READY");
@@ -246,6 +248,11 @@ class MongoCacheClusterHistoryIT {
                     preparation.prepare(cursor -> page(pipeline, cursor));
                     assertThat(schemas.find(schemaId).first()).isEqualTo(completed);
 
+                    // A peer finished the upgrade after this opener saw PREPARING. Its check stays strict.
+                    var changed = new MongoCacheClusterRecoveryPreparation(client, db, original, Duration.ofDays(7), active);
+                    assertThatThrownBy(() -> changed.prepare(cursor -> page(pipeline, cursor), published))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(StoreError.HISTORY_RETENTION_MISMATCH));
                     verifyExplicitLegacyResume(cache, db, original.businessScope(), pipeline, active);
                     assertThat(queue.deleteOne(new Document()).getDeletedCount()).isEqualTo(1);
                     assertThatThrownBy(() -> preparation.prepare(cursor -> page(pipeline, cursor))).isInstanceOf(TapstateException.class);
@@ -334,7 +341,7 @@ class MongoCacheClusterHistoryIT {
                         }
                     }
                 });
-                try { cache.prepareLegacyClusterRecoveryInputs(original, null, () -> {}); }
+                try { assertThat(cache.prepareLegacyClusterRecoveryInputs(original, null, () -> {})).isFalse(); }
                 finally { MongoCommandObservation.COLLECTIONS.remove(); }
             });
             try {
