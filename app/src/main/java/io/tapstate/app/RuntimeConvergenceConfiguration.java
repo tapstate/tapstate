@@ -29,6 +29,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Optional;
 
+import static io.tapstate.app.ConvergenceDriver.jetReading;
+
 /**
  * Wires the runtime convergence loop into the assembly root — the first runtime-ring module the server
  * runs. The framework-free {@link PipelineConverger} (runtime ring, no Spring) is constructed here over
@@ -93,23 +95,24 @@ class RuntimeConvergenceConfiguration {
         // queues, the lag and the throughput all go on reading normal -- so without this it is not
         // observable at all except by someone who already suspected it and went looking at two ratios.
         return new ObservationPublisher(storePort.state(), storePort.observations(),
-                engine::recordCount, new StoreBackedSinkPositions(storePort),
-                captureCoordinator::snapshotProgress, engine::frontierGaps, engine::nestStateReadings,
+                jetReading(engine::recordCount), new StoreBackedSinkPositions(storePort),
+                jetReading(captureCoordinator::snapshotProgress), jetReading(engine::frontierGaps),
+                jetReading(engine::nestStateReadings),
                 new NestColdLayerWatch(NestColdLayerPressure.DEFAULT, new LoggingNestColdLayerAlert()),
-                engine::frontierStalls,
+                jetReading(engine::frontierStalls),
                 new FrontierStallWatch(FrontierStallPressure.DEFAULT, new LoggingFrontierStallAlert()),
                 // The one number about a nest that nothing else can stand in for: a pipeline discarding
                 // every row it reads and one discarding none produce the same documents and the same
                 // statistics everywhere else, because the rows counted here were never going to appear in
                 // any document. Without it on this face, "is anything being thrown away" is answerable
                 // only by reading logs on whichever member happened to run the vertex.
-                engine::nestDeadLetters,
+                jetReading(engine::nestDeadLetters),
                 // What a large rebuild is doing while it does it. A single dimension row edited can owe a
                 // million rows of writing, and for as long as that takes the target holds half the old
                 // value and half the new one while every other reading on this face says healthy: the job
                 // runs, the queues drain, the error count is zero. Without these two an operator cannot
                 // tell that from a pipeline that has finished, and so cannot tell whether to wait.
-                engine::joinRecomputeDone, engine::joinRecomputeExpected,
+                jetReading(engine::joinRecomputeDone), jetReading(engine::joinRecomputeExpected),
                 // How much reached the targets and how current the newest of it is. Composed here from
                 // three readings the engine reports separately because none of them is readable alone: a
                 // running total means nothing without what it counts from, and a count of rows says
@@ -118,26 +121,37 @@ class RuntimeConvergenceConfiguration {
                 // The near end of the same crossing, read from the capture side rather than the engine:
                 // rows counted where a source handed them over. On its own it says a pipeline is reading;
                 // beside the far end it says whether what it reads is arriving, which neither answers.
-                captureCoordinator::capturedRows,
-                engine::deliveryReading,
+                jetReading(captureCoordinator::capturedRows),
+                jetReading(engine::deliveryReading),
                 // Where the run spends its time, per stage of the graph, as the processors time their own
                 // units of work; a run that has timed nothing yet reports nothing rather than a stage at zero.
-                engine::stageDurations,
-                captureCoordinator::runSnapshotProgress,
-                id -> captureCoordinator.initialLoad(id,
+                jetReading(engine::stageDurations),
+                jetReading(captureCoordinator::runSnapshotProgress),
+                jetReading(id -> captureCoordinator.initialLoad(id,
                         executionPlans.current(List.of(id)).get(id),
-                        Instant.now()),
-                (id, at) -> captureCoordinator.measurements(id, executionPlans.current(List.of(id)).get(id), at),
-                Clock.systemUTC()).withAggregateReadings(engine::aggregateReadings)
-                .withCheckpointJobReadings(engine::checkpointJobReadings)
+                        Instant.now())),
+                (id, at) -> {
+                    ConvergenceDriver.checkInterruptedPeriodicReading();
+                    return captureCoordinator.measurements(id, executionPlans.current(List.of(id)).get(id), at);
+                },
+                Clock.systemUTC()).withAggregateReadings(jetReading(engine::aggregateReadings))
+                .withCheckpointJobReadings(jetReading(engine::checkpointJobReadings))
                 .withOrdinaryResumeSample((scope, state, checkpoint, at) ->
                         ordinaryResumeSample(engine, scope, state, checkpoint, at))
                 .withResumeSample((scope, binding, at) -> {
+                    ConvergenceDriver.checkInterruptedPeriodicReading();
                     var expected = new ExecutionFence(scope, binding.fence());
                     return engine.captureRun(scope.pipelineId())
-                            .filter(run -> run.jobId() != binding.baseline().jobId()
-                                    && expected.equals(run.operatorManifest().executionIdentity()))
-                            .flatMap(Engine.Run::metrics)
+                            .filter(run -> {
+                                ConvergenceDriver.checkInterruptedPeriodicReading();
+                                if (run.jobId() == binding.baseline().jobId()) return false;
+                                ConvergenceDriver.checkInterruptedPeriodicReading();
+                                return expected.equals(run.operatorManifest().executionIdentity());
+                            })
+                            .flatMap(run -> {
+                                ConvergenceDriver.checkInterruptedPeriodicReading();
+                                return run.metrics();
+                            })
                             .map(sample -> ObservationPublisher.NativeSample.from(sample.jobId(), scope.pipelineId(), at,
                                     sample.captured(), sample.delivered(), sample.stages()));
                 });
@@ -146,14 +160,18 @@ class RuntimeConvergenceConfiguration {
     private static Optional<ObservationPublisher.OrdinarySample> ordinaryResumeSample(Engine engine,
             PipelineIntentScope scope, ScopedPipelineStateStore state, CheckpointDoc checkpoint, Instant at) {
         if (!engine.hasOrdinaryResume(scope.pipelineId())) return Optional.empty();
+        ConvergenceDriver.checkInterruptedPeriodicReading();
         return engine.captureRun(scope.pipelineId()).map(run -> {
+            ConvergenceDriver.checkInterruptedPeriodicReading();
             var resume = run.metricResume();
             if (resume == null || !state.matchesOrdinaryResume(checkpoint, resume.binding())) return null;
+            ConvergenceDriver.checkInterruptedPeriodicReading();
             var reading = run.metrics().filter(value -> value.executionId() != 0
                     && !resume.isPausedExecution(value.executionId())).orElse(null);
             if (reading == null) return ObservationPublisher.OrdinarySample.AWAITING_SAMPLE;
             var sample = ObservationPublisher.NativeSample.from(reading.jobId(), scope.pipelineId(), at,
                     reading.captured(), reading.delivered(), reading.stages());
+            ConvergenceDriver.checkInterruptedPeriodicReading();
             return switch (run.matchMetricResume(resume, reading.executionId())) {
                 case AWAITING_ORDER -> ObservationPublisher.OrdinarySample.AWAITING_SAMPLE;
                 case RAW -> new ObservationPublisher.OrdinarySample(sample, null, null, reading.delivered());
