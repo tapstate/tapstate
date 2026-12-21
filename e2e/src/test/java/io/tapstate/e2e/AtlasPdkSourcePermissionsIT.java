@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -241,6 +242,7 @@ class AtlasPdkSourcePermissionsIT {
              AtlasRuntime runtime = new AtlasRuntime(mode, prepared);
              ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
             fixture.permissions(true, false);
+            logSourceAuthorizationDenials(fixture.admin);
             try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
                 MongoCollection<Document> sourceRows = reader.getDatabase(fixture.database).getCollection(TABLE);
                 assertThat(rows(sourceRows)).containsExactlyInAnyOrderEntriesOf(Map.of("first", 10L, "second", 20L));
@@ -269,12 +271,18 @@ class AtlasPdkSourcePermissionsIT {
             control.apply(workspace(source, "permission_cdc_target", cdc, cdcSettings, cdcTargetUri,
                     "snapshot_and_cdc"));
             control.discoverSchema(source, CONNECTOR, cdcSettings);
+            var probeDenials = sourceDenials(fixture.database).toList();
+            assertThat(probeDenials).as("the source command log sees the direct watch probe")
+                    .anyMatch(AtlasPdkSourcePermissionsIT::isChangeStream);
             control.lifecycle(cdc, LifecycleVerb.START);
-            // The successful snapshot and refused watch identify the operation. Atlas inputs can
-            // report the same watch denial through their read or shared write privilege diagnostics.
+            // Atlas artifacts use different prefixes for the same refused command.
             assertSafeCaptureFailure(control, cdc, fixture.sourceUri(),
                     "Missing privileges when read data on mongodb.",
                     "Missing privileges when write data on mongodb.");
+            var cdcDenials = sourceDenials(fixture.database).skip(probeDenials.size()).toList();
+            assertThat(cdcDenials).as("authorizations refused after starting CDC").isNotEmpty()
+                    .allSatisfy(command -> assertThat(isChangeStream(command))
+                            .as("each CDC authorization refusal is for a change stream").isTrue());
 
             fixture.permissions(true, true);
             control.stop(cdc, false);
@@ -316,9 +324,7 @@ class AtlasPdkSourcePermissionsIT {
              AtlasRuntime runtime = new AtlasRuntime(AtlasRuntime.Mode.ON_PREM, prepared);
              ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
             fixture.permissions(true, true);
-            fixture.admin.getDatabase("admin").runCommand(new Document("setParameter", 1)
-                    .append("logComponentVerbosity", new Document("command", new Document("verbosity", 1))
-                            .append("accessControl", new Document("verbosity", 2))));
+            logSourceAuthorizationDenials(fixture.admin);
             try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
                 assertDenied(() -> reader.getDatabase(fixture.database).runCommand(new Document("collMod", TABLE)
                         .append("changeStreamPreAndPostImages", new Document("enabled", true))));
@@ -401,14 +407,30 @@ class AtlasPdkSourcePermissionsIT {
         assertThat(upstream.get("arguments")).isEqualTo(List.of(TABLE));
     }
 
-    private static long collModDenials(String database) {
+    private static void logSourceAuthorizationDenials(MongoClient admin) {
+        admin.getDatabase("admin").runCommand(new Document("setParameter", 1)
+                .append("logComponentVerbosity", new Document("command", new Document("verbosity", 1))
+                        .append("accessControl", new Document("verbosity", 2))));
+    }
+
+    private static Stream<Map<?, ?>> sourceDenials(String database) {
         return MONGO.getLogs().lines()
                 .filter(line -> line.contains("\"id\":51803") && line.contains("\"errCode\":13"))
                 .map(JsonReader::parse)
                 .map(value -> (Map<?, ?>) ((Map<?, ?>) value).get("attr"))
-                .filter(event -> event.get("command") instanceof Map<?, ?> command
-                        && TABLE.equals(command.get("collMod")) && database.equals(command.get("$db")))
-                .count();
+                .map(event -> event.get("command"))
+                .filter(command -> command instanceof Map<?, ?> fields && database.equals(fields.get("$db")))
+                .map(command -> (Map<?, ?>) command);
+    }
+
+    private static boolean isChangeStream(Map<?, ?> command) {
+        return command.containsKey("aggregate") && command.get("pipeline") instanceof List<?> stages
+                && stages.stream().anyMatch(stage -> stage instanceof Map<?, ?> fields
+                        && fields.containsKey("$changeStream"));
+    }
+
+    private static long collModDenials(String database) {
+        return sourceDenials(database).filter(command -> TABLE.equals(command.get("collMod"))).count();
     }
 
     private static void assertSafeCaptureFailure(ControlPlane control, String pipeline, String sourceUri,
