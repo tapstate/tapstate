@@ -317,6 +317,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 var stored = cache.getDatabase(storage.cacheDatabase());
                 var direct = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(stored);
                 var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(stored);
+                var events = SystemCollections.SRS_EVENTS.on(stored);
                 var directFilter = new Document("_id.scope.pipelineId", pipeline);
 
                 Await.until("the original connector to open both physical source change streams", TIMEOUT,
@@ -324,12 +325,17 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                         () -> "open source change streams: " + sourceChangeStreams(source, database));
                 rename(source, database, 1, "older-match");
                 awaitName(mongo, target, 1, "older-match", "original marker before stalling the index");
-                var shared = Await.answered("an older committed shared table boundary", TIMEOUT, () ->
-                        java.util.Optional.ofNullable(index.find(new Document("chain", chain)
-                                .append("tables", new Document("$elemMatch", new Document("table", COLLECTION)
-                                        .append("sequence", new Document("$gte", 0L))))).first()));
-                String older = shared.getString("token");
-                long committedBeforeFault = committedTableSequence(documents, chain);
+                var marker = Await.answered("older-match in the shared event log", TIMEOUT, () ->
+                        java.util.Optional.ofNullable(events.find(new Document("$or", List.of(
+                                new Document("after.name", "older-match"),
+                                new Document("rowDelta.set.name", "older-match")))).first()));
+                long committedBeforeFault = marker.get("_id", Document.class).getLong("seq");
+                Await.until("the committed shared index to cover older-match", TIMEOUT,
+                        () -> indexedTableCheckpoint(documents, chain, index, committedBeforeFault),
+                        () -> "shared table frontier: " + committedTableSequence(documents, chain));
+                String older = documents.sourceReadOffset(chain);
+                String olderDirect = Await.answered("the direct receipt for older-match", TIMEOUT, () ->
+                        java.util.Optional.ofNullable(directToken(direct.find(directFilter).first())));
                 var admin = cache.getDatabase("admin");
                 long entered = rejectCheckpointInserts(admin, index);
                 try {
@@ -338,7 +344,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                     awaitRejectedCheckpointInsert(admin, entered);
                     Await.until("new direct checkpoint with no equivalent index record", TIMEOUT, () -> {
                         String token = directToken(direct.find(directFilter).first());
-                        return token != null && !older.equals(token)
+                        return token != null && !olderDirect.equals(token)
                                 && index.find(new Document("chain", chain).append("token", token)).first() == null;
                     }, () -> "the newest direct checkpoint did not leave the older indexed boundary");
                     control.lifecycle(pipeline, LifecycleVerb.PAUSE);

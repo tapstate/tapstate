@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 
 /**
@@ -74,9 +77,13 @@ final class ConnectorJars {
     }
 
     /** SRS release witnesses can use the locked connector without replacing the shard's upstream input. */
-    static byte[] srsReleaseMongoBytes() throws IOException {
+    static byte[] srsReleaseMongoBytes() throws IOException, NoSuchAlgorithmException {
         String supplied = System.getProperty("tapstate.e2e.srs-release-mongo-jar");
-        return supplied == null ? bytesFor("mongodb") : Files.readAllBytes(Path.of(supplied));
+        if (supplied == null) return bytesFor("mongodb");
+        byte[] bytes = Files.readAllBytes(Path.of(supplied));
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        System.out.println("tapstate.srs-release-mongodb-sha256=" + digest);
+        return bytes;
     }
 
     private static Path directory() {

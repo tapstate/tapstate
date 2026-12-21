@@ -4,7 +4,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export WITNESS_GATE="$here/connector-witnesses.sh"
 python3 - <<'PY'
-import copy, hashlib, json, os, pathlib, shutil, subprocess, tempfile
+import copy, hashlib, json, os, pathlib, runpy, shutil, subprocess, tempfile
 from collections import Counter
 import xml.etree.ElementTree as ET
 with tempfile.TemporaryDirectory() as tmp:
@@ -238,5 +238,34 @@ with tempfile.TemporaryDirectory() as tmp:
     rejected = call('verify', '--nightly', 'feature', '--plan', root/'feature.json', '--artifacts', artifacts,
                     '--restore', root/'untouched', ok=False)
     assert 'manual SRS measurement assignments differ from plan' in rejected.stderr
-print('connector-witnesses smoke: explicit deferrals, manual SRS assignments, XML preservation and adverse admission/run scenarios passed')
+
+    # The normal bundle identity cannot attest a testcase's separately supplied release JAR.
+    script = pathlib.Path(os.environ['WITNESS_GATE']).resolve().with_name('_connector-witnesses.py')
+    witness = runpy.run_path(str(script))
+    lock = script.parents[2]/'deploy/cloud/connectors.lock.json'
+    digest = next(entry['sha256'] for entry in json.loads(lock.read_text())['connectors'] if entry['id'] == 'mongodb')
+    release_marker = witness['SRS_RELEASE_MONGO_MARKER'] + digest
+    shutil.rmtree(root/'e2e/target')
+    upgrade = witness['SRS_UPGRADE_CLASS']
+    switch = witness['SRS_SWITCH_CLASS']
+    selected = {'tests': [{'class': upgrade}, {'class': switch}]}
+    def write_cases(name, records):
+        suite = ET.Element('testsuite', name=name, tests=str(len(records)), skipped='0')
+        for method, output in records:
+            case = ET.SubElement(suite, 'testcase', classname=name, name=method)
+            ET.SubElement(case, 'system-out').text = output
+        put('e2e/target/failsafe-reports/TEST-' + name + '.xml', ET.tostring(suite, encoding='unicode'))
+    latency = witness['SRS_LATENCY_METHOD']
+    write_cases(switch, [(latency, release_marker), ('plainRouteSwitch', None)])
+    write_cases(upgrade, [('upgrade[1]', release_marker)])
+    witness['strict_reports'](root, selected, 'feature', lock)
+    for invalid in [None, witness['SRS_RELEASE_MONGO_MARKER'] + '0' * 64, release_marker + '\n' + release_marker]:
+        write_cases(upgrade, [('upgrade[1]', invalid)])
+        try:
+            witness['strict_reports'](root, selected, 'feature', lock)
+        except ValueError as failure:
+            assert 'SRS release MongoDB connector identity differs' in str(failure)
+        else:
+            raise AssertionError('admitted a release witness without its exact testcase input identity')
+print('connector-witnesses smoke: deferrals, SRS inputs, XML preservation and adverse admission/run scenarios passed')
 PY

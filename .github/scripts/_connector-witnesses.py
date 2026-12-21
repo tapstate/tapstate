@@ -29,6 +29,10 @@ LEDGER = Path('e2e/target/witness-ledger.txt')
 TIERS = ('IN_PROCESS', 'REAL_PROCESS')
 LEDGERS = Path('e2e/target/witness-ledgers')
 MARKER = 'tapstate.published-case='
+SRS_RELEASE_MONGO_MARKER = 'tapstate.srs-release-mongodb-sha256='
+SRS_UPGRADE_CLASS = 'io.tapstate.e2e.SrsPublishedCaptureUpgradeIT'
+SRS_SWITCH_CLASS = 'io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT'
+SRS_LATENCY_METHOD = 'externalMongoObserversMeasureLogAndTargetLatencyWithTheOriginalConnector'
 DEFERRALS = Path('.github/connector-witness-deferrals.json')
 ATLAS_INPUT = re.compile(r'\bSystem\s*\.\s*getenv\s*\(\s*"TAPSTATE_ATLAS_(?:TEST|STANDARD)_URI"\s*\)')
 AUTHORIZED_DEFERRALS = frozenset({
@@ -107,9 +111,18 @@ def engine(command, args, *extra):
     subprocess.run([str(HERE / 'ci-shard.sh'), command, '--root', str(args.root), *map(str, extra)], check=True)
 
 
-def strict_reports(root, selected):
+def receipt_values(case, marker):
+    return [line[len(marker):] for output in case.findall('system-out')
+            for line in (output.text or '').splitlines() if line.startswith(marker)]
+
+
+def strict_reports(root, selected, nightly, lock):
     counts = Counter()
     identities = Counter()
+    expected_latencies = int(nightly == 'feature' and any(
+        test['class'] == SRS_SWITCH_CLASS for test in selected['tests']))
+    observed_latencies = 0
+    locked_mongo = None
     for report in (root / 'e2e/target/failsafe-reports').glob('TEST-*.xml'):
         suite = ET.parse(report).getroot()
         name = suite.get('name', '').split('$', 1)[0]
@@ -120,13 +133,25 @@ def strict_reports(root, selected):
         counts[name] += len(cases)
         if name.endswith('.PublishedExamplesIT'):
             for case in cases:
-                markers = [line[len(MARKER):] for output in case.findall('system-out')
-                           for line in (output.text or '').splitlines() if line.startswith(MARKER)]
+                markers = receipt_values(case, MARKER)
                 shards.require(len(markers) == 1, 'Published testcase needs exactly one execution identity')
                 identities[markers[0]] += 1
+        for case in cases:
+            method = case.attrib['name'].split('(', 1)[0]
+            latency = name == SRS_SWITCH_CLASS and method == SRS_LATENCY_METHOD
+            observed_latencies += int(latency)
+            expected = []
+            if name == SRS_UPGRADE_CLASS or latency:
+                if locked_mongo is None:
+                    entries, _ = connector_inputs.stage.read_lock(lock)
+                    locked_mongo = next(entry['sha256'] for entry in entries if entry['id'] == 'mongodb')
+                expected = [locked_mongo]
+            shards.require(receipt_values(case, SRS_RELEASE_MONGO_MARKER) == expected,
+                           'SRS release MongoDB connector identity differs: ' + name + '#' + method)
     for test in selected['tests']:
         shards.require(counts[test['class']] > 0, 'real witness executed no tests: ' + test['class'])
     shards.require(identities == expected_cases(selected['tests']), 'Published testcase identities differ from assignment')
+    shards.require(observed_latencies == expected_latencies, 'SRS latency testcase differs from assignment')
     return identities
 
 
@@ -256,7 +281,7 @@ def main():
         engine('run', args, '--plan', args.plan, '--shard', args.shard, '--repo-local', args.repo_local)
     elif args.command == 'pack':
         selected = shards.selected(plan, args.shard)
-        strict_reports(args.root, selected)
+        strict_reports(args.root, selected, args.nightly, args.root / 'deploy/cloud/connectors.lock.json')
         paths = list((args.root / LEDGERS).glob('*'))
         has_examples = bool(expected_cases(selected['tests']))
         shards.require(not (args.root / LEDGER).exists(), 'unexpected legacy ledger in a connector shard')
@@ -283,7 +308,8 @@ def main():
                            'connector shard evidence differs: ' + selected['id'])
             if input_identity is not None:
                 shards.require(shards.read(directory / 'connector-inputs.json') == input_identity, 'shard connector input identity differs')
-            all_cases.update(strict_reports(directory / 'files', selected))
+            all_cases.update(strict_reports(directory / 'files', selected, args.nightly,
+                                            args.root / 'deploy/cloud/connectors.lock.json'))
             if has_examples:
                 ledger = directory / 'witness-ledger.txt'
                 all_ledgers.update(shard_ledger(ledger, selected['tests']))
