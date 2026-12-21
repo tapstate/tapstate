@@ -81,6 +81,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     private static final String RING_NAME = "ringName";
     private static final String MEMBERSHIP_REVISION = "membershipRevision";
     private static final String PROGRESS_REVISION = "progressRevision";
+    private static final String EPOCH_FIELD = "epoch";
     private static final int CONTROL_SNAPSHOT_RELATIONS = 128;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
@@ -887,7 +888,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             }
         }
         protectedModels.sort(Comparator.naturalOrder());
-        var relevant = new Document("epoch", view.root().get("epoch"))
+        var relevant = new Document(EPOCH_FIELD, view.root().get(EPOCH_FIELD))
                 .append("modelContextHeads", view.root().get("modelContextHeads"))
                 .append("protectedModels", protectedModels);
         return io.tapstate.core.model.canonical.CanonicalHash.ofText(relevant.toJson());

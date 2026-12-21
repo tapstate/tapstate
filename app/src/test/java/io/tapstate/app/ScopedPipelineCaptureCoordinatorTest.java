@@ -1272,8 +1272,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    private static void awaitRetentionIdle(Object owner, java.util.concurrent.atomic.AtomicInteger retained, int expected)
-            throws InterruptedException {
+    private static void awaitRetentionIdle(Object owner, java.util.concurrent.atomic.AtomicInteger retained, int expected) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (System.nanoTime() < deadline) {
             if (retained.get() >= expected
@@ -1281,7 +1280,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                     && !Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.getField(owner, "stopping"))) {
                 return;
             }
-            Thread.sleep(10);
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
         }
         throw new AssertionError("timed out waiting for maintenance pass " + expected + ", saw " + retained.get());
     }

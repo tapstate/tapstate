@@ -246,6 +246,16 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private static final int MAX_ACTUATION_BATCH = 32;
+    private static final String CLUSTER_SINGLETON_ID = "cluster";
+    private static final String SETUP_SLOT = "setup";
+    private static final String BINDING_SLOT = "binding";
+    private static final String RECOVERY_SLOT = "recovery";
+    private static final String CONFIGURATION_SLOT = "configuration";
+    private static final String INTENTS_SLOT = "intents";
+    private static final String MAPPINGS_SLOT = "mappings";
+    private static final String PIPELINES_SLOT = "pipelines";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String LIMIT_STAGE = "$limit";
 
     @Override public Map<String, Optional<ActuationReading>> readForActuation(java.util.Collection<String> pipelineIds) {
         if (pipelineIds == null || pipelineIds.size() < 2 || !bindings.supportsActuationBatch()) return Map.of();
@@ -269,15 +279,16 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var row = identity.aggregate(session, query).first();
         if (row == null || Boolean.TRUE.equals(row.get("tooLarge"))) return Map.of();
         var cluster = row.get("body", Document.class);
-        var setup = MongoPipelineObservationRead.single(row, "setup");
-        var binding = MongoPipelineObservationRead.single(row, "binding");
-        var recovery = MongoPipelineObservationRead.single(row, "recovery");
-        var configuration = MongoPipelineObservationRead.single(row, "configuration");
-        if (!exact(cluster, "cluster") || !exact(setup, "cluster") || !exact(binding, "cluster")
+        var setup = MongoPipelineObservationRead.single(row, SETUP_SLOT);
+        var binding = MongoPipelineObservationRead.single(row, BINDING_SLOT);
+        var recovery = MongoPipelineObservationRead.single(row, RECOVERY_SLOT);
+        var configuration = MongoPipelineObservationRead.single(row, CONFIGURATION_SLOT);
+        if (!exact(cluster, CLUSTER_SINGLETON_ID) || !exact(setup, CLUSTER_SINGLETON_ID)
+                || !exact(binding, CLUSTER_SINGLETON_ID)
                 || recovery == null || !exact(configuration, ConfigurationVersion.ID)
-                || MongoPipelineObservationRead.overflow(row, "intents", chunk.size())
-                || MongoPipelineObservationRead.overflow(row, "mappings", chunk.size())
-                || MongoPipelineObservationRead.overflow(row, "pipelines", chunk.size())) {
+                || MongoPipelineObservationRead.overflow(row, INTENTS_SLOT, chunk.size())
+                || MongoPipelineObservationRead.overflow(row, MAPPINGS_SLOT, chunk.size())
+                || MongoPipelineObservationRead.overflow(row, PIPELINES_SLOT, chunk.size())) {
             return Map.of();
         }
         MongoStorageBindingStore.AdmittedFacts facts;
@@ -286,9 +297,9 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         } catch (RuntimeException invalid) {
             return Map.of();
         }
-        var intentsById = indexById(MongoPipelineObservationRead.rows(row, "intents"));
-        var mappingsById = indexById(MongoPipelineObservationRead.rows(row, "mappings"));
-        var presentPipelines = indexById(MongoPipelineObservationRead.rows(row, "pipelines")).keySet();
+        var intentsById = indexById(MongoPipelineObservationRead.rows(row, INTENTS_SLOT));
+        var mappingsById = indexById(MongoPipelineObservationRead.rows(row, MAPPINGS_SLOT));
+        var presentPipelines = indexById(MongoPipelineObservationRead.rows(row, PIPELINES_SLOT)).keySet();
         var validated = new java.util.LinkedHashMap<String, Optional<ActuationReading>>(chunk.size());
         for (String id : chunk) {
             validateBatchedPipeline(session, id, intentsById.get(id), mappingsById.get(id),
@@ -299,26 +310,26 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     private static List<Document> buildBatchActuationQuery(List<String> chunk) {
         var query = new ArrayList<Document>();
-        query.add(MongoPipelineObservationRead.match(new Document("_id", "cluster")));
+        query.add(MongoPipelineObservationRead.match(new Document("_id", CLUSTER_SINGLETON_ID)));
         query.add(MongoPipelineObservationRead.boundedRow());
         query.add(MongoPipelineObservationRead.originalRow());
-        query.add(MongoPipelineObservationRead.one(SystemCollections.STORAGE_SETUP, "setup", "cluster"));
-        query.add(MongoPipelineObservationRead.lookup(SystemCollections.STORAGE_BINDING, "binding", List.of(
-                MongoPipelineObservationRead.match(new Document("_id", "cluster")),
-                new Document("$project", new Document("cache", 0)), MongoPipelineObservationRead.boundedRow())));
-        query.add(MongoPipelineObservationRead.lookup(SystemCollections.STORAGE_RECOVERY, "recovery",
-                List.of(new Document("$limit", 2), MongoPipelineObservationRead.boundedRow())));
-        query.add(MongoPipelineObservationRead.one(SystemCollections.CONFIGURATION_VERSION, "configuration", ConfigurationVersion.ID));
-        query.add(MongoPipelineObservationRead.lookup(SystemCollections.PIPELINE_INTENTS, "intents",
+        query.add(MongoPipelineObservationRead.one(SystemCollections.STORAGE_SETUP, SETUP_SLOT, CLUSTER_SINGLETON_ID));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.STORAGE_BINDING, BINDING_SLOT, List.of(
+                MongoPipelineObservationRead.match(new Document("_id", CLUSTER_SINGLETON_ID)),
+                new Document(PROJECT_STAGE, new Document("cache", 0)), MongoPipelineObservationRead.boundedRow())));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.STORAGE_RECOVERY, RECOVERY_SLOT,
+                List.of(new Document(LIMIT_STAGE, 2), MongoPipelineObservationRead.boundedRow())));
+        query.add(MongoPipelineObservationRead.one(SystemCollections.CONFIGURATION_VERSION, CONFIGURATION_SLOT, ConfigurationVersion.ID));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.PIPELINE_INTENTS, INTENTS_SLOT,
                 MongoPipelineObservationRead.bounded(MongoPipelineObservationRead.match(
                         MongoPipelineObservationRead.in("_id", chunk)), chunk.size())));
-        query.add(MongoPipelineObservationRead.lookup(SystemCollections.OPERATOR_GENERATIONS, "mappings",
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.OPERATOR_GENERATIONS, MAPPINGS_SLOT,
                 MongoPipelineObservationRead.bounded(MongoPipelineObservationRead.match(
                         MongoPipelineObservationRead.in("_id", chunk)), chunk.size())));
-        query.add(MongoPipelineObservationRead.lookup(SystemCollections.PIPELINES, "pipelines", List.of(
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.PIPELINES, PIPELINES_SLOT, List.of(
                 MongoPipelineObservationRead.match(MongoPipelineObservationRead.in("_id", chunk)),
-                new Document("$project", new Document("_id", 1)),
-                new Document("$limit", chunk.size() + 1))));
+                new Document(PROJECT_STAGE, new Document("_id", 1)),
+                new Document(LIMIT_STAGE, chunk.size() + 1))));
         query.add(MongoPipelineObservationRead.boundedRow(12 * 1024 * 1024));
         return query;
     }

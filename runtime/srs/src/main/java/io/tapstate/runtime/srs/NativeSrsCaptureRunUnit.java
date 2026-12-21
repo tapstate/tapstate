@@ -38,9 +38,40 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private record RetentionKey(CacheBusinessScope scope, String chainId) {}
 
     private static final class RetentionState {
-        WorkloadClaimFence capture;
-        final Map<String, Long> knownTrimmed = new HashMap<>();
-        String settledReclaimToken;
+        private WorkloadClaimFence capture;
+        private final Map<String, Long> knownTrimmed = new HashMap<>();
+        private String settledReclaimToken;
+
+        synchronized void resetIfFenceChanged(WorkloadClaimFence originalCapture) {
+            if (!originalCapture.equals(capture)) {
+                capture = originalCapture;
+                knownTrimmed.clear();
+                settledReclaimToken = null;
+            }
+        }
+
+        synchronized boolean alreadyTrimmedThrough(WorkloadClaimFence originalCapture, String ring, long floor) {
+            if (!originalCapture.equals(capture)) return false;
+            Long known = knownTrimmed.get(ring);
+            return known != null && floor <= known;
+        }
+
+        synchronized void recordTrimmedThrough(WorkloadClaimFence originalCapture, String ring, long trimmed) {
+            if (originalCapture.equals(capture)) {
+                knownTrimmed.merge(ring, trimmed, Math::max);
+            }
+        }
+
+        synchronized boolean isReclaimSettled(WorkloadClaimFence originalCapture, boolean trimmedAny, String token) {
+            return !trimmedAny && token != null && originalCapture.equals(capture)
+                    && token.equals(settledReclaimToken);
+        }
+
+        synchronized void recordReclaimResult(WorkloadClaimFence originalCapture, long reclaimed, String token) {
+            if (originalCapture.equals(capture)) {
+                settledReclaimToken = reclaimed == 0 && token != null ? token : null;
+            }
+        }
     }
 
     /** The same canonical log instance must also back the member's durable ring configuration. */
@@ -191,13 +222,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private RetentionState retentionState(CacheBusinessScope scope, String chainId, WorkloadClaimFence originalCapture) {
         if (retentionStates.size() > 512) retentionStates.clear();
         var state = retentionStates.computeIfAbsent(new RetentionKey(scope, chainId), ignored -> new RetentionState());
-        synchronized (state) {
-            if (!originalCapture.equals(state.capture)) {
-                state.capture = originalCapture;
-                state.knownTrimmed.clear();
-                state.settledReclaimToken = null;
-            }
-        }
+        state.resetIfFenceChanged(originalCapture);
         return state;
     }
 
@@ -209,54 +234,28 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             if (floor < 0) continue;
             fixed.run();
             String ring = SrsRingbuffer.ringName(chainId, entry.getKey());
-            if (alreadyTrimmedThrough(state, originalCapture, ring, floor)) continue;
-            var bounds = stores.log().bounds(ring);
-            fixed.run();
-            long trimmed = bounds.trimmedThrough();
-            recordTrimmedThrough(state, originalCapture, ring, trimmed);
-            long cut = Math.min(floor, bounds.largestSequence());
-            if (cut > trimmed) {
-                stores.log().trim(ring, cut, originalCapture);
+            if (!state.alreadyTrimmedThrough(originalCapture, ring, floor)) {
+                var bounds = stores.log().bounds(ring);
                 fixed.run();
-                trimmedAny = true;
+                long trimmed = bounds.trimmedThrough();
+                state.recordTrimmedThrough(originalCapture, ring, trimmed);
+                long cut = Math.min(floor, bounds.largestSequence());
+                if (cut > trimmed) {
+                    stores.log().trim(ring, cut, originalCapture);
+                    fixed.run();
+                    trimmedAny = true;
+                }
             }
         }
         return trimmedAny;
     }
 
-    private static boolean alreadyTrimmedThrough(RetentionState state, WorkloadClaimFence originalCapture,
-            String ring, long floor) {
-        synchronized (state) {
-            if (!originalCapture.equals(state.capture)) return false;
-            Long known = state.knownTrimmed.get(ring);
-            return known != null && floor <= known;
-        }
-    }
-
-    private static void recordTrimmedThrough(RetentionState state, WorkloadClaimFence originalCapture,
-            String ring, long trimmed) {
-        synchronized (state) {
-            if (originalCapture.equals(state.capture)) {
-                state.knownTrimmed.merge(ring, trimmed, Math::max);
-            }
-        }
-    }
-
     private static void reclaimModelsIfNeeded(SrsStores stores, String chainId, WorkloadClaimFence originalCapture,
             Runnable fixed, RetentionState state, boolean trimmedAny, String token) {
-        boolean settled;
-        synchronized (state) {
-            settled = !trimmedAny && token != null && originalCapture.equals(state.capture)
-                    && token.equals(state.settledReclaimToken);
-        }
-        if (settled) return;
+        if (state.isReclaimSettled(originalCapture, trimmedAny, token)) return;
         long reclaimed = stores.models().reclaim(chainId, originalCapture);
         fixed.run();
-        synchronized (state) {
-            if (originalCapture.equals(state.capture)) {
-                state.settledReclaimToken = reclaimed == 0 && token != null ? token : null;
-            }
-        }
+        state.recordReclaimResult(originalCapture, reclaimed, token);
     }
 
     private static void recordRetentionFloors(Map<String, Long> floors, SrsChainState chain,
