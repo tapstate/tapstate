@@ -1294,7 +1294,11 @@ class ScopedPipelineCaptureCoordinatorTest {
             awaitRetentionIdle(owner, retained, 1);
             verify(stores.consumers(), times(1)).retentionSnapshot(held.chain());
 
-            // Immediate second tick while backoff window has not elapsed skips redundant retentionSnapshot read.
+            // Control the backoff deadline explicitly before asserting the second tick skips retentionSnapshot.
+            synchronized (f.coordinator) {
+                org.springframework.test.util.ReflectionTestUtils.setField(owner, "nextRetentionCheck",
+                        System.nanoTime() + TimeUnit.SECONDS.toNanos(60));
+            }
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
             verify(stores.consumers(), times(1)).retentionSnapshot(held.chain());
 

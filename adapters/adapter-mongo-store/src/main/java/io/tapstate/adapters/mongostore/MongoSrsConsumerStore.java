@@ -886,31 +886,26 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private String reclaimToken(ClientSession session, String chain, View view, List<SrsConsumerMembership> active) {
-        var protectedModels = new ArrayList<String>();
+        var protectedKeys = new java.util.HashSet<SrsModelKey>();
         for (var member : active) {
             var pin = view.cursors().get(member.context().key().consumerId()).snapshot();
-            if (pin != null) {
-                for (var key : pin.models().values()) protectedModels.add(MongoSrsModelStore.key(key).toJson());
-            }
+            if (pin != null) protectedKeys.addAll(pin.models().values());
         }
-        for (var key : MongoSrsReplicaControlStore.buildingModels(session, database, scope, chain)) {
-            protectedModels.add(MongoSrsModelStore.key(key).toJson());
-        }
+        protectedKeys.addAll(MongoSrsReplicaControlStore.buildingModels(session, database, scope, chain));
         var state = view.state();
-        if (state.pendingFreshFull() != null) {
-            for (var key : state.pendingFreshFull().models().values()) {
-                protectedModels.add(MongoSrsModelStore.key(key).toJson());
-            }
-        }
+        if (state.pendingFreshFull() != null) protectedKeys.addAll(state.pendingFreshFull().models().values());
         if (state.checkpoint() != null) {
-            for (var table : state.checkpoint().tables().values()) {
-                protectedModels.add(MongoSrsModelStore.key(table.model()).toJson());
-            }
+            for (var table : state.checkpoint().tables().values()) protectedKeys.add(table.model());
         }
-        protectedModels.sort(Comparator.naturalOrder());
-        var relevant = new Document(EPOCH_FIELD, view.root().get(EPOCH_FIELD))
-                .append("modelContextHeads", view.root().get("modelContextHeads"))
-                .append("protectedModels", protectedModels);
+        return reclaimToken(view.root(), protectedKeys);
+    }
+
+    static String reclaimToken(Document root, java.util.Collection<SrsModelKey> protectedKeys) {
+        var protectedModels = new java.util.TreeSet<String>();
+        for (var key : protectedKeys) protectedModels.add(MongoSrsModelStore.key(key).toJson());
+        var relevant = new Document(EPOCH_FIELD, root.get(EPOCH_FIELD))
+                .append("modelContextHeads", root.get("modelContextHeads"))
+                .append("protectedModels", new ArrayList<>(protectedModels));
         return io.tapstate.core.model.canonical.CanonicalHash.ofText(relevant.toJson());
     }
 

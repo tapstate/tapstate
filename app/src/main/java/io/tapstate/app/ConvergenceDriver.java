@@ -387,36 +387,30 @@ final class ConvergenceDriver implements AutoCloseable {
     }
 
     private void dispatchDuePeriodic(List<PendingPeriodic> duePeriodic) {
-        var batchable = new java.util.ArrayList<PendingPeriodic>(duePeriodic.size());
-        for (var pending : duePeriodic) {
-            if (pending.candidate().targetState() == PipelineState.RUNNING) {
-                batchable.add(pending);
-            } else {
-                submitPeriodicCandidate(pending, null);
-            }
-        }
-        if (batchable.isEmpty()) return;
+        var batchable = duePeriodic.stream()
+                .filter(pending -> pending.candidate().targetState() == PipelineState.RUNNING)
+                .toList();
         if (batchable.size() < 2 || scoped.observations() == null) {
-            submitPeriodicCandidates(batchable, Map.of(), 0L);
+            submitPeriodicCandidates(duePeriodic, Map.of(), 0L);
             return;
         }
         if (stopped.get()) return;
         if (!periodicPreloadInFlight.compareAndSet(false, true)) {
             if (nanoTime.getAsLong() - periodicPreloadStartedAt > PRELOADED_READING_TTL_NANOS) {
-                submitPeriodicCandidates(batchable, Map.of(), 0L);
+                submitPeriodicCandidates(duePeriodic, Map.of(), 0L);
             }
             return;
         }
         long startedAt = nanoTime.getAsLong();
         periodicPreloadStartedAt = startedAt;
         try {
-            periodicPreload.execute(() -> runPeriodicPreload(batchable, startedAt));
+            periodicPreload.execute(() -> runPeriodicPreload(duePeriodic, batchable, startedAt));
         } catch (java.util.concurrent.RejectedExecutionException closed) {
             periodicPreloadInFlight.set(false);
         }
     }
 
-    private void runPeriodicPreload(List<PendingPeriodic> batchable, long startedAt) {
+    private void runPeriodicPreload(List<PendingPeriodic> duePeriodic, List<PendingPeriodic> batchable, long startedAt) {
         try {
             if (stopped.get()) return;
             Map<String, Optional<PipelineIntentStore.ActuationReading>> preloaded = preloadPeriodicActuations(batchable);
@@ -424,7 +418,7 @@ final class ConvergenceDriver implements AutoCloseable {
             if (nanoTime.getAsLong() - startedAt > PRELOADED_READING_TTL_NANOS) {
                 preloaded = Map.of();
             }
-            submitPeriodicCandidates(batchable, preloaded, startedAt);
+            submitPeriodicCandidates(duePeriodic, preloaded, startedAt);
         } finally {
             periodicPreloadInFlight.set(false);
         }

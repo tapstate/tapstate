@@ -718,25 +718,29 @@ public final class MongoSrsLogStore implements SrsLogStore {
         boolean trimmedAny = false;
         while (true) {
             long requested = limit;
-            TrimPage page = transaction(fence, session -> {
-                var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
-                if (root == null) return null;
-                var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
-                Integer days = selected.daysByTable().get(table);
-                if (days == null) return null;
-                models.requireRetentionRing(root, table, ring);
-                var observed = splitBounds(session, ring);
-                if (selected.trimOnly() && requested == Long.MAX_VALUE) pruneDaily(session, ring);
-                long cut = Math.min(requested, observed.largestSequence());
-                if (cut <= observed.trimmedThrough()) return null;
-                long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
-                return retirePage(session, ring, observed, cut, throughTime, table, () -> root);
-            });
+            TrimPage page = transaction(fence, session ->
+                    trimExpiredPage(session, chain, ring, table, policyRevision, now, fence, requested));
             if (page == null) return trimmedAny;
             if (page.trimmed()) trimmedAny = true;
             if (!page.more()) return trimmedAny;
             limit = page.limit();
         }
+    }
+
+    private TrimPage trimExpiredPage(ClientSession session, String chain, String ring, String table,
+            long policyRevision, java.time.Instant now, WorkloadClaimFence fence, long requested) {
+        var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
+        if (root == null) return null;
+        var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
+        Integer days = selected.daysByTable().get(table);
+        if (days == null) return null;
+        models.requireRetentionRing(root, table, ring);
+        var observed = splitBounds(session, ring);
+        if (selected.trimOnly() && requested == Long.MAX_VALUE) pruneDaily(session, ring);
+        long cut = Math.min(requested, observed.largestSequence());
+        if (cut <= observed.trimmedThrough()) return null;
+        long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
+        return retirePage(session, ring, observed, cut, throughTime, table, () -> root);
     }
 
     private record TrimPage(long through, long limit, boolean more, boolean trimmed) {}

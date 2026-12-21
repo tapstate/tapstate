@@ -3826,6 +3826,9 @@ class MongoSrsConsumerStoreIT {
                     new Document("_id", replicaId), new Document("$set", new Document("phase", "READY")));
             var replicaReady = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
             assertThat(replicaReady.reclaimToken()).isEqualTo(nextEpoch.reclaimToken());
+            var reclaimResult = models(f).reclaimWithToken(CHAIN, f.captureFence());
+            assertThat(reclaimResult.deleted()).isZero();
+            assertThat(reclaimResult.observedToken()).isEqualTo(replicaReady.reclaimToken());
         });
     }
 

@@ -71,9 +71,17 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                     && token.equals(settledReclaimToken);
         }
 
-        synchronized void recordReclaimResult(WorkloadClaimFence originalCapture, long reclaimed, String token) {
+        synchronized void clearReclaimSettlement(WorkloadClaimFence originalCapture) {
             if (originalCapture.equals(capture)) {
-                settledReclaimToken = reclaimed == 0 && token != null ? token : null;
+                settledReclaimToken = null;
+            }
+        }
+
+        synchronized void recordReclaimResult(WorkloadClaimFence originalCapture, SrsModelStore.ReclaimResult result) {
+            if (originalCapture.equals(capture)) {
+                settledReclaimToken = result.deleted() == 0 && result.observedToken() != null
+                        ? result.observedToken()
+                        : null;
             }
         }
     }
@@ -210,10 +218,11 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         Runnable fixed=guard(requireActive);fixed.run();var stores=views.srs(scope,fixed);
         var floors = new TreeMap<String, Long>();
         var snapshot = planned == null ? stores.consumers().retentionSnapshot(chainId) : Optional.of(planned);
+        var state = retentionState(scope, chainId, originalCapture);
         var policy = snapshot.map(SrsConsumerStore.RetentionSnapshot::policy);
         boolean expiredTrimmed = false;
         if (policy.isPresent() && !policy.orElseThrow().trimOnly()) {
-            expiredTrimmed = retainExpired(stores, chainId, policy.orElseThrow(), originalCapture, fixed);
+            expiredTrimmed = retainExpired(stores, chainId, policy.orElseThrow(), originalCapture, fixed, state);
         }
         if (snapshot.isPresent()) {
             var retained = snapshot.orElseThrow();
@@ -225,8 +234,8 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             if (confirmed.isEmpty()) return;
             floors.putAll(confirmed.orElseThrow());
         }
-        var state = retentionState(scope, chainId, originalCapture);
-        boolean trimmedAny = expiredTrimmed | trimConfirmedRings(stores, chainId, originalCapture, fixed, floors, state);
+        boolean confirmedTrimmed = trimConfirmedRings(stores, chainId, originalCapture, fixed, floors, state);
+        boolean trimmedAny = expiredTrimmed || confirmedTrimmed;
         String token = snapshot.map(SrsConsumerStore.RetentionSnapshot::reclaimToken).orElse(null);
         reclaimModelsIfNeeded(stores, chainId, originalCapture, fixed, state, trimmedAny, token);
     }
@@ -254,6 +263,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 long cut = Math.min(floor, bounds.largestSequence());
                 if (cut > trimmed) {
                     stores.log().trim(ring, cut, originalCapture);
+                    state.clearReclaimSettlement(originalCapture);
                     fixed.run();
                     trimmedAny = true;
                 }
@@ -265,18 +275,21 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private static void reclaimModelsIfNeeded(SrsStores stores, String chainId, WorkloadClaimFence originalCapture,
             Runnable fixed, RetentionState state, boolean trimmedAny, String token) {
         if (state.isReclaimSettled(originalCapture, trimmedAny, token)) return;
-        long reclaimed = stores.models().reclaim(chainId, originalCapture);
+        // Clear any prior settlement before reclaim runs so a failed reclaim retry cannot skip cleanup.
+        state.clearReclaimSettlement(originalCapture);
+        var result = stores.models().reclaimWithToken(chainId, originalCapture);
         fixed.run();
-        state.recordReclaimResult(originalCapture, reclaimed, token);
+        state.recordReclaimResult(originalCapture, result);
     }
 
     private static boolean retainExpired(SrsStores stores, String chain, SrsRetentionPolicy policy,
-            WorkloadClaimFence fence, Runnable active) {
+            WorkloadClaimFence fence, Runnable active, RetentionState state) {
         var now = java.time.Instant.now();
         boolean trimmedAny = false;
         for (String table : policy.daysByTable().keySet()) {
             active.run();
             if (stores.log().trimExpired(chain, SrsRingbuffer.ringName(chain, table), table, policy.revision(), now, fence)) {
+                if (state != null) state.clearReclaimSettlement(fence);
                 trimmedAny = true;
             }
         }
@@ -289,7 +302,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             WorkloadClaimFence fence, Runnable requireActive) {
         if (!policy.trimOnly()) throw new IllegalArgumentException("stopped log maintenance requires trim-only authority");
         var active = guard(requireActive);
-        retainExpired(views.srs(scope, active), chain, policy, fence, active);
+        retainExpired(views.srs(scope, active), chain, policy, fence, active, null);
     }
 
     private static void recordRetentionFloors(Map<String, Long> floors, SrsChainState chain,

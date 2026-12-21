@@ -241,6 +241,61 @@ class NativeSrsRetentionTest {
         }
     }
 
+    @Test void failedReclaimAfterTrimDoesNotKeepPreviousSettlement() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "tok-1";
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Advance floor so trim commits, then fail reclaim transiently.
+            f.progress(consumer, Map.of("a", 8L));
+            f.failNextReclaim = true;
+            assertThatThrownBy(() -> f.retain(unit))
+                    .isInstanceOf(TapstateException.class)
+                    .extracting(e -> ((TapstateException) e).code())
+                    .isEqualTo(IoError.STORE_UNAVAILABLE);
+            assertThat(f.trims).containsEntry(f.ring("a"), 8L);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Retry with no new trim must still run reclaim instead of reusing the pre-trim settlement.
+            f.failNextReclaim = false;
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(3);
+        }
+    }
+
+    @Test void reclaimSettlesTokenObservedInsideReclaimNotPlanningSnapshot() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "tok-unpinned";
+        // Simulate a concurrent pin seen inside the reclaim transaction while the planning snapshot saw tok-unpinned.
+        f.reclaimObservedToken = "tok-pinned";
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // After the concurrent consumer detaches, planning snapshot returns tok-unpinned again (ABA).
+            // Because settlement recorded tok-pinned, reclaim must run again and now settle tok-unpinned.
+            f.reclaimObservedToken = "tok-unpinned";
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Once reclaim itself verified tok-unpinned with zero deleted, steady state skips reclaim.
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+        }
+    }
+
     private static WorkloadClaimFence fence(WorkloadClaimType type, String resource) {
         return new WorkloadClaimFence(new WorkloadClaimKey("cluster", type, resource), new WorkloadOwner("node", "boot"), 4,
                 type == WorkloadClaimType.PIPELINE_ACTUATION ? 1 : 0, 1);
@@ -257,6 +312,8 @@ class NativeSrsRetentionTest {
         boolean trackBounds;
         long largestSequence = 99L;
         String reclaimToken;
+        String reclaimObservedToken;
+        boolean failNextReclaim;
         SrsRetentionPolicy policy;
         boolean expiryTrimmed;
         long reclaimResult;
@@ -341,8 +398,13 @@ class NativeSrsRetentionTest {
                 default -> throw new AssertionError(name);
             });
             var models = proxy(SrsModelStore.class, (name, args) -> {
-                if (!name.equals("reclaim")) throw new AssertionError(name);
-                assertThat(args[0]).isEqualTo(CHAIN); assertThat(args[1]).isEqualTo(expectedCapture); reclaims++; return reclaimResult;
+                if (!name.equals("reclaim") && !name.equals("reclaimWithToken")) throw new AssertionError(name);
+                assertThat(args[0]).isEqualTo(CHAIN); assertThat(args[1]).isEqualTo(expectedCapture);
+                reclaims++;
+                if (failNextReclaim) throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+                if (name.equals("reclaim")) return reclaimResult;
+                String observed = reclaimObservedToken != null ? reclaimObservedToken : reclaimToken;
+                return new SrsModelStore.ReclaimResult(reclaimResult, reclaimResult == 0 ? observed : null);
             });
             var checkpoints = proxy(SrsBatchCheckpointStore.class, (name, args) -> null);
             var member = proxy(HazelcastInstance.class, (name, args) -> { throw new AssertionError(name); });

@@ -1600,6 +1600,68 @@ class ScopedConvergenceDriverTest {
         }
     }
 
+    @Test void periodicDispatchPreservesRotationOrderAcrossRunningAndPausedCandidates() throws Exception {
+        var store = mock(PipelineIntentStore.class);
+        var observations = mock(NativeObservationSampling.class);
+        var scopeRun1 = new PipelineIntentScope("cluster", 3, "cache-a", "run-1", 1);
+        var scopePaused1 = new PipelineIntentScope("cluster", 3, "cache-a", "paused-1", 1);
+        var scopePaused2 = new PipelineIntentScope("cluster", 3, "cache-a", "paused-2", 1);
+        var scopePaused3 = new PipelineIntentScope("cluster", 3, "cache-a", "paused-3", 1);
+        var scopeRun2 = new PipelineIntentScope("cluster", 3, "cache-a", "run-2", 1);
+        var readRun1 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopeRun1, 2, new DesiredState("run-1", PipelineState.RUNNING, "r1")),
+                java.util.OptionalLong.of(10L));
+        var readRun2 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopeRun2, 2, new DesiredState("run-2", PipelineState.RUNNING, "r2")),
+                java.util.OptionalLong.of(10L));
+        var readPaused1 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopePaused1, 2, new DesiredState("paused-1", PipelineState.PAUSED, "p1")),
+                java.util.OptionalLong.of(10L));
+        var readPaused2 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopePaused2, 2, new DesiredState("paused-2", PipelineState.PAUSED, "p2")),
+                java.util.OptionalLong.of(10L));
+        var readPaused3 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopePaused3, 2, new DesiredState("paused-3", PipelineState.PAUSED, "p3")),
+                java.util.OptionalLong.of(10L));
+
+        when(store.scanCandidates()).thenReturn(List.of(
+                new PipelineIntentStore.ScanCandidate("run-1", 0, scopeRun1, 2, PipelineState.RUNNING),
+                new PipelineIntentStore.ScanCandidate("paused-1", 0, scopePaused1, 2, PipelineState.PAUSED),
+                new PipelineIntentStore.ScanCandidate("paused-2", 0, scopePaused2, 2, PipelineState.PAUSED),
+                new PipelineIntentStore.ScanCandidate("paused-3", 0, scopePaused3, 2, PipelineState.PAUSED),
+                new PipelineIntentStore.ScanCandidate("run-2", 0, scopeRun2, 2, PipelineState.RUNNING)));
+        when(store.readForActuation(org.mockito.ArgumentMatchers.anyCollection()))
+                .thenReturn(Map.of("run-1", Optional.of(readRun1), "run-2", Optional.of(readRun2)));
+        var entered = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var firstThreeEntered = new java.util.concurrent.CountDownLatch(3);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(store.readForActuation("paused-1")).thenReturn(Optional.of(readPaused1));
+        when(store.readForActuation("paused-2")).thenReturn(Optional.of(readPaused2));
+        when(store.readForActuation("paused-3")).thenReturn(Optional.of(readPaused3));
+        when(ownership.permit(any(PipelineIntentScope.class))).thenAnswer(call -> {
+            PipelineIntentScope scope = call.getArgument(0);
+            entered.add(scope.pipelineId());
+            firstThreeEntered.countDown();
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return PipelineActuationOwnership.Permit.denied();
+        });
+        var port = new ConvergenceDriver.ScopedPorts(store, views, () -> {},
+                pass -> { throw new AssertionError("denied permit cannot actuate"); },
+                pass -> RebuildAdmission.never(), ids -> {}, mock(PipelineAlertFeed.class), null, null, observations);
+        try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null,
+                MetricsExport.none(), () -> true, ownership, port)) {
+            driver.schedule();
+            assertThat(firstThreeEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // With 3 periodic slots, run-1 at the rotation head must be admitted ahead of trailing PAUSED candidates.
+            assertThat(entered).contains("run-1");
+            assertThat(entered).doesNotContain("paused-3");
+            release.countDown();
+            awaitPasses(driver);
+        } finally {
+            release.countDown();
+        }
+    }
+
     @Test void aConfigReadFailureHasNoAuthorityToPublishByPipelineId() {
         intents.loadFailure = fenced();
         driver().reconcile();

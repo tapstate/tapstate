@@ -3209,20 +3209,27 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             owner.require();
             LOG.warn("Retention for capture {} was deferred [{}]",owner.prepared.captureId(),unavailable.code().code());
         }
-        var configuredSources = savedSources.get();
-        if (replicas != null && owner.physical != null && configuredSources != null) {
-            for (String id : replicaSources(owner)) {
-                try {
-                    var saved = configuredSources.artifacts().get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
-                    if (saved == null || !saved.srsEnabled()) continue;
-                    var model = SourceDiscovery.matched(configuredSources.schemas().get(id), saved);
-                    if (model != null && owner.configured != null) {
-                        var port = owner.configured.port(owner.config, stores.notes(), connectors, owner::require);
-                        replicas.reconcile(saved, owner.prepared, owner.config, model, port, owner::require);
-                    }
-                } catch (RuntimeException unavailable) {
-                    LOG.debug("Could not reconcile replicas for Source {}", id, unavailable);
+        reconcileReplicas(owner, savedSources.get());
+    }
+
+    private void reconcileReplicas(Owner owner, SavedSources configuredSources) {
+        if (replicas == null || owner.physical == null || configuredSources == null || owner.configured == null) {
+            return;
+        }
+        for (String id : replicaSources(owner)) {
+            try {
+                var saved = configuredSources.artifacts().get(id)
+                        .filter(SourceResource.class::isInstance)
+                        .map(SourceResource.class::cast)
+                        .orElse(null);
+                if (saved == null || !saved.srsEnabled()) continue;
+                var model = SourceDiscovery.matched(configuredSources.schemas().get(id), saved);
+                if (model != null) {
+                    var port = owner.configured.port(owner.config, stores.notes(), connectors, owner::require);
+                    replicas.reconcile(saved, owner.prepared, owner.config, model, port, owner::require);
                 }
+            } catch (RuntimeException unavailable) {
+                LOG.debug("Could not reconcile replicas for Source {}", id, unavailable);
             }
         }
     }
