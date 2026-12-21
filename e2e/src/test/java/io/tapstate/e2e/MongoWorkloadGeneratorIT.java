@@ -425,6 +425,7 @@ class MongoWorkloadGeneratorIT {
             "aggregate.live.basic.standard, 100, 96, 781",
             "union.backlog.basic.standard, 50, 96, 758",
             "join.backlog.basic.standard, 75, 96, 610",
+            "join.live.basic.standard, 100, 96, 706",
             "unwind.live.basic.standard, 80, 96, 514",
             "copy.live.basic.standard, 90, 96, 409",
             "copy.backlog.fixed-iud.standard, 90, 96, 622"
