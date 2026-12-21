@@ -438,7 +438,7 @@ class AtlasPdkSourcePermissionsIT {
                     .toList();
             return commands.isEmpty() ? Optional.empty() : Optional.of(commands);
         });
-        assertThat(denials).as("authorization refusals for " + appName)
+        assertThat(denials).as("authorization refusals for " + appName).isNotEmpty()
                 .allSatisfy(command -> assertThat(isChangeStream(command))
                         .as("each refused command is a change stream").isTrue());
     }
@@ -478,8 +478,8 @@ class AtlasPdkSourcePermissionsIT {
         assertThat(failure).isNotNull();
         assertThat(failure.get("code")).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
         assertThat(failure.get("params")).isInstanceOf(Map.class);
-        Map<?, ?> params = (Map<?, ?>) failure.get("params");
-        assertThat(params.get("connector")).isEqualTo(CONNECTOR);
+        var params = (Map<String, Object>) failure.get("params");
+        assertThat(params).containsEntry("connector", CONNECTOR);
         assertThat(params.get("detail")).isInstanceOfSatisfying(String.class,
                 detail -> assertThat(detail).startsWith(expectedDetail));
         assertThat(control.logs(pipeline)).doesNotContain(PASSWORD, sourceUri);

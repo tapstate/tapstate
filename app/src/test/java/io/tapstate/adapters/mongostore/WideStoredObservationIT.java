@@ -248,8 +248,8 @@ class WideStoredObservationIT {
         assertThat(points).isEqualTo(14 * tables);
         assertThat(raw.facts()).hasSize(4);
         assertThat(overflow).isZero();
-        assertThat(raw.metrics().get("records.out")).isEqualTo(5L * tables);
-        assertThat(raw.metrics().get("records.in")).isEqualTo(5L * tables);
+        assertThat(raw.metrics()).containsEntry("records.out", 5L * tables)
+                .containsEntry("records.in", 5L * tables);
     }
 
     private static MetricFact rawLag(Inputs data,Instant at){
