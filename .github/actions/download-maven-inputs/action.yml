@@ -43,7 +43,7 @@ runs:
     - uses: actions/download-artifact@v4
       with:
         artifact-ids: ${{ steps.identity.outputs.id }}
-        github-token: ${{ inputs.release-seed == '' && github.token || '' }}
+        github-token: ${{ inputs.release-seed != 'native-m2' && github.token || '' }}
         run-id: ${{ github.run_id }}
         merge-multiple: true
         path: ${{ runner.temp }}/connector-maven/run
@@ -61,5 +61,6 @@ runs:
         bash "$scripts/connector-maven-inputs.sh" restore
         python3 -B "$scripts/nightly-maven-releases.py" seed "$CONNECTOR_MAVEN_DESTINATION" "$RUNNER_TEMP/$SEED"
         if [[ "$SEED" == native-m2 ]]; then
-          echo "MAVEN_ARGS=${MAVEN_ARGS:-} -Dmaven.repo.local=$RUNNER_TEMP/$SEED" >> "$GITHUB_ENV"
+          python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" configure "$HOME/.m2/settings.xml" "$RUNNER_TEMP/nightly-settings.xml"
+          echo "MAVEN_ARGS=${MAVEN_ARGS:-} --settings $RUNNER_TEMP/nightly-settings.xml -Dmaven.repo.local=$RUNNER_TEMP/$SEED" >> "$GITHUB_ENV"
         fi

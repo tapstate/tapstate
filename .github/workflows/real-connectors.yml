@@ -86,6 +86,9 @@ jobs:
           if-no-files-found: error
 
   connector-jars:
+    permissions:
+      contents: read
+      actions: read
     outputs:
       artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}
     needs: connector-plan
@@ -110,9 +113,6 @@ jobs:
           artifact-id: ${{ inputs.maven-input-id }}
           source-sha: ${{ inputs.source-sha }}
           release-seed: connector-m2
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source-sha }}
       - name: Connector JDK compatible with its pinned Lombok
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         uses: actions/setup-java@v4
@@ -135,7 +135,11 @@ jobs:
           maven_home="$RUNNER_TEMP/apache-maven-$MAVEN_VERSION"
           echo "$maven_home/bin" >> "$GITHUB_PATH"
           echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
+          python3 -B .github/scripts/nightly-maven-releases.py configure "$maven_home/conf/settings.xml" "$maven_home/conf/settings.xml"
           "$maven_home/bin/mvn" --version
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-sha }}
       - name: Load connector branch resolver for a historical source
         if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha
         uses: actions/checkout@v4

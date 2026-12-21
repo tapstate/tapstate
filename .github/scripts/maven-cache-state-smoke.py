@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('maven_state', Path(__file__).with_name('maven-cache-state.py'))
@@ -18,6 +20,24 @@ spec.loader.exec_module(state)
 
 
 class StateTest(unittest.TestCase):
+    def test_optional_seed_only_tolerates_temporary_read_failures(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'test/repo'}), patch.object(state, 'outputs') as output:
+            for error in (subprocess.TimeoutExpired(['gh'], 30),
+                          subprocess.CalledProcessError(1, ['gh'], stderr='unavailable (HTTP 503)')):
+                with patch.object(state, 'read', side_effect=error):
+                    with patch('sys.argv', ['state.py', 'read', '--optional-seed']):
+                        state.main()
+                        self.assertEqual(output.call_args.args[0]['current-key'], '')
+                        self.assertEqual(output.call_args.args[0]['previous-key'], '')
+                    for command in (['read'], ['promote', '--optional-seed']):
+                        with patch('sys.argv', ['state.py', *command]), self.assertRaises(type(error)):
+                            state.main()
+            for error in (ValueError('invalid digest'),
+                          subprocess.CalledProcessError(1, ['gh'], stderr='response mentions timeout (HTTP 403)')):
+                with patch.object(state, 'read', side_effect=error), patch(
+                        'sys.argv', ['state.py', 'read', '--optional-seed']), self.assertRaises(type(error)):
+                    state.main()
+
     def test_corruption_and_untracked_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -167,6 +187,21 @@ class ConnectorReleaseTest(unittest.TestCase):
         spec.loader.exec_module(helper)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            settings = root / 'settings.xml'
+            settings.write_text(
+                '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"><mirrors>'
+                '<mirror><id>blocker</id><mirrorOf>external:http:*</mirrorOf></mirror>'
+                '<mirror><id>stale</id><mirrorOf>central</mirrorOf></mirror>'
+                '</mirrors></settings>')
+            helper.configure(settings, settings)
+            mirrors = ET.parse(settings).findall('.//{*}mirror')
+            self.assertEqual([(m.findtext('{*}id'), m.findtext('{*}mirrorOf')) for m in mirrors],
+                             [('central', 'central'), ('blocker', 'external:http:*')])
+            self.assertEqual(mirrors[0].findtext('{*}url'), helper.URL)
+            empty = root / 'empty.json'
+            empty.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'Missing connector release'):
+                helper.publish(empty, root / 'empty', None)
             local = root / 'local'
             item = Path('org/example/tool/1/tool-1.pom')
             for name, origin in [

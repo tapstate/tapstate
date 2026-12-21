@@ -28,7 +28,11 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
-      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" read
+        SEED: ${{ inputs.seed }}
+      run: |
+        options=()
+        case "$SEED" in nightly-m2|performance-seed) options+=(--optional-seed) ;; esac
+        python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" read "${options[@]}"
     - name: Clear the restore destination
       shell: bash
       run: rm -rf "$RUNNER_TEMP/shared-maven-cache"
@@ -105,7 +109,10 @@ runs:
           *) exit 2 ;;
         esac
         repo="$RUNNER_TEMP/$SEED"
-        python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" seed "$RUNNER_TEMP/shared-maven-cache/repository" "$repo"
+        options=()
+        if [[ "$SEED" == performance-seed ]]; then options+=(--hashed); fi
+        python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" seed "$RUNNER_TEMP/shared-maven-cache/repository" "$repo" "${options[@]}"
         if [[ "$SEED" == nightly-m2 ]]; then
-          echo "MAVEN_ARGS=${MAVEN_ARGS:-} -Dmaven.repo.local=$repo" >> "$GITHUB_ENV"
+          python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" configure "$HOME/.m2/settings.xml" "$RUNNER_TEMP/nightly-settings.xml"
+          echo "MAVEN_ARGS=${MAVEN_ARGS:-} --settings $RUNNER_TEMP/nightly-settings.xml -Dmaven.repo.local=$repo" >> "$GITHUB_ENV"
         fi

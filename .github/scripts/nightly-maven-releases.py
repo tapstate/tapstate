@@ -7,6 +7,7 @@ from pathlib import Path
 import json
 import re
 import time
+import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
 import shutil
 from urllib.request import urlopen
@@ -15,6 +16,27 @@ from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins
 
 URL = PUBLIC_REPOSITORIES['central']
 KEY = next(key for key, value in public_origins().items() if value == URL)
+
+
+def configure(source, destination):
+    # Preserve global HTTP blocking, authentication, and all non-Central repositories.
+    root = ET.parse(source).getroot() if source.is_file() else ET.Element('settings')
+    namespace = root.tag.removesuffix('settings')
+    if namespace:
+        ET.register_namespace('', namespace[1:-1])
+    mirrors = root.find(namespace + 'mirrors')
+    if mirrors is None:
+        mirrors = ET.SubElement(root, namespace + 'mirrors')
+    for mirror in list(mirrors):
+        if mirror.findtext(namespace + 'mirrorOf') == 'central':
+            mirrors.remove(mirror)
+        elif mirror.findtext(namespace + 'id') == 'central':
+            raise ValueError('Conflicting Central mirror identity')
+    mirror = ET.Element(namespace + 'mirror')
+    for field, value in [('id', 'central'), ('mirrorOf', 'central'), ('url', URL)]:
+        ET.SubElement(mirror, namespace + field).text = value
+    mirrors.insert(0, mirror)
+    ET.ElementTree(root).write(destination, encoding='utf-8', xml_declaration=True)
 
 
 def releases(root, key):
@@ -54,11 +76,15 @@ def fingerprint(path):
 def inventory(source, target):
     # Never transfer connector build outputs into the publisher job.
     files = {str(path): fingerprint(source / path) for path in releases(source, 'central')}
+    if not files:
+        raise ValueError('No public Central releases found in connector build')
     target.write_text(json.dumps(files, sort_keys=True))
 
 
 def publish(receipt, target, previous):
     files = json.loads(receipt.read_text())
+    if not isinstance(files, dict) or not files:
+        raise ValueError('Missing connector release digests')
     verified = set(releases(previous, KEY)) if previous else set()
 
     def validate(item):
@@ -112,11 +138,15 @@ def copy_release(source, target, relative, key):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['inventory', 'publish', 'seed'])
+    parser.add_argument('mode', choices=['inventory', 'publish', 'seed', 'configure'])
     parser.add_argument('source', type=Path)
     parser.add_argument('target', type=Path)
     parser.add_argument('--previous', type=Path)
+    parser.add_argument('--hashed', action='store_true')
     args = parser.parse_args()
+    if args.mode == 'configure':
+        configure(args.source, args.target)
+        raise SystemExit(0)
     if args.mode == 'inventory':
         inventory(args.source, args.target)
         raise SystemExit(0)
@@ -125,4 +155,4 @@ if __name__ == '__main__':
         publish(args.source, args.target, args.previous)
     else:
         for item in releases(args.source, KEY):
-            copy_release(args.source, args.target, item, 'central')
+            copy_release(args.source, args.target, item, KEY if args.hashed else 'central')
