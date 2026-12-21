@@ -340,7 +340,13 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.FULL_COLUMN, false, "REPEATED_LEFT");
     }
 
+    @Test @Timeout(180)
+    void aDottedArrayPreservesTheMemberFindingInTheReport() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.DOTTED_ARRAY);
+    }
+
     enum NestFault {
+        DOTTED_ARRAY,
         OBJECT_MEMBER_MISSING_KEY, OBJECT_MEMBER_VALUE, MEMBER_OBJECT_VALUE,
         NONE, CHILD_CODEC, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, NEST_PREFIX, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
         FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
@@ -351,6 +357,7 @@ class NativeValidationPdkCountIT {
     }
 
     static void verifyOperators(ValidationMethod method, boolean nested, String join, NestFault nestFault) throws Exception {
+        boolean dotted = nestFault == NestFault.DOTTED_ARRAY;
         boolean objectParent = nestFault == NestFault.OBJECT_MEMBER_MISSING_KEY || nestFault == NestFault.OBJECT_MEMBER_VALUE;
         boolean missingKey = nestFault == NestFault.MISSING_MEMBER_KEY || nestFault == NestFault.OBJECT_MEMBER_MISSING_KEY;
         boolean wrongParent = nestFault == NestFault.WRONG_PARENT;
@@ -661,6 +668,7 @@ class NativeValidationPdkCountIT {
                     items.getLast().put("parts", List.of());
                 }
                 var root = new Document("_id", 102L).append("items", objectParent ? items.getLast() : items);
+                if (dotted) root.append("detail", new Document("items", root.remove("items")));
                 var tag = new Document("_id", 77L).append("order_id", 102L);
                 if (twoNests) tag.append("fee", 25L);
                 root.append(twoNests ? "shipments" : "tags", List.of(tag));
@@ -867,12 +875,12 @@ class NativeValidationPdkCountIT {
                               key: [_id]
                               on: { order_id: _id }
                               as: %s
-                              path: items%s
+                              path: %s%s
                               embed:
                                 - { from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, arrayKey: [_id] }
                     %s%sserve: { from: %s, sync: [{ id: out, source: dest }] }
                     """.formatted(twoNests ? "" : ", t: input.tags", objectParent ? "object" : "array",
-                            objectParent ? "" : "\n          arrayKey: [_id]", twoNests ? """
+                            dotted ? "detail.items" : "items", objectParent ? "" : "\n          arrayKey: [_id]", twoNests ? """
                       - id: shipped
                         type: nest
                         from: { document: assembled, t: input.tags }
@@ -1304,6 +1312,9 @@ class NativeValidationPdkCountIT {
                                 assertThat(comparisonValue.get("target", Document.class)
                                         .getEmbedded(List.of("value", "value", "value"), Long.class)).isEqualTo(41L);
                             } else {
+                                if (dotted) assertThat(comparisonValue.getEmbedded(List.of("finding", "location", "scope"), Document.class)
+                                        .getList("ancestors", Document.class)).extracting(member -> member.getList("fieldPath", String.class))
+                                        .containsExactly(List.of("detail", "items"), List.of("parts"));
                                 if(nested && !flat)assertThat(comparisonValue.get("finding",Document.class).toJson()).contains("items","parts","501","amount");
                                 assertThat(comparisonValue.get("source",Document.class).toJson()).contains("349");
                                 assertThat(comparisonValue.get("target",Document.class).toJson()).contains("999");
@@ -1530,7 +1541,12 @@ class NativeValidationPdkCountIT {
         verify(mysql, method, stringIdentifiers, RangeFixture.NONE);
     }
 
-    private enum RangeFixture { NONE, FILTER, FILTER_THEN_NEST, UNIQUE_FILTER }
+    private enum RangeFixture { NONE, FILTER, FILTER_THEN_NEST, UNIQUE_FILTER, NULLABLE_FILTER }
+
+    @Test @Timeout(180)
+    void aSavedNativeRangeCannotExcludeNullsAfterTheColumnBecomesNullable() throws Exception {
+        verify(true, ValidationMethod.COUNT, false, RangeFixture.NULLABLE_FILTER);
+    }
 
     @Test @Timeout(180)
     void aRequiredMysqlUniqueIndexCanProveAnIntegerRangeBeyondThePrimaryKey() throws Exception {
@@ -1554,7 +1570,7 @@ class NativeValidationPdkCountIT {
             else sql.withEnv("POSTGRES_PASSWORD",PASSWORD).withEnv("POSTGRES_USER","validation").withEnv("POSTGRES_DB",DB)
                     .waitingFor(Wait.forLogMessage(".*database system is ready to accept connections.*\\n",2));
             sql.start();
-            var rangeOrders = range == RangeFixture.UNIQUE_FILTER
+            var rangeOrders = range == RangeFixture.UNIQUE_FILTER || range == RangeFixture.NULLABLE_FILTER
                     ? "CREATE TABLE orders (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL, UNIQUE KEY by_amount(amount));"
                         + " INSERT INTO orders VALUES (1,9),(2,10),(3,11);"
                     : "CREATE TABLE orders (amount BIGINT PRIMARY KEY); INSERT INTO orders VALUES (9),(10),(11);";
@@ -1584,7 +1600,7 @@ class NativeValidationPdkCountIT {
                                 List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null);
                         var dest = new SourceResource("dest", null, "mongodb",
                                 Map.of("uri", MONGO.getReplicaSetUrl(destination), "isUri", true), null, null, null, null);
-                        verifyRange(f, runs, processors, source, dest, range, id -> id.equals(kind) ? sourceArtifact : targetArtifact);
+                        verifyRange(f, runs, processors, source, dest, range, sql, id -> id.equals(kind) ? sourceArtifact : targetArtifact);
                     } finally { target.drop(); }
                     return;
                 }
@@ -1731,7 +1747,7 @@ class NativeValidationPdkCountIT {
     }
     private static void verifyRange(NativeValidationOwnerReservationsIT.Fixture f, NativeValidationRuns runs,
             ValidationProcessorRegistry processors, SourceResource input, SourceResource dest,
-            RangeFixture range, ConnectorProvisioner provisioner) throws Exception {
+            RangeFixture range, GenericContainer<?> sql, ConnectorProvisioner provisioner) throws Exception {
         var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
                 version: tapstate/v1
                 kind: pipeline
@@ -1780,6 +1796,19 @@ class NativeValidationPdkCountIT {
             assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
             assertThat(binding.target().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
             var spec = new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            if (range == RangeFixture.NULLABLE_FILTER) {
+                var changed = sql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=validation",
+                        "--password=" + PASSWORD, "--batch", DB, "-e",
+                        "ALTER TABLE orders MODIFY amount BIGINT NULL; INSERT INTO orders VALUES (4,NULL); SHOW INDEX FROM orders;");
+                assertThat(changed.getExitCode()).as(changed.getStderr()).isZero();
+                assertThat(changed.getStdout()).contains("by_amount");
+                var stale = runSaved(f, runs, processors, provisioner, spec);
+                assertThat(stale.terminal()).as("stale totals: %s", stale.counts()).isEqualTo(ValidationRunState.FAILED);
+                assertThat(stale.counts()).isEmpty();
+                assertThat(stale.failure().code()).isEqualTo(ValidationError.INVALID_CONTRACT.code());
+                assertThat(stale.failure().params()).containsEntry("field", "count.range.amount");
+                return;
+            }
             var report = runSaved(f, runs, processors, provisioner, spec);
             assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
             assertThat(report.specification()).isEqualTo(spec);

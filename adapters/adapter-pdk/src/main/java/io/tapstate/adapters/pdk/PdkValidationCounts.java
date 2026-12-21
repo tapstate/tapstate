@@ -1,5 +1,6 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
@@ -10,6 +11,9 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationFailureLatch;
 import io.tapstate.spi.store.ConnectionConfig;
+import io.tapstate.spi.store.SourceModelComparison;
+import io.tapstate.core.common.TapstateType;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ArrayList;
@@ -161,15 +165,13 @@ public final class PdkValidationCounts implements AutoCloseable {
             check();
             outcome=opened.underLoader(() -> {
                 check(); opened.connector().init(opened.context()); check();
-                // Preflight and scalar native counts never discover value models: discovery may sample business rows.
+                // Preflight and unfiltered counts never discover value models.
                 if (!tables.isEmpty()) return new Outcome(null,null,null,inputs(opened,tables,inspectIndexes,!optional));
                 var table = new TapTable(request.table());
                 if (batch != null) {
                     var read = opened.functions().getBatchReadFunction();
                     if (read == null) throw missing("batch-read");
-                    // Only an admitted batch scan may discover the column-bearing snapshot descriptor.
-                    opened.connector().discoverSchema(opened.context(), List.of(request.table()), 2, batch::discovered);
-                    var descriptor = batch.descriptor();
+                    var descriptor = batch.discovery.discover(opened);
                     opened.fillFieldTypes(descriptor);
                     opened.context().setTableMap(PdkCapturePort.tableMap(Map.of(request.table(), descriptor)));
                     check();
@@ -193,7 +195,10 @@ public final class PdkValidationCounts implements AutoCloseable {
                     throw missing("count-by-partition-filter");
                 }
                 var filter = TapAdvanceFilter.create();
-                if (range != null) filter.op(range.condition());
+                if (range != null) {
+                    requireRangeField(opened, range.field());
+                    filter.op(range.condition());
+                }
                 long count = PdkValidationCounter.direct(request.table(),
                         () -> function.countByPartitionFilter(opened.context(), table, filter), this::check);
                 check();
@@ -330,16 +335,35 @@ public final class PdkValidationCounts implements AutoCloseable {
         finally { names.seal(); }
         names.requireFound();
     }
-    private final class BatchCount {
-        private static final int SIZE = 64;
-        private long total;
-        private boolean sealed;
 
+    private void requireRangeField(PdkConnector opened, String name) throws Throwable {
+        // A unique index can survive a change to NULL or a different column type.
+        if (PdkSourceModelComparison.forVerifiedArtifact(connection.connectorId(), artifact)
+                != SourceModelComparison.DECLARED_STRUCTURE) throw invalid("range." + name);
+        var model = new CountTable().discover(opened);
+        var field = model.getNameFieldMap().get(name);
+        if (field == null || !name.equals(field.getName()) || !Boolean.FALSE.equals(field.getNullable()))
+            throw invalid("range." + name);
+        var projection = new LinkedHashMap<String, TapField>();
+        projection.put(name, field);
+        model.setNameFieldMap(projection);
+        opened.fillFieldTypes(model);
+        if (PdkTypeMapping.resolve(field.getTapType()).type() != TapstateType.INT64)
+            throw invalid("range." + name);
+        check();
+    }
+
+    private final class CountTable {
         private TapTable model;
         private String discoveredId;
         private boolean reading;
 
-        synchronized void discovered(List<TapTable> tables) {
+        TapTable discover(PdkConnector opened) throws Throwable {
+            opened.connector().discoverSchema(opened.context(), List.of(request.table()), 2, this::discovered);
+            return descriptor();
+        }
+
+        private synchronized void discovered(List<TapTable> tables) {
             try {
                 check();
                 if (reading || tables == null || tables.size() > 1) throw protocol();
@@ -359,12 +383,19 @@ public final class PdkValidationCounts implements AutoCloseable {
             }
         }
 
-        synchronized TapTable descriptor() {
+        private synchronized TapTable descriptor() {
             check();
             if (model == null) throw protocol();
             reading = true;
             return model;
         }
+    }
+
+    private final class BatchCount {
+        private static final int SIZE = 64;
+        private final CountTable discovery = new CountTable();
+        private long total;
+        private boolean sealed;
 
         synchronized void accept(List<TapEvent> events, Object offset) {
             try {
@@ -381,7 +412,7 @@ public final class PdkValidationCounts implements AutoCloseable {
             }
         }
         private boolean matchesTable(String table) {
-            return table != null && !table.isBlank() && (request.table().equals(table) || table.equals(discoveredId));
+            return table != null && !table.isBlank() && (request.table().equals(table) || table.equals(discovery.discoveredId));
         }
         synchronized void seal() { sealed = true; }
     }

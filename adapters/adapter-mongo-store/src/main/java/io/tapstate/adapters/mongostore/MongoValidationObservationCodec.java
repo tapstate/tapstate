@@ -68,7 +68,7 @@ final class MongoValidationObservationCodec {
     /** Object paths are visible between array identities. Flat relations add no path component. */
     static ValidationOperatorBinding.Relation outputRelation(ValidationOperatorBinding binding, String parent, List<String> path) {
         var exact = binding.relations().stream().filter(relation -> Objects.equals(parent, relation.parentId())
-                && relation.path().equals(path)).toList();
+                && outputPath(relation).equals(path)).toList();
         if (exact.size()==1) return exact.getFirst();
         if (!exact.isEmpty()) {
             // Target-only members can carry a previously unseen tag. The path owns one common key domain.

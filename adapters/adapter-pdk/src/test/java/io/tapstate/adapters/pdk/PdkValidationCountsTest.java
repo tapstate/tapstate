@@ -124,6 +124,26 @@ class PdkValidationCountsTest {
                         throw new Exception("first cleanup failed");
                 }
                 public void discoverSchema(TapConnectionContext c,List<String> t,int n,Consumer<List<TapTable>> sink) {
+                    if (mode(c).startsWith("range") || mode(c).equals("fail")) {
+                        loader();
+                        called(c, "metadata");
+                        if (!t.equals(List.of("records")) || n != 2) throw new AssertionError("unexpected range scope");
+                        var field = new io.tapdata.entity.schema.TapField("amount", "BIGINT")
+                                .tapType(new io.tapdata.entity.schema.type.TapNumber().scale(0))
+                                .nullable(mode(c).equals("range-nullable"));
+                        if (mode(c).equals("range-type")) field.tapType(new io.tapdata.entity.schema.type.TapString());
+                        if (mode(c).equals("range-unknown")) field.setNullable(null);
+                        var model = new TapTable("records").add(mode(c).equals("range-missing")
+                                ? new io.tapdata.entity.schema.TapField("id", "BIGINT") : field);
+                        sink.accept(List.of(model));
+                        if (mode(c).equals("range-blocked")) {
+                            ((CountDownLatch)c.getConnectionConfig().get("entered")).countDown();
+                            try { ((CountDownLatch)c.getConnectionConfig().get("release")).await(); }
+                            catch (InterruptedException e) { throw new AssertionError(e); }
+                        }
+                        if (mode(c).equals("range-duplicate")) sink.accept(List.of(model));
+                        return;
+                    }
                     if (!mode(c).startsWith("batch-") && !Set.of("batch", "wrong", "empty", "oversized", "partial", "wait").contains(mode(c)))
                         throw new AssertionError("native count must not discover or sample business values");
                     loader();
@@ -274,14 +294,49 @@ class PdkValidationCountsTest {
 
     @Test void integerCountPreservesTheInclusiveBoundAndNeverRetriesWithAnEmptyFilter() {
         var range = new PdkValidationCounts.Range("amount", io.tapstate.core.validation.ValidationPredicate.Operator.GE, 10L);
-        try (var reader = read(settings("range"))) {
+        var valid = settings("range");
+        try (var reader = read(valid)) {
             assertThat(reader.countRange(range)).isEqualTo(2);
+            assertThat((AtomicInteger) valid.get("metadata")).hasValue(1);
+            assertThat((AtomicInteger) valid.get("counts")).hasValue(1);
         }
         var failed = settings("fail");
         try (var reader = read(failed)) {
             assertThatThrownBy(() -> reader.countRange(range)).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED));
             assertThat((AtomicInteger)failed.get("counts")).hasValue(1);
+            assertThat(reader.drained()).isTrue();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"range-nullable", "range-unknown", "range-type", "range-missing", "range-duplicate"})
+    void invalidRangeEvidenceStopsBeforeTheScalarRead(String mode) {
+        var input = settings(mode);
+        var range = new PdkValidationCounts.Range("amount", io.tapstate.core.validation.ValidationPredicate.Operator.GE, 10L);
+        try (var reader = read(input)) {
+            assertThatThrownBy(() -> reader.countRange(range)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(mode.equals("range-duplicate")
+                            ? ValidationError.READ_PROTOCOL_VIOLATION : ValidationError.INVALID_CONTRACT));
+            assertThat((AtomicInteger) input.get("counts")).hasValue(0);
+            assertThat(reader.drained()).isTrue();
+        }
+    }
+
+    @Test void cancellationDuringRangeDiscoveryDoesNotCountOrReleaseEarly() throws Exception {
+        var input = settings("range-blocked");
+        var release = (CountDownLatch) input.get("release");
+        var range = new PdkValidationCounts.Range("amount", io.tapstate.core.validation.ValidationPredicate.Operator.GE, 10L);
+        try (var io = Executors.newSingleThreadExecutor(); var reader = read(input)) {
+            var pending = io.submit(() -> reader.countRange(range));
+            try {
+                assertThat(((CountDownLatch) input.get("entered")).await(5, TimeUnit.SECONDS)).isTrue();
+                reader.close();
+                assertThat(reader.drained()).isFalse();
+            } finally { release.countDown(); }
+            assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS)).cause().isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_CANCELLED));
+            assertThat((AtomicInteger) input.get("counts")).hasValue(0);
             assertThat(reader.drained()).isTrue();
         }
     }
