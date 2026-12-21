@@ -4076,6 +4076,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.SteadyStateRunningPipelineMongoBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended steady-state MongoDB command budget contract for batched multi-pipeline CONFIG actuation and gated shared-SRS retention. steadyStateSharedSrsPipelinesBatchConfigActuationAndSkipIdleModelReclaim"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.StopClearsEverythingButTheTargetIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. aClearingStopTakesEveryKindOfStateAndLeavesTheTargetAlone"

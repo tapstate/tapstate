@@ -67,10 +67,19 @@ final class ConvergenceDriver implements AutoCloseable {
     private final ScopedPorts scoped;
     private final PipelinePassExecutor passes;
     private final java.util.concurrent.atomic.AtomicBoolean scanning = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean periodicPreloadInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile long periodicPreloadStartedAt;
+    private final java.util.concurrent.ExecutorService periodicPreload = java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
+        var thread = new Thread(task, "tapstate-periodic-actuation-preload");
+        thread.setDaemon(true);
+        return thread;
+    });
     private int nextPipeline;
-    private int nextPeriodicPipeline;
+    private final java.util.concurrent.atomic.AtomicInteger nextPeriodicPipeline = new java.util.concurrent.atomic.AtomicInteger();
     private final LongSupplier nanoTime;
     private static final long TERMINAL_RECHECK_NANOS = java.time.Duration.ofSeconds(30).toNanos();
+    private static final long PRELOADED_READING_TTL_NANOS = java.time.Duration.ofSeconds(2).toNanos();
     private record TerminalPass(PipelineIntentScope scope, long revision, PipelineState target,
             PipelineState actual, long completedAt, StoppedEvidence stopped, PipelineActuationOwnership.StopRelease release) {
         TerminalPass checked(long now, PipelineActuationOwnership.StopRelease stoppedRelease) {
@@ -308,53 +317,142 @@ final class ConvergenceDriver implements AutoCloseable {
             });
             return;
         }
+        List<PendingPeriodic> pendingPeriodic = List.of();
         try {
             boolean prioritizeStarts = asynchronous && scoped != null;
-            List<PipelineIntentStore.ScanCandidate> candidates = PipelineDiagnostics.measure(null, Phase.PIPELINE_SCAN,
-                    () -> prioritizeStarts ? scoped.intents().scanCandidates()
-                            : (scoped == null ? desired.pipelineIds() : scoped.intents().pipelineIds()).stream()
-                                    .map(id -> new PipelineIntentStore.ScanCandidate(id, 0)).toList());
+            List<PipelineIntentStore.ScanCandidate> candidates = loadScanCandidates(prioritizeStarts);
             List<String> pipelineIds = candidates.stream().map(PipelineIntentStore.ScanCandidate::pipelineId).toList();
             int size = candidates.size();
             int start = size == 0 ? 0 : Math.floorMod(nextPipeline, size);
-            var periodic = new boolean[size];
-            for (int offset = 0; offset < size; offset++) {
-                int index = (start + offset) % size;
-                var candidate = candidates.get(index);
-                if (!asynchronous) passes.runInline(candidate.pipelineId(), () -> reconcilePipeline(candidate));
-                else if (!prioritizeStarts) passes.submit(candidate.pipelineId(), () -> reconcilePipeline(candidate));
-                else if (pipelineConvergences != null && candidate.targetState() == PipelineState.STOPPED) {
-                    // A blocked intent read belongs to the isolated Stop worker too. The worker
-                    // still reloads the current intent before admitting any Stop operation.
-                    if (periodicDue(candidate)) pipelineConvergences.beginStop(candidate.pipelineId(),
-                            () -> scheduledStop(candidate));
-                }
-                else if (isNewStart(candidate)) passes.submitStart(candidate.pipelineId(), () -> reconcileCurrentPipeline(candidate, false, true));
-                else periodic[index] = true;
-            }
-            if (prioritizeStarts && size > 0) {
-                // Keep the next turn across saturated scans, independently of new-start ordering.
-                int periodicStart = Math.floorMod(nextPeriodicPipeline, size);
-                for (int offset = 0; offset < size; offset++) {
-                    int index = (periodicStart + offset) % size;
-                    if (!periodic[index]) continue;
-                    var candidate = candidates.get(index);
-                    if (periodicDue(candidate) && passes.submitPeriodic(candidate.pipelineId(), () -> reconcilePipeline(candidate)))
-                        nextPeriodicPipeline = index + 1;
-                }
-            }
+            boolean[] periodic = dispatchScanPass(candidates, start, asynchronous, prioritizeStarts);
+            if (prioritizeStarts && size > 0) pendingPeriodic = collectDuePeriodic(candidates, periodic);
             nextPipeline = size == 0 ? 0 : (start + 1) % size;
-            var retained = new java.util.HashSet<>(pipelineIds);
-            retained.addAll(passes.activePipelines());
-            if (pipelineConvergences != null) {
-                pipelineConvergences.retain(pipelineIds);
-                retained.addAll(pipelineConvergences.pipelineIds());
-            }
-            // No other scan admits work until this snapshot has been pruned. Workers may only
-            // remove their own completed reservation, so an active claim cannot be pruned away.
-            runProgress.retainPipelines(retained);
-            PipelineDiagnostics.measure(null, Phase.PIPELINE_RETAIN, () -> { retain(List.copyOf(retained)); return null; });
+            pruneAfterScan(pipelineIds);
         } finally { scanning.set(false); }
+        if (!pendingPeriodic.isEmpty()) dispatchDuePeriodic(pendingPeriodic);
+    }
+
+    private List<PipelineIntentStore.ScanCandidate> loadScanCandidates(boolean prioritizeStarts) {
+        return PipelineDiagnostics.measure(null, Phase.PIPELINE_SCAN, () -> {
+            if (prioritizeStarts) return scoped.intents().scanCandidates();
+            Collection<String> ids = scoped == null ? desired.pipelineIds() : scoped.intents().pipelineIds();
+            return ids.stream().map(id -> new PipelineIntentStore.ScanCandidate(id, 0)).toList();
+        });
+    }
+
+    private boolean[] dispatchScanPass(List<PipelineIntentStore.ScanCandidate> candidates, int start,
+            boolean asynchronous, boolean prioritizeStarts) {
+        int size = candidates.size();
+        var periodic = new boolean[size];
+        for (int offset = 0; offset < size; offset++) {
+            int index = (start + offset) % size;
+            var candidate = candidates.get(index);
+            if (!asynchronous) passes.runInline(candidate.pipelineId(), () -> reconcilePipeline(candidate));
+            else if (!prioritizeStarts) passes.submit(candidate.pipelineId(), () -> reconcilePipeline(candidate));
+            else if (dispatchPrioritizedCandidate(candidate)) periodic[index] = true;
+        }
+        return periodic;
+    }
+
+    private boolean dispatchPrioritizedCandidate(PipelineIntentStore.ScanCandidate candidate) {
+        if (pipelineConvergences != null && candidate.targetState() == PipelineState.STOPPED) {
+            // A blocked intent read belongs to the isolated Stop worker too. The worker
+            // still reloads the current intent before admitting any Stop operation.
+            if (periodicDue(candidate)) {
+                pipelineConvergences.beginStop(candidate.pipelineId(), () -> scheduledStop(candidate));
+            }
+            return false;
+        }
+        if (isNewStart(candidate)) {
+            passes.submitStart(candidate.pipelineId(), () -> reconcileCurrentPipeline(candidate, false, true));
+            return false;
+        }
+        return true;
+    }
+
+    private record PendingPeriodic(int index, PipelineIntentStore.ScanCandidate candidate) {}
+
+    private List<PendingPeriodic> collectDuePeriodic(List<PipelineIntentStore.ScanCandidate> candidates, boolean[] periodic) {
+        int size = candidates.size();
+        // Keep the next turn across saturated scans, independently of new-start ordering.
+        int periodicStart = Math.floorMod(nextPeriodicPipeline.get(), size);
+        var duePeriodic = new java.util.ArrayList<PendingPeriodic>();
+        for (int offset = 0; offset < size; offset++) {
+            int index = (periodicStart + offset) % size;
+            if (periodic[index] && periodicDue(candidates.get(index))) {
+                duePeriodic.add(new PendingPeriodic(index, candidates.get(index)));
+            }
+        }
+        return duePeriodic;
+    }
+
+    private void dispatchDuePeriodic(List<PendingPeriodic> duePeriodic) {
+        var batchable = duePeriodic.stream()
+                .filter(pending -> pending.candidate().targetState() == PipelineState.RUNNING)
+                .toList();
+        if (batchable.size() < 2 || scoped.observations() == null) {
+            submitPeriodicCandidates(duePeriodic, Map.of(), 0L);
+            return;
+        }
+        if (stopped.get()) return;
+        if (!periodicPreloadInFlight.compareAndSet(false, true)) {
+            if (nanoTime.getAsLong() - periodicPreloadStartedAt > PRELOADED_READING_TTL_NANOS) {
+                submitPeriodicCandidates(duePeriodic, Map.of(), 0L);
+            }
+            return;
+        }
+        long startedAt = nanoTime.getAsLong();
+        periodicPreloadStartedAt = startedAt;
+        try {
+            periodicPreload.execute(() -> runPeriodicPreload(duePeriodic, batchable, startedAt));
+        } catch (java.util.concurrent.RejectedExecutionException closed) {
+            periodicPreloadInFlight.set(false);
+        }
+    }
+
+    private void runPeriodicPreload(List<PendingPeriodic> duePeriodic, List<PendingPeriodic> batchable, long startedAt) {
+        try {
+            if (stopped.get()) return;
+            Map<String, Optional<PipelineIntentStore.ActuationReading>> preloaded = preloadPeriodicActuations(batchable);
+            if (stopped.get()) return;
+            if (nanoTime.getAsLong() - startedAt > PRELOADED_READING_TTL_NANOS) {
+                preloaded = Map.of();
+            }
+            submitPeriodicCandidates(duePeriodic, preloaded, startedAt);
+        } finally {
+            periodicPreloadInFlight.set(false);
+        }
+    }
+
+    private void submitPeriodicCandidates(List<PendingPeriodic> pendingList,
+            Map<String, Optional<PipelineIntentStore.ActuationReading>> preloaded, long capturedAt) {
+        for (var pending : pendingList) {
+            String id = pending.candidate().pipelineId();
+            PreloadedActuation reading = preloaded.containsKey(id)
+                    ? new PreloadedActuation(preloaded.get(id), capturedAt)
+                    : null;
+            submitPeriodicCandidate(pending, reading);
+        }
+    }
+
+    private void submitPeriodicCandidate(PendingPeriodic pending, PreloadedActuation reading) {
+        var candidate = pending.candidate();
+        if (passes.submitPeriodic(candidate.pipelineId(), () -> reconcilePipeline(candidate, reading))) {
+            nextPeriodicPipeline.set(pending.index() + 1);
+        }
+    }
+
+    private void pruneAfterScan(List<String> pipelineIds) {
+        var retained = new java.util.HashSet<>(pipelineIds);
+        retained.addAll(passes.activePipelines());
+        if (pipelineConvergences != null) {
+            pipelineConvergences.retain(pipelineIds);
+            retained.addAll(pipelineConvergences.pipelineIds());
+        }
+        // No other scan admits work until this snapshot has been pruned. Workers may only
+        // remove their own completed reservation, so an active claim cannot be pruned away.
+        runProgress.retainPipelines(retained);
+        PipelineDiagnostics.measure(null, Phase.PIPELINE_RETAIN, () -> { retain(List.copyOf(retained)); return null; });
     }
 
     private boolean periodicDue(PipelineIntentStore.ScanCandidate candidate) {
@@ -554,8 +652,28 @@ final class ConvergenceDriver implements AutoCloseable {
         return candidate.startRevision() > attemptedStarts.getOrDefault(candidate.pipelineId(), 0L);
     }
 
+    private Map<String, Optional<PipelineIntentStore.ActuationReading>> preloadPeriodicActuations(
+            List<PendingPeriodic> duePeriodic) {
+        if (duePeriodic.size() < 2 || scoped.observations() == null) return Map.of();
+        var ids = duePeriodic.stream().map(pending -> pending.candidate().pipelineId()).toList();
+        try {
+            var readings = PipelineDiagnostics.measure(null, Phase.PIPELINE_SCAN,
+                    () -> scoped.intents().readForActuation(ids));
+            return readings == null ? Map.of() : readings;
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Batched actuation read unavailable; falling back to per-pipeline reads", unavailable);
+            return Map.of();
+        }
+    }
+
     private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate) {
         reconcilePipeline(candidate, false);
+    }
+
+    private record PreloadedActuation(Optional<PipelineIntentStore.ActuationReading> reading, long capturedAtNanos) {}
+
+    private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate, PreloadedActuation preloaded) {
+        reconcileCurrentPipeline(candidate, false, false, preloaded);
     }
 
     private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation) {
@@ -598,7 +716,11 @@ final class ConvergenceDriver implements AutoCloseable {
     }
 
     private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation) {
-        reconcileCurrentPipeline(candidate, stopOperation, false);
+        reconcileCurrentPipeline(candidate, stopOperation, false, null);
+    }
+
+    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation, boolean initialStart) {
+        reconcileCurrentPipeline(candidate, stopOperation, initialStart, null);
     }
 
     private static final class ReconcileAttempt {
@@ -607,6 +729,7 @@ final class ConvergenceDriver implements AutoCloseable {
         final boolean stopOperation;
         final boolean initialStart;
         final boolean refreshTerminal;
+        final PreloadedActuation preloadedReading;
         PipelineIntentStore.ActuationReading observationOrigin;
         PipelineConvergencePass pass;
         PipelineActuationOwnership.Pass localPass;
@@ -614,16 +737,19 @@ final class ConvergenceDriver implements AutoCloseable {
         boolean initialStartAwaitingProof;
 
         ReconcileAttempt(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation,
-                boolean initialStart, boolean refreshTerminal) {
+                boolean initialStart, boolean refreshTerminal,
+                PreloadedActuation preloadedReading) {
             this.candidate = candidate;
             this.pipelineId = candidate.pipelineId();
             this.stopOperation = stopOperation;
             this.initialStart = initialStart;
             this.refreshTerminal = refreshTerminal;
+            this.preloadedReading = preloadedReading;
         }
     }
 
-    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation, boolean initialStart) {
+    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation,
+            boolean initialStart, PreloadedActuation preloadedReading) {
         String pipelineId = candidate.pipelineId();
         if (!isReconcileEligible(pipelineId, stopOperation)) return;
         var previousTerminal = terminalPasses.remove(pipelineId);
@@ -634,7 +760,7 @@ final class ConvergenceDriver implements AutoCloseable {
         // Attribute every line logged while reconciling this pipeline to it, so the logs read face can
         // tail per pipeline. Cleared per pipeline so the slot never leaks onto the next one or an idle tick.
         MDC.put(PipelineLogAppender.PIPELINE_ID_MDC_KEY, pipelineId);
-        var attempt = new ReconcileAttempt(candidate, stopOperation, initialStart, refreshTerminal);
+        var attempt = new ReconcileAttempt(candidate, stopOperation, initialStart, refreshTerminal, preloadedReading);
         try {
             executeReconcilePass(attempt);
         } catch (RuntimeException e) {
@@ -709,9 +835,23 @@ final class ConvergenceDriver implements AutoCloseable {
         if (scoped.observations() == null) {
             return scoped.intents().loadForActuation(attempt.pipelineId);
         }
-        var reading = scoped.intents().readForActuation(attempt.pipelineId);
+        var reading = usablePreloadedReading(attempt.preloadedReading)
+                ? attempt.preloadedReading.reading()
+                : scoped.intents().readForActuation(attempt.pipelineId);
         attempt.observationOrigin = reading.orElse(null);
         return reading.map(PipelineIntentStore.ActuationReading::intent);
+    }
+
+    private boolean usablePreloadedReading(PreloadedActuation preloaded) {
+        if (preloaded == null || preloaded.reading().isEmpty()) return false;
+        if (nanoTime.getAsLong() - preloaded.capturedAtNanos() > PRELOADED_READING_TTL_NANOS) return false;
+        var intent = preloaded.reading().orElseThrow().intent();
+        var desiredState = intent.desired();
+        return desiredState != null
+                && !intent.deleted()
+                && desiredState.targetState() == PipelineState.RUNNING
+                && !desiredState.reassemble()
+                && !desiredState.purgeState();
     }
 
     private Optional<PipelineIntentSnapshot> resolveEmptySnapshot(ReconcileAttempt attempt) {
@@ -1214,9 +1354,27 @@ final class ConvergenceDriver implements AutoCloseable {
                 sampler.offerPrepared(sample, pass.scope(), pass.rateHistory(remaining)));
     }
 
-    void stopForShutdown() { passes.stop(); }
-    void awaitStopped(long deadline) { passes.awaitStopped(deadline); }
-    @Override public void close() { passes.close(); }
+    void stopForShutdown() {
+        stopped.set(true);
+        periodicPreload.shutdownNow();
+        passes.stop();
+    }
+    void awaitStopped(long deadline) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining > 0L) {
+            try {
+                periodicPreload.awaitTermination(remaining, java.util.concurrent.TimeUnit.NANOSECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        passes.awaitStopped(deadline);
+    }
+    @Override public void close() {
+        stopped.set(true);
+        periodicPreload.shutdownNow();
+        passes.close();
+    }
 
     private boolean admitStart(PipelineIntentSnapshot intent, boolean prepared) {
         var admission = intent.startAdmission();
