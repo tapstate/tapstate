@@ -71,7 +71,8 @@ final class ServedRows implements SinkWriter {
         if (before == record.before() && after == record.after()) {
             return record;
         }
+        // Only the two images change; the update evidence and a guarded delete's owner fields go on to the writer.
         return new Envelope(record.op(), record.ts(), record.src(), before, after, record.schema(),
-                record.positions(), record.removed());
+                record.positions(), record.removed(), record.rowDelta(), record.deleteOwnerFields());
     }
 }

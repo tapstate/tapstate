@@ -3,6 +3,7 @@ package io.tapstate.runtime.engine;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.common.ReservedField;
 import io.tapstate.core.common.ReservedField.Owner;
 import io.tapstate.spi.sink.SinkWriter;
@@ -56,6 +57,22 @@ class ServedRowsTest {
         }
         assertThat(written.op()).isEqualTo(update.op());
         assertThat(written.src()).isEqualTo(update.src());
+    }
+
+    @Test
+    @DisplayName("the update evidence and a guarded delete's owner fields reach the target with the served row")
+    void evidenceAndDeleteGuardsSurviveServing() {
+        Target target = new Target();
+        RowDelta delta = new RowDelta("id", List.of("v"), List.of());
+        Envelope update = Envelope.update(1L, "s.t", marked(1), marked(1), null).withRowDelta(delta);
+        Envelope delete = Envelope.delete(2L, "s.t", marked(2), null).withDeleteOwnerFields(List.of("id"));
+
+        ServedRows.over(target, false).write(List.of(update, delete));
+
+        assertThat(target.received.get(0).after()).doesNotContainKey(ReservedField.NAME);
+        assertThat(target.received.get(0).rowDelta()).isEqualTo(delta);
+        assertThat(target.received.get(1).before()).doesNotContainKey(ReservedField.NAME);
+        assertThat(target.received.get(1).deleteOwnerFields()).containsExactly("id");
     }
 
     @Test
