@@ -1122,7 +1122,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 ConnectorProvisioner connectors, ClusterProperties cluster) {
             return new PipelineConnectorExecutions(owner.configuration.intents(), owner.configuration.capturePreparations(),
                     owner.configuration.requiredNotes(), owner.memberStorage.sourceViews(), connectors, owner::captureRecoveryPinned,
-                    cluster.getWorkloadClaimTtl());
+                    cluster.getWorkloadClaimTtl(), System::nanoTime,
+                    owner.original.cache().capturePreparations(owner.original.preparation().businessScope(), owner.memberStorage::requireNode));
         }
         @Bean(destroyMethod = "close") PipelineCaptureCoordinator pipelineCaptureCoordinator(NativeBusinessContext owner,
                 NodeSessionLease node, ExecutionAuthorization authorization, CaptureOwnership ownership, ClusterProperties cluster,

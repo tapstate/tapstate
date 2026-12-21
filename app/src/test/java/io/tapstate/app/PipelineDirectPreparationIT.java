@@ -320,9 +320,37 @@ class PipelineDirectPreparationIT {
     }
 
     @Test void freshSharedCaptureRefusesPastTimeBeforeAllocatingAnEpoch() {
+        checkSharedWindow(CLOCK.instant().minusSeconds(1), f -> CLOCK);
+    }
+
+    @Test void theOpeningCheckStillRejectsATimestampThatPassesDuringPreparation() {
+        var clock = mock(Clock.class);
+        var now = CLOCK.instant();
+        // Session start and preflight see a future timestamp. Opening sees it in the past.
+        when(clock.instant()).thenReturn(now, now, now.plusSeconds(2));
+        checkSharedWindow(now.plusSeconds(1), f -> clock);
+    }
+
+    @Test void aTimestampCanExpireAfterTheFirstCacheReservation() {
+        var now = CLOCK.instant();
+        checkSharedWindow(now.plusSeconds(1), f -> {
+            var clock = mock(Clock.class);
+            var current = new AtomicReference<>(now);
+            // Keep the start valid through every pre-reservation check, regardless of clock read count.
+            when(clock.instant()).thenAnswer(ignored -> {
+                if (SystemCollections.SRS_CHAINS.on(f.cacheDatabase).countDocuments() > 0)
+                    current.set(now.plusSeconds(2));
+                return current.get();
+            });
+            return clock;
+        });
+    }
+
+    private static void checkSharedWindow(Instant requested, java.util.function.Function<Fixture, Clock> testClock) {
         withFixture(f -> {
             f.enableSharedSource();
-            f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,CLOCK.instant().minusSeconds(1).toString(),null));
+            var clock = testClock.apply(f);
+            f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,requested.toString(),null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
@@ -331,14 +359,31 @@ class PipelineDirectPreparationIT {
                 var runtime=new NativeSrsCaptureRunUnit(f.business(),stores,member);
                 var coordinator=new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(f.business(),f.cache,f.cache,
                         f.configuration.capturePreparations(),f.cache.capturePreparations(f.business(),ACTIVE),f.configuration.requiredNotes()),
-                        new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),authorization,cacheOwnership(f,OWNER),Duration.ofSeconds(10),ACTIVE,CLOCK),
+                        new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),authorization,cacheOwnership(f,OWNER),Duration.ofSeconds(10),ACTIVE,clock),
                         runtime,new SnapshotBuffer(8),fixtureProvisioner(),(fixed,config,guard,preparation,stream) -> {
                             var port=new NativeSharedPort(config,guard,preparation,stream);ports.add(port);return port;
                         })) {
                 var run=coordinator.forRun(f.scope,fence,new ExecutionFence(f.scope,fence));
-                assertCode(() -> run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models),CaptureError.START_FROM_OUTSIDE_WINDOW);
+                assertThatThrownBy(() -> run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW);
+                            assertThat(failure.getCause()).isNull();
+                            assertThat(failure.args()).containsEntry("requested", requested.toString())
+                                    .containsEntry("earliest", clock.instant().toString()).containsEntry("retention", "unset");
+                        });
                 assertThat(ports).isEmpty();
                 assertThat(f.cacheDatabase.getCollection("srs_chains").find().into(new ArrayList<>())).allSatisfy(chain -> assertThat(chain.getLong("epoch")).isZero());
+                var reservations = SystemCollections.CAPTURE_PREPARATIONS.on(f.configDatabase).countDocuments();
+                var scopes = SystemCollections.PDK_NOTE_SCOPES.on(f.configDatabase).countDocuments(new Document("ownerKind", "CHAIN"));
+                var chains = SystemCollections.SRS_CHAINS.on(f.cacheDatabase).countDocuments();
+                var origins = SystemCollections.PDK_NOTE_ORIGINS.on(f.configDatabase).countDocuments();
+                var captures = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cacheDatabase)
+                        .countDocuments(new Document("resourceType", "CAPTURE"));
+                var members = SystemCollections.SRS_CONSUMERS.on(f.cacheDatabase).countDocuments();
+                var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.cacheDatabase).countDocuments();
+                assertThat(List.of(reservations, scopes, chains, origins, captures, members, offsets))
+                        .as("capture preparations, CHAIN scopes, SRS chains, origins, CAPTURE claims, consumers, offsets")
+                        .containsExactly(0L, 0L, 0L, 0L, 0L, 0L, 0L);
             } finally {member.shutdown();}
         });
     }
