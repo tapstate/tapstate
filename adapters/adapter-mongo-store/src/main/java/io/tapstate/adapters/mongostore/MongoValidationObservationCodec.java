@@ -34,6 +34,81 @@ final class MongoValidationObservationCodec {
                 .append("samplesTruncated", check.samplesTruncated()).append("confirmation", "LOCAL_OBSERVATION");
     }
 
+    static Document operatorPayload(ValidationRootCheck check,ValidationOperatorBinding binding) {
+        return encode(check).append("evidenceVersion", 2).append("noSourceRow", check.noSourceRow()).append("sourceExhausted", check.noSourceRow())
+                .append("operands", check.operands().stream().map(fact -> new Document("finding", finding(fact.finding()))
+                        .append("ruleStepId", fact.ruleStepId()).append("source", operand(fact.source()))
+                        .append("target", operand(fact.target()))).toList()).append("unboundMembers",
+                        check.unboundMembers().stream().map(member->unbound(member,binding)).toList());
+    }
+
+    private static Document unbound(ValidationRootCheck.UnboundMember member,ValidationOperatorBinding binding) {
+        String parent=null;
+        for(var ancestor:member.finding().location().scope().ancestors())
+            parent=relationId(binding,parent,ancestor.fieldPath());
+        return new Document("finding",finding(member.finding())).append("relationId",relationId(binding,parent,member.path()))
+                .append("position",member.position()).append("side",ValidationRootCheck.Side.TARGET.name())
+                .append("identity",identity(member.identity())).append("readId",member.readId());
+    }
+
+    private static String relationId(ValidationOperatorBinding binding,String parent,List<String> path) {
+        var relation = outputRelation(binding, parent, path);
+        if (relation == null) throw invalid();
+        return relation.id();
+    }
+
+    static boolean tagged(ValidationOperatorBinding binding, ValidationOperatorBinding.Relation relation) {
+        return relation.parentId()==null && relation.shape()==ValidationOperatorBinding.Shape.ARRAY
+                && relation.path().size()==1 && relation.id().startsWith("tag-")
+                && relation.sourceMemberKey().size()==2 && relation.sourceMemberKey().equals(relation.targetMemberKey())
+                && relation.sourceMemberKey().getFirst().domain()==ValidationKey.Kind.TEXT
+                && binding.rules().stream().anyMatch(rule -> rule.version().equals("nest-branches-v1"));
+    }
+
+    /** Object paths are visible between array identities. Flat relations add no path component. */
+    static ValidationOperatorBinding.Relation outputRelation(ValidationOperatorBinding binding, String parent, List<String> path) {
+        var exact = binding.relations().stream().filter(relation -> Objects.equals(parent, relation.parentId())
+                && outputPath(relation).equals(path)).toList();
+        if (exact.size()==1) return exact.getFirst();
+        if (!exact.isEmpty()) {
+            // Target-only members can carry a previously unseen tag. The path owns one common key domain.
+            var first = exact.getFirst();
+            return exact.stream().allMatch(item -> tagged(binding,item)
+                    && item.targetMemberKey().equals(first.targetMemberKey())) ? first : null;
+        }
+
+        var byId = new HashMap<String, ValidationOperatorBinding.Relation>();
+        for (var relation : binding.relations()) byId.put(relation.id(), relation);
+        ValidationOperatorBinding.Relation match = null;
+        for (var relation : binding.relations()) {
+            if (relation.shape() != ValidationOperatorBinding.Shape.ARRAY) continue;
+            var visible = new ArrayList<>(outputPath(relation));
+            String owner = relation.parentId();
+            if (Objects.equals(parent, owner)) continue; // Already checked as an exact path.
+            while (!Objects.equals(parent, owner)) {
+                var enclosing = byId.get(owner);
+                if (enclosing == null) break;
+                if (enclosing.shape() == ValidationOperatorBinding.Shape.OBJECT) visible.addAll(0, outputPath(enclosing));
+                else if (enclosing.shape() != ValidationOperatorBinding.Shape.FLAT) break;
+                owner = enclosing.parentId();
+            }
+            if (Objects.equals(parent, owner) && visible.equals(path)) {
+                if (match != null) return null;
+                match = relation;
+            }
+        }
+        return match;
+    }
+
+    static List<String> outputPath(ValidationOperatorBinding.Relation relation) {
+        return relation.path().stream().flatMap(segment -> Arrays.stream(segment.split("\\.", -1))).toList();
+    }
+
+    private static Document operand(ValidationRootCheck.Operand operand) {
+        return new Document("state", operand.state().name()).append("logicalType", operand.logicalType())
+                .append("value", operand.value() == null ? null : value(operand.value(), 0));
+    }
+
     private static List<Document> findings(ValidationRootCheck check) {
         var ordered = new TreeMap<String, Document>();
         for (var entry : check.findings().entrySet()) {
@@ -59,11 +134,12 @@ final class MongoValidationObservationCodec {
                 .append("multiplicity", finding.multiplicity().map(value -> new Document("occurrences", value.occurrences()).append("exact", value.exact())).orElse(null));
     }
     private static Document sample(ValidationRootCheck.SampledSide side) {
-        var identity = side.identity();
-        return new Document("identity", new Document("sourceId", identity.sourceId()).append("database", identity.database())
+        return new Document("identity",identity(side.identity())).append("readId",side.readId()).append("row",value(side.row().fields(),0));
+    }
+    private static Document identity(ValidationPhysicalIdentity identity) {
+        return new Document("sourceId", identity.sourceId()).append("database", identity.database())
                 .append("schema", identity.schema()).append("table", identity.table()).append("keyFields", identity.keyFields())
-                .append("actualKey", key(identity.actualKey())))
-                .append("readId", side.readId()).append("row", value(side.row().fields(), 0));
+                .append("actualKey", key(identity.actualKey()));
     }
     static Document value(Object value, int depth) {
         if (depth > 64) throw limit();

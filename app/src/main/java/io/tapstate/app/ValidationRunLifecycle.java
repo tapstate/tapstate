@@ -63,6 +63,7 @@ final class ValidationRunLifecycle {
     private final ValidationControlStore.Run original;
     private final ValidationReportAdmission admissions;
     private final java.time.Instant scheduledDue;
+    private final java.time.Clock clock;
     private final ValidationControlStore control;
     private final Activation activation;
     private final Local local;
@@ -70,6 +71,7 @@ final class ValidationRunLifecycle {
     private final ValidationFailureLatch failure = new ValidationFailureLatch();
     private ValidationRunState state = ValidationRunState.STARTING;
     private boolean reserved, joined, localJoined, born, waiting, attempted, unknown, retired, drained, processorReceipt, retirementNotified;
+    private volatile boolean manualStop;
     private boolean desiredComplete;
     private ValidationRunState terminalChoice;
     private ValidationControlStore.Transition pendingTransition;
@@ -81,10 +83,11 @@ final class ValidationRunLifecycle {
 
     ValidationRunLifecycle(ValidationControlStore.Run original, ValidationReportAdmission admissions,
             ValidationControlStore control, Activation activation, Local local) {
-        this(original, admissions, control, activation, local, null);
+        this(original, admissions, control, activation, local, null, java.time.Clock.systemUTC());
     }
     ValidationRunLifecycle(ValidationControlStore.Run original, ValidationReportAdmission admissions,
-            ValidationControlStore control, Activation activation, Local local, java.time.Instant scheduledDue) {
+            ValidationControlStore control, Activation activation, Local local, java.time.Instant scheduledDue, java.time.Clock clock) {
+        this.clock = Objects.requireNonNull(clock);
         this.scheduledDue = scheduledDue;
         this.original = Objects.requireNonNull(original); this.admissions = Objects.requireNonNull(admissions);
         this.control = Objects.requireNonNull(control); this.activation = Objects.requireNonNull(activation); this.local = Objects.requireNonNull(local);
@@ -93,7 +96,9 @@ final class ValidationRunLifecycle {
     ValidationControlStore.Run original() { return original; }
 
     private ValidationReportAdmission.Reservation reserveOriginal() {
-        return scheduledDue == null ? admissions.reserve(original.admission()) : admissions.reserveScheduled(original.admission(), scheduledDue, new ValidationScheduleCalculator());
+        if (scheduledDue == null) return admissions.reserve(original.admission());
+        return admissions.reserveScheduled(original.admission(), scheduledDue, new ValidationScheduleCalculator(),
+                () -> !clock.instant().isAfter(scheduledDue.plus(NativeValidationScheduler.LATENESS)));
     }
 
     private ValidationReportAdmission.Reservation reserveForActivation() {
@@ -111,6 +116,7 @@ final class ValidationRunLifecycle {
     }
 
     /** Deadline/owner-loss safe: local fences and cancellation signal do not perform durable I/O. */
+    void requestStop() { manualStop=true; stop(); }
     void stop() { stopping.set(true); local.sealPublication(); var current = execution; if (current != null) current.cancel(); }
     void fail(Throwable reported) { failure.record(Objects.requireNonNull(reported)); stop(); }
 
@@ -130,7 +136,13 @@ final class ValidationRunLifecycle {
                     try {
                         var answer = reserveForActivation();
                         if (answer == ValidationReportAdmission.Reservation.RESERVED || answer == ValidationReportAdmission.Reservation.DUPLICATE) reserved = true;
-                        else { admissionRejected = true; fail(invalid("run.originalAdmission")); }
+                        else if (answer == ValidationReportAdmission.Reservation.WINDOW_EXPIRED) {
+                            // The original window closed before the first grant. Only drain the local reservation.
+                            stop();
+                            state = ValidationRunState.STOPPED;
+                            retired = true;
+                            return settled();
+                        } else { admissionRejected = true; fail(invalid("run.originalAdmission")); }
                     } catch (TapstateException refused) {
                         if (refused.code() != ValidationError.VALUE_LIMIT_EXCEEDED
                                 || !"validation.successHandoffReservations".equals(refused.args().get("limit"))) throw refused;
@@ -289,7 +301,7 @@ final class ValidationRunLifecycle {
     }
     private void change(ValidationRunState next) {
         for (int step = 0; step < ValidationRunState.values().length; step++) {
-            pendingTransition = new ValidationControlStore.Transition(original, state, next);
+            pendingTransition = new ValidationControlStore.Transition(original, state, next, manualStop && next == ValidationRunState.STOPPING);
             reconcileTransition();
             if (state == next || state.terminal()) return;
             if (next == ValidationRunState.COMPLETED && state == ValidationRunState.STOPPING && terminalChoice == ValidationRunState.STOPPED) return;

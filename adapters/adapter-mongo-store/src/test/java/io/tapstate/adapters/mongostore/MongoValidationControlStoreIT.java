@@ -70,9 +70,30 @@ class MongoValidationControlStoreIT {
             assertThat(f.second.latchProblemLimit(full)).isEqualTo(Mutation.APPLIED);
             assertThat(f.first.latchProblemLimit(full)).isEqualTo(Mutation.ALREADY_APPLIED);
             assertThat(f.state(full)).isEqualTo("STOPPING"); assertThat(f.state(incremental)).isEqualTo("STOPPING");
+            assertThat(f.row(full)).doesNotContainKey("stopReason");
+            assertThat(f.row(incremental)).doesNotContainKey("stopReason");
             assertThat(f.first.join(f.run("three", ValidationMode.FULL, "late", 1))).isEqualTo(Join.GENERATION_CLOSED);
             assertThat(f.first.transition(new Transition(full, ValidationRunState.STARTING, ValidationRunState.RUNNING))).isEqualTo(Mutation.STALE);
             assertThat(f.production()).isEqualTo(production);
+        }
+    }
+
+    @Test void priorManualStopAndLaterQuotaStopKeepDifferentOriginalCauses() throws Exception {
+        try (var f = new Fixture();
+             var firstPermit = MongoValidationTaskCodec.permit(f.configuration, f.database);
+             var secondPermit = MongoValidationTaskCodec.permit(f.client.getDatabase(f.configuration.getName()), f.otherDatabase)) {
+            var manual=f.run("a",ValidationMode.FULL,"a",1);
+            var limited=f.run("b",ValidationMode.FULL,"b",1);
+            var peer=f.run("c",ValidationMode.FULL,"c",1);
+            for(var run:List.of(manual,limited,peer)) assertThat(f.first.join(run)).isEqualTo(Join.JOINED);
+            f.first.transition(new Transition(manual,ValidationRunState.STARTING,ValidationRunState.STOPPING,true));
+            assertThat(f.second.latchProblemLimit(limited)).isEqualTo(Mutation.APPLIED);
+            f.first.transition(new Transition(peer,ValidationRunState.STARTING,ValidationRunState.STOPPING,true));
+            for(var run:List.of(manual,limited,peer)){
+                f.first.transition(new Transition(run,ValidationRunState.STOPPING,ValidationRunState.STOPPED));
+                var known=f.second.read(run.identity().owner(),run).orElseThrow();
+                assertThat(known.stopReason()).isEqualTo(run==manual?StopReason.MANUAL:StopReason.PROBLEM_LIMIT);
+            }
         }
     }
 
@@ -252,6 +273,7 @@ class MongoValidationControlStoreIT {
     private static final class Fixture implements AutoCloseable {
         final MongoClient client = MongoClients.create(MONGO.getReplicaSetUrl()), other = MongoClients.create(MONGO.getReplicaSetUrl());
         final MongoDatabase database = client.getDatabase("validation_control_" + UUID.randomUUID().toString().replace("-", ""));
+        final MongoDatabase otherDatabase = other.getDatabase(database.getName());
         final MongoDatabase configuration = other.getDatabase("validation_config_" + UUID.randomUUID().toString().replace("-", ""));
         final String preparationId = UUID.randomUUID().toString();
         final MongoCacheDomain domain;
@@ -280,7 +302,7 @@ class MongoValidationControlStoreIT {
             SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).insertOne(new Document("_id", "business").append("installedVersion", 1).append("phase", "READY").append("epoch", 1L).append("operationId", "business"));
             try (var session = client.startSession()) { session.withTransaction(() -> { MongoValidationControlStore.prepareInTransaction(session, database, PIPELINE, preparationId, true); return null; }); }
             first = new MongoValidationControlStore(client, database, SCOPE, () -> {});
-            second = new MongoValidationControlStore(other, other.getDatabase(database.getName()), SCOPE, () -> {});
+            second = new MongoValidationControlStore(other, otherDatabase, SCOPE, () -> {});
             claim = claims().acquire(ValidationClaims.key("cluster", "pipeline"), NODE_A, 1, TTL).claim(); advance();
         }
         WorkloadClaimStore claims() { return domain.workloadClaims(SCOPE); }

@@ -1271,6 +1271,66 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void steadySharedMaintenanceBacksOffWhenUnchangedAndResetsOnDemandChange() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var chain = stores.chains().load(held.chain()).orElseThrow();
+            var topology = stores.consumers().attached(held.chain());
+            var snapshot = new SrsConsumerStore.RetentionSnapshot(chain, topology.consumers().stream()
+                    .map(member -> new SrsConsumerStore.RetentionConsumer(member, Map.of("orders", 0L))).toList(), null, "tok-1");
+            when(stores.consumers().retentionSnapshot(held.chain())).thenReturn(Optional.of(snapshot));
+            var retained = new java.util.concurrent.atomic.AtomicInteger();
+            doAnswer(call -> { retained.incrementAndGet(); return null; })
+                    .when(f.runtime).retain(eq(BUSINESS), eq(held.chain()),
+                            eq(WorkloadClaimFence.from(held.claim())), any(), same(snapshot));
+
+            // First tick runs immediately and records the settled snapshot.
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            var owner = ownerOf(f, held);
+            awaitRetentionIdle(owner, retained, 1);
+            verify(stores.consumers(), times(1)).retentionSnapshot(held.chain());
+
+            // Control the backoff deadline explicitly before asserting the second tick skips retentionSnapshot.
+            synchronized (f.coordinator) {
+                org.springframework.test.util.ReflectionTestUtils.setField(owner, "nextRetentionCheck",
+                        System.nanoTime() + TimeUnit.SECONDS.toNanos(60));
+            }
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            verify(stores.consumers(), times(1)).retentionSnapshot(held.chain());
+
+            // Advancing demandRevision (e.g., local attach/detach) bypasses backoff on the very next tick.
+            long demand = (Long) org.springframework.test.util.ReflectionTestUtils.getField(owner, "demandRevision");
+            org.springframework.test.util.ReflectionTestUtils.setField(owner, "demandRevision", demand + 1);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            awaitRetentionIdle(owner, retained, 2);
+            verify(stores.consumers(), times(2)).retentionSnapshot(held.chain());
+
+            // Expiring nextRetentionCheck with identical snapshot doubles backoff up to 5s cap.
+            org.springframework.test.util.ReflectionTestUtils.setField(owner, "nextRetentionCheck", System.nanoTime() - 1L);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            awaitRetentionIdle(owner, retained, 3);
+            long backoff = (Long) org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionBackoffNanos");
+            assertThat(backoff).isEqualTo(TimeUnit.SECONDS.toNanos(2));
+        }
+    }
+
+    private static void awaitRetentionIdle(Object owner, java.util.concurrent.atomic.AtomicInteger retained, int expected) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadline) {
+            if (retained.get() >= expected
+                    && org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead") == null
+                    && !Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.getField(owner, "stopping"))) {
+                return;
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        throw new AssertionError("timed out waiting for maintenance pass " + expected + ", saw " + retained.get());
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void aPendingRetentionReadIsSingleFlightAndCannotAffectAReplacement(boolean readFails) throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {

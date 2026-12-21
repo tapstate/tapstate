@@ -161,10 +161,91 @@ class ValidationAdmissionKeepsPipelineObservationIT {
     }
 
     @Test @Timeout(105)
+    void filteredOutputCannotSaveAnUnverifiedCountDuringCompatibleReadOnlyRollout() throws Exception {
+        RealConnectorGate.require("mongodb");
+        try (var storage = PreparedNativeStore.create()) {
+            prepareValidation(storage);
+            String targetName = "validation_target_" + UUID.randomUUID().toString().replace("-", "");
+            String destination = SharedMongo.replicaSetUrl(targetName);
+            try (var target = MongoClients.create(destination);
+                    var server = InProcessServer.startPrepared(storage); var http = HttpClient.newHttpClient()) {
+                var database = target.getDatabase(targetName);
+                database.createCollection("orders");
+                try {
+                    var control = new ControlPlane(server.baseUrl());
+                    storage.loginAndAwaitBusiness(control);
+                    control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                    var resources = new java.util.LinkedHashMap<>(Map.of("source.tap.yml", """
+                            version: tapstate/v1
+                            kind: source
+                            id: validation_source
+                            connector: mongodb
+                            config: { isUri: true, uri: "%s" }
+                            mode: snapshot
+                            tables: [orders]
+                            """.formatted(storage.masterUri()), "target.tap.yml", """
+                            version: tapstate/v1
+                            kind: source
+                            id: validation_target
+                            connector: mongodb
+                            config: { isUri: true, uri: "%s" }
+                            """.formatted(destination)));
+                    control.apply(resources);
+                    try (var mongo = MongoClients.create(storage.masterUri())) {
+                        mongo.getDatabase(storage.masterDatabase()).getCollection("orders").insertOne(new Document("amount", 10L));
+                    }
+                    control.discoverSchema("validation_source", "mongodb", Map.of("isUri", true, "uri", storage.masterUri()));
+                    resources.put("pipeline.tap.yml", """
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: validation_flow
+                            source: validation_source
+                            transforms: [{id: eligible, type: filter, from: validation_source.orders, expr: 'after.amount >= 10'}]
+                            serve: {from: eligible, sync: [{id: out, source: validation_target}]}
+                            """);
+                    control.apply(resources);
+                    var input = Map.of("pipelineId", PIPELINE, "taskId", "filtered", "expectedRevision", "0",
+                            "method", "COUNT", "inspectMetadata", false, "confirmations", Map.of(),
+                            "mappings", List.of(Map.of("mappingId", "orders", "outputId", "out",
+                                    "sourceId", "validation_source", "table", "orders")));
+                    var token = control.mintToken("write");
+                    var endpoint = server.baseUrl();
+                    var evaluated = request(http, endpoint, token, "/api/validation:evaluate", input);
+                    assertThat(evaluated).containsEntry("fingerprint", null).containsEntry("comparisonFingerprint", null);
+                    var mapping = (Map<?, ?>) ((List<?>) evaluated.get("mappings")).getFirst();
+                    assertThat(mapping.get("readiness")).isEqualTo("WRITE_DISABLED");
+                    var reason = Map.of("code", "TS0300028", "params", Map.of("pipeline", PIPELINE));
+                    assertThat(((List<?>) mapping.get("findings")).contains(reason)).isTrue();
+
+                    var body = Map.of("input", input, "fingerprint", "a".repeat(64), "commandId", UUID.randomUUID().toString(),
+                            "historyLimit", 10, "scheduleEnabled", false);
+                    var save = HttpRequest.newBuilder(endpoint.resolve("/api/validation:save")).timeout(WAIT)
+                            .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(JsonWriter.write(body))).build();
+                    var response = http.send(save, HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(409);
+                    var refused = (Map<?, ?>) JsonReader.parse(response.body());
+                    assertThat(refused.get("outcome")).isEqualTo("PRECHECK_REQUIRED");
+                    assertThat(refused.get("finding")).isEqualTo(reason);
+                    try (var mongo = MongoClients.create(storage.configurationUri())) {
+                        var config = mongo.getDatabase(storage.configurationDatabase());
+                        assertThat(SystemCollections.VALIDATION_TASKS.on(config).countDocuments()).isZero();
+                        assertThat(SystemCollections.VALIDATION_REPORTS.on(config).countDocuments()).isZero();
+                    }
+                } finally {
+                    database.drop();
+                }
+            }
+        }
+    }
+
+    @Test @Timeout(105)
     void aStaleValidationScheduleOpensAFaultWithoutAdmittingARun() throws Exception {
         RealConnectorGate.require("mongodb");
         try (var storage = PreparedNativeStore.create()) {
             prepareValidation(storage);
+            String targetName = "validation_target_" + UUID.randomUUID().toString().replace("-", "");
+            String targetUri = SharedMongo.replicaSetUrl(targetName);
             try (var server = InProcessServer.startPrepared(storage); var http = HttpClient.newHttpClient()) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -179,7 +260,11 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                         tables: %s
                         """;
                 String sourceUri = storage.masterUri();
-                String targetUri = SharedMongo.replicaSetUrl("validation_target_" + UUID.randomUUID().toString().replace("-", ""));
+                // The original configuration must be executable before its source definition changes.
+                try (var mongo = MongoClients.create(sourceUri)) {
+                    mongo.getDatabase(storage.masterDatabase()).createCollection("orders");
+                    mongo.getDatabase(targetName).createCollection("orders");
+                }
                 control.apply(Map.of("source.tap.yml", source.formatted(sourceUri, "[orders]"), "target.tap.yml", """
                         version: tapstate/v1
                         kind: source
@@ -229,6 +314,10 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                 assertThat(fault.get("severity")).isEqualTo("MAJOR");
                 assertThat(fault.get("firedAt"))
                     .isEqualTo(((Map<?, ?>) failed.get("scheduleObservation")).get("observedAt"));
+            } finally {
+                try (var mongo = MongoClients.create(targetUri)) {
+                    mongo.getDatabase(targetName).drop();
+                }
             }
         }
     }

@@ -48,6 +48,47 @@ public final class ValidationErrorDefinitions {
 
     public static final ProductErrorDefinition UNEXPECTED_FAILURE =
             DEFINITIONS.define(20, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition FULL_BINDING_UNVERIFIED =
+            DEFINITIONS.define(21, Severity.ERROR, Set.of("node", "field"));
+
+    public static final ProductErrorDefinition FULL_EXACT_COUNT_UNAVAILABLE =
+            DEFINITIONS.define(22, Severity.ERROR, Set.of("node", "table"));
+    public static final ProductErrorDefinition FULL_NATIVE_COUNT_REQUIRED =
+            DEFINITIONS.define(23, Severity.ERROR, Set.of("node", "table"));
+
+    public static final ProductErrorDefinition FULL_REPLAY_UNAVAILABLE =
+            DEFINITIONS.define(24, Severity.ERROR, Set.of("node"));
+
+    public static final ProductErrorDefinition FULL_TABLE_MISSING =
+            DEFINITIONS.define(25, Severity.ERROR, Set.of("node", "table"));
+    public static final ProductErrorDefinition FULL_KEY_STREAM_UNAVAILABLE =
+            DEFINITIONS.define(26, Severity.ERROR, Set.of("node", "table"));
+    public static final ProductErrorDefinition FULL_RELATION_READ_INCOMPLETE =
+            DEFINITIONS.define(27, Severity.ERROR, Set.of("node", "table"));
+
+    public static final ProductErrorDefinition FULL_WRITE_DISABLED =
+            DEFINITIONS.define(28, Severity.ERROR, Set.of("pipeline"));
+
+    public static final ProductErrorDefinition FULL_SCOPE_READ_UNAVAILABLE =
+            DEFINITIONS.define(29, Severity.ERROR, Set.of("node", "table"));
+
+    public static final ProductErrorDefinition FULL_HISTORY_INPUT_UNAVAILABLE =
+            DEFINITIONS.define(30, Severity.ERROR, Set.of("node", "field"));
+
+    public static final ProductErrorDefinition FULL_OUTPUT_IDENTITY_UNAVAILABLE =
+            DEFINITIONS.define(31, Severity.ERROR, Set.of("node", "field"));
+
+    public static final ProductErrorDefinition FULL_RESOURCE_PLAN_UNAVAILABLE =
+            DEFINITIONS.define(32, Severity.ERROR, Set.of("node", "resource", "required", "limit"));
+
+    public static final ProductErrorDefinition FULL_MEMBER_ORDER_UNAVAILABLE =
+            DEFINITIONS.define(33, Severity.ERROR, Set.of("node", "field"));
+
+    public static final ProductErrorDefinition FULL_ARRAY_SHAPE_UNAVAILABLE =
+            DEFINITIONS.define(34, Severity.ERROR, Set.of("node", "field"));
+
+    public static final ProductErrorDefinition FULL_WRITE_ORDER_UNAVAILABLE =
+            DEFINITIONS.define(35, Severity.ERROR, Set.of("node", "left", "right", "key"));
 
     private ValidationErrorDefinitions() {}
 
