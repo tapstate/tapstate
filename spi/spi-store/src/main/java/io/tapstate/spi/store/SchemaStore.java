@@ -46,4 +46,30 @@ public interface SchemaStore {
         }
         return Map.copyOf(found);
     }
+
+    record Provenance(String configurationHash, String artifactHash) {
+        public Provenance {
+            if (!configurationHash.matches("[0-9a-f]{64}") || !artifactHash.matches("[0-9a-f]{64}"))
+                throw new IllegalArgumentException("Invalid discovery digest");
+        }
+    }
+
+    record TableObservation(SourceTable table, String generation, Provenance provenance, String modelVersion) {
+        public TableObservation(SourceTable table, String generation, Provenance provenance) {
+            this(table, generation, provenance, null);
+        }
+    }
+    default void save(DiscoveredSourceModel discovered, Provenance provenance, java.util.Map<String,String> validationModels) {
+        save(discovered, provenance);
+    }
+
+    default void save(DiscoveredSourceModel discovered, Provenance provenance) {
+        save(discovered);
+    }
+
+    /** Reads one previously discovered table in its published generation. */
+    default Optional<TableObservation> observedTable(String connectionId, String table, Provenance expected,
+                                                     java.time.Duration timeout) {
+        return Optional.empty();
+    }
 }

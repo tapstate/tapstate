@@ -97,6 +97,9 @@ public final class ConnectorErrorDefinitions {
     public static final ProductErrorDefinition LOCAL_ARTIFACT_UNAVAILABLE =
             DEFINITIONS.define(43, Severity.ERROR, Set.of("connector", "hash"));
 
+    public static final ProductErrorDefinition UNION_APPEND_CONFLICT =
+            DEFINITIONS.define(44, Severity.ERROR, Set.of("table", "fields"));
+
     private ConnectorErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

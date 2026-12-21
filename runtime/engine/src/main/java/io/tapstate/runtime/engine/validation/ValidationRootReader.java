@@ -233,6 +233,17 @@ public final class ValidationRootReader {
      */
     public static ValidationRootCheck readOrderedDirect(ValidationObservation observation,ValidationMethod method,
             ValidationOrderedMerge.Pair pair,Limits resultLimits,Runnable requireAuthorized,ContentCheck content){
+        return readOrderedDirect(observation, method, pair, resultLimits, requireAuthorized, content, false);
+    }
+
+    /** An upsert key remains provable when two complete ordered inputs claim that key. */
+    public static ValidationRootCheck readOrderedUpsertCandidates(ValidationObservation observation, ValidationMethod method,
+            ValidationOrderedMerge.Pair pair, Limits resultLimits, Runnable requireAuthorized, ContentCheck content) {
+        return readOrderedDirect(observation, method, pair, resultLimits, requireAuthorized, content, true);
+    }
+
+    private static ValidationRootCheck readOrderedDirect(ValidationObservation observation, ValidationMethod method,
+            ValidationOrderedMerge.Pair pair, Limits resultLimits, Runnable requireAuthorized, ContentCheck content, boolean sharedUpsertKey) {
         Objects.requireNonNull(pair,"pair");Objects.requireNonNull(requireAuthorized,"requireAuthorized");
         Objects.requireNonNull(content,"content");
         if(method!=ValidationMethod.UNIQUE_KEY&&method!=ValidationMethod.FULL_COLUMN)throw invalid("rootRead.orderedMethod");
@@ -252,7 +263,8 @@ public final class ValidationRootReader {
             var sourceSample=orderedSample(source,sourceRead);var targetSample=orderedSample(target,targetRead);
             if(sourceDuplicate){
                 var cause=new Finding(Kind.SOURCE_DUPLICATE,whole,Optional.of(new Multiplicity(source.occurrences(),true)));
-                root.finding(cause,sourceSample,Optional.empty()).notCompared(Check.IDENTITY,whole,cause);
+                root.finding(cause,sourceSample,Optional.empty());
+                if (!sharedUpsertKey) root.notCompared(Check.IDENTITY,whole,cause);
                 blockContent(root,whole,cause);
             }
             if(target!=null&&target.occurrences()>1){
