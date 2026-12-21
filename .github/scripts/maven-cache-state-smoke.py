@@ -4,6 +4,8 @@ import copy
 import importlib.util
 import hashlib
 import json
+from io import BytesIO
+from urllib.error import HTTPError
 import os
 from pathlib import Path
 import tempfile
@@ -155,6 +157,54 @@ class StateTest(unittest.TestCase):
         with patch.dict(os.environ, environment), patch.object(state, 'read', return_value=('a' * 40, saved)), patch.object(state.chain, 'api', return_value={'default_branch': 'main'}), patch('sys.argv', args):
             with self.assertRaisesRegex(ValueError, 'withdrawn'):
                 state.main()
+
+
+class ConnectorReleaseTest(unittest.TestCase):
+    def test_public_release_round_trip(self):
+        spec = importlib.util.spec_from_file_location(
+            'releases', Path(__file__).with_name('nightly-maven-releases.py'))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / 'local'
+            item = Path('org/example/tool/1/tool-1.pom')
+            for name, origin in [
+                    (item, 'central'), ('io/tapdata/pdk/1/pdk-1.jar', 'central'),
+                    ('org/example/tool/1/tool-1.jar', 'private'),
+                    ('org/example/tool/1/tool-1-installed.jar', ''),
+                    ('org/example/tool/1-SNAPSHOT/tool-1-20261221.001100-1.jar', 'central')]:
+                path = local / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'release')
+                with (path.parent / '_remote.repositories').open('a') as marker:
+                    print(f'{path.name}>{origin}=', file=marker)
+            receipt = root / 'receipt'
+            helper.inventory(local, receipt)
+            self.assertEqual(list(json.loads(receipt.read_text())), [str(item)])
+            url = helper.URL + str(item)
+
+            class Response(BytesIO):
+                headers = {'Content-Length': '7'}
+
+                def geturl(self):
+                    return url
+
+            store = root / 'store'
+            with patch.object(helper, 'urlopen', side_effect=[
+                    HTTPError(url, 429, 'limited', {}, None), Response(b'short'), Response(b'release')
+            ]) as download, patch.object(helper.time, 'sleep'):
+                helper.publish(receipt, store, None)
+                self.assertEqual(download.call_count, 3)
+            with patch.object(helper, 'urlopen', side_effect=AssertionError('unexpected transfer')):
+                helper.publish(receipt, root / 'warm', store)
+            with patch.object(helper, 'urlopen', return_value=Response(b'corrupt')):
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
+                    helper.publish(receipt, root / 'bad', None)
+            self.assertEqual(list(helper.releases(store, helper.KEY)), [item])
+            helper.copy_release(store, root / 'seed', item, 'central')
+            self.assertEqual((root / 'seed' / item).read_bytes(), b'release')
+            self.assertEqual(list(helper.releases(root / 'seed', 'central')), [item])
 
 
 if __name__ == '__main__':

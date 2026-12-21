@@ -9,6 +9,9 @@ on:
       release-version:
         required: true
         type: string
+      nightly-maven-input-id:
+        type: string
+        default: ''
       max-parallel:
         description: Maximum concurrent native build runner jobs
         type: number
@@ -56,6 +59,13 @@ jobs:
         env:
           PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
         run: bash .github/scripts/install-liberica-nik.sh "$PLATFORM"
+      - uses: ./.github/actions/download-maven-inputs
+        if: inputs.nightly-maven-input-id != ''
+        with:
+          name: connector-maven-inputs
+          artifact-id: ${{ inputs.nightly-maven-input-id }}
+          source-sha: ${{ inputs.source-sha }}
+          release-seed: native-m2
       # An explicit release source can predate the workflow's toolchain lock.
       - uses: actions/checkout@v4
         if: inputs.source-sha != '' && inputs.source-sha != github.sha

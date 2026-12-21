@@ -135,6 +135,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      scheduled: ${{ needs.eligibility.outputs.scheduled }}
       batches: ${{ steps.prepare.outputs.batches }}
       measurement_stop: ${{ steps.prepare.outputs.measurement_stop }}
     steps:
@@ -235,8 +236,14 @@ jobs:
           path: ${{ env.STORE }}
           key: ${{ env.CACHE_PREFIX }}bootstrap
           restore-keys: ${{ env.CACHE_PREFIX }}
+      - uses: ./.github/actions/restore-maven-dependencies
+        if: steps.previous.outputs.cache-matched-key == '' && needs.prepare.outputs.scheduled == 'true'
+        id: shared
+        with:
+          token: ${{ github.token }}
+          seed: performance-seed
       - uses: actions/cache/restore@v4
-        if: steps.previous.outputs.cache-matched-key == ''
+        if: steps.previous.outputs.cache-matched-key == '' && needs.prepare.outputs.scheduled != 'true'
         id: legacy
         with:
           path: ${{ env.LEGACY_REPOSITORY }}
@@ -253,8 +260,12 @@ jobs:
         id: seed
         env:
           WARM_KEY: ${{ steps.previous.outputs.cache-matched-key }}
-          LEGACY_HIT: ${{ steps.legacy.outputs.cache-hit }}
+          LEGACY_HIT: ${{ steps.legacy.outputs.cache-hit || steps.shared.outputs.cache-hit }}
+          SHARED_HIT: ${{ steps.shared.outputs.cache-hit }}
         run: |
+          if [[ "$SHARED_HIT" == 'true' ]]; then
+            LEGACY_REPOSITORY="$RUNNER_TEMP/performance-seed"
+          fi
           legacy=()
           if [[ "$LEGACY_HIT" == 'true' ]]; then
             legacy=(--legacy-hit)
