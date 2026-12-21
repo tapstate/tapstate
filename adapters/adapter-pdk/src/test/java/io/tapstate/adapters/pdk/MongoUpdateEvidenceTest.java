@@ -59,6 +59,21 @@ class MongoUpdateEvidenceTest {
     }
 
     @Test
+    void anExplicitNullDocumentIdIsDistinctFromAnAbsentId() {
+        var raw = TapUpdateRecordEvent.create();
+        raw.setIsReplaceEvent(false);
+        raw.setInfo(Map.of("updatedFields", Set.of("name")));
+        var image = new LinkedHashMap<String, Object>();
+        image.put("name", "new");
+        assertThat(MongoUpdateEvidence.attach(raw, Envelope.update(1, "orders", null, image, null)).rowDelta()).isNull();
+        image.put("_id", null);
+        assertThat(MongoUpdateEvidence.attach(raw, Envelope.update(1, "orders", null, image, null)).rowDelta())
+                .isEqualTo(new RowDelta("_id", List.of("name"), List.of()));
+        assertThat(MongoUpdateEvidence.attach(raw, Envelope.update(1, "orders", Map.of("_id", 1), image, null))
+                .rowDelta()).isNull();
+    }
+
+    @Test
     void keepsReportedAssignmentsAndRemovalsSeparateFromTheLookupImage() {
         var image = new LinkedHashMap<String, Object>();
         image.put("_id", 7L);

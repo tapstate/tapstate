@@ -199,7 +199,8 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
 
         @Override public void snapshotDelivered(String stream) {
             if (conflict != null) throw conflict;
-            if (inputs.values().stream().noneMatch(input -> input.stream().equals(stream))) return;
+            // Only the driving stream owns the scan. A dimension bound cannot retire unseen facts.
+            if (!fact.stream().equals(stream)) return;
             open();
             if (!complete) {
                 load.covered(scan);

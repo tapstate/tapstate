@@ -33,9 +33,12 @@ record SrsGapAlerts(Supplier<SrsLogStore> logs, String cacheBinding, BooleanSupp
                 var previous = retained.map(AlertStore.Stored::value).orElse(null);
                 if (previous != null && previous.snapshot().status() == AlertSnapshot.Status.FIRING
                         && previous.episode() != null && input.fields().equals(previous.episode().businessFields())) continue;
-                accepted = false;
                 if (!elected.getAsBoolean()) return;
-                services.evaluator().accept(binding, 0, input, true, retained);
+                var result = services.evaluator().accept(binding, 0, input, true, retained);
+                // A retired binding can never fire again. Other ignored samples (e.g. clock skew)
+                // must retry, and even ACCEPTED requires a durable readback on the next pass.
+                if (result != AlertEvaluationHost.Result.IGNORED || previous == null || previous.retiredAt() == null)
+                    accepted = false;
             }
             if (accepted && elected.getAsBoolean()) store.acknowledgeGapNotice(notice);
         }

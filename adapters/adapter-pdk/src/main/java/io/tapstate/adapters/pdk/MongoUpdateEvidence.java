@@ -35,7 +35,7 @@ final class MongoUpdateEvidence {
 
     static Envelope attach(TapEvent raw, Envelope decoded) {
         if (!(raw instanceof TapUpdateRecordEvent update) || !Boolean.FALSE.equals(update.getIsReplaceEvent())
-                || decoded.after() == null || decoded.after().get(DOCUMENT_KEY) == null
+                || decoded.after() == null || !decoded.after().containsKey(DOCUMENT_KEY)
                 || update.getInfo() == null || !(update.getInfo().get("updatedFields") instanceof Collection<?> fields))
             return decoded;
         if (decoded.before() != null && decoded.before().containsKey(DOCUMENT_KEY)

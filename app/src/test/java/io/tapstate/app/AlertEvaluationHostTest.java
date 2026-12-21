@@ -48,6 +48,11 @@ class AlertEvaluationHostTest {
         var rules = List.of(new AlertConfiguration.Rule(header, "Gap", BuiltinAlarmTypes.SRS_LOG_GAP, 1,
                 new AlertConfiguration.Resources(Set.of("srs-log"), true, Set.of()), Map.of(), null, true, null));
         var services = new PipelineAlertRuntime.Services(store, host);
+        now.set(T.minusSeconds(1));
+        feed.publish(services, rules);
+        verify(logs, never()).acknowledgeGapNotice(any());
+        assertThat(commits).isEmpty();
+        now.set(T);
         feed.publish(services, rules);
         verify(logs, never()).acknowledgeGapNotice(any());
         assertThat(rows.values()).singleElement().satisfies(saved -> {
@@ -58,6 +63,17 @@ class AlertEvaluationHostTest {
         feed.publish(services, rules);
         verify(logs).acknowledgeGapNotice(notice);
         assertThat(commits).hasSize(1);
+
+        var key = rows.keySet().iterator().next();
+        assertThat(host.end(key, AlertSnapshot.EndReason.RESOURCE_REMOVED, () -> {}))
+                .isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+        assertThat(rows.get(key).value().retiredAt()).isNotNull();
+        var later = new io.tapstate.spi.store.SrsLogStore.GapNotice("ring", "chain", "orders",
+                100105, 100106, 2, 1, 2, 3000L, 4000L, T.toEpochMilli());
+        when(logs.dueGapNotices(16)).thenReturn(List.of(later));
+        feed.publish(services, rules);
+        verify(logs).acknowledgeGapNotice(later);
+        assertThat(commits).hasSize(2);
     }
 
     static AlertConfiguration.Rule definition(String type) {

@@ -66,7 +66,9 @@ class JoinReplicaSinkTest {
         var results = mock(MongoJoinResultStore.class);
         var checkpoint = new MongoJoinResultStore.Checkpoint(4, 2, missing ? "interrupted" : null, complete);
         when(prepared.results()).thenReturn(results);
-        when(prepared.inputs()).thenReturn(Map.of("o", input));
+        var dimension = new JoinReplicaPreparation.Input(binding, "src", "", "", "customers", "customers");
+        var inputs = Map.of("o", input, "c", dimension);
+        when(prepared.inputs()).thenReturn(inputs);
         when(prepared.matches()).thenReturn(mock(JoinReplicaMatches.class));
         when(results.beginEvent(any(), anyLong())).thenReturn(true);
         when(prepared.pipeline()).thenReturn("shop");
@@ -86,9 +88,9 @@ class JoinReplicaSinkTest {
         when(sink.joinPort(member)).thenReturn(port);
         if (rejected) when(port.openPreparedJoin(any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
         var proof = mock(MongoJoinResultStore.Submission.class);
-        member.getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission) (step, sql, inputs, target, guard) ->
+        member.getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission) (step, sql, admittedInputs, target, guard) ->
                 Optional.of(new JoinReplicaPreparation.Authorized(prepared, proof, target)));
-        var factory = new JoinReplicaSink("wide", plan, List.of("id"), Map.of("o", input),
+        var factory = new JoinReplicaSink("wide", plan, List.of("id"), inputs,
                 (ignored, pipeline, step) -> new MapJoinStores(), sink, "actual-target");
         try (var local = mockStatic(PdkSinkWriterFactory.class)) {
             local.when(PdkSinkWriterFactory::localMember).thenReturn(member);
@@ -139,6 +141,7 @@ class JoinReplicaSinkTest {
                     return;
                 }
                 if (!complete) {
+                    writer.snapshotDelivered("customers");
                     var text = Envelope.read(0, "wide", Map.of("id", "42"), null);
                     var hex = "00112233445566778899aabb";
                     var objectId = new io.tapstate.core.event.ConvertedValue(hex, "OBJECT_ID");
@@ -147,6 +150,11 @@ class JoinReplicaSinkTest {
                     var identities = org.mockito.ArgumentCaptor.forClass(String.class);
                     verify(load, times(4)).fact(identities.capture(), any());
                     assertThat(identities.getAllValues()).doesNotHaveDuplicates();
+                    verify(load, never()).covered(anyLong());
+                    writer.snapshotDelivered("orders");
+                    verify(load).covered(2L);
+                    writer.snapshotDelivered("wide");
+                    verify(load).covered(2L);
                     return;
                 }
                 var result = writer.write(List.of(row)).toCompletableFuture().join();

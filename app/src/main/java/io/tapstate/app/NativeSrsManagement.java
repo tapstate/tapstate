@@ -301,7 +301,7 @@ final class NativeSrsManagement implements SrsManagementViews {
         if (saved == null) return Optional.empty();
         var settingsStore = configuration.srsReplicaSettings();
         long proofRevision = settingsStore.configurationRevision();
-        var binding = binding(saved, capture, table, false);
+        var binding = binding(saved, capture, table, true);
         if (binding == null) return Optional.empty();
         var identity = identity(saved, capture, table);
         var control = loadControl(saved, capture, table);
@@ -310,8 +310,12 @@ final class NativeSrsManagement implements SrsManagementViews {
         var physical = physical(identity);
         if (control == null || proofRevision != revision
                 || settings.keyVersion() != expectedKeyVersion || control.generation() != expectedGeneration
-                || !canRebuild(settings, control, replicas != null && replicas.failure(physical) != null)
-                || settingsStore.requestRebuild(settings, revision).isEmpty()) throw ThreeLayerStorePort.refused();
+                || !canRebuild(settings, control, replicas != null && replicas.failure(physical) != null))
+            throw ThreeLayerStorePort.refused();
+        var linked = binding.dependents();
+        if (linked.stream().anyMatch(this::activeConsumer))
+            throw new TapstateException(IoError.SRS_REPLICA_IN_USE, Map.of("source", source, "table", table, "pipelines", linked), null);
+        if (settingsStore.requestRebuild(settings, revision).isEmpty()) throw ThreeLayerStorePort.refused();
         return replica(source, capture, table, browser);
     }
 

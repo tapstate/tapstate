@@ -153,6 +153,32 @@ class NativeSrsManagementIT {
 
     @Test
     @Timeout(180)
+    void aSparseUpdatePreservesTheRowWithAnExplicitNullId() throws Exception {
+        withApp("srs_null_id", Set.of(TABLE), fixture -> {
+            String capture = (String) fixture.get(SOURCE_PATH).get("capture");
+            String path = SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + capture;
+            await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
+                    .untilAsserted(() -> assertThat(fixture.get(path)).containsEntry("state", "EXCLUDED"));
+            fixture.updateReplica(TABLE, capture);
+            var original = fixture.ready(TABLE, capture);
+            var replica = fixture.cache().getCollection((String) original.get("collection"));
+            var source = fixture.source(TABLE);
+            var key = new Document("_id", null);
+            source.insertOne(new Document(key).append("payload", "before").append("keep", "unchanged").append("obsolete", 1));
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(replica.find(key).first()).containsEntry("payload", "before"));
+            source.updateOne(key, new Document("$set", new Document("payload", "after"))
+                    .append("$unset", new Document("obsolete", "")));
+            await().atMost(BOUND).untilAsserted(() -> {
+                assertThat(replica.find(key).first()).containsEntry("payload", "after")
+                        .containsEntry("keep", "unchanged").doesNotContainKey("obsolete");
+                assertThat(replica.find(new Document("_id", 1L)).first()).containsEntry("payload", TABLE);
+            });
+        });
+    }
+
+    @Test
+    @Timeout(180)
     void rebuildKeepsThePhysicalReplicaAndDoesNotResetItsSibling() throws Exception {
         withApp("srs_management", Set.of(TABLE, OTHER, "returns"), false, Set.of(TABLE, OTHER), fixture -> {
             String capture = (String) fixture.get(SOURCE_PATH).get("capture");
@@ -393,8 +419,11 @@ class NativeSrsManagementIT {
                 assertThat(target.find().into(new java.util.ArrayList<>()))
                         .containsExactlyInAnyOrderElementsOf(source.find().into(new java.util.ArrayList<>()));
                 assertThat(fixture.provedSharedBoundary()).isNotNull();
-                assertThat(generations.find(pipeline).first().getLong("stateGeneration")).isEqualTo(cleared);
+                // The route edit after a completed clear starts one clean successor.
+                long restarted = generations.find(pipeline).first().getLong("stateGeneration");
+                assertThat(restarted).isEqualTo(cleared + 1);
                 assertThat(channels.countDocuments(clearedRoute)).isZero();
+                assertThat(channels.countDocuments(new Document(route).append("_id.scope.stateGeneration", restarted))).isZero();
             });
         });
     }
@@ -417,6 +446,16 @@ class NativeSrsManagementIT {
             String capture = control.get("_id", Document.class).getString("captureBinding");
             var original = fixture.ready(TABLE, capture);
             assertThat(number(original, "dependents")).isEqualTo(1);
+            assertThatThrownBy(() -> fixture.http().post().uri(SOURCE_PATH + "/replicas/" + TABLE + "/rebuild?capture=" + capture)
+                    .header(SOURCE_PAGE_PROBE, "true").contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("expectedKeyVersion", original.get("keyVersion"), "expectedGeneration", original.get("generation"),
+                            "configurationRevision", original.get("configurationRevision"))).retrieve().toBodilessEntity())
+                    .isInstanceOfSatisfying(RestClientResponseException.class, failure -> {
+                        assertThat(failure.getStatusCode().value()).isEqualTo(409);
+                        assertThat(failure.getResponseBodyAsString()).contains(IoError.SRS_REPLICA_IN_USE.code(), PIPELINE);
+                    });
+            assertThat(sourcePageCommands.get().collectionCommands()).containsEntry("insert:audit", 1)
+                    .doesNotContainKeys("update:srs_replica_settings", "update:srs_replica_control");
             if (override) {
                 assertThat(capture).isNotEqualTo(defaultCapture);
                 assertThat(fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + defaultCapture))

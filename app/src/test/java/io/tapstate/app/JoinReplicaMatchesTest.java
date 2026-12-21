@@ -495,6 +495,75 @@ class JoinReplicaMatchesTest {
                 .containsEntry("hub", null);
     }
 
+    @Test void retainedReplacementReadsBoundedPagesAndChecksEachModelRange() {
+        var prepared = mock(JoinReplicaPreparation.class);
+        var store = mock(MongoJoinResultStore.class);
+        var stores = mock(SrsStores.class);
+        var log = mock(SrsLogStore.class);
+        var models = mock(io.tapstate.spi.store.SrsModelStore.class);
+        when(prepared.results()).thenReturn(store);
+        when(prepared.stores()).thenReturn(stores);
+        when(prepared.matches()).thenReturn(mock(JoinReplicaMatches.class));
+        when(stores.log()).thenReturn(log);
+        when(stores.models()).thenReturn(models);
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
+        var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+        var source = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
+        var input = new JoinReplicaPreparation.Input(source, "src", "", "", "orders", "orders");
+        when(prepared.inputs()).thenReturn(Map.of("o", input));
+        var event = new MongoJoinResultStore.Event("orders", 2, 0);
+        when(store.beginEvent(event, -1)).thenReturn(true);
+        when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(4, 2, null, true));
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var current = Map.<String, Object>of("id", 42, "label", "replacement");
+        state.putFact("42", current);
+        var bounds = new io.tapstate.spi.store.SrsLogBounds(300, -1);
+        when(log.bounds(anyString())).thenReturn(bounds);
+        var reads = new ArrayList<Integer>();
+        when(log.readBatch(anyString(), anyLong(), anyInt())).thenAnswer(call -> {
+            long start = call.getArgument(1);
+            int size = call.getArgument(2);
+            reads.add(size);
+            var records = new LinkedHashMap<Long, SrsLogRecord>();
+            for (long seq = start; seq < start + size && seq <= 300; seq++) {
+                records.put(seq, new SrsLogRecord(null, io.tapstate.core.event.Op.INSERT, 9, null,
+                        seq == 257 ? current : Map.of("id", 7), seq < 80 ? 1 : 2, run.originalClaim(), 2));
+            }
+            return new io.tapstate.spi.store.SrsLogBatch(bounds, records);
+        });
+        var load = mock(JoinReplicaFullLoad.class);
+        when(load.fact(any(), any(), any())).thenReturn(true);
+        var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"),
+                row -> row.get("id").toString(), () -> {});
+        changes.accept(Envelope.delete(1, "orders", Map.of("id", 42), null).withOrder(new SourceOrder(2, 0)));
+        verify(load).fact("42", current, new MongoJoinResultStore.Event("orders", 2, 257));
+        verify(store).finishEvent(event);
+        assertThat(reads).hasSizeBetween(2, 5).allMatch(size -> size <= 256);
+        verify(models, atMost(10)).requireEvent(any(), anyString(), anyLong(), any());
+        String ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName("chain", "orders");
+        var first = new io.tapstate.spi.store.SrsModelKey("chain", "orders", "cache", 2, 1);
+        var second = new io.tapstate.spi.store.SrsModelKey("chain", "orders", "cache", 2, 2);
+        verify(models).requireEvent(first, ring, 79L, run.originalClaim());
+        verify(models).requireEvent(second, ring, 80L, run.originalClaim());
+        verify(models).requireEvent(second, ring, 257L, run.originalClaim());
+
+        clearInvocations(load, store);
+        var deletion = Envelope.delete(1, "orders", Map.of("id", 42), null).withOrder(new SourceOrder(2, 0));
+        var refused = ThreeLayerStorePort.refused();
+        doThrow(refused).when(models).requireEvent(second, ring, 80L, run.originalClaim());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion)).isSameAs(refused);
+        verifyNoInteractions(load);
+        verify(store, never()).finishEvent(any());
+
+        doReturn(new io.tapstate.spi.store.SrsLogBatch(bounds, Map.of()))
+                .when(log).readBatch(anyString(), eq(1L), anyInt());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(deletion))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
+        verifyNoInteractions(load);
+        verify(store, never()).finishEvent(any());
+    }
+
     private static JoinReplicaMatches.Dimension dimension(String table) {
         return dimension(table, mock(io.tapstate.spi.store.SrsReplicaControlStore.class));
     }

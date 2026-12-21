@@ -209,7 +209,7 @@
   },
   "TS0480052": {
     "message": "Source {source} table {table} has dependent pipelines: {pipelines}.",
-    "solution": "Stop the dependent pipelines before disabling the replica. Remove their dependency before changing its row key."
+    "solution": "Stop the dependent pipelines before disabling or rebuilding the replica. Remove their dependency before changing its row key."
   },
   "TS0480053": {
     "message": "Source {source} still has running shared consumers: {pipelines}.",

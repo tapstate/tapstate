@@ -119,8 +119,8 @@ final class NativeSrsReplicaTable {
             ReplayEvidence evidence, List<SrsReplicaTableRun.ReplayEvent> events) {
         String identity = rows.identityField();
         var requested = events.stream().map(SrsReplicaTableRun.ReplayEvent::item)
-                .filter(item -> rows.acceptsDelta(item.rowDelta()) && item.after() != null)
-                .map(item -> item.after().get(identity)).filter(Objects::nonNull).distinct().toList();
+                .filter(item -> rows.acceptsDelta(item.rowDelta()) && item.after() != null && item.after().containsKey(identity))
+                .map(item -> item.after().get(identity)).distinct().toList();
         var present = new HashSet<String>();
         if (!requested.isEmpty()) {
             controls.precedingKeys(current, requested).forEach(key -> present.add(batchKey(key)));
@@ -154,7 +154,7 @@ final class NativeSrsReplicaTable {
             try {
                 if (rows.acceptsDelta(item.rowDelta())) {
                     Object key = item.after() == null ? null : item.after().get(identity);
-                    resolved.add(List.of(rows.replayDelta(row, item.rowDelta(), key != null && present.contains(batchKey(key)))));
+                    resolved.add(List.of(rows.replayDelta(row, item.rowDelta(), present.contains(batchKey(key)))));
                     continue;
                 }
                 var keys = selected.get(event.sequence());

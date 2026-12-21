@@ -37,6 +37,24 @@ class SrsReplicaRowsTest {
                 .contains(Map.of("picked", source));
     }
 
+    @Test void explicitNullIdentityRetainsSparseAssignmentsButMissingIdentityIsRejected() {
+        var rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
+        var delta = new io.tapstate.core.event.RowDelta(ID, List.of("name"), List.of("obsolete"));
+        var after = new LinkedHashMap<String, Object>();
+        after.put(ID, null);
+        after.put("name", "new");
+        after.put("other", "later");
+        var event = Envelope.update(1, "orders", null, after, null);
+        var write = rows.replayDelta(event, delta, true);
+        assertThat(write.before()).containsOnlyKeys(ID).containsEntry(ID, null);
+        assertThat(write.after()).containsOnlyKeys(ID, "name").containsEntry(ID, null).containsEntry("name", "new");
+        assertThat(write.removed()).containsExactly("obsolete");
+        assertFailure(() -> rows.replayDelta(event, delta, false), SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE);
+        after.remove(ID);
+        var missing = Envelope.update(2, "orders", null, after, null);
+        assertFailure(() -> rows.replayDelta(missing, delta, true), SrsReplicaRows.Reason.UPDATE_KEY_UNPROVEN);
+    }
+
     @Test void aStableSourceKeyCanDifferFromThePhysicalReplicaIdentity() {
         var rows = new SrsReplicaRows(TARGET, List.of("id"), ID, PRESERVED);
         var original = Map.<String, Object>of("id", 2, "name", "bo");

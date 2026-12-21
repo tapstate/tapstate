@@ -171,7 +171,7 @@ public final class SrsReplicaRows {
             }
             assignment.put(field, event.after().get(field));
         }
-        return new Envelope(Op.UPDATE, event.ts(), target, Map.of(identityField, key), assignment, null,
+        return new Envelope(Op.UPDATE, event.ts(), target, Collections.singletonMap(identityField, key), assignment, null,
                 event.positions(), new LinkedHashSet<>(delta.removals()));
     }
 

@@ -21,6 +21,7 @@ import java.util.function.Function;
 
 /** One ordered writer settles a complete original event before its caller may release a position. */
 final class JoinReplicaChanges {
+    private static final int LOOKAHEAD_PAGE = 128;
     private final JoinReplicaPreparation prepared;
     private final JoinReplicaFullLoad load;
     private final JoinStores state;
@@ -166,23 +167,49 @@ final class JoinReplicaChanges {
         if (results.checkpoint().scan() <= 1 || results.origin(key).isPresent()) return null;
         String ring = SrsRingbuffer.ringName(input.binding().run().miningChainId(), input.table());
         long through = prepared.stores().log().bounds(ring).largestSequence();
-        for (long sequence = event.sequence() + 1; sequence <= through; sequence++) {
-            var row = retained(input, sequence);
-            if (row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && current.equals(row.after()))
-                return new Event(event.stream(), row.epoch(), sequence);
+        long cursor = event.sequence();
+        while (cursor < through) {
+            guard.run();
+            int count = (int) Math.min(LOOKAHEAD_PAGE, through - cursor);
+            var page = prepared.stores().log().readBatch(ring, cursor + 1, count).records();
+            long end = cursor + count;
+            long first = cursor + 1;
+            while (cursor < end) {
+                var row = page.get(++cursor);
+                if (row == null) throw unavailable();
+                boolean found = row.op() == Op.INSERT && key.equals(identity.apply(row.after())) && current.equals(row.after());
+                // Each model has one contiguous effective range. Prove both ends of every
+                // run with identical coordinates, including the exact replacement if found.
+                if (cursor == first) verifyModel(input, ring, cursor, row);
+                if (found || cursor == end || !sameModel(row, page.get(cursor + 1))) {
+                    if (cursor != first) verifyModel(input, ring, cursor, row);
+                    if (found) return new Event(event.stream(), row.epoch(), cursor);
+                    first = cursor + 1;
+                }
+            }
         }
         return null;
+    }
+
+    private static boolean sameModel(SrsLogRecord row, SrsLogRecord next) {
+        return next != null && row.epoch() == next.epoch() && row.schemaVer() == next.schemaVer()
+                && java.util.Objects.equals(row.captureFence(), next.captureFence());
     }
 
     private SrsLogRecord retained(JoinReplicaPreparation.Input input, long sequence) {
         var run = input.binding().run();
         String ring = SrsRingbuffer.ringName(run.miningChainId(), input.table());
         var record = prepared.stores().log().readBatch(ring, sequence, 1).records().get(sequence);
+        verifyModel(input, ring, sequence, record);
+        return record;
+    }
+
+    private void verifyModel(JoinReplicaPreparation.Input input, String ring, long sequence, SrsLogRecord record) {
         if (record == null || record.epoch() < 1 || record.captureFence() == null) throw unavailable();
+        var run = input.binding().run();
         var key = new SrsModelKey(run.miningChainId(), input.table(), run.scope().cacheIncarnation(),
                 record.epoch(), record.schemaVer());
         prepared.stores().models().requireEvent(key, ring, sequence, record.captureFence());
-        return record;
     }
 
     private void settle(String key, Map<String, Object> image, Event origin) {
