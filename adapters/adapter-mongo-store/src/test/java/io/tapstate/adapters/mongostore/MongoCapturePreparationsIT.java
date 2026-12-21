@@ -167,6 +167,8 @@ class MongoCapturePreparationsIT {
             var handoff = new CapturePreparationRequest(request.pipeline(), request.originalPipeline(), f.node,
                     "input", request.inputs(), new CapturePreparationRequest.SharedArtifact(hash, 1L));
             assertThat(captures.isNewSharedCapture(handoff, versionedId)).isFalse();
+            var unprepared = SourceCaptureIdentity.versionedSharedChain(chain, hash, "flow:1:1");
+            assertThat(captures.isNewSharedCapture(handoff, SourceCaptureIdentity.sharedCapture(unprepared))).isFalse();
             assertCode(() -> captures.isNewSharedCapture(f.request, capture), IoError.PIPELINE_INTENT_FENCED);
             assertThat(f.controls().countDocuments()).isZero();
             assertThat(SystemCollections.PDK_NOTE_SCOPES.on(f.config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();

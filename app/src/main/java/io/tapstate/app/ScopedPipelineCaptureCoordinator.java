@@ -913,7 +913,6 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     || !(readStart(inputs.pipeline(), reference) instanceof StartFrom.At at)
                     || !at.instant().isBefore(execution.clock().instant())) continue;
             if (stores.recoveryPinned().test(session.original.scope())) return;
-            if (session.selection.previous(id, PipelineNode.Purpose.CAPTURE) != null) continue;
             var source = inputs.sources().get(reference.id());
             if (isFreshSharedCapture(session, inputs, node, reference, source)) {
                 requireSession(session);
@@ -944,6 +943,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private boolean isFreshSharedCapture(Session session, CaptureInputs inputs, WorkloadClaimFence node,
             SourceRef reference, SourceResource source) {
         var binding = session.selection.binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        if (previous != null && (binding == null || previous.chainId() == null
+                || previous.chainId().equals(binding.chainId()))) return false;
         var chain = PipelineSourceConfig.chain(reference, source);
         CapturePreparationRequest.SharedArtifact artifact = null;
         if (binding == null) {
@@ -953,10 +955,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     id -> stores.configuration().read(stores.scope(), id),
                     () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers()).isPresent()) return false;
         } else {
-            if (!chain.equals(binding.chainId())) {
+            if (previous != null || !chain.equals(binding.chainId())) {
                 if (!chain.equals(binding.baseSharedChain())) return false;
-                artifact = new CapturePreparationRequest.SharedArtifact(binding.sha256(), null);
-                chain = SourceCaptureIdentity.versionedSharedChain(chain, binding.sha256(), null);
+                Long revision = previous == null ? null : session.selection.intentRevision();
+                artifact = new CapturePreparationRequest.SharedArtifact(binding.sha256(), revision);
+                chain = SourceCaptureIdentity.versionedSharedChain(chain, binding.sha256(),
+                        revision == null ? null : PipelineConnectorExecutions.discriminator(session.original.scope(), revision));
             }
             if (!chain.equals(binding.chainId()) || !SourceCaptureIdentity.sharedCapture(chain).equals(binding.captureId())) return false;
         }

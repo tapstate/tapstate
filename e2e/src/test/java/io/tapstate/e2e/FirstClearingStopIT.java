@@ -18,6 +18,7 @@ import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelinePreparation;
+import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.DockerGate;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -243,6 +244,51 @@ class FirstClearingStopIT {
             assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
             assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
             assertThat(documents.miningChainIds()).hasSize(1);
+        }
+    }
+
+    @Test
+    void aPastStartOnAnArtifactSwitchLeavesOnlyTheOriginalSharedChain(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,priority\n1,Low\n");
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage); var mongo = MongoClients.create(storage.configurationUri())) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input);
+            var peerTarget = Workspaces.targetYaml("other", Files.createDirectory(directory.resolve("other")));
+            control.apply(Map.of("input.tap.yml", source, "other.tap.yml", peerTarget,
+                    "peer.tap.yml", sharedCdc("peer", TABLE, "latest").replace("output", "other")));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
+
+            // The timestamp is inside the peer's history. The new artifact will have no history of its own.
+            var target = Workspaces.targetYaml("output", Files.createDirectory(directory.resolve("output")));
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().toString())));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+            var original = documents.miningChainIds();
+            assertThat(original).hasSize(1);
+            var chain = original.iterator().next();
+            var consumer = SrsConsumerId.of(PIPELINE, "input").value();
+            CdcRecoveryFixture.change(input, 1, TABLE, "2", "", "High");
+            CdcRecoveryFixture.heartbeat(input, 2);
+            Await.until("the original reader to acknowledge a handoff position", Duration.ofSeconds(45),
+                    () -> documents.consumerOffset(chain, consumer).get("progress", Document.class).get("sinkAcked") != null,
+                    () -> documents.consumerOffset(chain, consumer).toString());
+            control.stop(PIPELINE, false);
+            Await.until("the reader to stop", () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("state")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildVersionInto(Files.createDirectory(directory.resolve("upgrade")), "2.0")));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            assertThat(documents.miningChainIds()).isEqualTo(original);
+            assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isOne();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(config).countDocuments(new Document("ownerKind", "CHAIN"))).isOne();
         }
     }
 

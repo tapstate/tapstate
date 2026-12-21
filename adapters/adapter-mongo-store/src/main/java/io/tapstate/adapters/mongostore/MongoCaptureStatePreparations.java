@@ -241,7 +241,6 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
 
     @Override public boolean isNewSharedCapture(CapturePreparationRequest request, String captureId) {
         var artifact = request.sharedArtifact();
-        if (artifact != null && artifact.handoffIntentRevision() != null) return false;
         return transaction(session -> {
             var scope = scopeOf(request.pipeline());
             var creation = creationScope(session, request.pipeline(), scope);
@@ -251,13 +250,33 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (!(reference instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())
                     || pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY) return false;
             var canonical = PipelineSourceConfig.chain(reference, verified.sources().get(reference.id()));
-            var chain = artifact == null ? canonical : SourceCaptureIdentity.versionedSharedChain(canonical, artifact.sha256(), null);
+            var chain = captureChain(canonical, request);
             if (!SourceCaptureIdentity.sharedCapture(chain).equals(captureId)) return false;
+            if (artifact != null && artifact.handoffIntentRevision() != null) {
+                if (!handoffCandidate(creation.mapping(), request, captureId, chain)) return false;
+                requireHandoffIntent(session, request);
+            }
             if (sharedHistory(session, scope, captureId) != null) return false;
             var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain, RequiredNoteOwner.Kind.CHAIN, chain, 0);
             artifacts.configurationNotes().inspectSharedOrigin(session, owner, false);
             return true;
         });
+    }
+
+    private static String captureChain(String canonical, CapturePreparationRequest request) {
+        var artifact = request.sharedArtifact();
+        if (artifact == null) return canonical;
+        var scope = request.pipeline();
+        var revision = artifact.handoffIntentRevision();
+        return SourceCaptureIdentity.versionedSharedChain(canonical, artifact.sha256(),
+                revision == null ? null : scope.pipelineId() + ":" + scope.stateGeneration() + ":" + revision);
+    }
+
+    private void requireHandoffIntent(ClientSession session, CapturePreparationRequest request) {
+        var intent = new MongoPipelineIntentStore(client, database, cluster, bindings)
+                .loadRetainedInTransaction(session, request.pipeline().pipelineId()).orElseThrow(MongoCaptureStatePreparations::fenced);
+        if (intent.deleted() || intent.intentRevision() != request.sharedArtifact().handoffIntentRevision()
+                || !intent.scope().equals(request.pipeline())) throw fenced();
     }
 
     private MongoPipelineStatePreparations.VerifiedInputs verifiedCaptureInputs(
@@ -302,16 +321,9 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             };
             var sharedArtifact = request.sharedArtifact();
             if (sharedArtifact != null && mode != CapturePreparation.Mode.SHARED_SRS) throw fenced();
-            if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null) {
-                var intent = new MongoPipelineIntentStore(client, database, cluster, bindings)
-                        .loadRetainedInTransaction(session, request.pipeline().pipelineId()).orElseThrow(MongoCaptureStatePreparations::fenced);
-                if (intent.deleted() || intent.intentRevision() != sharedArtifact.handoffIntentRevision()
-                        || !intent.scope().equals(request.pipeline())) throw fenced();
-            }
+            if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null) requireHandoffIntent(session, request);
             String artifactHash = sharedArtifact == null ? null : sharedArtifact.sha256();
-            String chain = sharedArtifact == null ? canonical : SourceCaptureIdentity.versionedSharedChain(canonical, artifactHash,
-                    sharedArtifact.handoffIntentRevision() == null ? null
-                            : pipeline.id() + ":" + request.pipeline().stateGeneration() + ":" + sharedArtifact.handoffIntentRevision());
+            String chain = captureChain(canonical, request);
             var tables=request.inputs().selectedTables().get(reference.binding());
             String capture=switch(mode){
                 case SHARED_SRS -> SourceCaptureIdentity.sharedCapture(chain);
@@ -503,17 +515,21 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
     }
 
     static boolean handoffCandidate(Document mapping, CapturePreparationRequest request, CapturePreparation retained) {
+        return !retained.replacement() && retained.canonicalChainId().startsWith("mcv-")
+                && handoffCandidate(mapping, request, retained.captureId(), retained.chainId());
+    }
+
+    private static boolean handoffCandidate(Document mapping, CapturePreparationRequest request, String captureId, String chain) {
         var artifact = request.sharedArtifact();
-        if (artifact == null || artifact.handoffIntentRevision() == null || retained.replacement()
-                || !retained.canonicalChainId().startsWith("mcv-")) return false;
+        if (artifact == null || artifact.handoffIntentRevision() == null) return false;
         var bindings = MongoPipelineStateMappings.connectorBindings(mapping).orElse(null);
         if (bindings == null || !bindings.scope().equals(request.pipeline()) || bindings.handoff() == null
                 || bindings.handoff().phase() != ConnectorRunBindings.Phase.PREPARED
                 || bindings.handoff().intentRevision() != artifact.handoffIntentRevision()) return false;
         return bindings.handoff().candidates().stream().anyMatch(candidate ->
                 candidate.purpose() == PipelineNode.Purpose.CAPTURE && request.sourceId().equals(candidate.nodeId())
-                && artifact.sha256().equals(candidate.sha256()) && retained.captureId().equals(candidate.captureId())
-                && retained.chainId().equals(candidate.chainId()));
+                && artifact.sha256().equals(candidate.sha256()) && captureId.equals(candidate.captureId())
+                && chain.equals(candidate.chainId()));
     }
 
     private SourceRef verifiedReference(ClientSession session,String pipelineId,String pipelineHash,String sourceId) {
