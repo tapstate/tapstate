@@ -200,6 +200,7 @@
     "io.tapstate.e2e.ThreeLayerSharedCaptureIT": 554.803,
     "io.tapstate.e2e.ThreeLayerSourceModelRestartIT": 120.027,
     "io.tapstate.e2e.ValidationAdmissionKeepsPipelineObservationIT": 83.265,
+    "io.tapstate.e2e.ValidationMultiTaskApiIT": 18.03,
     "io.tapstate.e2e.ViewEventAgeIT": 83.953,
     "io.tapstate.e2e.ViewsListOnlyShapeOutputsIT": 86.813,
     "io.tapstate.e2e.WatchRedrawsIT": 42.343,
