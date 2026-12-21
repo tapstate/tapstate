@@ -21,6 +21,10 @@ if [[ -z "$distribution" || ! -x "$maven_home/bin/mvn" ]] ||
   exit 1
 fi
 
-printf '%s\n' "$maven_home/bin" >> "$GITHUB_PATH"
-printf 'MAVEN_HOME=%s\n' "$maven_home" >> "$GITHUB_ENV"
+# The wrapper hashes the download URL into its cache path. Give both mirrors
+# the same Maven home so a retry on one shard preserves the build inputs.
+ci_home="$RUNNER_TEMP/tapstate-ci-maven/apache-maven-$distribution"
+ln -sfn "$maven_home" "$ci_home"
+printf '%s\n' "$ci_home/bin" >> "$GITHUB_PATH"
+printf 'MAVEN_HOME=%s\n' "$ci_home" >> "$GITHUB_ENV"
 printf '%s\n' "$version_output"
