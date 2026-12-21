@@ -1303,11 +1303,13 @@ class MongoCachePipelineRebuildsIT {
 
     @Test void clearingRebuildIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline() {
         withFixture(f -> {
-            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> { });
+            var third = neverDeletedGenerationWithEarlierMarker(f, true, (marker, update) -> { });
+            assertThat(third.request().intent().desired().purgeState()).isTrue();
             assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
             assertThat(f.mapping()).containsEntry("phase", "REBUILDING")
                     .containsEntry("operationId", third.request().operationId())
                     .containsEntry("stateGeneration", 3L);
+            assertThat(f.mapping().get("stateRebuild", Document.class)).containsEntry("formatVersion", 2);
             assertThat(f.rebuilds().originalDirectSources(third, f.node)).isEmpty();
 
             var completed = f.configuration.rebuilds().complete(f.rebuilds().prepare(third, f.node, TTL, AT));
@@ -1318,11 +1320,33 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void nonClearingRebuildRejectsAnEarlierGenerationMarkerWithoutRetirement() {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, false, (marker, update) -> { });
+            assertThat(third.request().intent().desired().purgeState()).isFalse();
+            assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
+            assertThat(f.mapping().get("stateRebuild", Document.class)).containsEntry("formatVersion", 1);
+            var before = f.snapshot();
+            assertThatThrownBy(() -> f.rebuilds().originalDirectSources(third, f.node))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("id", "flow").containsEntry("field", "pipeline-rebuild");
+                    });
+            assertThatThrownBy(() -> f.rebuilds().prepare(third, f.node, TTL, AT))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("id", "flow").containsEntry("field", "pipeline-rebuild");
+                    });
+            assertThat(f.snapshot()).isEqualTo(before);
+            f.configuration.rebuilds().requirePending(third);
+        });
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"checkpointEpoch", "runtimeWriteFence", "claimGeneration", "pipelineRetirement"})
     void clearingRebuildRejectsAnEarlierGenerationMarkerThatDoesNotPrecedeTheLiveRow(String damage) {
         withFixture(f -> {
-            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, true, (marker, update) -> {
                 switch (damage) {
                     case "checkpointEpoch" -> marker.put("checkpointEpoch", f.state().getLong("epoch"));
                     case "runtimeWriteFence" -> marker.put("runtimeWriteFence", f.state().getLong("runtimeWriteFence"));
@@ -1331,6 +1355,7 @@ class MongoCachePipelineRebuildsIT {
                     default -> update.append("pipelineRetirement", null);
                 }
             });
+            assertThat(third.request().intent().desired().purgeState()).isTrue();
             var before = f.snapshot();
             assertCode(() -> f.rebuilds().prepare(third, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
             assertThat(f.snapshot()).isEqualTo(before);
@@ -1338,18 +1363,33 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    private static void requestClearingStop(Fixture f) {
+        var current = f.configuration.intents().load("flow").orElseThrow();
+        var clearing = new DesiredState("flow", PipelineState.STOPPED, current.desired().revision(), true);
+        assertThat(f.configuration.intents().compareAndSet(current.scope(), current.intentRevision(), clearing)).isTrue();
+    }
+
     /**
-     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third,
-     * and restores the marker left by the first replacement onto the generation 3 claim row.
+     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third
+     * with the requested clearing intent, and restores the marker left by the first replacement onto the
+     * generation 3 claim row.
      */
-    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f,
+    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f, boolean thirdClearing,
             java.util.function.BiConsumer<Document, Document> damage) {
+        requestClearingStop(f);
         var first = f.pending(0);
+        assertThat(first.request().intent().desired().purgeState()).isTrue();
         f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
         var earlier = new Document(f.claim().get("pipelineRebuild", Document.class));
+        requestClearingStop(f);
         var second = f.pending(f.state().getLong("epoch"));
+        assertThat(second.request().intent().desired().purgeState()).isTrue();
         f.configuration.rebuilds().complete(f.rebuilds().prepare(second, f.node, TTL, AT));
+        if (thirdClearing) {
+            requestClearingStop(f);
+        }
         var third = f.pending(f.state().getLong("epoch"));
+        assertThat(third.request().intent().desired().purgeState()).isEqualTo(thirdClearing);
         var update = new Document();
         damage.accept(earlier, update);
         f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", update.append("pipelineRebuild", earlier)));
