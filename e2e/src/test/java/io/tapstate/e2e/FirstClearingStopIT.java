@@ -18,7 +18,6 @@ import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelinePreparation;
-import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.testsupport.DockerGate;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -54,7 +53,7 @@ class FirstClearingStopIT {
             FileEndpoints.replaceTable(input.resolve(table + ".csv"), "id,seq\n1,1\n");
         }
         try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
-                var documents = new NativeSrsDocuments(storage); var configuration = openConfiguration(storage)) {
+                var documents = new NativeSrsDocuments(storage)) {
             var control = login(storage, server);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             var source = Workspaces.cdcSourceYaml("input", input, List.of(TABLE, "items"), Map.of());
@@ -64,12 +63,10 @@ class FirstClearingStopIT {
             control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
             assertThat(documents.miningChainIds()).isEmpty();
             assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
-            observeCapture(configuration, documents, "rejected");
             control.stop(PIPELINE, true);
             Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
                     () -> control.pipelineStatus(PIPELINE).toString());
             assertCleared(control);
-            observeCapture(configuration, documents, "cleared");
 
             control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
                     PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
@@ -77,7 +74,6 @@ class FirstClearingStopIT {
             control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
                     "peer.tap.yml", sharedCdc("peer", "items", "latest")));
             var peer = startCdc(control, "peer");
-            observeCapture(configuration, documents, "after both starts");
             assertThat(List.of(retry, peer)).as("CDC after first shared window rejection: retry, new reader")
                     .containsExactly("CDC_READY", "CDC_READY");
         }
@@ -388,40 +384,21 @@ class FirstClearingStopIT {
     }
 
     private static String awaitCdc(ControlPlane control, String id) {
-        var began = Instant.now();
-        var waiting = new java.util.concurrent.atomic.AtomicBoolean();
-        var outcome = Await.answered("CDC readiness or a reported failure for " + id, Duration.ofSeconds(90), () -> {
+        return Await.answered("CDC readiness or a reported failure for " + id, Duration.ofSeconds(90), () -> {
             var status = control.pipelineStatus(id);
             if ("FAILED".equals(status.get("displayState")) && status.get("failure") instanceof Map<?, ?> failure)
                 return java.util.Optional.of((String) failure.get("code"));
             var progress = cdcProgress(control, id);
-            if (progress.get("active") instanceof List<?> active && active.stream()
-                    .anyMatch(row -> "WAITING_FOR_CAPTURE".equals(((Map<?, ?>) row).get("stage")))
-                    && waiting.compareAndSet(false, true)) System.out.println(id + " waiting " + progress);
             if (progress.get("milestones") instanceof List<?> entries && entries.stream()
                     .anyMatch(row -> "CDC_READY".equals(((Map<?, ?>) row).get("stage"))))
                 return java.util.Optional.of("CDC_READY");
             return java.util.Optional.empty();
         });
-        System.out.println(id + " " + outcome + " " + Duration.between(began, Instant.now()) + " " + cdcProgress(control, id));
-        return outcome;
     }
 
     private static Map<?, ?> cdcProgress(ControlPlane control, String id) {
         return (Map<?, ?>) JsonReader.parse(control.sourceRequest("GET", "/api/pipelines/" + id + "/run-progress",
                 null, null, 200).body());
-    }
-
-    private static void observeCapture(MongoConfigurationDomain configuration, NativeSrsDocuments documents, String phase) {
-        for (var chain : documents.miningChainIds()) {
-            var prepared = configuration.capturePreparations().read(documents.scope(), SourceCaptureIdentity.sharedCapture(chain));
-            var notes = configuration.requiredNotes();
-            var token = notes.open(new RequiredNoteOwner(documents.scope().bindingVersion(), "pdk.chain." + chain,
-                    RequiredNoteOwner.Kind.CHAIN, chain, 0));
-            System.out.println(phase + " " + prepared + " epoch=" + documents.chain(chain).get("epoch")
-                    + " consumers=" + documents.consumersOf(chain) + " generation=" + token.generation()
-                    + " origin=" + notes.originIfPresent(token).isPresent());
-        }
     }
 
     @Test
