@@ -77,7 +77,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             return new PreparedOperation(mapping.operationId(), false);
         }
         if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) throw fenced();
-        var preparation = settledSnap != null ? settledSnap.preparation()
+        var preparation = settledSnap != null && settledSnap.preparation() != null ? settledSnap.preparation()
                 : configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
         var checkpoint = resolveCheckpoint(scope, preparation, null);
         var intent = requireRest(scope, preparation, settledSnap, checkpoint);
