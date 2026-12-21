@@ -79,8 +79,7 @@ final class ConnectorJars {
     /** SRS release witnesses can use the locked connector without replacing the shard's upstream input. */
     static byte[] srsReleaseMongoBytes() throws IOException, NoSuchAlgorithmException {
         String supplied = System.getProperty("tapstate.e2e.srs-release-mongo-jar");
-        if (supplied == null) return bytesFor("mongodb");
-        byte[] bytes = Files.readAllBytes(Path.of(supplied));
+        byte[] bytes = supplied == null ? bytesFor("mongodb") : Files.readAllBytes(Path.of(supplied));
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         System.out.println("tapstate.srs-release-mongodb-sha256=" + digest);
         return bytes;

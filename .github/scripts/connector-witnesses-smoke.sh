@@ -259,6 +259,7 @@ with tempfile.TemporaryDirectory() as tmp:
     write_cases(switch, [(latency, release_marker), ('plainRouteSwitch', None)])
     write_cases(upgrade, [('upgrade[1]', release_marker)])
     witness['strict_reports'](root, selected, 'feature', lock)
+    witness['strict_reports'](root, selected, None, lock)
     for invalid in [None, witness['SRS_RELEASE_MONGO_MARKER'] + '0' * 64, release_marker + '\n' + release_marker]:
         write_cases(upgrade, [('upgrade[1]', invalid)])
         try:

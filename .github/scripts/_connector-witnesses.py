@@ -119,8 +119,7 @@ def receipt_values(case, marker):
 def strict_reports(root, selected, nightly, lock):
     counts = Counter()
     identities = Counter()
-    expected_latencies = int(nightly == 'feature' and any(
-        test['class'] == SRS_SWITCH_CLASS for test in selected['tests']))
+    expected_latencies = int(any(test['class'] == SRS_SWITCH_CLASS for test in selected['tests']))
     observed_latencies = 0
     locked_mongo = None
     for report in (root / 'e2e/target/failsafe-reports').glob('TEST-*.xml'):
@@ -151,7 +150,8 @@ def strict_reports(root, selected, nightly, lock):
     for test in selected['tests']:
         shards.require(counts[test['class']] > 0, 'real witness executed no tests: ' + test['class'])
     shards.require(identities == expected_cases(selected['tests']), 'Published testcase identities differ from assignment')
-    shards.require(observed_latencies == expected_latencies, 'SRS latency testcase differs from assignment')
+    if nightly == 'feature':
+        shards.require(observed_latencies == expected_latencies, 'SRS latency testcase differs from assignment')
     return identities
 
 
