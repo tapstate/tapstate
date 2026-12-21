@@ -578,6 +578,30 @@ class MongoCapturePreparationsIT {
         });
     }
 
+    @Test void delayedCancellationRetriesPreserveTheNextReservation() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var first = reserveUnopened(f, "late");
+            var pending = first.grant().cancellation(WorkloadClaimFence.from(first.old()));
+            var config = (MongoCaptureStatePreparations) f.configuration.capturePreparations();
+            var cache = (MongoCaptureCachePreparations) f.preparations();
+            cache.checkUnopened(pending);
+            config.beginCancellation(pending);
+            cache.removeUnopened(pending);
+
+            // Startup completes the interrupted cancellation before the original caller retries.
+            var capture = pending.birth().captureId();
+            assertThat(MongoCaptureCancellation.readForStartup(config, cache, f.scope, capture)).isEmpty();
+            var next = reserveUnopened(f, "next");
+            var before = f.snapshot();
+            assertCode(() -> cache.removeUnopened(pending), IoError.WORKLOAD_CLAIM_FENCED);
+            config.completeCancellation(pending);
+            assertThat(MongoCaptureCancellation.readForStartup(config, cache, f.scope, capture))
+                    .contains(next.grant().preparation());
+            assertThat(f.configuration.requiredNotes().open(next.notes().owner())).isEqualTo(next.notes());
+            assertThat(f.snapshot()).isEqualTo(before);
+        });
+    }
+
     @ParameterizedTest @ValueSource(strings={"owner", "member", "origin", "progress"})
     void cancellationCannotEraseChangedAuthorityOrProgress(String change) {
         withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
