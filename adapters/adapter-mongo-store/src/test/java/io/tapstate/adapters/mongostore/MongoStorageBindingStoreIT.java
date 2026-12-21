@@ -344,7 +344,7 @@ class MongoStorageBindingStoreIT {
             var initial = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE, source("atlas-store", "master"));
             f.domain.bindings().complete(SCOPE);
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
-                f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)));
+                assertThat(f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)))).isFalse();
                 assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
                 assertThat(diagnostics.snapshot()).containsEntry("complete", true);
             }
@@ -356,9 +356,17 @@ class MongoStorageBindingStoreIT {
                 assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
                 assertThat(diagnostics.snapshot()).containsEntry("complete", true);
             }
+            var recoveries = f.domain.recoveryCommands();
+            var srsManifest = new StorageRecoveryCommands.Manifest(
+                    new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER, Set.of()),
+                    Set.of(), Map.of(), "a".repeat(64), f.revision());
+            var confirmed = recoveries.confirm(recoveries.plan(initial.preparation().authScope(), srsManifest, null, null));
+            assertThat(f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)))).isTrue();
+            recoveries.complete(recoveries.start(confirmed));
+            assertThat(f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)))).isFalse();
             SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
                     new Document("$set", new Document("body", "broken-business-definition")));
-            f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)));
+            assertThat(f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)))).isFalse();
             assertThatThrownBy(f.domain.bindings()::load).isInstanceOf(TapstateException.class);
             String next = UUID.randomUUID().toString();
             SystemCollections.STORAGE_RECOVERY.on(f.database).updateOne(new Document("_id", "cluster"),

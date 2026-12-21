@@ -74,7 +74,9 @@ class CloudStorageContinuationTest {
             when(bindings.complete(SETUP)).thenAnswer(ignored -> { phase.set(StorageSetupStateStore.Phase.COMPLETE); return binding; });
             var artifacts = mock(ArtifactStore.class); when(configuration.artifacts()).thenReturn(artifacts);
             when(artifacts.get("atlas-store")).thenReturn(Optional.of(source));
-            when(cache.cloudSessions(PREPARATION.authScope())).thenReturn(mock(CloudSessionStore.class));
+            var cloudSessions = mock(CloudSessionStore.class);
+            when(cache.cloudSessions(PREPARATION.authScope())).thenReturn(cloudSessions);
+            when(cache.cloudSessions(eq(PREPARATION.authScope()), any(MongoReadBudget.class))).thenReturn(cloudSessions);
             when(target.identity(any())).thenReturn(new StorageSetupService.ConnectorIdentity("a".repeat(64), "b".repeat(64)));
             var open = configurations.when(() -> MongoConfigurationDomain.openForBusinessStartup(
                     any(MongoConnectionSettings.class), eq("cluster")));
@@ -593,6 +595,127 @@ class CloudStorageContinuationTest {
             assertThat(f.root.runtime().business()).isEmpty();
             verify(business).close();
             assertThatCode(f.root.managedAuthentication().requireActive()::run).doesNotThrowAnyException();
+        }
+    }
+
+    @Test void steadyStateManagedAndRequestAuthenticationSkipRedundantContinuation() {
+        try (var f = new Fixture()) {
+            var business = f.business();
+            f.continueWith(business);
+            var provider = new StorageRootConfiguration().managedAuthenticationContexts(f.root);
+            clearInvocations(f.configuration, f.cache, f.states);
+            f.root.managedAuthentication();
+            verify(f.configuration, times(1)).requireAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class));
+            verify(f.cache, times(1)).loadAuthScope(eq(PREPARATION.authScope()), any(MongoReadBudget.class));
+            verifyNoInteractions(f.states);
+
+            clearInvocations(f.configuration, f.cache, f.states);
+            var readOnly = provider.currentReadOnly();
+            readOnly.requireActive().run();
+            verify(f.configuration, times(2)).requireRequestAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class));
+            verify(f.cache, times(2)).loadRequestAuthScope(eq(PREPARATION.authScope()), any(MongoReadBudget.class));
+            verify(f.cache, times(1)).cloudSessions(eq(PREPARATION.authScope()), any(MongoReadBudget.class));
+            verify(f.configuration, never()).requireAuthenticationPublished(any(), any(MongoReadBudget.class));
+            verify(f.cache, never()).loadAuthScope(any(), any(MongoReadBudget.class));
+            verifyNoInteractions(f.states);
+
+            clearInvocations(f.configuration, f.cache, f.states);
+            provider.currentActive();
+            provider.current();
+            verify(f.configuration, times(2)).requireAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class));
+            verifyNoInteractions(f.states);
+        }
+    }
+
+    @Test void nonSteadyStatesStillScheduleAuthenticationContinuationWhenSelected() {
+        try (var f = new Fixture()) {
+            f.phase.set(StorageSetupStateStore.Phase.COMPLETE);
+            var available = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var business = f.business();
+            when(business.available()).thenAnswer(ignored -> available.get());
+            doThrow(StorageRuntime.unavailable()).doNothing().when(business).start();
+            f.root.loadExisting(ignored -> business);
+            assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.AUTH_READY);
+
+            clearInvocations(f.configuration, f.cache, f.states);
+            f.root.managedRequestAuthentication();
+            assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);
+            assertThat(f.root.runtime().businessStarted()).isTrue();
+            verify(f.states, atLeastOnce()).load();
+
+            clearInvocations(f.states, f.configuration);
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryQueued", true);
+            f.root.managedRequestAuthentication();
+            verify(f.configuration, times(1)).recoveryCommands();
+            verifyNoInteractions(f.states);
+
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryQueued", false);
+            var recoveryFailureType = java.util.Arrays.stream(StorageRoot.class.getDeclaredClasses())
+                    .filter(type -> type.getSimpleName().equals("RecoveryFailure"))
+                    .findFirst().orElseThrow();
+            var ctor = recoveryFailureType.getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            clearInvocations(f.states, f.configuration);
+            try {
+                org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryFailure",
+                        ctor.newInstance(null, StorageRuntime.unavailable()));
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+            f.root.managedRequestAuthentication();
+            verify(f.configuration, times(1)).recoveryCommands();
+            verifyNoInteractions(f.states);
+
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryFailure", null);
+            clearInvocations(f.states, f.configuration);
+            // Durable cross-node recovery observed in the request authority snapshot wakes recovery without a full audit.
+            when(f.configuration.requireRequestAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class)))
+                    .thenReturn(true);
+            f.root.managedRequestAuthentication();
+            verify(f.configuration, times(1)).recoveryCommands();
+            verifyNoInteractions(f.states);
+
+            // Once the authority snapshot reports idle recovery again, steady-state requests skip continuation completely.
+            clearInvocations(f.states, f.configuration);
+            when(f.configuration.requireRequestAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class)))
+                    .thenReturn(false);
+            f.root.managedRequestAuthentication();
+            verify(f.configuration, never()).recoveryCommands();
+            verifyNoInteractions(f.states);
+
+            clearInvocations(f.states);
+            available.set(false);
+            f.root.managedRequestAuthentication();
+            verify(f.states, atLeastOnce()).load();
+        }
+    }
+
+    @Test void authenticationContinuationPropagatesCodedRuntimeErrorAndCheckedCauses() {
+        try (var f = new Fixture()) {
+            f.phase.set(StorageSetupStateStore.Phase.COMPLETE);
+            var coded = StorageRuntime.unavailable();
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(coded));
+            assertThatThrownBy(f.root::managedRequestAuthentication).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+
+            var runtimeFailure = new IllegalArgumentException("continuation-boom");
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(runtimeFailure));
+            assertThatThrownBy(f.root::managedRequestAuthentication).isSameAs(runtimeFailure);
+
+            var error = new AssertionError("continuation-error");
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(error));
+            assertThatThrownBy(f.root::managedRequestAuthentication).isSameAs(error);
+
+            var checked = new java.io.IOException("continuation-io");
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(checked));
+            assertThatThrownBy(f.root::managedRequestAuthentication)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("authentication continuation failed")
+                    .hasCause(checked);
         }
     }
 }

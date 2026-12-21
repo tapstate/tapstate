@@ -215,15 +215,24 @@ class CloudCatalogConfigLatencyIT {
                     "command", group.get("command"), "count", count));
             assertThat(((Number) group.get("failures")).longValue()).isZero();
         }
+        long totalCommands = ((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).longValue();
         assertThat(configCommands).isPositive();
         if (path.equals("/api/cluster/context") || path.equals("/api/auth/me")) {
-            long pipelineChecks = groups.stream().filter(group -> "config".equals(group.get("domain"))
-                            && "find".equals(group.get("command")) && "pipelines".equals(group.get("collection")))
-                    .mapToLong(group -> ((Number) group.get("count")).longValue()).sum();
-            assertThat(pipelineChecks).as("initial and final full binding checks for " + path).isLessThanOrEqualTo(2);
+            assertThat(domainCommandCount(groups, "config", "find")).as("no full binding find audits for " + path).isZero();
+            assertThat(domainCommandCount(groups, "cache", "find")).as("no full cache auth-scope find for " + path).isZero();
+            assertThat(domainCommandCount(groups, "cache", "update")).as("no cache_identity write fence update for " + path).isZero();
+            assertThat(configCommands).as("request-scoped CONFIG commands for " + path).isLessThanOrEqualTo(3);
+            assertThat(totalCommands).as("request-scoped total Mongo commands for " + path).isLessThanOrEqualTo(16);
         }
         return new Sample(path, delayMillis, elapsed, configCommands,
-                ((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).longValue(), List.copyOf(groups));
+                totalCommands, List.copyOf(groups));
+    }
+
+    private static long domainCommandCount(List<Map<String, Object>> groups, String domain, String command) {
+        return groups.stream()
+                .filter(group -> domain.equals(group.get("domain")) && command.equals(group.get("command")))
+                .mapToLong(group -> ((Number) group.get("count")).longValue())
+                .sum();
     }
 
     private static void checkResponse(String path, Map<?, ?> body, PreparedNativeStore storage) {

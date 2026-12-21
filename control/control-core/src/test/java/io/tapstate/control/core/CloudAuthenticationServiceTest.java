@@ -448,6 +448,19 @@ class CloudAuthenticationServiceTest {
                 });
     }
 
+    @Test
+    void managedAuthenticationContextReadOnlyDefaultsToCurrentActive() {
+        var service = new CloudAuthenticationService((code, cluster) -> { throw new AssertionError("no exchange"); },
+                (jwt, target, audience) -> { throw new AssertionError("no JWT refresh"); }, sessions);
+        var checks = new AtomicInteger();
+        ManagedAuthenticationContext.Provider present = () -> new ManagedAuthenticationContext(service, checks::incrementAndGet);
+        assertThat(present.currentReadOnly().service()).isSameAs(service);
+        assertThat(checks).hasValue(1);
+
+        ManagedAuthenticationContext.Provider missing = () -> null;
+        assertThat(missing.currentReadOnly()).isNull();
+    }
+
     private static CloudLoginIdentity login(String jti, Instant expiry) {
         return new CloudLoginIdentity(DEPLOYMENT, "stable-user-a", jti, Scope.WRITE, expiry);
     }

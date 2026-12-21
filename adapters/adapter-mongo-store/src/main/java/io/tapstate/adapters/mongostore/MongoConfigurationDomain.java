@@ -2144,8 +2144,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     /** HTTP admission reads authentication authority without auditing business configuration. */
-    public void requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
-        requireOpen(); bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
+    public boolean requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
+        requireOpen();
+        return bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
     }
 
     /** Retains the current setup generation from the request's existing authority snapshot. */
