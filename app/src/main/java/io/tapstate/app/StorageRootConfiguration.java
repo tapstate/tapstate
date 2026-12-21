@@ -110,6 +110,8 @@ class StorageRootConfiguration {
 
             // StorageRoot verifies publication while selecting the owner and checks for replacement before returning.
             @Override public ManagedAuthenticationContext currentActive() { return current(); }
+
+            @Override public ManagedAuthenticationContext currentReadOnly() { return root.managedRequestAuthentication(); }
         };
     }
     @Bean ClusterIdentityService clusterIdentityService(StorageRoot root) {

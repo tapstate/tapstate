@@ -128,16 +128,6 @@ final class InProcessServer implements ServerHandle {
         return (String) org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, candidate);
     }
 
-    void inspectStorageNow() throws ReflectiveOperationException {
-        var business = nativeBusiness();
-        var field = business.getClass().getDeclaredField("storageInspection");
-        field.setAccessible(true);
-        var inspection = field.get(business);
-        var run = inspection.getClass().getDeclaredMethod("runOnce");
-        run.setAccessible(true);
-        run.invoke(inspection);
-    }
-
     /** Boots the assembly against the given store and returns once its surface is listening. */
     static InProcessServer start(String storeUri) {
         return start(storeUri, SharedMongo.OPERATOR_STATE_DATABASE);
@@ -459,6 +449,11 @@ final class InProcessServer implements ServerHandle {
     void awaitStopWorkerIdle(String pipeline) {
         ObservationWorkerFixture.awaitStopIdle(refreshedContexts.stream()
                 .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), pipeline);
+    }
+
+    void awaitAlertScanReady() {
+        ObservationWorkerFixture.awaitAlertScanReady(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList());
     }
 
     /** The real scheduled pass, for a case that controls its storage interleaving. */

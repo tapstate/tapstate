@@ -40,7 +40,7 @@ class CurrentUserController {
         Runnable active=()->{};
         if (AuthenticatedCaller.isCloudSession()) {
             var provider=contexts==null?null:contexts.getIfAvailable();
-            var original=provider==null?null:provider.currentActive();
+            var original=provider==null?null:provider.currentReadOnly();
             if(provider!=null&&original==null)throw CloudAuthenticationService.unavailable();
             if(original!=null)active=original.requireActive();
             CloudAuthenticationService service = original==null?cloud.getIfAvailable():original.service();

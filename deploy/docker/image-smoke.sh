@@ -105,70 +105,6 @@ trap 'cleanup' EXIT
 health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo gone; }
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]; }
 
-clear_failed_central_markers() {
-  local repository="$1" log_file="$2"
-  python3 - "$repository" "$log_file" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-repository, log_path = map(Path, sys.argv[1:])
-urls = {
-    url.rstrip("/").replace(":", r"\:")
-    for url in re.findall(
-        r"^\[ERROR\].*from/to central \(([^)]+)\)",
-        log_path.read_text(errors="replace"),
-        re.M,
-    )
-}
-if not urls or not repository.is_dir():
-    sys.exit(0)
-
-url_alt = "(?:" + "|".join(re.escape(u) for u in sorted(urls)) + ")"
-artifact_key_re = re.compile(
-    r"^(?:@default-[^=]+-)?" + url_alt + r"/?\.(?:lastUpdated|error)$"
-)
-metadata_key_re = re.compile(
-    r"^(?:central\.)?maven-metadata-central\.xml(?:/@default-[^=]+-" + url_alt + r"/?)?\.(?:lastUpdated|error)$"
-)
-
-def strip_failed_entries(marker, key_re):
-    lines = marker.read_text(errors="replace").splitlines(keepends=True)
-    has_error = False
-    for line in lines:
-        if "=" not in line or line.lstrip().startswith("#"):
-            continue
-        key, _, value = line.partition("=")
-        if key_re.match(key) and key.endswith(".error") and value.strip():
-            has_error = True
-            break
-    if not has_error:
-        return
-    kept = []
-    for line in lines:
-        if "=" in line and not line.lstrip().startswith("#"):
-            key, _, _ = line.partition("=")
-            if key_re.match(key):
-                continue
-        kept.append(line)
-    if any(line.strip() and not line.lstrip().startswith("#") for line in kept):
-        marker.write_text("".join(kept))
-    else:
-        marker.unlink()
-
-had_error = False
-for pattern, key_re in (("*.lastUpdated", artifact_key_re), ("resolver-status.properties", metadata_key_re)):
-    for marker in repository.rglob(pattern):
-        try:
-            strip_failed_entries(marker, key_re)
-        except OSError as exc:
-            print(f"Warning: could not update Maven marker {marker}: {exc}", file=sys.stderr)
-            had_error = True
-
-sys.exit(1 if had_error else 0)
-PY
-}
-
 run_image_maven() {
   local remaining attempt=1 max_attempts=3 status=0 delay=0 log_file="$WORK/image-smoke-maven.log"
   local maven_repo="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:-$HOME/.m2/repository}"
@@ -212,7 +148,7 @@ run_image_maven() {
     }; then
       return "$status"
     fi
-    if ! grep -Eq '^\[ERROR\].*from/to central \([^)]*\).*(Premature end of Content-Length|Connection reset|Read timed out|Connect timed out|Remote host terminated|Unexpected end of file|Connection closed|([Ss]tatus code|HTTP Status):[[:space:]]*(408|429|500|502|503|504)([^[:digit:]]|$))' "$log_file"; then
+    if ! python3 "$REPO_ROOT/.github/scripts/maven-transfer-retry.py" retryable "$log_file"; then
       return "$status"
     fi
     delay=$(( attempt * 5 ))
@@ -220,7 +156,7 @@ run_image_maven() {
     if (( remaining <= delay )); then
       return "$status"
     fi
-    if ! clear_failed_central_markers "$maven_repo" "$log_file"; then
+    if ! python3 "$REPO_ROOT/.github/scripts/maven-transfer-retry.py" clear "$maven_repo" "$log_file"; then
       red "Warning: failed to clear some Central retry markers; continuing retry" >&2
     fi
     bold "Transient Central transfer failure on Maven ${!#}; retrying in ${delay}s (attempt $((attempt + 1))/${max_attempts})"
@@ -281,6 +217,11 @@ COMPILER
       --release-version "$RELEASE_VERSION" \
       --output app/target/generated-resources/tapstate-web )
   ( cd "$REPO_ROOT" && run_image_maven mvn -pl app -am -DskipTests package )
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK:-} ]]; then
+    python3 "$REPO_ROOT/.github/scripts/connector-maven-inputs.py" snapshot-lock \
+      "$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY" "$WORK/snapshots-used.json"
+    cmp "$TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK" "$WORK/snapshots-used.json"
+  fi
   bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
   ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \
