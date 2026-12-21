@@ -708,7 +708,7 @@ class ActionsRunTest(unittest.TestCase):
                 accepted = "budget_cancellations" in prior
                 self.assertEqual("performance-budget-cancelled" if accepted else "report-missing", observed["status"])
                 card = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
-                self.assertIn("cancelled at its budget boundary" if accepted else "Report for this attempt missing", card)
+                self.assertIn("\u6027\u80fd\u6d4b\u8bd5\u8fbe\u5230\u65f6\u9650\uff0c\u5df2\u53d6\u6d88" if accepted else "\u672c\u6b21\u8fd0\u884c\u7f3a\u5c11\u62a5\u544a", card)
 
     def test_lost_committed_upload_cannot_undo_an_accepted_alert(self):
         now = datetime.fromisoformat("2026-11-23T15:00:00+00:00")
