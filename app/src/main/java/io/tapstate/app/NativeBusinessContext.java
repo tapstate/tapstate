@@ -1372,14 +1372,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     original -> !actuator.hasPendingSubmission(original.pipelineId()), owner.memberStorage::requireNode);
             var nativeRecheck = new NativeStoppedTerminalRecheck(owner.configuration, owner.original.cache(), engine,
                     plans, operators, owner.memberStorage::requireNode);
-            // Completion receipts belong to this process. A peer may still own asynchronous reporting.
-            StoppedTerminalRecheck stopped = cluster.getProfile() != ClusterProperties.Profile.SINGLE
-                    || hz.getDiscovery().getMode() != HazelcastProperties.DiscoveryMode.NONE ? null :
-                    (intent, checkpoint, original, tenure) -> {
-                        if (!NativeStoppedTerminalRecheck.localEvidence(member, membership, original)
-                                || !nativeRecheck.unchanged(intent, checkpoint, original, tenure)) return false;
-                        return NativeStoppedTerminalRecheck.localEvidence(member, membership, original);
-                    };
+            StoppedTerminalRecheck stopped = stoppedTerminalRecheck(cluster, hz, member, membership, nativeRecheck);
             var scope = owner.original.preparation().businessScope();
             var changes = owner.configuration.rebuilds();
             if (!(captures instanceof ScopedPipelineCaptureCoordinator scopedCaptures)) throw ThreeLayerStorePort.refused();
@@ -1388,14 +1381,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode), owner.configuration.keyMoveWindows()),
                     new PipelinePrivateNoteRetirement(owner.configuration.requiredNotes(), changes, connectors),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), owner.memberStorage::requireNode,
-                    (request, manifest) -> {
-                        owner.memberStorage.requireNode();
-                        var job = engine.captureRun(request.originalScope().pipelineId());
-                        if (job.isPresent() && (job.orElseThrow().isCarryingAJob()
-                                || manifest.isEmpty() || !job.orElseThrow().operatorManifest().equals(manifest.orElseThrow()))) throw ThreeLayerStorePort.refused();
-                        if (manifest.isPresent() && manifest.orElseThrow().executionIdentity() instanceof ExecutionFence original
-                                && scopedCaptures.hasCaptureForRetirement(request.originalScope(), request.originalClaim(), original)) throw ThreeLayerStorePort.refused();
-                    }, cluster.getWorkloadClaimTtl(), clock);
+                    (request, manifest) -> verifyRetirementIdle(owner.memberStorage::requireNode, engine, scopedCaptures, request, manifest),
+                    cluster.getWorkloadClaimTtl(), clock);
             var ports = new ScopedEngineLifecycleActuator.Ports(operators::prepare, operators::releaseHot,
                     rebuilds::rebuild, (original, command) -> plans.forRun(original, () -> {
                         owner.memberStorage.requireNode(); if (!ownership.proveClaim(original.scope(), command)) throw ThreeLayerStorePort.refused();
@@ -1431,7 +1418,49 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     .withStartAdmissionCheck(intent -> owner.context
                             .getBean(io.tapstate.control.core.PipelineStartService.class)
                             .acceptedCdcRefusal(StoredArtifacts.requirePipeline(owner.port.artifacts(), intent.scope().pipelineId()), intent))
-                    .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
+                    .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled())
+                    .withSettledStopCheck(settledStopIdleCheck(engine, actuator, scopedCaptures, plans));
+        }
+
+        static StoppedTerminalRecheck stoppedTerminalRecheck(ClusterProperties cluster, HazelcastProperties hz,
+                HazelcastInstance member, ClusterMembershipGate membership, StoppedTerminalRecheck nativeRecheck) {
+            // Completion receipts belong to this process. A peer may still own asynchronous reporting.
+            if (cluster.getProfile() != ClusterProperties.Profile.SINGLE
+                    || hz.getDiscovery().getMode() != HazelcastProperties.DiscoveryMode.NONE) return null;
+            return (intent, checkpoint, original, tenure) -> {
+                if (!NativeStoppedTerminalRecheck.localEvidence(member, membership, original)
+                        || !nativeRecheck.unchanged(intent, checkpoint, original, tenure)) return false;
+                return NativeStoppedTerminalRecheck.localEvidence(member, membership, original);
+            };
+        }
+
+        static void verifyRetirementIdle(Runnable requireNode, Engine engine,
+                ScopedPipelineCaptureCoordinator scopedCaptures, io.tapstate.spi.store.PipelineRebuildRequest request,
+                Optional<io.tapstate.runtime.engine.OperatorRunManifest> manifest) {
+            requireNode.run();
+            var job = engine.captureRun(request.originalScope().pipelineId());
+            if (job.isPresent() && (job.orElseThrow().isCarryingAJob()
+                    || manifest.isEmpty() || !job.orElseThrow().operatorManifest().equals(manifest.orElseThrow()))) {
+                throw ThreeLayerStorePort.refused();
+            }
+            if (manifest.isPresent() && manifest.orElseThrow().executionIdentity() instanceof ExecutionFence original
+                    && scopedCaptures.hasCaptureForRetirement(request.originalScope(), request.originalClaim(), original)) {
+                throw ThreeLayerStorePort.refused();
+            }
+        }
+
+        static java.util.function.Predicate<PipelineIntentScope> settledStopIdleCheck(Engine engine,
+                EngineLifecycleActuator actuator, ScopedPipelineCaptureCoordinator scopedCaptures,
+                HazelcastExecutionPlans plans) {
+            return intentScope -> {
+                var pipelineId = intentScope.pipelineId();
+                return !engine.isLost()
+                        && !actuator.hasPendingSubmission(pipelineId)
+                        && engine.captureRun(pipelineId).map(run -> run.status().isTerminal()).orElse(true)
+                        && !scopedCaptures.hasPipelineWork(pipelineId)
+                        && !scopedCaptures.hasScope(intentScope)
+                        && plans.noLivePlan(intentScope);
+            };
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,
                 PipelineActuationOwnership ownership, HazelcastExecutionPlans plans, HazelcastInstance member) {
