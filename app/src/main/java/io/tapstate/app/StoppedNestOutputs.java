@@ -20,7 +20,7 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
         NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations,
         List<SinkPreparationStore.Input> preparations,
         Map<SinkPreparationStore.Key, io.tapstate.spi.sink.TargetTable> physicalModels,
-        NestOutputReplay.InferredCutoff baseline) {
+        NestOutputReplay.InferredCutoff baseline, boolean rootOnlyStages) {
     @Override public String toString() {
         return "StoppedNestOutputs[step=" + step + ", inputs=" + confirmations.size() + "]";
     }
@@ -30,7 +30,7 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
         if (baseline != null) throw ThreeLayerStorePort.refused();
         var expected = Set.copyOf(compiled.outputs());
         return visitRoots(scan, (key, bytes, stages) -> {
-            var stored = NestOutputReplay.readStored(key, bytes, compiled.topology(), step, stages);
+            var stored = NestOutputReplay.readStored(key, bytes, compiled.topology(), step, stages, rootOnlyStages);
             var replay = stored.replay();
             if (!expected.equals(replay.targets())) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
             replay.positions().forEach((stream, point) ->

@@ -311,7 +311,7 @@ final class PipelineConnectorExecutions {
             var candidate = find(state.handoff().candidates(), node.id(), node.purpose());
             if (candidate != null && candidate.chainId() == null) {
                 var old = find(state.effective(), node.id(), node.purpose());
-                stagePrivate(candidate, old, node, fixed);
+                stagePrivate(candidate, old != null && old.chainId() != null ? null : old, node, fixed);
             }
         }
     }
@@ -435,7 +435,7 @@ final class PipelineConnectorExecutions {
         for (var old : from) {
             if (old.chainId() == null) continue;
             var replacement = find(retained, old.nodeId(), old.purpose());
-            if (replacement != null && old.chainId().equals(replacement.chainId())) continue;
+            if (replacement != null && (replacement.chainId() == null || old.chainId().equals(replacement.chainId()))) continue;
             var context = consumerContext(scope, old);
             // A prepared candidate may fail before its shared chain or consumer exists in CACHE.
             // Any existing membership (active or detached) still goes through find() to validate chain relations.
@@ -524,6 +524,13 @@ final class PipelineConnectorExecutions {
 
     private Binding select(PipelineIntentScope scope, long revision, Node node, Binding old,
             RequiredNoteStore fixed, Runnable guard) {
+        if (old != null && (node.canonicalSharedChain() == null) != (old.chainId() == null)) {
+            var origin = fixed.origin(old.notes());
+            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig()))
+                throw rebuildRequired(scope);
+            connectors.resolveRetained(fixed, old.notes(), origin);
+            return selectArtifactBinding(scope, revision, node, null, old.sha256(), fixed, guard);
+        }
         if (old == null && node.legacySharedChain() != null) {
             var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
             if (retained != null) return retained.binding();

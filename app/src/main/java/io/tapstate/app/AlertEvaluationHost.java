@@ -60,6 +60,7 @@ final class AlertEvaluationHost {
         var definition = binding.definition().validated(catalog);
         if (!(input instanceof AlertInput.Discontinuity)
                 && ((definition.metric()!=null)!=(input instanceof AlertInput.Metric)
+                || BuiltinAlarmTypes.SRS_LOG_GAP.equals(definition.typeId()) != (input instanceof AlertInput.SrsGap)
                 || CacheRtt.TYPE.equals(definition.typeId()) != (input instanceof AlertInput.CacheLatency)
                 || definition.typeId().equals("pipeline.observation-stale")!=(input instanceof AlertInput.Freshness))) {
             throw new TapstateException(AlertError.INVALID_CONFIGURATION,Map.of("field","alertInput","reason","provider-type-mismatch"),null);
@@ -116,6 +117,9 @@ final class AlertEvaluationHost {
                             : next.equals(validation) && !repeatsPendingValidation(original, next, fact))) return Result.IGNORED;
                     validation=next;
                     condition=fact.completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD;
+                } else if (input instanceof AlertInput.SrsGap gap) {
+                    condition = AlertSignal.Condition.BAD;
+                    trace = gap.trace();
                 } else if (input instanceof AlertInput.Conditions c) {
                     condition = AlertConditionGroup.evaluate(c.operator(), c.values()); trace = c.trace();
                 } else if (input instanceof AlertInput.CacheLatency sample) {
@@ -181,7 +185,7 @@ final class AlertEvaluationHost {
             if (update.ignored()) return Result.IGNORED;
             var after = head(binding, before, update, ownership, signal, trace,input instanceof AlertInput.Operational);
             after = new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),
-                    after.summariesHandedOff(),withBusinessFields(after.episode(),validation),after.binding(),operation,validation);
+                    after.summariesHandedOff(),withBusinessFields(after.episode(), validation, input),after.binding(),operation,validation);
             var outcome = commit(retained, before, after, update, signal, binding);
             if (outcome == AlertStore.Outcome.CONFLICT) continue;
             if (input instanceof AlertInput.Discontinuity) points.remove(binding.key());
@@ -387,9 +391,12 @@ final class AlertEvaluationHost {
         return new AlertUpdate(stamped, transitions, update.ignored());
     }
 
-    private static AlertStateRecord.Episode withBusinessFields(AlertStateRecord.Episode original, ValidationFaultEvidence validation) {
+    private static AlertStateRecord.Episode withBusinessFields(AlertStateRecord.Episode original, ValidationFaultEvidence validation, AlertInput input) {
         if(original==null||original.businessFields()!=null)return original;
         var key=original.originalBinding().key();
+        if (input instanceof AlertInput.SrsGap gap)
+            return new AlertStateRecord.Episode(original.originalBinding(), original.value(), original.policy(),
+                    original.diagnostics(), original.summariesHandedOff(), gap.fields());
         var values=new LinkedHashMap<String,String>();
         if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId())&&validation!=null){
             var task=validation.task();

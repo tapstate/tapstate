@@ -112,10 +112,31 @@ final class StoppedSyncTargets implements AutoCloseable {
                 candidates.get(output.node()).target())).toList();
         return compare(pipeline, artifacts, connectors, resources, destinations, guard, rechecks, accept ->
                 plan.candidates(scan, (key, stored) -> {
-                    stored.replay().image().ifPresent(accept);
+                    stored.candidateImage().ifPresent(accept);
                     if (staging != null) staging.accept(key, candidate.inferred()
                             ? stored.prepareInferred(candidate.outputs()) : stored.prepare(candidate.outputs()));
                 }));
+    }
+
+    static void requireNestIndexes(PipelineResource pipeline, ArtifactStore artifacts,
+            PipelineConnectorExecutions.StoppedArtifacts connectors, ValidationMemberResources.Member resources,
+            StoreBackedDagSource.StoppedNestCandidate candidate, Runnable guard, List<Runnable> rechecks) {
+        var sync = ((ServeBlock.Inline) pipeline.serve()).sync();
+        for (var writer : sync) {
+            var node = PipelineConnectorNodes.syncNodeId(writer);
+            var target = candidate.tables().get(node).target();
+            var resource = StoredArtifacts.requireSource(artifacts, writer.source());
+            var connector = connectors.target(node);
+            var connection = NativeValidationPdkRows.rowConnection(resource, connector);
+            var destination = new Destination(new StoppedKeyPairs.Identity(node, target.name(),
+                    target.writeKey(), List.of()), target);
+            var initial = destination.requireIndexes(pipeline.id(), connection, connector, guard, resources);
+            rechecks.add(() -> {
+                if (!initial.equals(destination.requireIndexes(pipeline.id(), connection, connector, guard, resources))) {
+                    throw StoreBackedDagSource.unverifiedSelection(pipeline.id(), node, target.name());
+                }
+            });
+        }
     }
 
     record Destination(StoppedKeyPairs.Identity previous, TargetTable target) {

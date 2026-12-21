@@ -517,6 +517,23 @@ public final class Synthetic {
                 source("DdlEmittingSource", "", register));
     }
 
+    static Path mongoUpdateSource(Path dir) {
+        String register = """
+                functions.supportStreamRead((context, tables, offset, size, consumer) -> {
+                    consumer.streamReadStarted();
+                    var change = TapUpdateRecordEvent.create().table("items").referenceTime(1L)
+                            .after(Map.of("_id", 1L, "sku", "changed", "untouched", "later"));
+                    change.setInfo(Map.of("updatedFields", List.of("sku")));
+                    change.setIsReplaceEvent(false);
+                    change.removedFields(List.of("obsolete"));
+                    consumer.accept(List.of(change), null);
+                    consumer.streamReadEnded();
+                });
+                """;
+        return SyntheticJar.compileToJar(dir, PdkBsonDecimal.MONGODB,
+                source("MongodbConnector", "", register).replace("package synthetic;", "package io.tapdata.mongodb;"));
+    }
+
     /** Batch-reads two snapshot rows and streams an insert / update / delete; a full source connector. */
     static Path retryingSnapshotSource(Path dir, String counter, boolean withOffset) {
         String offset = withOffset ? "1L" : "null";

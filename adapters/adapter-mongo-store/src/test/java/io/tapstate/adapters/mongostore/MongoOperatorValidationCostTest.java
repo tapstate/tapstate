@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.*;
 
+import static io.tapstate.adapters.mongostore.MongoNestStateFixture.nestState;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -48,7 +49,7 @@ class MongoOperatorValidationCostTest {
         var f = new Fixture();
         f.store.load(f.at.mapName(), "one");
         f.missingCollection = "nest_state";
-        f.store.save(f.at.mapName(), "two", new byte[]{1});
+        f.store.save(f.at.mapName(), "two", nestState(1));
         assertThat(f.updates).containsKey("workload_claims");
         assertThat(f.descriptionReads).isZero();
         assertThat(f.indexReads).isEmpty();
@@ -103,7 +104,7 @@ class MongoOperatorValidationCostTest {
         var f = new Fixture();
         f.store.load(f.at.mapName(), "one");
         f.missingIndex = "operator_placement";
-        f.store.save(f.at.mapName(), "two", new byte[]{1});
+        f.store.save(f.at.mapName(), "two", nestState(1));
         assertThat(f.updates).containsKey("workload_claims");
         assertThat(f.descriptionReads).isZero();
         assertThat(f.indexReads).isEmpty();
@@ -111,12 +112,12 @@ class MongoOperatorValidationCostTest {
 
     @Test void hotWritesKeepTheLiveClaimAndInventoryFence() {
         var f = new Fixture();
-        f.store.saveAll(f.at.mapName(), Map.of("one", new byte[]{1}, "two", new byte[]{2}));
+        f.store.saveAll(f.at.mapName(), Map.of("one", nestState(1), "two", nestState(2)));
         var coldUpdates = Map.copyOf(f.updates);
         int inventoryReads = f.finds.get("operator_cleanup");
         assertThat(coldUpdates).containsKeys("workload_claims", "pipeline_state");
 
-        f.store.save(f.at.mapName(), "three", new byte[]{3});
+        f.store.save(f.at.mapName(), "three", nestState(3));
 
         assertThat(f.updates).containsEntry("workload_claims", coldUpdates.get("workload_claims") + 1)
                 .containsEntry("pipeline_state", coldUpdates.get("pipeline_state"));

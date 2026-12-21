@@ -110,6 +110,10 @@ final class NativePipelineRecovery {
         var sources=new LinkedHashMap<String,SourceResource>();
         for(String source:pipeline.sourceIds())sources.put(source,StoredArtifacts.requireSource(snapshot,source));
         var scope = pass.scope();
+        if (views instanceof io.tapstate.adapters.mongostore.MongoCacheDomain cache) {
+            var retained = cache.retainedSourceRoutes(scope, () -> pass.requirePipeline(id));
+            models = models.withDirectOverrides(RetainedSourceRoutes.directOverrides(authored, pipeline, sources, retained));
+        }
         var inputs = models.preparationInputs(scope, authored, pipeline, sources);
         Optional<PipelineCacheRecovery> summary;
         try {
