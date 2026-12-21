@@ -17,11 +17,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class ValidationMemberResources implements AutoCloseable {
 
+    static final long EXECUTOR_TASK_BYTES = 1024L;
     private static final ValidationLocalBudget.Amount CAPACITY = new ValidationLocalBudget.Amount(256L * 1024 * 1024, 64, 16, 16);
+    static long processByteLimit() { return CAPACITY.bytes(); }
     private record Key(String cluster, String node, String boot) {}
     record Snapshot(ValidationLocalBudget.Snapshot data, ValidationLocalBudget.Amount processReserved, int processors, int processorCapacity, int metadataFrames) {}
     private final io.tapstate.core.validation.ValidationMetadataBudget metadata;
     private final Semaphore originalStopSlots=new Semaphore(1);
+    private final Semaphore progressWaiter = new Semaphore(1);
     ValidationMemberResources(){this(new io.tapstate.core.validation.ValidationMetadataBudget());}
     ValidationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget metadata){this.metadata=Objects.requireNonNull(metadata); }
     private final Map<Key, State> members = new HashMap<>();
@@ -62,6 +65,58 @@ final class ValidationMemberResources implements AutoCloseable {
         private volatile boolean retired;
         private Member(State state, Runnable active, boolean compatible) { this.state = state; this.active = active; this.compatible = compatible; }
         Metadata admitMetadata() {return admitMetadata(false);}
+        /** Wait for physical exit of the exact original probe. No progress data is read under its lease. */
+        Metadata progressAfterProbe(ValidationOwnerRouter.Request original, long deadline, TapstateException busy) {
+            var probe = startupProbe(original);
+            if (probe == null) return retryProgressAdmission(deadline, busy);
+            if (!progressWaiter.tryAcquire()) throw busy;
+            try (var waiting = reserve(new ValidationLocalBudget.Amount(64L * 1024, 1, 0, 0), 0)) {
+                for (;;) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) throw busy;
+                    probe.released.get(remaining, TimeUnit.NANOSECONDS);
+                    if (System.nanoTime() - deadline >= 0) throw busy;
+                    try {
+                        return admitMetadata();
+                    } catch (TapstateException refused) {
+                        // A sequential probe for the same command can win the frame before this reader wakes.
+                        if (!metadataFramesExhausted(refused)) throw refused;
+                        probe = startupProbe(original);
+                        if (probe == null) return retryProgressAdmission(deadline, refused);
+                    }
+                }
+            } catch (TimeoutException timeout) {
+                throw busy;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), interrupted);
+            } catch (ExecutionException failed) {
+                busy.addSuppressed(failed.getCause());
+                throw busy;
+            } finally {
+                progressWaiter.release();
+            }
+        }
+        // A probe may have returned its frame between a refusal and the registry lookup.
+        private Metadata retryProgressAdmission(long deadline, TapstateException busy) {
+            if (System.nanoTime() - deadline >= 0) throw busy;
+            try {
+                return admitMetadata();
+            } catch (TapstateException refused) {
+                if (metadataFramesExhausted(refused)) throw busy;
+                throw refused;
+            }
+        }
+        private static boolean metadataFramesExhausted(TapstateException refusal) {
+            return refusal.code() == ValidationError.VALUE_LIMIT_EXCEEDED
+                    && "validation.metadataFrames".equals(refusal.args().get("limit"));
+        }
+        private Probe startupProbe(ValidationOwnerRouter.Request original) {
+            synchronized (ValidationMemberResources.this) {
+                return probes.stream().filter(item -> item.member == this && original.equals(item.startup))
+                        .findFirst().orElse(null);
+            }
+        }
         Metadata admitMaintenanceMetadata() {return admitMetadata(true);}
         Metadata admitRetainedMetadata(){return admitRetainedMetadata(1).getFirst();}
         List<Metadata> admitRetainedMetadata(int frames){
@@ -70,18 +125,45 @@ final class ValidationMemberResources implements AutoCloseable {
             catch(RuntimeException|Error failed){leases.forEach(io.tapstate.core.validation.ValidationMetadataBudget.Lease::close);throw failed;}
         }
         List<Metadata> admitRetainedMetadataAfterControls(int frames,long timeoutNanos,Runnable active,java.util.function.BooleanSupplier cancelled){
+            return admitRetainedMetadataAfterControls(frames, timeoutNanos, active, cancelled, true);
+        }
+        List<Metadata> admitRetainedMetadataAfterControls(int frames, long timeoutNanos, Runnable active,
+                java.util.function.BooleanSupplier cancelled, boolean needsStartupProbe) {
             require();
             // A waiting receiver keeps its own bounded worker allocation, even for a remote entry.
             try(var waiting=reserve(new ValidationLocalBudget.Amount(64L*1024,1,0,0),0)){
-                var leases=metadata.acquireRetainedBundleAfterControls(this,frames,timeoutNanos,()->{require();active.run();if(cancelled.getAsBoolean())throw new TapstateException(ValidationError.EXECUTION_CANCELLED,Map.of("node",state.key.node()),null);});
+                var leases = metadata.acquireRetainedBundleAfterControls(this, frames, timeoutNanos, () -> {
+                    require();
+                    active.run();
+                    if (cancelled.getAsBoolean()) throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), null);
+                }, needsStartupProbe);
                 try{require();return leases.stream().map(Metadata::new).toList();}
                 catch(RuntimeException|Error failed){leases.forEach(io.tapstate.core.validation.ValidationMetadataBudget.Lease::close);throw failed;}
             }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new TapstateException(ValidationError.EXECUTION_CANCELLED,Map.of("node",state.key.node()),interrupted);}
         }
         void wakeMetadataWaiters(){metadata.wakeWaiters();}
+        Metadata admitSavedReadMetadata(java.time.Clock clock, java.time.Instant deadline) {
+            require();
+            var immediate = metadata.trySavedRead(this);
+            return immediate != null ? checkedMetadata(immediate) : awaitWorkMetadata(clock, deadline, null);
+        }
+        private Metadata awaitWorkMetadata(java.time.Clock clock, java.time.Instant deadline, Runnable startup) {
+            try (var waiting = reserve(new ValidationLocalBudget.Amount(64L * 1024, 1, 0, 0), 0)) {
+                long remaining = java.time.Duration.between(clock.instant(), deadline).toNanos();
+                if (remaining <= 0) throw new TapstateException(ValidationError.READ_CANCELLED, Map.of("table", "metadata"), null);
+                if (startup == null) return checkedMetadata(metadata.acquireSavedRead(this, remaining, this::require));
+                return checkedMetadata(metadata.acquireStartupProbe(this, remaining, () -> { require(); startup.run(); }));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), interrupted);
+            }
+        }
+        private Metadata checkedMetadata(io.tapstate.core.validation.ValidationMetadataBudget.Lease lease) {
+            try { require(); return new Metadata(lease); }
+            catch (RuntimeException | Error failed) { lease.close(); throw failed; }
+        }
         Metadata admitWorkMetadata(){
-            require();var lease=metadata.acquireWork(this);
-            try{require();return new Metadata(lease);}catch(RuntimeException|Error failed){lease.close();throw failed;}
+            require();return checkedMetadata(metadata.acquireWork(this));
         }
         private Metadata admitMetadata(boolean maintenance) {
             require();var lease=maintenance?metadata.acquireMaintenance(this):metadata.acquire(this);
@@ -93,10 +175,20 @@ final class ValidationMemberResources implements AutoCloseable {
         Probe admitProbeWithConsumer(){return admitProbe(true);}
         private Probe admitProbe(boolean consumer){return admitRead(consumer,16L*1024*1024);}
         Probe admitRead(boolean consumer, long bytes){
-            var frame=admitWorkMetadata();Unbound allocation=null;
+            return admitRead(consumer, bytes, admitWorkMetadata(), null);
+        }
+        Probe admitStartupProbe(java.time.Clock clock, java.time.Instant deadline, ValidationOwnerRouter.Request original, Runnable active) {
+            require();
+            active.run();
+            var immediate = metadata.tryStartupProbe(this);
+            var frame = immediate != null ? checkedMetadata(immediate) : awaitWorkMetadata(clock, deadline, active);
+            return admitRead(false, 16L * 1024 * 1024, frame, original);
+        }
+        private Probe admitRead(boolean consumer, long bytes, Metadata frame, ValidationOwnerRouter.Request startup) {
+            Unbound allocation=null;
             try{
                 int workers=consumer?3:2;
-                allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);
+                allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers,startup);
                 synchronized(ValidationMemberResources.this){if(closed||retired)throw invalid("resources.contextClosed");probes.add(probe);}
                 return probe;
             }
@@ -260,9 +352,16 @@ final class ValidationMemberResources implements AutoCloseable {
         private final CompletableFuture<Void> released=new CompletableFuture<>();
         private final io.tapstate.core.validation.ValidationFailureLatch failure=new io.tapstate.core.validation.ValidationFailureLatch();
         private final ExecutorService query=new ProbeExecutor(queries),decode=new ProbeExecutor(decoders),consumer=new ProbeExecutor(checks);
+        private final ValidationOwnerRouter.Request startup;
         private final int workerLimit;
         private int workers;private boolean retiring,returned;private ScheduledFuture<?> retry;
-        Probe(Member member,Metadata frame,Unbound allocation,int workerLimit){this.member=member;this.frame=frame;this.allocation=allocation;this.workerLimit=workerLimit;}
+        Probe(Member member, Metadata frame, Unbound allocation, int workerLimit, ValidationOwnerRouter.Request startup) {
+            this.member = member;
+            this.frame = frame;
+            this.allocation = allocation;
+            this.workerLimit = workerLimit;
+            this.startup = startup;
+        }
         CompletionStage<Void> released(){return released.minimalCompletionStage();}
         ExecutorService queryExecutor(){require();return query;}
         ExecutorService decodeExecutor(){require();return decode;}
@@ -456,7 +555,7 @@ final class ValidationMemberResources implements AutoCloseable {
         private void execute(Runnable command,Runnable notSubmitted) {
             Objects.requireNonNull(command);
             final ValidationLocalBudget.Reservation worker;
-            try{worker=budget.reserve(new ValidationLocalBudget.Amount(1024,1,0,0));}
+            try{worker=budget.reserve(new ValidationLocalBudget.Amount(EXECUTOR_TASK_BYTES,1,0,0));}
             catch(RuntimeException|Error refused){notSubmitted.run();throw refused;}
             boolean admitted;
             synchronized (this) { admitted = !closed; if (admitted) outstanding++; }

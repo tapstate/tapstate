@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /** Prepared CONFIG resources only. Neither missing tasks nor missing reports are recreated by retry. */
@@ -308,7 +309,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 }
                 MongoValidationPreparations.requireTaskAuthoringParent(session, owner.database, owner.clusterId, command.task().pipelineId());
                 if (!currentResources(session, command.comparison())) return Write.CONFLICT;
-                var row = MongoValidationTaskCodec.initial(command, MongoValidationSchema.scheduledReady(owner.database, session));
+                var row = MongoValidationTaskCodec.initial(command, MongoValidationSchema.scheduledReady(owner.database, session), owner.database);
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);
                 owner.taskCapacity(session, command.task().pipelineId(), null, row);
                 owner.tasks.insertOne(session, row); return Write.APPLIED;
@@ -330,7 +331,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 }
                 if(!currentResources(session,command.comparison()))return new Created(Write.CONFLICT,null);
                 if(!MongoValidationPreparations.taskParentGeneration(session,owner.database,owner.clusterId,command.pipelineId(),true).equals(parent))throw MongoValidationPreparations.fenced();
-                var row=MongoValidationTaskCodec.initial(new Create(task,command.comparison(),command.settings(),command.commandId()), MongoValidationSchema.scheduledReady(owner.database, session));
+                var row=MongoValidationTaskCodec.initial(new Create(task,command.comparison(),command.settings(),command.commandId()), MongoValidationSchema.scheduledReady(owner.database, session), owner.database);
                 revision.advance();owner.taskCapacity(session,task.pipelineId(),null,row);
                 owner.tasks.insertOne(session,row);return new Created(Write.APPLIED,candidate);
             });
@@ -352,7 +353,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                         : command.comparison().mappingRevision() != current.comparison().mappingRevision()) throw unreadable("mapping-revision");
                 MongoValidationPreparations.requireTaskAuthoringParent(session, owner.database, owner.clusterId, command.task().pipelineId());
                 if (!currentResources(session, command.comparison())) return Write.CONFLICT;
-                var next = MongoValidationTaskCodec.update(previous, current, command);
+                var next = MongoValidationTaskCodec.update(previous, current, command, owner.database);
                 revision.advance();
                 owner.taskCapacity(session, command.task().pipelineId(), previous, next);
                 if (owner.tasks.replaceOne(session, new Document("_id", previous.get("_id")).append("taskGeneration", previous.get("taskGeneration"))
@@ -371,10 +372,16 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 if(!current.task().equals(command.task()))return Write.CONFLICT;if(current.closed())return Write.CLOSED;
                 if(current.commandId().equals(command.commandId()))return current.revision()==command.expectedRevision()+1&&!current.settings().full().scheduleEnabled()?Write.DUPLICATE:Write.CONFLICT;
                 if(current.revision()!=command.expectedRevision())return Write.CONFLICT;
-                var full=current.settings().full();var settings=new Settings(new Full(full.method(),full.maxConcurrentTables(),full.schedule(),false,full.historyLimit()),current.settings().incremental());
-                var next=MongoValidationTaskCodec.update(previous,current,new Update(current.task(),current.revision(),current.comparison(),settings,command.commandId()));
+                var next=MongoValidationTaskCodec.disableSchedule(previous,current,command.commandId());
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);owner.taskCapacity(session,current.task().pipelineId(),previous,next);
-                if(owner.tasks.replaceOne(session,new Document("_id",previous.get("_id")).append("taskGeneration",previous.get("taskGeneration")).append("revision",current.revision()),next).getMatchedCount()!=1)throw unreadable("task-schedule-cas");
+                var fields = new Document("revision",next.get("revision")).append("lastMutationId",next.get("lastMutationId"))
+                        .append("definition.full.scheduleEnabled",false);
+                if(current.full().scheduledAdmission()!=null){
+                    var watermark=next.get("modes",Document.class).get("full",Document.class).get("scheduledAdmission");
+                    fields.append("modes.full.scheduledAdmission",watermark);
+                }
+                var filter=new Document("_id",previous.get("_id")).append("taskGeneration",previous.get("taskGeneration")).append("revision",current.revision());
+                if(owner.tasks.updateOne(session,filter,new Document("$set",fields).append("$unset",new Document(ALERT_REFUSAL_ORDER,1))).getMatchedCount()!=1)throw unreadable("task-schedule-cas");
                 return Write.APPLIED;
             });
         }
@@ -458,30 +465,33 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return true;
     }
 
-    @Override public Reservation reserve(Start start) { return reserve(start, null, null); }
-    @Override public Reservation reserveScheduled(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator) { return reserve(start, Objects.requireNonNull(due), Objects.requireNonNull(calculator)); }
+    @Override public Reservation reserve(Start start) { return reserve(start, null, null, null, null); }
+    @Override public Reservation reserveScheduled(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator) {
+        return reserveScheduled(start, due, calculator, () -> true);
+    }
+    @Override public Reservation reserveScheduled(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator,
+            BooleanSupplier withinWindow) {
+        return reserve(start, Objects.requireNonNull(due), Objects.requireNonNull(calculator), null,
+                Objects.requireNonNull(withinWindow));
+    }
     @Override public java.util.Optional<Reservation> reserveAndOpen(Open command) {
         Objects.requireNonNull(command);
-        return java.util.Optional.of(reserve(command.start(), null, null, command.snapshot()));
-    }
-
-    private Reservation reserve(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator) {
-        return reserve(start, due, calculator, null);
+        return java.util.Optional.of(reserve(command.start(), null, null, command.snapshot(), null));
     }
 
     private Reservation reserve(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator,
-            io.tapstate.core.validation.ValidationRunSpec snapshot) {
+            io.tapstate.core.validation.ValidationRunSpec snapshot, BooleanSupplier withinWindow) {
         requireStart(start);
         if (isFreshFullDefinition(start)) {
             var reserved = transaction(true, () -> {}, false, true, (session, revision) -> {
-                var result = reserveInTransaction(session, start, due, calculator, snapshot, revision);
+                var result = reserveInTransaction(session, start, due, calculator, snapshot, revision, withinWindow);
                 // Recheck inside the transaction. A race can turn a fresh start into a replay
                 // that still needs its original admission fence or report birth to commit.
                 return revision.abortIfUnused() ? Optional.<Reservation>empty() : Optional.of(result);
             });
             if (reserved.isPresent()) return reserved.orElseThrow();
         }
-        return transaction(true, () -> {}, session -> reserveInTransaction(session, start, due, calculator, snapshot, null));
+        return transaction(true, () -> {}, session -> reserveInTransaction(session, start, due, calculator, snapshot, null, withinWindow));
     }
 
     private boolean isFreshFullDefinition(Start start) {
@@ -498,7 +508,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
 
     private Reservation reserveInTransaction(ClientSession session, Start start, java.time.Instant due,
             ValidationSchedule.Calculator calculator, io.tapstate.core.validation.ValidationRunSpec snapshot,
-            RevisionReservation revision) {
+            RevisionReservation revision, BooleanSupplier withinWindow) {
         var task = task(session, start); if (task == null) return Reservation.STALE;
         // task() has already checked coverage in this same CONFIG snapshot.
         if (validation == null || !validation.manualCount()) MongoValidationSchema.requireTaskCoverage(database, session, task);
@@ -529,10 +539,19 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (mode.getLong("nextStartSequence") != start.sequence()
                 || task.getLong("revision") != start.configurationRevision()) return Reservation.STALE;
         if (held != null && !phase(held).equals("CLOSED")) return Reservation.MODE_BUSY;
+        if (task.get("definition") instanceof Document definition
+                && Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(
+                        definition.get("comparison", Document.class).get("formatVersion"))
+                && (!MongoValidationTaskCodec.canWrite(database) || start.run().mode() != ValidationMode.FULL)) return Reservation.STALE;
         if (!matchingDefinition(task, start)) return Reservation.STALE;
-        if (validation != null && task.containsKey("definition")) {
+        boolean fenceDefinition = validation != null && task.containsKey("definition");
+        if (fenceDefinition) {
             var saved = MongoValidationTaskCodec.snapshot(definitionDocument(session, start.task().pipelineId(), start.task().taskId()), clusterId);
             if (!validation.currentResources(session, saved.comparison())) return Reservation.STALE;
+        }
+        // A retry may observe an already committed permission after the original deadline.
+        if (due != null && !withinWindow.getAsBoolean()) return Reservation.WINDOW_EXPIRED;
+        if (fenceDefinition) {
             // Source/definition writers share this original CONFIG write. A concurrent edit
             // forces a retry of these exact pins instead of admitting a stale snapshot.
             if (revision == null) ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
@@ -586,7 +605,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         var report = new Document("_id", reportId(start.run())).append("formatVersion", 1)
                 .append("admission", identity(start)).append("openVersion", start.sequence()).append("closed", false)
                 .append("publicationRevision", 0L).append("rootCount", 0L).append("resultBytes", 0L);
-        if (snapshot != null) report.append("specSnapshot", MongoValidationTaskCodec.run(snapshot));
+        if (snapshot != null) {
+            MongoValidationTaskCodec.requireWritable(snapshot.task(), database);
+            report.append("specSnapshot", MongoValidationTaskCodec.run(snapshot));
+        }
         bounded(report, 512 * 1024);
         reports.insertOne(session, report);
     }
@@ -697,7 +719,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         var method = start.run().mode() == ValidationMode.FULL
                 ? io.tapstate.core.validation.ValidationMethod.valueOf(definition.get("full", Document.class).getString("method"))
                 : io.tapstate.core.validation.ValidationMethod.FULL_COLUMN;
-        boolean deferredFull = start.run().mode() == ValidationMode.FULL && Integer.valueOf(2).equals(comparison.get("formatVersion"));
+        boolean deferredFull = start.run().mode() == ValidationMode.FULL && (Integer.valueOf(2).equals(comparison.get("formatVersion"))
+                || Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(comparison.get("formatVersion")));
         if (method != io.tapstate.core.validation.ValidationMethod.COUNT && !definition.getBoolean("keyInputsPresent") && !deferredFull)
             return false;
         return start.run().keyMappingRevision() == comparison.getLong("mappingRevision")
@@ -739,6 +762,13 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     private static void requireKnownPipelinePermissions(ClientSession session, MongoDatabase database, String cluster, String pipeline, Long currentOwner) {
         if (!pipelinePermissionsCurrent(session, database, cluster, pipeline, currentOwner, false))
             throw unreadable("original-permission-closure");
+    }
+
+    boolean rowPermissionsCurrent(ClientSession session, io.tapstate.core.validation.ValidationOwner current) {
+        if (validation == null || validation.closing() || validation.manualCount()
+                || !validation.pipelineId().equals(current.pipelineId()) || !clusterId.equals(current.clusterId()))
+            throw unreadable("obsolete-permission-closure");
+        return pipelinePermissionsCurrent(session, database, clusterId, current.pipelineId(), current.claimGeneration(), true);
     }
 
     boolean countPermissionsCurrent(ClientSession session, io.tapstate.core.validation.ValidationOwner current) {
@@ -875,10 +905,14 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (report.getBoolean("closed")) throw unreadable("original-report-closed");
     }
     boolean requireRunSnapshotInTransaction(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
+        return requireDirectStart(session, start, snapshot, false);
+    }
+    boolean requireDirectStart(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot, boolean born) {
         var task=requireOriginalInTransaction(session,start,false);
         if (task.containsKey("definition") && snapshot == null)
             throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "control.specSnapshot"), null);
         if (snapshot != null) new Open(start, snapshot);
+        if (born) requireBornReport(task, reports.find(session, new Document("_id", reportId(start.run()))).first(), start);
         return requireHandoffReservation(session, start);
     }
     boolean savedDelayInTransaction(ClientSession session, Start start, long revision, java.util.UUID command, long delayMillis) {
