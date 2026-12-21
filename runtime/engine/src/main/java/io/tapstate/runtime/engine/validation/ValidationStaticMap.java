@@ -33,20 +33,24 @@ public final class ValidationStaticMap {
         record Literal(String output) implements Assignment {}
     }
 
+    private final String node;
     private final List<Assignment> assignments;
     private final Set<String> consumed;
     private final ValidationValues.Row literals;
     private final ValidationValues.Limits limits;
     private final long retainedBytes;
 
-    private ValidationStaticMap(List<Assignment> assignments, Set<String> consumed,
+    private ValidationStaticMap(String node, List<Assignment> assignments, Set<String> consumed,
             ValidationValues.Row literals, ValidationValues.Limits limits, long retainedBytes) {
+        this.node = node;
         this.assignments = List.copyOf(assignments);
         this.consumed = Set.copyOf(consumed);
         this.literals = literals;
         this.limits = limits;
         this.retainedBytes = retainedBytes;
     }
+
+    String node() { return node; }
 
     /** Compiles only static rules; even a constant computed expression is refused before row reads. */
     public static ValidationStaticMap compile(String node, TransformBody.MapProjection projection,
@@ -83,7 +87,7 @@ public final class ValidationStaticMap {
         var literals = ValidationValues.ownRow(constants, limits);
         long retained = metadata + literals.accountedBytes();
         if (retained > limits.bytes()) throw limit("map.rules.bytes");
-        return new ValidationStaticMap(assignments, consumed, literals, limits, retained);
+        return new ValidationStaticMap(node, assignments, consumed, literals, limits, retained);
     }
 
     public long retainedBytes() { return retainedBytes; }

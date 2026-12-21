@@ -141,7 +141,7 @@ class ValidationTakeoverFactTest {
                             List.of(new ValidationControlStore.Status(f.run, ValidationRunState.RUNNING, false))),
                     new ValidationControlStore.Snapshot(f.successor, f.successor, 1, true, false, 0, List.of()));
             when(f.control.terminateLostOwner(any())).thenReturn(ValidationControlStore.Mutation.APPLIED);
-            ReflectionTestUtils.invokeMethod(f.reservations, "initializeOwner", f.pipeline, f.selected, true);
+            ReflectionTestUtils.invokeMethod(f.reservations, "initializeOwner", f.pipeline, f.selected, true, ValidationOwnerRouter.ManualStart.NONE);
             assertThat(f.receipt().get()).contains(f.terminal);
             verify(f.control).terminateLostOwner(new ValidationControlStore.LostOwner(f.successor, f.run, f.run.report()));
         }
@@ -208,7 +208,7 @@ class ValidationTakeoverFactTest {
                     new ValidationControlStore.Snapshot(successor, successor, 1, true, false, 0, List.of()));
         }
 
-        void initialize() { ReflectionTestUtils.invokeMethod(reservations, "initializeOwner", pipeline, selected, false); }
+        void initialize() { ReflectionTestUtils.invokeMethod(reservations, "initializeOwner", pipeline, selected, false, ValidationOwnerRouter.ManualStart.NONE); }
         Supplier<Optional<ValidationControlStore.Status>> receipt() {
             @SuppressWarnings("unchecked")
             ArgumentCaptor<Supplier<Optional<ValidationControlStore.Status>>> receipt = ArgumentCaptor.forClass(Supplier.class);
