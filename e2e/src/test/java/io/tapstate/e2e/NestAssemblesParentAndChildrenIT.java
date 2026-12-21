@@ -20,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -141,8 +142,27 @@ class NestAssemblesParentAndChildrenIT {
                     throw new AssertionError(diagnose(control, mongo, targetUri, documents));
                 }
                 assertAssembled(documents);
+                String parentReplica = assertReadyReplica(control, "src_orders", PARENT_TABLE);
+                String childReplica = assertReadyReplica(control, "src_items", CHILD_TABLE);
+                assertThat(childReplica).as("the two source tables have independent replica collections")
+                        .isNotEqualTo(parentReplica);
             }
         }
+    }
+
+    private static String assertReadyReplica(ControlPlane control, String source, String table) {
+        String capture = (String) control.srsDetails(source, "").get("capture");
+        assertThat(capture).as("saved capture for %s", source).isNotBlank();
+        String path = "/replicas/" + table + "?capture=" + capture;
+        var replica = Await.answered("the automatic replica for " + source + "." + table, TIMEOUT, () -> {
+            var details = control.srsDetails(source, path);
+            return "READY".equals(details.get("state")) ? Optional.of(details) : Optional.empty();
+        });
+        assertThat(replica).as("automatic replica for %s.%s", source, table)
+                .containsEntry("rowKey", Map.of("kind", "DISCOVERED", "fields", List.of("id")));
+        String collection = (String) replica.get("collection");
+        assertThat(collection).as("physical collection for %s.%s", source, table).isNotBlank();
+        return collection;
     }
 
     /**
