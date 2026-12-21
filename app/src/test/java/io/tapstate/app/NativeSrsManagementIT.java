@@ -458,8 +458,11 @@ class NativeSrsManagementIT {
                     .doesNotContainKeys("update:srs_replica_settings", "update:srs_replica_control");
             if (override) {
                 assertThat(capture).isNotEqualTo(defaultCapture);
-                assertThat(fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + defaultCapture))
-                        .containsEntry("state", "EXCLUDED");
+                // The override can be ready before the independent Source log has published its binding.
+                var defaultReplica = await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
+                        .until(() -> fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + defaultCapture),
+                                java.util.Objects::nonNull);
+                assertThat(defaultReplica).containsEntry("state", "EXCLUDED");
             } else {
                 assertThat(capture).isEqualTo(defaultCapture);
                 assertThatThrownBy(() -> fixture.updateReplica(TABLE, capture,
