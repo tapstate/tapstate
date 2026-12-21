@@ -11,6 +11,7 @@ import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
 import io.tapstate.runtime.scheduler.PipelineConverger;
@@ -100,6 +101,10 @@ class ScopedConvergenceDriverTest {
     }
 
     private ConvergenceDriver driver() {
+        return driver(null);
+    }
+
+    private ConvergenceDriver driver(ObservationPublisher publisher) {
         claims.acquire(KEY, OWNER, 7, Duration.ofMinutes(1));
         if (!realOwnership) when(ownership.permit(any(PipelineIntentScope.class))).thenAnswer(call -> deny
                 ? PipelineActuationOwnership.Permit.denied()
@@ -145,7 +150,7 @@ class ScopedConvergenceDriverTest {
         };
         var converger = new PipelineConverger(poisonDesired, poisonState, poisonActuator,
                 Clock.fixed(T0, ZoneOffset.UTC), poisonRebuilds);
-        return ConvergenceDriver.scoped(converger, new ObservationPublisher(poisonState, poisonObservations,
+        var readings = publisher != null ? publisher : new ObservationPublisher(poisonState, poisonObservations,
                 id -> sampleMetrics ? java.util.OptionalLong.of(5) : java.util.OptionalLong.empty(), id -> {
                     beforePositionSample.run();
                     return Map.of();
@@ -154,8 +159,9 @@ class ScopedConvergenceDriverTest {
                     return readyToComplete ? new io.tapstate.core.lifecycle.SnapshotReading(
                             Map.of("orders",new io.tapstate.core.lifecycle.TableSnapshot(8,8L,100,true)),T0)
                             : io.tapstate.core.lifecycle.SnapshotReading.NONE;
-                }),
-                sampler, metricsExport, eligible::get, ownership, bindings, periodicObservations, pipelineConvergences, nanoTime::get);
+                });
+        return ConvergenceDriver.scoped(converger, readings, sampler, metricsExport, eligible::get, ownership,
+                bindings, periodicObservations, pipelineConvergences, nanoTime::get);
     }
 
     @org.junit.jupiter.api.RepeatedTest(2)
@@ -1053,6 +1059,66 @@ class ScopedConvergenceDriverTest {
             assertThat(state.compareAndSwap("orders", running.epoch(), StateJson.of(PipelineState.COMPLETED), T0))
                     .isInstanceOf(CasOutcome.Applied.class);
             assertThat(queued.getAsBoolean()).isFalse();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"checkpoint", "gaps", "stalls"})
+    void anInterruptedRevokedSampleStopsBeforeItsNextJetRead(String next) {
+        var engine = mock(Engine.class);
+        var publisher = new RuntimeConvergenceConfiguration().observationPublisher(
+                new InMemoryStorePort(new InMemoryArtifactStore()), engine, new NoOpCaptureCoordinator());
+        alertFeed = mock(PipelineAlertFeed.class);
+        sampler = mock(RateSampler.class);
+        carrying.set(true);
+        views.state(FIRST).compareAndSwap("orders", 0, StateJson.of(PipelineState.RUNNING), T0);
+        when(ownership.proveObservationClaim(any(), any())).thenReturn(true);
+        try (var observations = new PeriodicObservations(1, 1)) {
+            periodicObservations = observations;
+            var driver = driver(publisher);
+            driver.reconcile();
+            org.awaitility.Awaitility.await().until(() -> observations.idle("orders"));
+            var previous = views.observations(FIRST).read("orders").orElseThrow();
+            int before = views.writes.size();
+            org.mockito.Mockito.clearInvocations(engine, sampler, alertFeed);
+            var workers = new ArrayList<Thread>();
+            Consumer<String> revokeAfterRead = following -> {
+                if (workers.size() == 1 && next.equals(following)) {
+                    observations.discard("orders");
+                    Thread.currentThread().interrupt();
+                }
+            };
+            when(engine.nestStateReadings("orders")).thenAnswer(call -> {
+                workers.add(Thread.currentThread());
+                revokeAfterRead.accept("checkpoint");
+                return Map.of();
+            });
+            when(engine.checkpointJobReadings("orders")).thenAnswer(call -> {
+                revokeAfterRead.accept("gaps");
+                return null;
+            });
+            when(engine.frontierGaps("orders")).thenAnswer(call -> {
+                revokeAfterRead.accept("stalls");
+                return Map.of();
+            });
+            driver.reconcile();
+            org.awaitility.Awaitility.await().until(() -> observations.idle("orders"));
+            verify(engine).nestStateReadings("orders");
+            verify(engine, times(next.equals("checkpoint") ? 0 : 1)).checkpointJobReadings("orders");
+            verify(engine, times(next.equals("stalls") ? 1 : 0)).frontierGaps("orders");
+            verify(engine, never()).frontierStalls("orders");
+            assertThat(views.observations(FIRST).read("orders").orElseThrow()).isSameAs(previous);
+            assertThat(views.writes).hasSize(before);
+            verify(sampler, never()).offer(any(), any(), any());
+            verify(alertFeed, never()).publishedPeriodic(any(), any(), any());
+
+            driver.reconcile();
+            org.awaitility.Awaitility.await().until(() -> observations.idle("orders"));
+            assertThat(workers).hasSize(2);
+            assertThat(workers.getLast()).isSameAs(workers.getFirst());
+            verify(engine).frontierStalls("orders");
+            verify(sampler).offer(any(Observation.class), eq(FIRST), any());
+            verify(alertFeed).publishedPeriodic(any(), any(), any());
         }
     }
 
