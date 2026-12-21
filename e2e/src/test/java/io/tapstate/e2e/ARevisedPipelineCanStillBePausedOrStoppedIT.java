@@ -92,6 +92,8 @@ class ARevisedPipelineCanStillBePausedOrStoppedIT {
                 assertThat(refusal.params()).containsEntry("from", initialState.name()).containsEntry("verb", verb.id());
                 assertThat(configuration.intents().load(PIPELINE)).contains(started);
                 assertThat(control.contentHash(PIPELINE)).isEqualTo(editedHash);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
+                assertThat(control.failureCode(PIPELINE)).contains("TS0450001");
                 return;
             }
 

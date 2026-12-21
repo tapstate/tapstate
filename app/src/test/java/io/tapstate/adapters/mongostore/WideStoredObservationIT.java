@@ -217,6 +217,11 @@ class WideStoredObservationIT {
 
         reading.set(original);
         at.set(at.get().plusSeconds(1));
+        assertThat(publisher.publishScoped(scope, state, capture, null))
+                .map(Observation::lastIncrementalEvent).contains(watermark);
+        assertThat(capture.latestIncrementalEvent(ID)).contains(watermark);
+
+        at.set(at.get().plusSeconds(1));
         var freshPublisher = publisher(state, capture, reading, clock);
         assertThat(freshPublisher.publishScoped(scope, state, capture, null))
                 .map(Observation::lastIncrementalEvent).contains(watermark);
