@@ -1896,19 +1896,50 @@ class StoreBackedDagSourceTargetModelTest {
 
     @Test
     void aUnionPreparesOneCompatibleTargetWithoutClaimingBranchKeysAreUniqueAcrossAppends() {
-        for (boolean projected : List.of(false, true)) verifyUnionTargets(projected);
+        for (boolean reordered : List.of(false, true)) {
+            for (boolean projected : List.of(false, true)) verifyUnionTargets(projected, reordered);
+        }
     }
 
-    private void verifyUnionTargets(boolean projected) {
+    @Test
+    void unionStillRequiresDistinctMatchingColumnsAndOrderedUpsertKeys() {
+        var sync = new SyncElement("out", "dest", io.tapstate.core.model.WriteMode.UPSERT, null, null);
+        var union = Step.inline("merged", FromClause.list(FromRef.literal("left.orders"), FromRef.literal("right.orders")),
+                new TransformBody.Union(), null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("left"), SourceRef.bare("right")),
+                List.of(union), null, new ServeBlock.Inline(null, FromRef.literal("merged"), List.of(sync), null, null),
+                null, null);
+        var id = new TargetField("id", "int", true);
+        var tenant = new TargetField("tenant", "int", true);
+        var score = new TargetField("score", "int", false);
+        var label = new TargetField("label", "varchar", false);
+        var left = new TargetTable("orders", List.of(id, tenant, score, label));
+        for (var fields : List.of(List.of(tenant, id, label, score), List.of(id, tenant, label, label),
+                List.of(id, tenant, label, new TargetField("score", "varchar", false)),
+                List.of(id, tenant, label, new TargetField("points", "int", false)))) {
+            var right = new TargetTable("orders", fields);
+            for (var order : List.of(List.of("left.orders", "right.orders"), List.of("right.orders", "left.orders"))) {
+                assertThatThrownBy(() -> TargetModelResolver.syncTargets(pipeline,
+                        Map.of("left.orders", left, "right.orders", right), order, sync, Map.of()))
+                        .as("%s in %s", fields, order).isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION));
+            }
+        }
+    }
+
+    private void verifyUnionTargets(boolean projected, boolean reordered) {
         for (var mode : io.tapstate.core.model.WriteMode.values()) {
             InMemoryStorePort store = new InMemoryStorePort();
             for (String id : List.of("left", "right")) {
                 String spelling = id.equals("left") ? "integer" : "int";
                 store.artifacts().save(new SourceResource(id, null, "fixture", Map.of("host", id),
                         SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
-                store.schemas().save(discovered(id, "fixture", new SourceTable("orders", List.of(
-                        new SourceField("id", spelling, io.tapstate.core.common.TapstateType.INT64),
-                        new SourceField("score", spelling, io.tapstate.core.common.TapstateType.INT64)), List.of("id"),
+                var key = new SourceField("id", spelling, io.tapstate.core.common.TapstateType.INT64);
+                var score = new SourceField("score", spelling, io.tapstate.core.common.TapstateType.INT64);
+                var label = new SourceField("label", "varchar", io.tapstate.core.common.TapstateType.STRING);
+                var fields = List.of(key, score);
+                if (reordered) fields = id.equals("left") ? List.of(key, score, label) : List.of(key, label, score);
+                store.schemas().save(discovered(id, "fixture", new SourceTable("orders", fields, List.of("id"),
                         List.of(new io.tapstate.spi.store.SourceIndex("unique_score", List.of("score"), true)))));
             }
             store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
@@ -1927,6 +1958,9 @@ class StoreBackedDagSourceTargetModelTest {
             assertThat(bound).containsOnlyKeys("left.orders", "right.orders");
             assertThat(bound.values().stream().distinct()).hasSize(1);
             var target = bound.get("left.orders");
+            if (reordered) {
+                assertThat(target.fields()).extracting(field -> field.name()).containsSubsequence("id", "score", "label");
+            }
             var expected = mode == io.tapstate.core.model.WriteMode.APPEND ? List.<String>of() : List.of("id");
             assertThat(target.writeKey()).isEqualTo(expected);
             String vertex = PipelineDagBuilder.serveVertex(sync, 0);

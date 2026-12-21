@@ -416,12 +416,17 @@ final class TargetModelResolver {
                 || !Objects.equals(left.matchFields(), right.matchFields())
                 || !Objects.equals(left.matchOriginHash(), right.matchOriginHash())
                 || !append && !left.writeKey().equals(right.writeKey())) throw incompatibleUnion(left);
+        // Retain the first branch's order. Each field must have exactly one counterpart.
+        var remaining = new LinkedHashMap<String, TargetField>();
+        for (var field : right.fields()) {
+            if (remaining.put(field.name(), field) != null) throw incompatibleUnion(left);
+        }
         var fields = new ArrayList<TargetField>();
-        for (int i = 0; i < left.fields().size(); i++) {
-            var a = left.fields().get(i);
-            var b = right.fields().get(i);
+        for (var a : left.fields()) {
+            var b = remaining.remove(a.name());
+            if (b == null) throw incompatibleUnion(left);
             boolean sameType = Objects.equals(a.type(), b.type());
-            if (!a.name().equals(b.name()) || a.inferredType() != b.inferredType()
+            if (a.inferredType() != b.inferredType()
                     || !sameType && (a.inferredType() == null || a.inferredType() == io.tapstate.core.common.TapstateType.UNKNOWN)
                     || !Objects.equals(a.numericType(), b.numericType()) || !Objects.equals(a.stringType(), b.stringType()))
                 throw incompatibleUnion(left);
