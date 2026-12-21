@@ -234,8 +234,9 @@ public final class Engine {
 
     private static OperatorRunManifest requireOperatorManifest(Job job, JobConfig config) {
         Object value = config.getArgument(OPERATOR_MANIFEST_ARGUMENT);
-        if (!(value instanceof OperatorRunManifest manifest) || !manifest.pipelineId().equals(job.getName())
-                || !manifest.executionIdentity().equals(config.getArgument(RUN_IDENTITY_ARGUMENT))) throw runRefused(String.valueOf(job.getName()));
+        String name = checkedForRead(job).getName();
+        if (!(value instanceof OperatorRunManifest manifest) || !manifest.pipelineId().equals(name)
+                || !manifest.executionIdentity().equals(config.getArgument(RUN_IDENTITY_ARGUMENT))) throw runRefused(String.valueOf(name));
         return manifest;
     }
 
@@ -275,7 +276,7 @@ public final class Engine {
         try {
             Job job = jobNamed(pipelineId);
             if (job == null) return Optional.empty();
-            OperatorRunManifest original = requireOperatorManifest(job, job.getConfig());
+            OperatorRunManifest original = requireOperatorManifest(job, checkedForRead(job).getConfig());
             return Optional.of(new Run(pipelineId, original.executionIdentity(), job, original));
         } catch (com.hazelcast.jet.core.JobNotFoundException vanished) {
             return Optional.empty();
@@ -359,19 +360,19 @@ public final class Engine {
             this.pipelineId = pipelineId; this.identity = identity; this.job = job;
             this.originalManifest = originalManifest;
         }
-        public long jobId() { return job.getId(); }
+        public long jobId() { return checkedForRead(job).getId(); }
         /** Original Job metadata only; no processor, reader or commit completion is inferred. */
         public JobStatus status(){return job.getStatus();}
         public OperatorRunManifest operatorManifest() {
             if (originalManifest == null || !identity.equals(originalManifest.executionIdentity())
-                    || !originalManifest.equals(requireOperatorManifest(job, job.getConfig()))) throw runRefused(pipelineId);
+                    || !originalManifest.equals(requireOperatorManifest(job, checkedForRead(job).getConfig()))) throw runRefused(pipelineId);
             return originalManifest;
         }
         /** Read all producer windows from one collection on the captured Job. */
         public Optional<RunMetrics> metrics() {
             if (!isCarryingAJob()) return Optional.empty();
             var manifest = operatorManifest();
-            var collected = job.getMetrics();
+            var collected = checkedForRead(job).getMetrics();
             return Optional.of(new RunMetrics(jobId(), manifest, SourceArrivals.reading(collected),
                     deliveryIn(collected), stageDurationsIn(collected), sampledExecution(collected)));
         }
@@ -447,7 +448,7 @@ public final class Engine {
             return isCarryingAJob() ? Optional.of(deliveryReading(job, false)) : Optional.empty();
         }
 
-        public boolean isCarryingAJob() { return !isLost() && !job.getStatus().isTerminal(); }
+        public boolean isCarryingAJob() { return !isLost() && !checkedForRead(job).getStatus().isTerminal(); }
         public boolean completed() {
             return !isLost() && job.getStatus() == JobStatus.COMPLETED
                     && identity.equals(job.getConfig().getArgument(RUN_IDENTITY_ARGUMENT));
@@ -762,7 +763,7 @@ public final class Engine {
         if (job == null) {
             return OptionalLong.empty();
         }
-        long reached = job.getMetrics().get(MetricNames.RECEIVED_COUNT).stream()
+        long reached = checkedForRead(job).getMetrics().get(MetricNames.RECEIVED_COUNT).stream()
                 .filter(Engine::isOutputSink)
                 .mapToLong(Measurement::value)
                 .sum();
@@ -904,7 +905,7 @@ public final class Engine {
     /** This job's own source-input counters, never a shared physical capture's account. */
     public CaptureReading capturedRows(String pipelineId) {
         Job job = liveJob(pipelineId);
-        return job == null ? CaptureReading.NONE : SourceArrivals.reading(job.getMetrics());
+        return job == null ? CaptureReading.NONE : SourceArrivals.reading(checkedForRead(job).getMetrics());
     }
 
     /**
@@ -1091,7 +1092,7 @@ public final class Engine {
      */
     public StageReading stageDurations(String pipelineId) {
         Job job = liveJob(pipelineId);
-        return job == null ? StageReading.NONE : stageDurationsIn(job.getMetrics());
+        return job == null ? StageReading.NONE : stageDurationsIn(checkedForRead(job).getMetrics());
     }
 
     /**
@@ -1202,9 +1203,9 @@ public final class Engine {
     }
 
     private DeliveryReading deliveryReading(Job job, boolean includePending) {
-        long jobId = job.getId();
+        long jobId = checkedForRead(job).getId();
         OptionalLong execution = JetLiveExecution.forHistory(member, jobId);
-        JobMetrics metrics = job.getMetrics();
+        JobMetrics metrics = checkedForRead(job).getMetrics();
         var evidence = execution.isPresent() && execution.equals(JetLiveExecution.forHistory(member, jobId))
                 ? new RateSample.StartupEvidence(jobId, execution.getAsLong(),
                         outboundZeroAt(metrics, com.hazelcast.jet.Util.idToString(execution.getAsLong()),
@@ -1289,13 +1290,13 @@ public final class Engine {
      */
     private Map<String, Long> byChain(String pipelineId, Function<String, String> chainOf) {
         Job job = liveJob(pipelineId);
-        return job == null ? Map.of() : highestIn(job.getMetrics(), chainOf);
+        return job == null ? Map.of() : highestIn(checkedForRead(job).getMetrics(), chainOf);
     }
 
     public CheckpointJobReadings checkpointJobReadings(String pipelineId) {
         Job job = liveJob(pipelineId);
         if (job == null) return new CheckpointJobReadings(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
-        JobMetrics collected = job.getMetrics();
+        JobMetrics collected = checkedForRead(job).getMetrics();
         return new CheckpointJobReadings(highestIn(collected, FrontierMetricNames::chainOf),
                 highestIn(collected, FrontierMetricNames::stalledChainOf),
                 highestIn(collected, NestDeadLetterMetricNames::namespaceOf),
@@ -1341,7 +1342,7 @@ public final class Engine {
         if (job == null) {
             return Map.of();
         }
-        JobMetrics collected = job.getMetrics();
+        JobMetrics collected = checkedForRead(job).getMetrics();
         Map<String, Map<String, Long>> byNamespace = new HashMap<>();
         for (String metric : collected.metrics()) {
             NestStateMetricNames.Reading reading = NestStateMetricNames.readingOf(metric);
@@ -1422,7 +1423,13 @@ public final class Engine {
      */
     private Job liveJob(String pipelineId) {
         Job job = jobNamed(pipelineId);
-        return job == null || job.getStatus().isTerminal() ? null : job;
+        return job == null || checkedForRead(job).getStatus().isTerminal() ? null : job;
+    }
+
+    // A shutdown interrupt can arrive after lookup or between reads of the same Job.
+    private static Job checkedForRead(Job job) {
+        PeriodicReading.checkInterrupted();
+        return job;
     }
 
     /**
@@ -1435,7 +1442,10 @@ public final class Engine {
      */
     private Job jobNamed(String pipelineId) {
         try {
-            return member.getJet().getJob(pipelineId);
+            PeriodicReading.checkInterrupted();
+            var jet = member.getJet();
+            PeriodicReading.checkInterrupted();
+            return jet.getJob(pipelineId);
         } catch (HazelcastInstanceNotActiveException gone) {
             if (MemberOutOfMemory.of(member).isPresent()) {
                 return null;
