@@ -8,7 +8,7 @@ import java.util.Objects;
 
 /** Original typed evidence. None of these values authenticates a producer or grants a store write. */
 public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Metric, AlertInput.Freshness,
-        AlertInput.Discontinuity, AlertInput.Operational, AlertInput.Validation, AlertInput.CacheLatency {
+        AlertInput.Discontinuity, AlertInput.SrsGap, AlertInput.Operational, AlertInput.Validation, AlertInput.CacheLatency {
     Instant observedAt();
 
     record Conditions(Instant observedAt, AlertConditionGroup.Operator operator,
@@ -21,6 +21,15 @@ public sealed interface AlertInput permits AlertInput.Conditions, AlertInput.Met
             this(at, AlertConditionGroup.Operator.ALL, List.of(condition), trace);
         }
     }
+    record SrsGap(Instant observedAt, AlertIntent.BusinessFields fields, AlarmDiagnostics.SafeTrace trace)
+            implements AlertInput {
+        public SrsGap {
+            Objects.requireNonNull(observedAt);
+            Objects.requireNonNull(trace);
+            AlertValidation.require(BuiltinAlarmTypes.SRS_LOG_GAP.equals(fields.typeId()), "fields", "wrong-type");
+        }
+    }
+
     record Metric(Observation observation) implements AlertInput {
         public Metric { Objects.requireNonNull(observation); }
         @Override public Instant observedAt() { return observation.observedAt(); }

@@ -336,6 +336,9 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             inspectionGeneration = structures.currentGeneration();
         }
         var required = java.util.EnumSet.copyOf(MongoCacheMetadataStructure.BUSINESS_TABLES);
+        required.addAll(MongoCacheMetadataStructure.JOIN_RESULTS);
+        required.addAll(MongoCacheMetadataStructure.SRS_LOG_MANAGEMENT_TABLES);
+        required.addAll(MongoCacheMetadataStructure.NEST_LOAD_TABLES);
         required.add(SystemCollections.CACHE_IDENTITY);
         required.add(SystemCollections.CACHE_SCHEMA_MIGRATIONS);
         if (auth.mode() == StorageBinding.Mode.OP) {
@@ -401,6 +404,152 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             }
             active.run();
         });
+    }
+
+    public void prepareJoinResults(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (!structure.hasJoinResults()) {
+                try (var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                        structure.prepareJoinResults(session, active);
+                        return null;
+                    }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                            .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                }
+            }
+            loadBusinessScope(expected);
+            for (var table : MongoCacheMetadataStructure.JOIN_RESULTS) structure.verifyFacet(table);
+        });
+    }
+
+    public MongoJoinResultStore unpreparedJoinApplication(MongoConfigurationDomain.AuthoringModels models,
+            WorkloadClaimFence node, String step, String destination, JoinTargetAllocation authority, Runnable active) {
+        var access = MongoCachePipelineAccess.unpreparedModels(client, database, models, node,
+                () -> { businessActive(); active.run(); }, rateRetention);
+        return new MongoJoinResultStore(access, step, destination, authority);
+    }
+
+    private java.util.function.Function<String, java.security.PublicKey> joinTrust;
+
+    public void joinTrust(java.util.function.Function<String, java.security.PublicKey> verificationKey) {
+        this.joinTrust = Objects.requireNonNull(verificationKey);
+    }
+
+    public void requireJoinRetirement(PipelineIntentScope scope, Runnable active) {
+        pipelineAccess(scope, null, active).metadataTransaction(SystemCollections.CACHE_JOIN_TARGET_OWNERS, false,
+                session -> {
+                    MongoJoinResultStore.retirement(session, database, scope, joinTrust, false);
+                    return null;
+                });
+    }
+
+    /** Read-only planning can precede the first claim. The writer rechecks under its own claim. */
+    public boolean checkJoinAllocation(PipelineIntentScope scope, String step, String contract, Runnable active) {
+        var access = pipelineAccess(scope, null, active);
+        return access.transaction(session -> MongoJoinResultStore.submission(access, step, contract,
+                joinTrust.apply(scope.pipelineId()), session).challenge().previous() == null);
+    }
+
+    public void publishJoinReplacement(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active,
+            String step, Map<String, String> contracts, Set<String> append, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.Prepared> models, List<SinkPreparationStore.MatchLayout> layout) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(claim), active);
+        var proof = new MongoSinkPreparationStore.JoinReplacement(step, Map.copyOf(contracts), Set.copyOf(append),
+                joinTrust.apply(scope.pipelineId()));
+        new MongoSinkPreparationStore(access).publish(targets, models, layout, proof);
+    }
+
+    public boolean hasJoinTarget(PipelineIntentScope scope, Runnable active) {
+        var access = pipelineAccess(scope, null, active);
+        return access.metadataTransaction(SystemCollections.CACHE_JOIN_TARGET_OWNERS, false, session ->
+                SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(database)
+                        .find(session, new org.bson.Document("run.scope", MongoPipelinePreparationFacts.scope(scope)))
+                        .projection(new org.bson.Document("_id", 1)).first() != null);
+    }
+
+    public MongoJoinResultStore.Submission submittedJoinTarget(PipelineIntentScope scope, WorkloadClaimFence claim,
+            String step, String contract, java.security.PublicKey key, Runnable active) {
+        return MongoJoinResultStore.submission(pipelineAccess(scope, Objects.requireNonNull(claim), active), step, contract, key);
+    }
+
+    public MongoJoinResultStore joinResults(PipelineIntentScope scope, WorkloadClaimFence claim,
+            String step, String destination, JoinTargetAllocation authority, Runnable active) {
+        return new MongoJoinResultStore(pipelineAccess(scope, Objects.requireNonNull(claim), active), step, destination, authority);
+    }
+
+    /** Explicit preparation for a retained business database before admitting replica work. */
+    public void prepareSrsReplicaControls(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            boolean controls = structure.hasSrsReplicaControls();
+            boolean loads = structure.hasNestLoadTables();
+            if (!controls || !loads) {
+                try (var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        active.run();
+                        new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                        if (!controls) structure.prepareSrsReplicaControlsInTransaction(session, active);
+                        if (!loads) structure.prepareNestLoadsInTransaction(session, active);
+                        return null;
+                    }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                            .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                }
+            }
+            loadBusinessScope(expected);
+            structure.verifyFacet(SystemCollections.SRS_REPLICA_CONTROL);
+        });
+    }
+
+    public MongoNestFullLoadStore nestFullLoad(io.tapstate.spi.store.SrsConsumerRun run, String step,
+            String root, Runnable active) {
+        return new MongoNestFullLoadStore(pipelineAccess(run.scope(), run.originalClaim(), active), run, step, root);
+    }
+
+    public void prepareReplicaLookupIndex(io.tapstate.spi.store.SrsReplicaControl control,
+            java.util.List<String> fields, long floor, Runnable active) {
+        replicaTables(control.id().scope(), active).prepareLookupIndex(control, fields, floor);
+    }
+
+    public io.tapstate.spi.store.SrsReplicaControlStore srsReplicaControls(CacheBusinessScope expected, Runnable requireActive) {
+        return replicaTables(expected, requireActive);
+    }
+
+    /** Prepares log accounting and its checkpoint index before starting a retained cache. */
+    public void prepareSrsLogManagement(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (!structure.hasSrsLogManagement()) {
+                try (var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        active.run();
+                        new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                        structure.prepareSrsLogManagementInTransaction(session, active);
+                        return null;
+                    }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                            .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                }
+            }
+        });
+    }
+
+    public io.tapstate.spi.store.SrsReplicaLookup srsReplicaLookup(CacheBusinessScope expected, Runnable requireActive) {
+        return replicaTables(expected, requireActive);
+    }
+
+    private MongoSrsReplicaControlStore replicaTables(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        active.run();
+        loadBusinessScope(expected);
+        new MongoCacheMetadataStructure(database, rateRetention).verifyFacet(SystemCollections.SRS_REPLICA_CONTROL);
+        return new MongoSrsReplicaControlStore(client, database, expected, active);
     }
 
     /** Admission validates retained business structures and configured indexes without repairing them. */
@@ -696,9 +845,11 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new io.tapstate.spi.store.SrsStores(
                 new MongoSrsChainStore(client, database, expected, active, verifyStructure, lease,srsControlProofs), models,
                 new MongoSrsLogStore(client, SystemCollections.SRS_EVENTS.on(database), SystemCollections.SRS_LOG_BOUNDS.on(database),
-                        SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models, lease),
+                        SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models, lease,
+                        SystemCollections.SRS_LOG_DAILY.on(database), java.time.Clock.systemUTC()),
                 new MongoSrsConsumerStore(client, database, expected, active, verifyStructure, MongoSrsLease.selected(),
-                        runtime, srsControlProofs, relations, readiness, claimOperations));
+                        runtime, srsControlProofs, relations, readiness, claimOperations),
+                new MongoSrsBatchCheckpointStore(client, database, expected, active));
     }
 
     private boolean canBatchSrsControlSnapshot() {
@@ -821,7 +972,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     public io.tapstate.spi.store.PipelineCacheRetirements pipelineRetirements(CacheBusinessScope expected,Runnable requireActive) {
-        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();}, structures);
+        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();}, structures, joinTrust);
     }
 
     @Override
@@ -840,7 +991,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public io.tapstate.spi.store.PipelineCacheRebuilds pipelineRebuilds(CacheBusinessScope expected, Runnable requireActive) {
         Objects.requireNonNull(requireActive, "requireActive");
-        return new MongoCachePipelineRebuilds(client, database, expected, () -> { businessActive(); requireActive.run(); }, rateRetention, operatorDatabases);
+        return new MongoCachePipelineRebuilds(client, database, expected, () -> { businessActive(); requireActive.run(); }, rateRetention, operatorDatabases, joinTrust);
     }
 
     @Override public io.tapstate.spi.store.SinkPreparationStore sinkPreparations(io.tapstate.spi.store.PipelineIntentScope scope,
@@ -883,12 +1034,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 var structure = new MongoCacheMetadataStructure(database, rateRetention);
                 structure.verifyFacet(SystemCollections.CACHE_NEST_STATE);
                 structure.verifyFacet(SystemCollections.CACHE_NEST_SHAPES);
+                access.requireNestCompatibility(session, target.getName());
                 return null;
             });
             return;
         }
         access.operatorPreparation(session -> {
             var inventory = MongoOperatorInventory.require(session, database, scope);
+            access.requireNestCompatibility(session, target.getName());
             String stored = MongoCacheOperatorDatabases.prepare(session, database, target, operatorDatabases, operationId, requireActive);
             MongoOperatorInventory.rememberDatabase(session, database, scope, inventory, target.getName(), stored);
             return null;
@@ -1015,6 +1168,31 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public io.tapstate.core.lifecycle.CheckpointDoc startCheckpoint(io.tapstate.spi.store.PipelineIntentScope scope,
             Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).startCheckpoint();
+    }
+
+    /** Check retained Join placements before a start request or a controller takeover opens inputs. */
+    public void requireCompatibleJoin(PipelineIntentScope scope, Runnable requireActive) {
+        var access = pipelineAccess(scope, null, requireActive);
+        access.transaction(session -> {
+            var inventory = MongoOperatorInventory.require(session, database, scope);
+            for (var location : inventory.getList("placements", Document.class)) {
+                var placement = MongoOperatorInventory.placement(scope, location);
+                if (MongoJoinStateDocument.kind(placement.resource()) != null)
+                    new MongoCacheOperatorStateStore(access, placement).requireCompatibleJoin(session);
+            }
+            return null;
+        });
+    }
+
+    public CheckpointDoc startCheckpoint(PipelineIntentScope scope, Runnable requireActive, boolean checkNest) {
+        return pipelineAccess(scope, null, requireActive).startCheckpoint(checkNest);
+    }
+
+    /** Loads the committed effective routes without accessing a source log or a connector. */
+    public io.tapstate.spi.store.PipelinePreparationInputs retainedSourceRoutes(io.tapstate.spi.store.PipelineIntentScope scope,
+            Runnable requireActive) {
+        return pipelineAccess(scope, null, requireActive).retainedStartRead(
+                (session, claim) -> MongoPipelineSourcePreparations.retained(claim, scope));
     }
     /** Verifies the retained selection without loading cursor or batch data. */
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,

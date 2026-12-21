@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -163,6 +164,26 @@ class LivePipelinesTest {
         assertThatThrownBy(() -> live.refuseBufferingChangeWhileLive(
                 pipelineWithSwitch("p1", "orders", true), pipelineWithSwitch("p1", "orders", false)))
                 .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void aPendingPauseDoesNotLetAPipelineOrItsSourceChangeReadMode() {
+        state.put("p1", PipelineState.RUNNING);
+        desired.put("p1", PipelineState.PAUSED);
+        var stored = pipelineWithSwitch("p1", "orders", true);
+        assertThatThrownBy(() -> live.refuseBufferingChangeWhileLive(stored,
+                pipelineWithSwitch("p1", "orders", false))).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> live.refuseBufferingChangeWhileLive(source("orders", true),
+                source("orders", false), List.of(source("orders", true), stored))).isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void aRunningDirectPipelineDoesNotBlockSharedLogShutdown() {
+        state.put("p1", PipelineState.RUNNING);
+        desired.put("p1", PipelineState.RUNNING);
+        assertThatCode(() -> live.refuseBufferingChangeWhileLive(source("orders", true), source("orders", false),
+                List.of(source("orders", true), pipelineWithSwitch("p1", "orders", false))))
+                .doesNotThrowAnyException();
     }
 
     @Test

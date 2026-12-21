@@ -9,6 +9,15 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class NativeSrsRetentionTest {
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"P1D,1", "PT48H,2", "PT24H0.1S,2", "P2W,14", "1w,7", "12h,1", "25h,2", "48h,2", "3d,3", "4,4"})
+    void supportedRetentionValuesKeepTheirSafeDayBoundary(String value, int expected) {
+        var source = new io.tapstate.core.model.SourceResource("source", null, "mysql", Map.of(),
+                io.tapstate.core.model.SourceMode.CDC, null, new io.tapstate.core.model.Srs(null, value, null, null, true), null);
+        assertThat(ScopedPipelineCaptureCoordinator.retentionDays(source)).isEqualTo(expected);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void originalTailIsRetainedAcrossFailedUnitCloseAndPostOpenGuardLoss(boolean loseGuard) {
         var scope=new CacheBusinessScope("cluster",1,"cache");var chains=mock(SrsChainStore.class);var models=mock(SrsModelStore.class);
@@ -31,6 +40,97 @@ class NativeSrsRetentionTest {
             else runtime.startTail(scope,opened,claim,new io.tapstate.spi.capture.CaptureConfig("fixture",Map.of(),List.of("orders")),io.tapstate.spi.capture.CaptureStart.present(),writer -> port,guard);
             assertThatThrownBy(runtime::close).isSameAs(pending);int before=closes.get();allowClose.set(true);runtime.close();assertThat(closes.get()).isGreaterThan(before);
         } finally {allowClose.set(true);runtime.close();}
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "0", "-1h", "PT0S", "P1M", "w", "unrecognized", "9999999999999999999w"})
+    void invalidOrOverflowingDurationsCannotAuthorizeTrimming(String value) {
+        var source = new io.tapstate.core.model.SourceResource("source", null, "mysql", Map.of(),
+                io.tapstate.core.model.SourceMode.CDC, null, new io.tapstate.core.model.Srs(null, value, null, null, true), null);
+        assertThat(ScopedPipelineCaptureCoordinator.retentionDays(source)).isNull();
+    }
+
+    @Test void unrecognizedRetentionOnlySuspendsTimeTrimmingOnTheAffectedTables() {
+        var tables = Set.of("orders", "customers");
+        var chain = new SrsChainState("chain", "capture", "7d", 1, tables, tables, 0, null, null, 0, 0);
+        var snapshot = new SrsConsumerStore.RetentionSnapshot(chain, List.of(),
+                new SrsRetentionPolicy(3, Map.of("orders", 7, "customers", 5), false));
+        var valid = new ScopedPipelineCaptureCoordinator.SourceLogDemand(tables, 2);
+        var unknown = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), null);
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("valid", valid, "unknown", unknown), snapshot, null)).contains(Map.of("customers", 2));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("unknown", unknown), snapshot, null)).isEmpty();
+    }
+
+    @Test void aPublishedAliasResolvesToItsSavedSourceBeforeMatchingRetention() {
+        var alias = io.tapstate.core.model.SourceRef.of("mongo-source", true, Map.of(), "input");
+        var pipeline = new io.tapstate.core.model.PipelineResource("copy", null, List.of(alias), null, null, null, null, null);
+        var key = new SrsConsumerKey("chain", "copy", "input");
+        assertThat(ScopedPipelineCaptureCoordinator.retentionSourceId(key, Map.of("copy", pipeline))).isEqualTo("mongo-source");
+        assertThat(ScopedPipelineCaptureCoordinator.retentionSourceId(
+                new SrsConsumerKey("chain", "copy", "old-alias"), Map.of("copy", pipeline))).isNull();
+    }
+
+    @Test void aliasRetentionUsesTheLargestVerifiedDemandForServingTables() {
+        var alias = io.tapstate.core.model.SourceRef.of("mongo-source", true, Map.of(), "input");
+        var pipeline = new io.tapstate.core.model.PipelineResource("copy", null, List.of(alias), null, null, null, null, null);
+        var artifacts = mock(ArtifactStore.class);
+        when(artifacts.getAll(Set.of("copy"))).thenReturn(Map.of("copy", pipeline));
+        var key = new SrsConsumerKey("chain", "copy", "input");
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "copy"),
+                new WorkloadOwner("member", "boot"), 1, 1, 1);
+        var membership = new SrsConsumerMembership(new SrsConsumerContext(key, 1), 1, false, Set.of("orders"), fence);
+        String pipelineHash = io.tapstate.core.model.canonical.CanonicalHash.of(pipeline);
+        String sourceHash = "a".repeat(64);
+        var sourceProof = new SrsConsumerStore.RetainedSource(pipelineHash, sourceHash);
+        var consumer = new SrsConsumerStore.RetentionConsumer(membership, Map.of("orders", 2L), sourceProof);
+        var chain = new SrsChainState("chain", "capture", "7d", 1, Set.of("orders"), Set.of("orders"), 0, null, null, 1, 1);
+        var snapshot = new SrsConsumerStore.RetentionSnapshot(chain, List.of(consumer));
+        var source = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders", "unpublished"), 3, sourceHash);
+        var peer = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 7);
+
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", source, "peer", peer), snapshot, artifacts)).contains(Map.of("orders", 7));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", source), snapshot, artifacts)).contains(Map.of("orders", 3));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), null)),
+                snapshot, artifacts)).isEmpty();
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("unpublished"), 3)),
+                snapshot, artifacts)).isEmpty();
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("input", source), snapshot, null)).contains(Map.of("orders", 3));
+
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(Map.of("mongo-source", source),
+                new SrsConsumerStore.RetentionSnapshot(chain, List.of()), artifacts)).contains(Map.of("orders", 3));
+        var editedSource = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 8, "b".repeat(64));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", editedSource), snapshot, artifacts)).contains(Map.of("orders", 8));
+
+        var renamed = io.tapstate.core.model.SourceRef.of("mongo-source", true, Map.of(), "input2");
+        when(artifacts.getAll(Set.of("copy"))).thenReturn(Map.of("copy",
+                new io.tapstate.core.model.PipelineResource("copy", null, List.of(renamed), null, null, null, null, null)));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", source, "peer", peer), snapshot, artifacts)).contains(Map.of("orders", 7));
+
+        var originalId = new SourceBindingIdentity("mongo-source", UUID.randomUUID().toString(), 1);
+        var named = new SrsConsumerMembership(membership.context(), 1, false, membership.tables(), fence, originalId);
+        var retained = new SrsConsumerStore.RetentionSnapshot(chain,
+                List.of(new SrsConsumerStore.RetentionConsumer(named, Map.of("orders", 2L))));
+        var reduced = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 3,
+                "c".repeat(64), originalId.incarnation());
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", reduced), retained, artifacts)).contains(Map.of("orders", 3));
+        var replaced = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 3,
+                reduced.sourceHash(), UUID.randomUUID().toString());
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("mongo-source", replaced), retained, artifacts)).isEmpty();
+
+        var unproved = new SrsConsumerStore.RetentionConsumer(membership, Map.of("orders", 2L));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(Map.of("input", peer),
+                new SrsConsumerStore.RetentionSnapshot(chain, List.of(unproved)), artifacts)).isEmpty();
     }
 
     @Test void aConsumerDetachedAfterTheTopologyReadDoesNotFailOtherReaders() {

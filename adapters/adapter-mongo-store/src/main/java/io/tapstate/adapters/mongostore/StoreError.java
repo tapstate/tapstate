@@ -83,7 +83,9 @@ public enum StoreError implements TapstateErrorCode {
     HISTORY_RETENTION_MISMATCH(StoreErrorDefinitions.HISTORY_RETENTION_MISMATCH),
 
     /** Stored trust material is invalid; no URI, certificate or private-key contents are exposed. */
-    TLS_TRUST_INVALID(StoreErrorDefinitions.TLS_TRUST_INVALID);
+    TLS_TRUST_INVALID(StoreErrorDefinitions.TLS_TRUST_INVALID),
+
+    SRS_HAS_ENABLED_REPLICAS(io.tapstate.core.common.SourceErrorDefinitions.SRS_HAS_ENABLED_REPLICAS);
 
     private final ProductErrorDefinition definition;
 

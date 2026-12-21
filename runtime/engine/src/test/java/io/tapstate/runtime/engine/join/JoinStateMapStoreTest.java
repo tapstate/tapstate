@@ -28,6 +28,131 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class JoinStateMapStoreTest {
 
+    @Test void malformedTypedColdValuesFailWithoutExposingTheirContents() {
+        var invalid = List.of(
+                "{\"type\":\"array\",\"component\":\"java.lang.Runtime\",\"value\":[]}",
+                "{\"type\":\"array\",\"component\":\"java.lang.String\",\"value\":[true]}",
+                "{\"type\":\"array\",\"component\":\"int[]\",\"value\":[\"private-value\"]}",
+                "{\"type\":\"array\",\"component\":\"int[wrong]\",\"value\":[]}",
+                "{\"type\":\"utf16\",\"value\":{\"$binary\":{\"base64\":\"AA==\",\"subType\":\"00\"}}}",
+                "{\"type\":\"utf16\",\"value\":{\"$binary\":{\"base64\":\"AAA=\",\"subType\":\"01\"}}}",
+                "{\"type\":\"set\",\"value\":[true,true]}",
+                "{\"type\":\"localDate\",\"value\":\"private-invalid-date\"}",
+                "{\"type\":\"unrecognized\",\"value\":\"private-value\"}");
+        for (String value : invalid) {
+            String payload = "{\"fields\":[[\"value\"," + value + "]]}";
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.getCause()).isNull();
+                        assertThat(failure.args().toString()).doesNotContain("private-invalid-date", "private-value");
+                    });
+        }
+    }
+
+    @Test void coldRowsPreserveSupportedScalarTypesAndExactTemporalValues() {
+        var instant = java.time.Instant.parse("2026-12-16T01:02:03.123456789Z");
+        var values = java.util.Arrays.asList(null, true, "plain", "paired \uD83D\uDE00", "unpaired \uD800",
+                3, 4L, 1.25D, (short) 2, (byte) 1, 1.5F, '\uD800',
+                new java.math.BigInteger("123456789012345678901"), new java.math.BigDecimal("1.2300"),
+                instant, java.time.LocalDate.of(2026, 12, 16), java.time.LocalTime.of(1, 2, 3, 123),
+                java.time.LocalDateTime.of(2026, 12, 16, 1, 2, 3, 123),
+                java.time.OffsetTime.parse("01:02:03.000000123+08:00"),
+                java.time.OffsetDateTime.parse("2026-12-16T01:02:03.000000123+08:00"),
+                java.time.ZonedDateTime.parse("2026-12-16T01:02:03.000000123+08:00[Asia/Shanghai]"),
+                java.time.Year.of(2026), new java.util.UUID(7, 11), new java.util.Date(123456789L),
+                java.sql.Timestamp.from(instant), new java.sql.Date(123456789L), new java.sql.Time(123456789L));
+        for (Object original : values) {
+            var row = new java.util.LinkedHashMap<String, Object>();
+            row.put("value", original);
+            byte[] encoded = JoinStateEncoding.encodeRow(row);
+            var restored = (Map<?, ?>) JoinStateEncoding.decodeRow(encoded);
+            assertThat(restored.containsKey("value")).isTrue();
+            Object actual = restored.get("value");
+            assertThat(actual).isEqualTo(original);
+            if (original != null) assertThat(actual.getClass()).isEqualTo(original.getClass());
+        }
+    }
+
+    @Test void coldRowsRetainPrimitiveAndNullableWrapperArrayTypes() {
+        for (Object original : java.util.List.of(new boolean[]{true, false}, new short[]{1, 2},
+                new long[]{1, 2}, new char[]{'x', '\uD800'}, new float[]{1.5F}, new double[]{1.25D},
+                new Boolean[]{true, null}, new Byte[]{1, null}, new Short[]{2, null},
+                new Character[]{'x', null}, new Float[]{1.5F, null}, new Double[]{1.25D, null},
+                new java.math.BigInteger[]{java.math.BigInteger.TEN, null},
+                new java.time.LocalDate[]{java.time.LocalDate.of(2026, 12, 16), null},
+                new Object[][]{{1, "x"}, {null, true}})) {
+            var row = Map.<String, Object>of("value", original);
+            byte[] encoded = JoinStateEncoding.encodeRow(row);
+            var restored = (Map<?, ?>) JoinStateEncoding.decodeRow(encoded);
+            Object actual = restored.get("value");
+            assertThat(actual.getClass()).isEqualTo(original.getClass());
+            assertThat(java.util.Objects.deepEquals(actual, original)).isTrue();
+        }
+    }
+
+    @Test
+    void versionedPayloadsKeepJoinTypesOrderAndWriterStamp() {
+        var row = new LinkedHashMap<String, Object>();
+        row.put("nullable", null);
+        row.put("$numberInt", 7);
+        row.put("a.b", 7L);
+        row.put("amount", new java.math.BigDecimal("1234.500"));
+        row.put("when", java.time.Instant.parse("2026-12-10T01:02:03.123456789Z"));
+        row.put("nested", List.of(Map.of("type", new io.tapstate.core.event.ConvertedValue(
+                new io.tapstate.core.event.Bytes((byte) 0x80, new byte[]{1, 2}), "binary", "bytes", "type", null))));
+        row.put(JoinDriver.WRITTEN_IN, "writer:42");
+        byte[] bytes = JoinStateEncoding.encode("facts", row);
+        assertThat(new String(bytes, java.nio.charset.StandardCharsets.UTF_8)).contains("writer", "batch").doesNotContain("writtenIn");
+        var restored = (Map<?, ?>) JoinStateEncoding.decode("facts", bytes);
+        assertThat(restored).isEqualTo(row);
+        assertThat(new ArrayList<>(restored.keySet())).isEqualTo(new ArrayList<>(row.keySet()));
+        for (Object value : List.of(Map.of("id", 3L), new ReverseBucket(List.of("b", "a", "b"), 2), 42L))
+            assertThat(JoinStateEncoding.decode("join", JoinStateEncoding.encode("join", value))).isEqualTo(value);
+    }
+
+    @Test
+    void aBinaryResultHasStableIdentityBytesAcrossWriters() {
+        var payload = new io.tapstate.core.event.Bytes((byte) 0x80, new byte[]{1, 2});
+        var image = Map.<String, Object>of("payload", List.of(payload));
+        String canonical = """
+                {"fields":[["payload",[{"type":"bytes","value":{"$binary":{"base64":"AQI=","subType":"80"}}}]]]}""";
+        String alternate = """
+                {"fields":[["payload",[{"value":{"$binary":{"subType":"80","base64":"AQI="}},"type":"bytes"}]]]}""";
+        assertThat(JoinStateEncoding.decodeRow(alternate.getBytes(java.nio.charset.StandardCharsets.UTF_8))).isEqualTo(image);
+        assertThat(JoinStateEncoding.encodeRow(image)).isEqualTo(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void nestedMapsRemainReadableAtTheEventDepthLimit() {
+        Map<String, Object> row = Map.of("id", 7L);
+        for (int i = 0; i < 127; i++) row = Map.of("level", row);
+        io.tapstate.core.event.EventJsonValues.normalize(row);
+        assertThat(JoinStateEncoding.decode("facts", JoinStateEncoding.encode("facts", row))).isEqualTo(row);
+    }
+
+    @Test
+    void typedCollectionsDoNotBecomeListsDuringAColdRead() {
+        for (Object original : List.of(new int[]{1, 2}, new String[]{"a", null}, java.util.Set.of("a", "b"),
+                new int[][]{{1}, {2}}, new byte[][]{{1, 2}}, new java.time.Instant[]{java.time.Instant.EPOCH},
+                new io.tapstate.core.event.Bytes[]{new io.tapstate.core.event.Bytes((byte) 0, new byte[]{3})},
+                new Map<?, ?>[]{Map.of("id", 1)})) {
+            var encoded = JoinStateEncoding.encode("dimension", Map.of("values", original));
+            var row = (Map<?, ?>) JoinStateEncoding.decode("dimension", encoded);
+            assertThat(row.get("values")).isEqualTo(original);
+        }
+    }
+
+    @Test
+    void corruptJoinPayloadsFailWithoutReturningPartialRows() {
+        for (String bad : List.of("{}", "{\"fields\":[[\"id\",null],[\"id\",true]]}",
+                "{\"fields\":[],\"writer\":\"orphan\"}", "{\"factKeys\":[]}", "{\"batch\":{\"$numberInt\":\"1\"}}")) {
+            assertThatThrownBy(() -> JoinStateEncoding.decode("join", bad.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+        }
+    }
+
     @Test
     void aBatchIsAskedOfTheLayerBeneathAsOneBatch() {
         RecordingStore store = new RecordingStore();

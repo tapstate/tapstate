@@ -82,6 +82,18 @@ final class MapNestStore<S> implements NestStore<S> {
 
     boolean batchesRoots() { return rootWriter != null; }
 
+    // Only the durable store runs on the I/O thread. Both the protected map and Jet metrics
+    // belong to the processor, which publishes the replacement after the write completes.
+    void persistSnapshot(Map<Object, ?> states, Map<Object, byte[]> encoded) {
+        rootWriter.storeStates(states, encoded);
+    }
+
+    void publishSnapshot(Map<Object, S> states) {
+        states.keySet().forEach(ignored -> countWrite());
+        map.setAll(states);
+        publishReading();
+    }
+
     @Override public boolean batchesResolverState() { return resolverWriter != null; }
 
     @Override

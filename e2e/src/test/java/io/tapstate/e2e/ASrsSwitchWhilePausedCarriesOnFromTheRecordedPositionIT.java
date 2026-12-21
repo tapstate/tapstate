@@ -5,22 +5,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.SystemCollections;
-import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
-import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.DockerGate;
 
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.testcontainers.containers.MongoDBContainer;
+import org.testcontainers.utility.DockerImageName;
 
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,53 +28,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Turning the shared replay store off while a pipeline is held, then resuming it, is refused with a code,
- * and the refusal leaves everything the held run recorded as it was.
- *
- * <p>The switch decides which record a pipeline recovers from. With the buffer on, it is the pipeline's
- * cursor on the shared capture of its source; with it off, it is the record of an independent channel that
- * reads the source directly. The held run wrote the first, and the resume asks for the second, of which
- * there is none. The first cannot stand in for it: what the held run confirmed is a place in the shared
- * capture's log, and the capture's position in the source may run ahead of that place, keeping the changes
- * in between only in the log. An independent channel reads the source and not the log, so nothing the held
- * run recorded proves where it may safely begin. A record that cannot prove a safe start is refused with a
- * code that says so, and the retained state is kept: clearing it, by a full reload or by accepting a new
- * starting point and the gap that comes with it, is the user's decision and never a side effect of the
- * refusal.
- *
- * <p><strong>What the refusal has to leave alone, and why each part is read.</strong>
- * <ul>
- *   <li>The cursor the held run recorded on the shared capture, read just before the resume and again after
- *       the refusal, and compared whole. A refusal that reset part of it would still pass a check that it is
- *       there.</li>
- *   <li>The pipeline's recorded intent: the refused resume leaves the original pause in place and
- *       does not ask to clear the pipeline's state.</li>
- *   <li>The target. A change made while the pipeline ran reaches it first, so this pipeline is seen carrying
- *       changes when it runs. A delete and an insert are then made at the source while it is held. After the
- *       refusal the deleted document is still in the target and the inserted one is not: nothing ran before
- *       the refusal and moved them.</li>
- * </ul>
- *
- * <p>Mongo on both ends. The artifact is re-applied while the pipeline is held, changing one word in it, so
- * what the resume asks for is a pipeline that no longer buffers.
- *
- * <p>Gated on Docker and on a directory of real connector jars
- * ({@code -Dtapstate.e2e.connectors-dir}); the real-process tier additionally needs the app module
- * packaged. Run it with:
- *
- * <pre>
- *   mvn -pl e2e -am verify -Dapi.version=1.44 \
- *     -Dtapstate.e2e.connectors-dir=/path/to/connectors \
- *     -Dit.test=ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT -Dtest=NoSuchUnitTestOnPurpose
- * </pre>
- */
+/** Transfers a paused MongoDB consumer to direct reading from a verifiable acknowledged boundary. */
 class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(90);
 
     private static final long SEEDED_ROWS = 5;
     private static final String COLLECTION = "orders";
+    private static final String QUIET = "quiet";
     private static final String SOURCE_ID = "src_mongo";
     private static final String TARGET_ID = "tgt_mongo";
     private static final String BEFORE_PAUSE = "changed-while-buffering";
@@ -91,8 +52,17 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     @ParameterizedTest
     @EnumSource(Tiers.class)
-    void turningTheBufferOffWhileHeldIsRefusedAndKeepsWhatTheHeldRunRecorded(Tiers tier) throws Exception {
-        String suffix = "srs_switch_paused_" + tier.name().toLowerCase(Locale.ROOT);
+    void switchingToDirectResumesFromTheAcknowledgedSharedBoundary(Tiers tier) throws Exception {
+        switchToDirect(tier, false);
+    }
+
+    @Test
+    void stoppingSourceLogsReassemblesAnEligiblePausedReader() throws Exception {
+        switchToDirect(Tiers.IN_PROCESS, true);
+    }
+
+    private static void switchToDirect(Tiers tier, boolean sourceShutdown) throws Exception {
+        String suffix = "srs_switch_paused_" + tier.name().toLowerCase(Locale.ROOT) + (sourceShutdown ? "_shutdown" : "");
         String database = suffix + "_src";
         String sourceUri = SharedMongo.replicaSetUrl(database);
         String targetUri = SharedMongo.replicaSetUrl(suffix + "_tgt");
@@ -100,7 +70,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
         try (PreparedNativeStore storage = PreparedNativeStore.create();
                 MongoClient source = MongoClients.create(new ConnectionString(sourceUri));
-                MongoClient store = MongoClients.create(storage.configurationUri());
+                MongoClient cache = MongoClients.create(storage.cacheUri());
                 StoreDocuments documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
                 MongoEndpoints mongo = new MongoEndpoints();
                 ServerHandle server = tier.launch(storage)) {
@@ -117,58 +87,448 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
             control.lifecycle(suffix, LifecycleVerb.PAUSE);
             awaitState(control, suffix, PipelineState.PAUSED);
 
-            // Changes a run would carry if one ran. Nothing is reading the source now, so both land in the
-            // source's own log and nowhere else.
+            String chain = sharedCapture(documents);
+            String capture = documents.chain(chain).getString("captureId");
+            var summary = control.srsDetails(SOURCE_ID, "");
+            assertThat(summary).containsEntry("capture", capture).containsEntry("logsEnabled", true);
+            var status = control.srsDetails(SOURCE_ID, "/logs/" + COLLECTION + "?capture=" + capture);
+            assertThat(status).containsEntry("collection", "srs_events").containsKeys("dailyCounts", "lastDurableTime");
+
+            // The independent shared log can capture these while the business pipeline is paused.
             delete(source, database, DELETED_WHILE_PAUSED);
             insert(source, database, ADDED_WHILE_PAUSED, ADDED_NAME);
 
-            // The one word this case turns. Applied while the pipeline is held, so the resume that follows
-            // asks for a pipeline that no longer buffers, against a record written by one that did.
-            // The whole workspace goes back, not just the pipeline: an apply replaces what is there rather
-            // than patching it, so sending the pipeline alone leaves its source and target referring to
-            // nothing and is refused outright.
-            control.apply(workspace(suffix, sourceUri, targetUri, false));
+            var edited = workspace(suffix, sourceUri, targetUri, sourceShutdown);
+            if (sourceShutdown) edited.compute(SOURCE_ID + ".tap.yml", (id, yaml) -> yaml + "srs: { enabled: false }\n");
+            control.apply(edited);
 
-            String chain = sharedCapture(documents);
             String consumer = SrsConsumerId.of(suffix, SOURCE_ID).value();
             Document recorded = documents.consumerOffset(chain, consumer);
-            assertThat(recorded)
-                    .as("the cursor the held run recorded on the shared capture, read before the resume")
-                    .isNotNull();
+            assertThat(recorded).isNotNull();
+            long pausedAcknowledgement = acknowledgedThrough(recorded);
+            var acknowledged = recorded.get("progress", Document.class).get("sinkAcked", Document.class);
+            assertThat(acknowledged).isNotNull();
+            String token = acknowledged.getString("token");
+            var cacheDb = cache.getDatabase(new ConnectionString(storage.cacheUri()).getDatabase());
+            var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(cacheDb);
+            Await.until("the committed shared checkpoint covering the paused target", TIMEOUT,
+                    () -> index.find(new Document("chain", chain).append("token", token)
+                            .append("tables", new Document("$elemMatch", new Document("table", COLLECTION)
+                                .append("sequence", pausedAcknowledgement)))).first() != null,
+                    () -> "shared checkpoint index did not cover the paused acknowledgement");
 
-            Document heldIntent = intent(store, storage.configurationUri(), suffix);
-            assertThat(heldIntent).isNotNull();
-            var resume = HttpClient.newHttpClient().send(HttpRequest.newBuilder(server.baseUrl().resolve(
-                            "/api/pipelines/" + suffix + ":" + LifecycleVerb.RESUME.id()))
-                    .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + control.credential())
-                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
-            assertThat(resume.statusCode()).as("resume refusal: %s", resume.body()).isEqualTo(500);
-            var refusal = (Map<?, ?>) JsonReader.parse(resume.body());
-            assertThat(refusal.get("code")).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
-            assertThat(control.state(suffix)).contains(PipelineState.PAUSED);
-            assertThat(documents.consumerOffset(chain, consumer))
-                    .as("the refusal leaves the held run's cursor exactly as it was")
-                    .isEqualTo(recorded);
-            assertThat(intent(store, storage.configurationUri(), suffix))
-                    .as("the refusal leaves the held intent and revision intact")
-                    .isEqualTo(heldIntent);
-            assertThat(namesOf(mongo, target, DELETED_WHILE_PAUSED))
-                    .as("the document deleted while held is still in the target: no run carried the delete")
-                    .containsExactly("order-" + DELETED_WHILE_PAUSED);
-            assertThat(namesOf(mongo, target, ADDED_WHILE_PAUSED))
-                    .as("the document inserted while held is not in the target: no run carried the insert")
-                    .isEmpty();
+            control.lifecycle(suffix, LifecycleVerb.RESUME);
+            awaitState(control, suffix, PipelineState.RUNNING);
+            awaitName(mongo, target, ADDED_WHILE_PAUSED, ADDED_NAME, "the insert replayed by direct reading");
+            Await.until("the paused delete to reach the target", TIMEOUT,
+                    () -> namesOf(mongo, target, DELETED_WHILE_PAUSED).isEmpty(),
+                    () -> namesOf(mongo, target, DELETED_WHILE_PAUSED).toString());
+            var direct = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cacheDb);
+            Await.until("direct target acknowledgements to settle replay", TIMEOUT,
+                    () -> {
+                        var progress = direct.find(new Document("_id.scope.pipelineId", suffix)).first();
+                        if (progress == null) return false;
+                        assertThat(progress.get("_id", Document.class).get("scope", Document.class).getLong("stateGeneration"))
+                                .isEqualTo(1L);
+                        var current = progress.get("current", Document.class);
+                        return current != null && current.getLong("settledThrough") > 0;
+                    },
+                    () -> "direct progress has not settled a source batch");
+            assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(recorded);
+            assertThat(namesOf(mongo, target, CHANGED_BEFORE)).containsExactly(BEFORE_PAUSE);
+            awaitCount(mongo, target, "the target row count after the insert and delete have both settled");
+            if (sourceShutdown) {
+                control.apply(workspace(suffix, sourceUri, targetUri, true));
+                rename(source, database, ADDED_WHILE_PAUSED, "after-reenable");
+                awaitName(mongo, target, ADDED_WHILE_PAUSED, "after-reenable", "the direct change after re-enabling Source logs");
+                control.apply(edited);
+                assertThat(control.srsDetails(SOURCE_ID, "")).containsEntry("logsEnabled", false);
+                assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(recorded);
+            }
         }
     }
 
-    /** Everything up to and including the start. The pipeline begins with the buffer on. */
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void realMongoCheckpointsSupportTheRoundTripWithoutResettingTheTarget(Tiers tier) throws Exception {
+        roundTripOnIsolatedSource(tier, List.of(COLLECTION));
+    }
+
+    @Test
+    void realMongoRoundTripIncludesAQuietTableInItsSubscription() throws Exception {
+        roundTripOnIsolatedSource(Tiers.REAL_PROCESS, List.of(COLLECTION, QUIET));
+    }
+
+    private static void roundTripOnIsolatedSource(Tiers tier, List<String> tables) throws Exception {
+        String pipeline = "srs_roundtrip_" + tier.name().toLowerCase(Locale.ROOT) + "_t" + tables.size();
+        String database = pipeline + "_src";
+        try (var sourceMongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+                .withTmpFs(Map.of("/data/db", "rw,size=512m", "/data/configdb", "rw,size=16m"))) {
+            sourceMongo.start();
+            roundTrip(tier, pipeline, database, sourceMongo.getReplicaSetUrl(database), tables);
+        }
+    }
+
+    private static void roundTrip(Tiers tier, String pipeline, String database, String sourceUri, List<String> tables)
+            throws Exception {
+        String targetUri = SharedMongo.replicaSetUrl(pipeline + "_tgt");
+        EndpointAddress target = EndpointAddress.uri(targetUri);
+
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                MongoClient source = MongoClients.create(sourceUri);
+                MongoClient cache = MongoClients.create(storage.cacheUri());
+                StoreDocuments documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
+                MongoEndpoints mongo = new MongoEndpoints();
+                ServerHandle server = tier.launch(storage)) {
+            seed(source, database);
+            if (tables.contains(QUIET)) {
+                source.getDatabase(database).getCollection(QUIET)
+                        .insertOne(new Document("_id", 99).append("oid", 99).append("name", "quiet-row"));
+            }
+            ControlPlane control = start(server, storage, pipeline, sourceUri,
+                    workspace(pipeline, sourceUri, targetUri, false, tables));
+            awaitCount(mongo, target, "direct full load");
+            Await.until("independent shared capture", TIMEOUT,
+                    () -> !documents.miningChainIds().isEmpty(), () -> documents.miningChainIds().toString());
+            String chain = sharedCapture(documents);
+            MongoDatabase stored = cache.getDatabase(new ConnectionString(storage.cacheUri()).getDatabase());
+            MongoCollection<Document> direct = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(stored);
+            MongoCollection<Document> index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(stored);
+            Document directFilter = new Document("_id.scope.pipelineId", pipeline);
+
+            rename(source, database, 1, "acknowledged-direct");
+            awaitName(mongo, target, 1, "acknowledged-direct", "direct marker");
+            Await.until("natural direct receipt", TIMEOUT,
+                    () -> directToken(direct.find(directFilter).first()) != null,
+                    () -> "the direct sink still has no receipt");
+            control.lifecycle(pipeline, LifecycleVerb.PAUSE);
+            awaitState(control, pipeline, PipelineState.PAUSED);
+
+            Document original = direct.find(directFilter).first();
+            String directAck = directToken(original);
+            assertThat(directAck).isNotBlank();
+            assertThat(original.getList("tables", String.class)).containsExactlyInAnyOrderElementsOf(tables);
+            Document directBoundary = new Document("chain", chain).append("token", directAck);
+            Await.until("the real direct receipt to match the shared index", TIMEOUT,
+                    () -> index.find(directBoundary).first() != null,
+                    () -> "the direct receipt has no matching shared commit");
+            var positions = index.find(directBoundary).first().getList("tables", Document.class);
+            assertThat(positions).extracting(row -> row.getString("table")).containsAll(tables);
+            long alreadyApplied = positions.stream()
+                    .filter(row -> COLLECTION.equals(row.getString("table")))
+                    .findFirst().orElseThrow().getLong("sequence");
+            String consumer = SrsConsumerId.of(pipeline, SOURCE_ID).value();
+
+            control.apply(workspace(pipeline, sourceUri, targetUri, true, tables));
+            long sharedResume = System.nanoTime();
+            control.lifecycle(pipeline, LifecycleVerb.RESUME);
+            try {
+                awaitState(control, pipeline, PipelineState.RUNNING);
+            } catch (AssertionError refused) {
+                var matching = index.find(directBoundary)
+                        .projection(new Document("token", 0).append("tokenHash", 0)).into(new java.util.ArrayList<>());
+                var remaining = direct.find(directFilter).first();
+                var latestToken = directToken(remaining);
+                long latestMatches = latestToken == null ? 0 : index.countDocuments(
+                        new Document("chain", chain).append("token", latestToken));
+                System.out.printf(Locale.ROOT,
+                        "SRS T5 refused: tier=%s chain=%s capture=%s sameDirectToken=%s originalMatches=%s latestMatches=%d failure=%s%n",
+                        tier, chain, documents.chain(chain).getString("captureId"),
+                        directAck.equals(latestToken), matching.stream().map(row -> row.get("tables")).distinct().toList(),
+                        latestMatches, control.failure(pipeline));
+                throw refused;
+            }
+            Await.until("the translated shared start without new source events", TIMEOUT,
+                    () -> acknowledgedThrough(documents.consumerOffset(chain, consumer)) == alreadyApplied,
+                    () -> "consumer did not adopt the exact shared position " + alreadyApplied);
+            long toSharedMillis = Duration.ofNanos(System.nanoTime() - sharedResume).toMillis();
+            var previousRoute = direct.find(directFilter).first();
+            assertThat(previousRoute.get("_id")).isEqualTo(original.get("_id"));
+            assertThat(previousRoute.get("writerRun")).isEqualTo(original.get("writerRun"));
+
+            delete(source, database, 2);
+            insert(source, database, 6, "shared-insert");
+            awaitName(mongo, target, 6, "shared-insert", "first shared records following the cut");
+            Await.until("shared target to acknowledge the two new table records", TIMEOUT,
+                    () -> acknowledgedThrough(documents.consumerOffset(chain, consumer)) == alreadyApplied + 2,
+                    () -> "shared acknowledgement: " + acknowledgedThrough(documents.consumerOffset(chain, consumer)));
+            control.lifecycle(pipeline, LifecycleVerb.PAUSE);
+            awaitState(control, pipeline, PipelineState.PAUSED);
+            Document savedShared = documents.consumerOffset(chain, consumer);
+            String sharedAck = savedShared.get("progress", Document.class).get("sinkAcked", Document.class).getString("token");
+
+            control.apply(workspace(pipeline, sourceUri, targetUri, false, tables));
+            long directResume = System.nanoTime();
+            control.lifecycle(pipeline, LifecycleVerb.RESUME);
+            awaitState(control, pipeline, PipelineState.RUNNING);
+            long toDirectMillis = Duration.ofNanos(System.nanoTime() - directResume).toMillis();
+            rename(source, database, 6, "direct-after-shared");
+            awaitName(mongo, target, 6, "direct-after-shared", "first direct record following the return cut");
+            Await.until("new direct target receipt", TIMEOUT,
+                    () -> {
+                        var point = directToken(direct.find(directFilter).first());
+                        return point != null && !directAck.equals(point) && !sharedAck.equals(point);
+                    }, () -> "the direct sink did not publish a new receipt");
+            assertThat(direct.find(directFilter).first().get("_id", Document.class)
+                    .get("scope", Document.class).getLong("stateGeneration")).isEqualTo(1L);
+            assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(savedShared);
+            for (String table : tables) {
+                assertThat(mongo.documents(target, table))
+                        .extracting(row -> ((Number) row.get("oid")).longValue(), row -> row.getString("name"))
+                        .containsExactlyInAnyOrderElementsOf(source.getDatabase(database).getCollection(table).find()
+                                .map(row -> org.assertj.core.groups.Tuple.tuple(
+                                        ((Number) row.get("oid")).longValue(), row.getString("name")))
+                                .into(new java.util.ArrayList<>()));
+            }
+            System.out.printf(Locale.ROOT,
+                    "SRS T5 tier=%s tables=%s direct-to-shared=%dms shared-to-direct=%dms start=%d settled=%d%n",
+                    tier, tables, toSharedMillis, toDirectMillis, alreadyApplied, acknowledgedThrough(savedShared));
+        }
+    }
+
+    @Test
+    void stalledCheckpointIndexRefusesTheLatestBoundaryAndTheOriginalDirectRouteRecovers() throws Exception {
+        String pipeline = "srs_no_latest_match";
+        String database = pipeline + "_src";
+        String sourceUri = SharedMongo.replicaSetUrl(database);
+        String targetUri = SharedMongo.replicaSetUrl(pipeline + "_tgt");
+        EndpointAddress target = EndpointAddress.uri(targetUri);
+        try (var stateMongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+                .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
+            stateMongo.start();
+            try (var storage = PreparedNativeStore.createOn(stateMongo);
+                    var source = MongoClients.create(sourceUri);
+                    var cache = MongoClients.create(storage.cacheUri());
+                    var documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
+                    var mongo = new MongoEndpoints();
+                    var server = Tiers.IN_PROCESS.launch(storage)) {
+                seed(source, database);
+                var directDefinition = workspace(pipeline, sourceUri, targetUri, false);
+                var control = start(server, storage, pipeline, sourceUri, directDefinition);
+                awaitCount(mongo, target, "direct full load before the failed switch");
+                Await.until("shared capture beside the original copy", TIMEOUT,
+                        () -> !documents.miningChainIds().isEmpty(), () -> documents.miningChainIds().toString());
+                String chain = sharedCapture(documents);
+                var stored = cache.getDatabase(storage.cacheDatabase());
+                var direct = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(stored);
+                var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(stored);
+                var directFilter = new Document("_id.scope.pipelineId", pipeline);
+
+                Await.until("the original connector to open both physical source change streams", TIMEOUT,
+                        () -> sourceChangeStreams(source, database) >= 2,
+                        () -> "open source change streams: " + sourceChangeStreams(source, database));
+                rename(source, database, 1, "older-match");
+                awaitName(mongo, target, 1, "older-match", "original marker before stalling the index");
+                var shared = Await.answered("an older committed shared table boundary", TIMEOUT, () ->
+                        java.util.Optional.ofNullable(index.find(new Document("chain", chain)
+                                .append("tables", new Document("$elemMatch", new Document("table", COLLECTION)
+                                        .append("sequence", new Document("$gte", 0L))))).first()));
+                String older = shared.getString("token");
+                var admin = cache.getDatabase("admin");
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
+                        .append("data", new Document("failCommands", List.of("update")).append("errorCode", 2)
+                                .append("namespace", index.getNamespace().getFullName())));
+                try {
+                    rename(source, database, 1, "latest-direct");
+                    awaitName(mongo, target, 1, "latest-direct", "the marker missing from the stalled index");
+                    Await.until("new direct checkpoint with no equivalent index record", TIMEOUT, () -> {
+                        String token = directToken(direct.find(directFilter).first());
+                        return token != null && !older.equals(token)
+                                && index.find(new Document("chain", chain).append("token", token)).first() == null;
+                    }, () -> "the newest direct checkpoint did not leave the older indexed boundary");
+                    control.lifecycle(pipeline, LifecycleVerb.PAUSE);
+                    awaitState(control, pipeline, PipelineState.PAUSED);
+                    var original = direct.find(directFilter).first();
+                    var before = control.srsDetails(SOURCE_ID, "/logs/" + COLLECTION + "?capture="
+                            + documents.chain(chain).getString("captureId"));
+                    insert(source, database, 6, "withheld-until-direct-recovery");
+                    String capture = documents.chain(chain).getString("captureId");
+                    Await.until("shared log to append despite the stalled index", TIMEOUT, () -> {
+                        var detail = control.srsDetails(SOURCE_ID, "/logs/" + COLLECTION + "?capture=" + capture);
+                        return ((Number) detail.get("largestWritten")).longValue() > ((Number) before.get("largestWritten")).longValue();
+                    }, () -> "shared log made no progress");
+                    control.apply(workspace(pipeline, sourceUri, targetUri, true));
+                    control.lifecycle(pipeline, LifecycleVerb.RESUME);
+                    var failure = Await.answered("a coded refusal before starting a shared reader", TIMEOUT,
+                            () -> control.failure(pipeline));
+                    assertThat(failure.code()).isEqualTo("TS0480067");
+                    assertThat(failure.params()).containsEntry("source", SOURCE_ID)
+                            .containsEntry("reason", "latest direct token has no unique committed shared boundary");
+                    assertThat(index.find(new Document("chain", chain).append("token", older)).first()).isNotNull();
+                    assertThat(direct.find(directFilter).first().get("writerRun")).isEqualTo(original.get("writerRun"));
+                    assertThat(documents.consumerOffset(chain, SrsConsumerId.of(pipeline, SOURCE_ID).value())).isNull();
+                    assertThat(namesOf(mongo, target, 6)).isEmpty();
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+
+                control.stop(pipeline, false);
+                Await.until("the refused pipeline to stop while retaining its state", TIMEOUT,
+                        () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.state(pipeline).toString());
+                control.apply(directDefinition);
+                control.lifecycle(pipeline, LifecycleVerb.START);
+                awaitState(control, pipeline, PipelineState.RUNNING);
+                awaitName(mongo, target, 6, "withheld-until-direct-recovery", "replay on the unchanged direct route");
+                assertThat(direct.find(directFilter).first().get("_id", Document.class)
+                        .get("scope", Document.class).getLong("stateGeneration")).isEqualTo(1L);
+            }
+        }
+    }
+
+    private static long sourceChangeStreams(MongoClient source, String database) {
+        var streams = source.getDatabase("admin").aggregate(List.of(
+                new Document("$currentOp", new Document("allUsers", true).append("idleCursors", true)),
+                new Document("$match", new Document("$or", List.of(
+                        new Document("cursor.originatingCommand.$db", database)
+                                .append("cursor.originatingCommand.pipeline.0.$changeStream", new Document("$exists", true)),
+                        new Document("originatingCommand.$db", database)
+                                .append("originatingCommand.pipeline.0.$changeStream", new Document("$exists", true)))))));
+        var ids = new java.util.HashSet<Long>();
+        for (Document stream : streams) {
+            Document cursor = stream.get("cursor", Document.class);
+            Document command = stream.get("command", Document.class);
+            Number id = cursor != null ? cursor.get("cursorId", Number.class)
+                    : command == null ? null : command.get("getMore", Number.class);
+            if (id != null) ids.add(id.longValue());
+        }
+        return ids.size();
+    }
+
+    private static String directToken(Document offset) {
+        if (offset == null) return null;
+        Document ack = offset.get("cursor", Document.class).get("sinkAcked", Document.class);
+        return ack == null ? null : ack.getString("token");
+    }
+
+    /** Opens the saved Source and starts a Pipeline with the requested initial read route. */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "tapstate.e2e.srs-index-sample", matches = "true")
+    void externalMongoObserversMeasureLogAndTargetLatencyWithTheOriginalConnector() throws Exception {
+        String pipeline = "srs_index_sample";
+        String database = pipeline + "_src";
+        String output = pipeline + "_tgt";
+        String sourceUri = SharedMongo.replicaSetUrl(database);
+        String targetUri = SharedMongo.replicaSetUrl(output);
+        byte[] connector = ConnectorJars.bytesFor("mongodb");
+        assertThat(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(connector)))
+                .isEqualTo("7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4");
+        try (var stateMongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+                .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
+            stateMongo.start();
+            try (var storage = PreparedNativeStore.createOn(stateMongo);
+                    var source = MongoClients.create(sourceUri);
+                    var cache = MongoClients.create(storage.cacheUri());
+                    var target = MongoClients.create(targetUri);
+                    var documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
+                    var server = Tiers.REAL_PROCESS.launch(storage)) {
+                seed(source, database);
+                var targetRows = target.getDatabase(output).getCollection(COLLECTION);
+                targetRows.drop();
+                var control = start(server, storage, pipeline, sourceUri, targetUri);
+                var sourceRows = source.getDatabase(database).getCollection(COLLECTION);
+                Await.until("the shared Copy to finish its baseline snapshot", TIMEOUT,
+                        () -> targetRows.countDocuments() == SEEDED_ROWS, () -> control.failure(pipeline).toString());
+                String chain = sharedCapture(documents);
+                var state = cache.getDatabase(storage.cacheDatabase());
+                var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(state);
+                var events = SystemCollections.SRS_EVENTS.on(state);
+                insert(source, database, 50, "warmup");
+                Await.until("the ordinary index to publish its warmup batch", TIMEOUT,
+                        () -> index.countDocuments(new Document("chain", chain).append("token", documents.sourceReadOffset(chain))) == 1
+                                && targetRows.countDocuments(new Document("oid", 50)) == 1,
+                        () -> control.srsDetails(SOURCE_ID, "").toString());
+                measureExternally(sourceRows, events, targetRows, "normal", 1000);
+                var admin = cache.getDatabase("admin");
+                long entered = ((Number) admin.runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("update"))
+                                .append("errorCode", 2).append("namespace", index.getNamespace().getFullName()))).get("count")).longValue();
+                try {
+                    measureExternally(sourceRows, events, targetRows, "index-stalled", 2000);
+                    admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                            .append("timesEntered", entered + 1).append("maxTimeMS", 5000));
+                    String newest = documents.sourceReadOffset(chain);
+                    assertThat(index.countDocuments(new Document("chain", chain).append("token", newest))).isZero();
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+                String newest = documents.sourceReadOffset(chain);
+                Await.until("the latest checkpoint index entry to catch up", TIMEOUT,
+                        () -> index.countDocuments(new Document("chain", chain).append("token", newest)) == 1,
+                        () -> "last source checkpoint still has no index entry");
+                var sourceValues = sourceRows.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>());
+                assertThat(targetRows.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>()))
+                        .containsExactlyInAnyOrderElementsOf(sourceValues);
+            }
+        }
+    }
+
+    private static void measureExternally(com.mongodb.client.MongoCollection<Document> source,
+            com.mongodb.client.MongoCollection<Document> log, com.mongodb.client.MongoCollection<Document> target,
+            String label, int firstId) throws InterruptedException {
+        int count = 240;
+        var match = new Document("$match", new Document("fullDocument.name", label));
+        var logMatch = new Document("$match", new Document("fullDocument.after.name", label));
+        try (var sourceChanges = source.watch(List.of(match)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor();
+                var logChanges = log.watch(List.of(logMatch)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor();
+                var targetChanges = target.watch(List.of(match)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor()) {
+            long started = System.nanoTime();
+            for (int i = 0; i < count; i++) {
+                int id = firstId + i;
+                source.insertOne(new Document("_id", id).append("oid", id).append("name", label));
+                SourceTrafficPacing.waitUntil(started + (i + 1) * 50_000_000L);
+            }
+            var sourceTimes = observedWallTimes(sourceChanges, count, false);
+            var logTimes = observedWallTimes(logChanges, count, true);
+            var targetTimes = observedWallTimes(targetChanges, count, false);
+            assertThat(logTimes.keySet()).containsExactlyInAnyOrderElementsOf(sourceTimes.keySet());
+            assertThat(targetTimes.keySet()).containsExactlyInAnyOrderElementsOf(sourceTimes.keySet());
+            var logMillis = sourceTimes.keySet().stream().map(id -> logTimes.get(id) - sourceTimes.get(id)).sorted().toList();
+            var targetMillis = sourceTimes.keySet().stream().map(id -> targetTimes.get(id) - sourceTimes.get(id)).sorted().toList();
+            assertThat(logMillis.getFirst()).isNotNegative();
+            assertThat(targetMillis.getFirst()).isNotNegative();
+            int p99 = (int) Math.ceil(count * 0.99) - 1;
+            var commits = logTimes.values().stream().sorted().toList();
+            var emission = sourceTimes.values().stream().sorted().toList();
+            System.out.printf(Locale.ROOT,
+                    "SRS index sample %s n=%d source=%.2f/s log=%.2f/s log p99=%dms max=%dms target p99=%dms max=%dms%n",
+                    label, count, (count - 1) * 1000.0 / (emission.getLast() - emission.getFirst()),
+                    (count - 1) * 1000.0 / (commits.getLast() - commits.getFirst()),
+                    logMillis.get(p99), logMillis.getLast(), targetMillis.get(p99), targetMillis.getLast());
+        }
+    }
+
+    private static Map<Long, Long> observedWallTimes(
+            com.mongodb.client.MongoChangeStreamCursor<com.mongodb.client.model.changestream.ChangeStreamDocument<Document>> cursor,
+            int count, boolean logged) {
+        var times = new java.util.HashMap<Long, Long>();
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (times.size() < count && System.nanoTime() < deadline) {
+            var change = cursor.tryNext();
+            if (change == null) continue;
+            var full = change.getFullDocument();
+            var row = logged ? full.get("after", Document.class) : full;
+            assertThat(times.put(((Number) row.get("oid")).longValue(), change.getWallTime().getValue())).isNull();
+        }
+        assertThat(times).as("distinct MongoDB change stream observations").hasSize(count);
+        return times;
+    }
+
     private static ControlPlane start(
             ServerHandle server, PreparedNativeStore storage, String pipelineId, String sourceUri, String targetUri) {
+        return start(server, storage, pipelineId, sourceUri, workspace(pipelineId, sourceUri, targetUri, true));
+    }
+
+    private static ControlPlane start(
+            ServerHandle server, PreparedNativeStore storage, String pipelineId, String sourceUri,
+            Map<String, String> definitions) {
         ControlPlane control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
         control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
 
-        control.apply(workspace(pipelineId, sourceUri, targetUri, true));
+        control.apply(definitions);
         control.discoverSchema(SOURCE_ID, "mongodb",
                 Map.of("uri", sourceUri, "database", pipelineId + "_src"));
         control.lifecycle(pipelineId, LifecycleVerb.START);
@@ -184,15 +544,20 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
      */
     private static Map<String, String> workspace(
             String pipelineId, String sourceUri, String targetUri, boolean srs) {
+        return workspace(pipelineId, sourceUri, targetUri, srs, List.of(COLLECTION));
+    }
+
+    private static Map<String, String> workspace(
+            String pipelineId, String sourceUri, String targetUri, boolean srs, List<String> tables) {
         Map<String, String> resources = new LinkedHashMap<>();
-        resources.put(SOURCE_ID + ".tap.yml", sourceYaml(sourceUri, pipelineId + "_src"));
+        resources.put(SOURCE_ID + ".tap.yml", sourceYaml(sourceUri, pipelineId + "_src", tables));
         resources.put(TARGET_ID + ".tap.yml", targetYaml(targetUri, pipelineId + "_tgt"));
-        resources.put("pipeline.tap.yml", pipelineYaml(pipelineId, srs));
+        resources.put("pipeline.tap.yml", pipelineYaml(pipelineId, srs, tables));
         return resources;
     }
 
     /** The same pipeline either way; {@code srs} is the only thing that differs between the two runs. */
-    private static String pipelineYaml(String pipelineId, boolean srs) {
+    private static String pipelineYaml(String pipelineId, boolean srs, List<String> tables) {
         return """
                 version: tapstate/v1
                 kind: pipeline
@@ -207,10 +572,10 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                   sync:
                     - source: %s
                 """
-                .formatted(pipelineId, SOURCE_ID, srs, COLLECTION, TARGET_ID);
+                .formatted(pipelineId, SOURCE_ID, srs, String.join(", ", tables), TARGET_ID);
     }
 
-    private static String sourceYaml(String uri, String database) {
+    private static String sourceYaml(String uri, String database, List<String> tables) {
         return """
                 version: tapstate/v1
                 kind: source
@@ -220,7 +585,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 mode: cdc
                 tables: [ %s ]
                 """
-                .formatted(SOURCE_ID, uri, database, COLLECTION);
+                .formatted(SOURCE_ID, uri, database, String.join(", ", tables));
     }
 
     private static String targetYaml(String uri, String database) {
@@ -234,25 +599,19 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 .formatted(TARGET_ID, uri, database);
     }
 
-    /**
-     * The one capture this case's store holds: the shared one the buffered run read through. The resume is
-     * refused before an independent channel is opened, so it stays the only one.
-     */
+    /** The shared capture before the direct channel opens. */
     private static String sharedCapture(StoreDocuments documents) {
         Set<String> chains = documents.miningChainIds();
         assertThat(chains).as("the captures this case's store holds").hasSize(1);
         return chains.iterator().next();
     }
 
-    /**
-     * The pipeline's recorded intent, read from the store's own document: no face of the product serves it,
-     * and whether a refusal rewrote it is the question.
-     */
-    private static Document intent(MongoClient store, String storeUri, String pipelineId) {
-        return store.getDatabase(new ConnectionString(storeUri).getDatabase())
-                .getCollection(SystemCollections.PIPELINE_INTENTS.collectionName())
-                .find(new Document("_id", pipelineId))
-                .first();
+    /** The target-acknowledged table boundary before switching readers. */
+    private static long acknowledgedThrough(Document cursor) {
+        if (cursor == null) return -1L;
+        return cursor.getList("ringDoneThrough", Document.class).stream()
+                .filter(position -> COLLECTION.equals(position.getString("table")))
+                .mapToLong(position -> position.getLong("sequence")).findFirst().orElse(-1L);
     }
 
     /** Written by a driver of the database rather than through any face of the product. */
@@ -283,7 +642,12 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     private static void awaitState(ControlPlane control, String pipelineId, PipelineState expected) {
         Await.until("%s to reach %s".formatted(pipelineId, expected), TIMEOUT,
-                () -> control.state(pipelineId).filter(expected::equals).isPresent(),
+                () -> {
+                    var actual = control.state(pipelineId);
+                    if (actual.orElse(null) == PipelineState.FAILED)
+                        throw new AssertionError("Pipeline failed with " + control.failureCode(pipelineId));
+                    return actual.filter(expected::equals).isPresent();
+                },
                 () -> control.state(pipelineId) + ", failure " + control.failureCode(pipelineId));
     }
 

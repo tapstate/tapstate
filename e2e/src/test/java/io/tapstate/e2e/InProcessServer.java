@@ -581,6 +581,28 @@ final class InProcessServer implements ServerHandle {
         return publishers.getFirst();
     }
 
+    /** Hold this server's own local convergence slot until the command is queued or has failed. */
+    <T> T duringLocalPass(io.tapstate.spi.store.PipelineIntentScope scope, java.util.concurrent.Callable<T> request)
+            throws Exception {
+        var owner = field(convergenceDriver(), "actuation");
+        var enter = owner.getClass().getDeclaredMethod("enterPass", scope.getClass());
+        enter.setAccessible(true);
+        var waiting = (java.util.Set<?>) field(owner, "waitingControls");
+        var call = new java.util.concurrent.FutureTask<>(request);
+        var worker = new Thread(call, "stopped-command");
+        try {
+            try (var pass = (AutoCloseable) enter.invoke(owner, scope)) {
+                worker.start();
+                Await.until("the stopped command to reach the held pass", java.time.Duration.ofSeconds(10),
+                        () -> waiting.contains(scope.pipelineId()) || call.isDone(), () -> scope.pipelineId());
+            }
+            return call.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            if (!call.isDone()) call.cancel(true);
+            worker.join(5000);
+        }
+    }
+
     /** Forces the next scheduled sample to exercise the normal position reader. */
     void forgetCombinedObservation(String pipeline) throws ReflectiveOperationException {
         Object sampling = field(field(convergenceDriver(), "scoped"), "observations");

@@ -38,6 +38,197 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PdkSinkPortTest {
 
     @Test
+    void countedJoinReconciliationPreservesPeersAndIsIdempotentAfterCommit(@TempDir Path dir) throws Exception {
+        var projection = Map.<String, Object>of("id", 7, "value", "same");
+        var peer = Map.<String, Object>of("id", List.of(7, 8), "value", "same");
+        try (var target = new JoinTransactionTarget(dir, List.of(projection, peer, peer))) {
+            var peers = new RetainedJoinPeers(peer);
+            try (var writer = target.writer(List.of())) {
+                writer.reconcile(projection, 2, peers, () -> target.calls.add("fence"));
+                assertThat(target.rows).containsExactlyInAnyOrder(peer, peer, projection, projection);
+                assertThat(target.calls).containsSubsequence("begin", "delete", "delete", "delete",
+                        "insert", "insert", "insert", "insert", "commit", "lookup");
+                assertThat(peers.validations).isOne();
+                target.calls.clear();
+                writer.reconcile(projection, 2, new RetainedJoinPeers(peer), () -> target.calls.add("fence"));
+                assertThat(target.calls).containsExactly("fence", "lookup", "lookup");
+            }
+        }
+    }
+
+    @Test
+    void keyedJoinReplacesOneImageAndRollsBackAFailedDispatch(@TempDir Path dir) throws Exception {
+        var original = Map.<String, Object>of("id", 7, "value", "old");
+        var changed = Map.<String, Object>of("id", 7, "value", "new");
+        try (var target = new JoinTransactionTarget(dir, List.of(original))) {
+            target.rejectInsert = true;
+            try (var writer = target.writer(List.of("id"))) {
+                assertThatThrownBy(() -> writer.reconcile(changed, 1, new RetainedJoinPeers(), () -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+                assertThat(target.rows).containsExactly(original);
+                assertThat(target.calls).containsSubsequence("lookup", "begin", "delete", "insert", "rollback");
+            }
+            target.rejectInsert = false;
+            target.calls.clear();
+            try (var writer = target.writer(List.of("id"))) {
+                writer.reconcile(changed, 1, new RetainedJoinPeers(), () -> {});
+                assertThat(target.rows).containsExactly(changed);
+                assertThat(target.calls).containsExactly("lookup", "begin", "delete", "insert", "commit", "lookup");
+                target.calls.clear();
+                writer.reconcile(changed, 1, new RetainedJoinPeers(), () -> {});
+                assertThat(target.calls).containsExactly("lookup");
+                writer.reconcile(changed, 0, new RetainedJoinPeers(), () -> {});
+                assertThat(target.rows).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void joinVerificationRejectsACommittedWriteThatChangedTheProjection(@TempDir Path dir) throws Exception {
+        var wanted = Map.<String, Object>of("id", 7, "value", "wanted");
+        try (var target = new JoinTransactionTarget(dir, List.of())) {
+            target.corruptCommit = true;
+            try (var writer = target.writer(List.of("id"))) {
+                assertThatThrownBy(() -> writer.reconcile(wanted, 1, new RetainedJoinPeers(), () -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(failure.args()).containsEntry("detail", "unconfirmed Join result");
+                        });
+                assertThat(target.rows).containsExactly(Map.of("id", 7, "value", "changed-at-commit"));
+                assertThat(target.calls).containsExactly("lookup", "begin", "insert", "commit", "lookup");
+            }
+        }
+    }
+
+    @Test
+    void aJoinRollsBackWhenItsReceiptOrFinalFenceIsLost(@TempDir Path dir) throws Exception {
+        var original = Map.<String, Object>of("id", 7, "value", "old");
+        var changed = Map.<String, Object>of("id", 7, "value", "new");
+        for (boolean missingReceipt : List.of(true, false)) {
+            var jarDirectory = java.nio.file.Files.createDirectory(dir.resolve("case-" + missingReceipt));
+            try (var target = new JoinTransactionTarget(jarDirectory, List.of(original))) {
+                target.missingReceipt = missingReceipt;
+                var checks = new AtomicInteger();
+                Runnable fence = () -> {
+                    if (!missingReceipt && checks.incrementAndGet() == 2)
+                        throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                                Map.of("connector", "demo", "table", "orders", "detail", "fixture fence lost"), null);
+                };
+                try (var writer = target.writer(List.of("id"))) {
+                    assertThatThrownBy(() -> writer.reconcile(changed, 1, new RetainedJoinPeers(), fence))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                                assertThat(failure.args()).containsEntry("detail", missingReceipt
+                                        ? "missing target write receipt" : "fixture fence lost");
+                            });
+                    assertThat(target.rows).containsExactly(original);
+                    assertThat(target.calls).contains("rollback").doesNotContain("commit");
+                    var calls = List.copyOf(target.calls);
+                    assertThatThrownBy(() -> writer.reconcile(changed, 1, new RetainedJoinPeers(), () -> {}))
+                            .isInstanceOf(TapstateException.class);
+                    assertThat(target.calls).isEqualTo(calls);
+                }
+            }
+        }
+    }
+
+    @Test
+    void aJoinRefusesConflictingOrIncompleteTargetImagesBeforeAnyWrite(@TempDir Path dir) throws Exception {
+        var wanted = Map.<String, Object>of("id", 7, "value", "wanted");
+        var incomplete = Map.<String, Object>of("id", 7);
+        for (boolean duplicate : List.of(true, false)) {
+            var jarDirectory = java.nio.file.Files.createDirectory(dir.resolve("case-" + duplicate));
+            try (var target = new JoinTransactionTarget(jarDirectory,
+                    duplicate ? List.of(wanted, wanted) : List.of(incomplete));
+                 var writer = target.writer(List.of("id"))) {
+                assertThatThrownBy(() -> writer.reconcile(wanted, 1, new RetainedJoinPeers(), () -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(failure.args()).containsEntry("detail", duplicate
+                                    ? "another row occupies the selected key" : "incomplete target image");
+                        });
+                assertThat(target.calls).containsExactly("lookup");
+                assertThat(target.rows).hasSize(duplicate ? 2 : 1);
+            }
+        }
+    }
+
+    private static final class RetainedJoinPeers implements PdkJoinWriter.Peers {
+        private Map<String, Object> image;
+        private long count;
+        private int validations;
+        private final Map<String, Object> confirmed;
+        RetainedJoinPeers() { this.confirmed = null; }
+        RetainedJoinPeers(Map<String, Object> confirmed) { this.confirmed = confirmed; }
+        @Override public boolean recordConfirmed(java.util.function.Predicate<Map<String, Object>> matches, boolean verify) {
+            if (confirmed == null || !matches.test(confirmed)) return false;
+            record(confirmed, verify);
+            return true;
+        }
+        @Override public void record(Map<String, Object> row, boolean verify) {
+            if (verify) {
+                assertThat(row).isEqualTo(image);
+                count--;
+            } else {
+                if (image != null) assertThat(row).isEqualTo(image);
+                image = row;
+                count++;
+            }
+        }
+        @Override public void validate() { validations++; }
+        @Override public PdkJoinWriter.Peer next(String after) {
+            return after == null && count > 0 ? new PdkJoinWriter.Peer("retained-peer", image, count) : null;
+        }
+    }
+
+    private static final class JoinTransactionTarget implements AutoCloseable {
+        private final PdkConnector connector;
+        private final java.util.ArrayList<Map<String, Object>> rows = new java.util.ArrayList<>();
+        private final java.util.ArrayList<String> calls = new java.util.ArrayList<>();
+        private List<Map<String, Object>> before;
+        private boolean rejectInsert;
+        private boolean missingReceipt;
+        private boolean corruptCommit;
+        JoinTransactionTarget(Path dir, List<Map<String, Object>> initial) throws Exception {
+            var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+            connector = PdkConnector.open("demo", ref, Map.of());
+            rows.addAll(initial);
+            connector.functions().supportTransactionBeginFunction(ctx -> {
+                calls.add("begin"); before = List.copyOf(rows);
+            }).supportTransactionCommitFunction(ctx -> {
+                calls.add("commit");
+                if (corruptCommit) rows.replaceAll(row -> Map.of("id", row.get("id"), "value", "changed-at-commit"));
+            }).supportTransactionRollbackFunction(ctx -> {
+                calls.add("rollback"); rows.clear(); rows.addAll(before);
+            }).supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                calls.add("lookup");
+                var result = new io.tapdata.pdk.apis.entity.FilterResults();
+                result.setResults(List.copyOf(rows));
+                consumer.accept(result);
+            }).supportWriteRecord((ctx, events, table, consumer) -> {
+                for (var event : events) {
+                    if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent) {
+                        calls.add("delete");
+                        rows.clear();
+                    } else if (event instanceof TapInsertRecordEvent insert) {
+                        calls.add("insert");
+                        if (rejectInsert) throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                                Map.of("connector", "demo", "table", "orders", "detail", "fixture insert rejected"), null);
+                        rows.add(new java.util.LinkedHashMap<>(insert.getAfter()));
+                    } else throw new AssertionError("unexpected target event");
+                }
+                if (!missingReceipt) consumer.accept(new WriteListResult<>(1L, 0L, 0L));
+            });
+        }
+        PdkJoinWriter writer(List<String> keys) {
+            return new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                    List.of("id", "value"), keys, () -> {});
+        }
+        @Override public void close() { connector.close(); }
+    }
+
+    @Test
     void aWriterOpenedWithoutALogicalNodeStillFreezesItsSecretContext(@TempDir Path dir) throws Throwable {
         Path jar = Synthetic.countingSink(dir);
         String spec = """
@@ -212,6 +403,389 @@ class PdkSinkPortTest {
                     Map.of("number", 1, "_id", equivalentId), null);
             await(writer, List.of(ordinary.withRemoved(java.util.Set.of("profile._id", "_id_label")), sameOrder));
             assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test
+    void aJoinRecognizesAnAlreadyCommittedZonedTimestamp(@TempDir Path dir) throws Exception {
+        var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+        confirmExistingTimestamp(dir, instant, instant.atZone(java.time.ZoneId.of("Asia/Shanghai")));
+    }
+
+    @Test
+    void aJoinRecognizesAnAlreadyCommittedOffsetTimestamp(@TempDir Path dir) throws Exception {
+        var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+        confirmExistingTimestamp(dir, instant, instant.atOffset(java.time.ZoneOffset.ofHours(8)));
+    }
+
+    @Test
+    void aJoinRecognizesAnAlreadyCommittedLocalDateTime(@TempDir Path dir) throws Exception {
+        var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+        confirmExistingTimestamp(dir, instant, java.time.LocalDateTime.parse("2026-12-15T10:22:33.123456"));
+    }
+
+    private void confirmExistingTimestamp(Path dir, java.time.Instant instant, Object stored) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var calls = new java.util.ArrayList<String>();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateTimeValue.class,
+                    value -> java.sql.Timestamp.from(value.getValue().toInstant()));
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                    .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        calls.add("lookup");
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("id", 101, "created_at", stored)));
+                        consumer.accept(response);
+                    });
+            for (var value : List.of(instant, carriedTimestamp(instant))) {
+                calls.clear();
+                for (var keys : List.of(List.of("created_at"), List.of("id"), List.<String>of())) {
+                    try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                            List.of("id", "created_at"), keys, () -> {})) {
+                        var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                        writer.reconcile(Map.of("id", 101, "created_at", value), 1, peers, () -> {});
+                        org.mockito.Mockito.verifyNoInteractions(peers);
+                    }
+                }
+                assertThat(calls).containsExactly("lookup", "lookup", "lookup");
+            }
+        }
+    }
+
+    private static Object carriedTimestamp(java.time.Instant stamp) {
+        return TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("stamp", new io.tapdata.entity.schema.value.TapDateTimeValue(
+                        new io.tapdata.entity.schema.value.DateTime(stamp)))),
+                new io.tapdata.entity.codec.TapCodecsRegistry(), PdkRowSchema.EMPTY).after().get("stamp");
+    }
+
+    @Test
+    void aProjectedNativeIdIsRecognizedOnReadback(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var id = new org.bson.types.ObjectId();
+        var carried = new io.tapstate.core.event.ConvertedValue(id.toHexString(), "OBJECT_ID", "TapStringValue", null, null);
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapStringValue.class,
+                    value -> "OBJECT_ID".equals(value.getOriginType()) ? new org.bson.types.ObjectId(value.getValue()) : value.getValue());
+            connector.functions().supportTransactionBeginFunction(ctx -> { throw new AssertionError("rewrote existing ID"); })
+                    .supportTransactionCommitFunction(ctx -> {}).supportTransactionRollbackFunction(ctx -> {})
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        assertThat(filter.getMatch().get("id")).isEqualTo(id);
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("id", id)));
+                        consumer.accept(response);
+                    });
+            for (var keys : List.of(List.of("id"), List.<String>of())) {
+                try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                        List.of("id"), keys, () -> {})) {
+                    writer.reconcile(Map.of("id", carried), 1, org.mockito.Mockito.mock(PdkJoinWriter.Peers.class), () -> {});
+                }
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void carriedBinaryKeysCompareTheDecodedSubtypeAndPayload(boolean differentSubtype, @TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var bytes = new io.tapstate.core.event.Bytes((byte) 4, new byte[]{1, 2, 3});
+        var key = new io.tapstate.core.event.ConvertedValue(bytes, "binary", "TapBinaryValue", null, null);
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapBinaryValue.class,
+                    value -> value.getValue());
+            connector.codecs().registerToTapValue(org.bson.types.Binary.class, (value, type) -> {
+                var binary = (org.bson.types.Binary) value;
+                return new io.tapdata.entity.schema.value.TapBinaryValue(
+                        new io.tapdata.entity.schema.value.ByteData(binary.getType(), binary.getData()));
+            });
+            connector.functions().supportTransactionBeginFunction(ctx -> { throw new AssertionError("unexpected rewrite"); })
+                    .supportTransactionCommitFunction(ctx -> {}).supportTransactionRollbackFunction(ctx -> {})
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("id", new org.bson.types.Binary(
+                                differentSubtype ? (byte) 0 : bytes.tag(), bytes.value()))));
+                        consumer.accept(response);
+                    });
+            try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                    List.of("id"), List.of("id"), () -> {})) {
+                var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                if (differentSubtype) {
+                    assertThatThrownBy(() -> writer.reconcile(Map.of("id", key), 1, peers, () -> {}))
+                            .isInstanceOfSatisfying(TapstateException.class, error ->
+                                    assertThat(error.args()).containsEntry("detail", "target key equivalence conflict"));
+                } else {
+                    writer.reconcile(Map.of("id", key), 1, peers, () -> {});
+                }
+                try (var counted = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                        List.of("id"), List.of(), () -> {})) {
+                    if (differentSubtype) {
+                        assertThatThrownBy(() -> counted.reconcile(Map.of("id", key), 1, peers, () -> {}))
+                                .isInstanceOfSatisfying(TapstateException.class, error ->
+                                        assertThat(error.args()).containsEntry("detail", "unconfirmed target peer image"));
+                    } else {
+                        counted.reconcile(Map.of("id", key), 1, peers, () -> {});
+                        org.mockito.Mockito.verifyNoInteractions(peers);
+                    }
+                }
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "array", "shorter", "longer", "opaque", "missing", "list-to-array", "exact-array", "plain"
+    })
+    void changedTimestampContainersAreCheckedBeforeLookup(String shape, @TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var stamp = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+        var calls = new java.util.ArrayList<String>();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapMapValue.class,
+                    value -> switch (shape) {
+                        case "array", "list-to-array" -> Map.of("times", new Object[]{"first", java.util.Date.from(stamp)});
+                        case "exact-array" -> Map.of("times", new Object[]{"first", java.sql.Timestamp.from(stamp)});
+                        case "longer" -> Map.of("times", List.of("first", stamp, "extra"));
+                        case "shorter" -> Map.of("times", List.of("first"));
+                        case "missing" -> Map.of();
+                        default -> "opaque";
+                    });
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> {}).supportTransactionRollbackFunction(ctx -> {})
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        calls.add("lookup");
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of());
+                        consumer.accept(response);
+                    });
+            Object times = switch (shape) {
+                case "array" -> new Object[]{"first", stamp};
+                case "plain" -> List.of("first", "second");
+                default -> List.of("first", carriedTimestamp(stamp));
+            };
+            try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                    List.of("id", "data"), List.of("id"), () -> {})) {
+                var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                var row = Map.<String, Object>of("id", 1, "data", Map.of("times", times));
+                if (shape.equals("exact-array") || shape.equals("plain")) {
+                    writer.reconcile(row, 0, peers, () -> {});
+                    assertThat(calls).containsExactly("lookup");
+                    return;
+                }
+                assertThatThrownBy(() -> writer.reconcile(row, 0, peers, () -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(error.args()).containsEntry("detail", "Join target loses timestamp precision for data");
+                        });
+                assertThat(calls).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void aLossyJoinTimestampCannotReachTheTarget(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var calls = new java.util.ArrayList<String>();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateTimeValue.class,
+                    value -> java.util.Date.from(value.getValue().toInstant()));
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                    .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                    .supportWriteRecord((ctx, events, table, result) -> {
+                        calls.add("write");
+                        result.accept(new WriteListResult<>(1L, 0L, 0L));
+                    })
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        calls.add("lookup");
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of());
+                        consumer.accept(response);
+                    });
+            var stamp = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+            var carried = carriedTimestamp(stamp);
+            for (Object value : List.of(stamp, Map.of("rows", List.of(carried)), carried)) {
+                var row = Map.<String, Object>of("id", 1, "created_at", value);
+                for (var keys : List.of(List.of("id"), List.<String>of())) {
+                    try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                            List.of("id", "created_at"), keys, () -> {})) {
+                        var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                        assertThatThrownBy(() -> writer.reconcile(row, 1, peers, () -> {}))
+                                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                                    assertThat(failure.args()).containsEntry("detail", "Join target loses timestamp precision for created_at");
+                                });
+                        assertThat(calls).isEmpty();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void nestedCountedBinaryUsesPortableLeavesWhileOtherNativeTypesKeepTheirOrigins() {
+        var binary = new io.tapstate.core.event.Bytes((byte) 0x80, new byte[]{11, 22});
+        var wrapped = new io.tapstate.core.event.ConvertedValue(binary, "source-binary", "DriverBinary", null, null);
+        var id = new io.tapstate.core.event.ConvertedValue("0123456789abcdef01234567", "OBJECT_ID");
+        var portable = new io.tapstate.core.event.ConvertedValue(binary, null, "TapBinaryValue", null, null);
+        var nested = new io.tapstate.core.event.ConvertedValue(
+                Map.of("values", java.util.Arrays.asList(wrapped, null, binary, id, 7)), "OBJECT");
+        var counted = new io.tapstate.core.event.ConvertedValue(
+                Map.of("values", java.util.Arrays.asList(portable, null, portable, id, 7)), "OBJECT");
+        assertThat(PdkJoinWriter.countedValue(Map.of("payload", nested)))
+                .isEqualTo(Map.of("payload", counted));
+        assertThat(PdkJoinWriter.withBinaryCarriers(Map.of("direct", binary, "nested", nested)))
+                .containsEntry("direct", portable).containsEntry("nested", nested);
+    }
+
+    @Test
+    void aCountedJoinRefusesALossyNestedPeerBeforeBeginningTheTransaction(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var calls = new java.util.ArrayList<String>();
+        var id = new org.bson.types.ObjectId();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerToTapValue(org.bson.types.ObjectId.class, (value, type) ->
+                    new io.tapdata.entity.schema.value.TapStringValue(((org.bson.types.ObjectId) value).toHexString()));
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                    .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("payload", Map.of("value", id))));
+                        calls.add("lookup");
+                        consumer.accept(response);
+                    });
+            var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+            try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                    List.of("payload"), List.of(), () -> {})) {
+                assertThatThrownBy(() -> writer.reconcile(Map.of("payload", Map.of("value", id.toHexString())),
+                        0, peers, () -> {})).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(failure.args()).containsEntry("detail", "unconfirmed target peer image");
+                        });
+            }
+            org.mockito.Mockito.verify(peers).recordConfirmed(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.eq(false));
+            org.mockito.Mockito.verifyNoMoreInteractions(peers);
+            assertThat(calls).containsExactly("lookup");
+        }
+    }
+
+    @Test
+    void deleteReplayComparesNativeKeysAndTypedOwnersWithoutLosingIdentity(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "string", true), new TargetField("owner", "binary", false),
+                new TargetField("stamp", "timestamp", false), new TargetField("amount", "decimal", false)),
+                List.of(), null, List.of("number"));
+        var id = new org.bson.types.ObjectId();
+        var stamp = java.time.Instant.parse("2025-03-01T01:02:03.456Z");
+        var bytes = new io.tapstate.core.event.Bytes((byte) 4, new byte[16]);
+        var before = Map.<String, Object>of(
+                "number", new io.tapstate.core.event.ConvertedValue(id.toHexString(), "OBJECT_ID", "TapStringValue", null, null),
+                "owner", new io.tapstate.core.event.ConvertedValue(bytes, "binary", "TapBinaryValue", null, null),
+                "stamp", stamp, "amount", new java.math.BigDecimal("12345678901234567.00"));
+        var replay = Envelope.delete(1L, "orders", before, null).withDeleteOwnerFields(List.of("owner", "stamp", "amount"));
+        var stored = new java.util.LinkedHashMap<String, Object>();
+        stored.put("number", id);
+        stored.put("owner", new org.bson.types.Binary(bytes.tag(), bytes.value()));
+        stored.put("stamp", java.util.Date.from(stamp));
+        stored.put("amount", new java.math.BigDecimal("12345678901234567.0"));
+        var writes = new AtomicInteger();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writes.incrementAndGet();
+            assertThat(table.primaryKeys(true)).containsExactly("number", "owner", "stamp", "amount");
+            var deletion = (io.tapdata.entity.event.dml.TapDeleteRecordEvent) events.getFirst();
+            assertThat(deletion.getBefore()).containsEntry("number", id);
+            stored.clear();
+            result.accept(new WriteListResult<>(0L, 0L, 1L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            connector.codecs().registerFromTapValue(TapStringValue.class,
+                    value -> new org.bson.types.ObjectId(value.getValue()));
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapBinaryValue.class,
+                    value -> value.getValue());
+            connector.codecs().registerToTapValue(org.bson.types.Binary.class, (value, type) -> {
+                var binary = (org.bson.types.Binary) value;
+                return new io.tapdata.entity.schema.value.TapBinaryValue(
+                        new io.tapdata.entity.schema.value.ByteData(binary.getType(), binary.getData()));
+            });
+            connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+                assertThat(filter.getMatch().get("number")).isEqualTo(id);
+                var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                response.setResults(stored.isEmpty() ? List.of() : List.of(stored));
+                consumer.accept(response);
+            });
+            var changed = Map.<String, Object>of("number", id.toHexString(),
+                    "owner", new org.bson.types.Binary((byte) 0, bytes.value()),
+                    "stamp", java.sql.Timestamp.from(stamp.plusNanos(1)),
+                    "amount", new java.math.BigDecimal("12345678901234568.0"));
+            changed.forEach((field, other) -> {
+                var original = stored.put(field, other);
+                assertThatThrownBy(() -> await(writer, List.of(replay))).hasStackTraceContaining("cannot verify original owner");
+                stored.put(field, original);
+            });
+            assertThat(writes.get()).isZero();
+            assertThat(await(writer, List.of(replay)).acknowledgedRows()).isOne();
+            assertThat(writes.get()).isOne();
+        }
+    }
+
+    @Test
+    void deleteReplayChecksOwnershipAndAddsAnAtomicPredicateOnlyForThatWrite(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true), new TargetField("owner", "int", false)),
+                List.of(), null, List.of("number"));
+        var old = Map.<String, Object>of("number", 101, "owner", 51);
+        var reused = Map.<String, Object>of("number", 101, "owner", 52);
+        var stored = new java.util.concurrent.atomic.AtomicReference<>(List.of(old));
+        var calls = new java.util.ArrayList<List<String>>();
+        var original = Envelope.delete(1L, "orders", old, null);
+        var replay = original.withDeleteOwnerFields(List.of("owner"));
+        var race = new java.util.concurrent.atomic.AtomicBoolean();
+        var omitReceipt = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            calls.add(List.copyOf(table.primaryKeys(true)));
+            if (race.get()) stored.set(List.of(reused));
+            var event = (io.tapdata.entity.event.dml.TapDeleteRecordEvent) events.getFirst();
+            boolean matches = stored.get().stream().anyMatch(row -> table.primaryKeys(true).stream()
+                    .allMatch(field -> row.get(field).equals(event.getBefore().get(field))));
+            if (matches) stored.set(List.of());
+            if (omitReceipt.get()) return;
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, 0L, matches ? 1L : 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+                var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                response.setResults(stored.get());
+                consumer.accept(response);
+            });
+            for (var ambiguous : List.of(List.of(reused), List.of(old, old), List.of(Map.<String, Object>of("number", 101)))) {
+                stored.set(ambiguous);
+                assertThatThrownBy(() -> await(writer, List.of(replay)))
+                        .hasStackTraceContaining("cannot verify original owner");
+                assertThat(calls).isEmpty();
+            }
+            stored.set(List.of(old));
+            race.set(true);
+            assertThatThrownBy(() -> await(writer, List.of(replay)))
+                    .hasStackTraceContaining("could not confirm removal");
+            assertThat(stored.get()).containsExactly(reused);
+            race.set(false);
+            stored.set(List.of(old));
+            assertThat(await(writer, List.of(replay, original)).acknowledgedRows()).isEqualTo(2L);
+            assertThat(stored.get()).isEmpty();
+            assertThat(calls).containsExactly(List.of("number", "owner"), List.of("number", "owner"), List.of("number"));
+
+            // A prior attempt removed the row before losing its receipt.
+            var absent = await(writer, List.of(replay));
+            assertThat(absent.written()).isZero();
+            assertThat(absent.acknowledgedRows()).isOne();
+            omitReceipt.set(true);
+            assertThatThrownBy(() -> await(writer, List.of(replay)))
+                    .hasStackTraceContaining("could not confirm removal");
         }
     }
 

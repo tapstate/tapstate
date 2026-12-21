@@ -154,5 +154,9 @@
   "TS0360039": {
     "message": "Sync node {node} cannot find match field {field} in the output for target table {table}.",
     "solution": "Select a field produced by every stream that writes this target table. Check upstream projections and field renames."
+  },
+  "TS0360040": {
+    "message": "Join {join} in pipeline {pipeline} cannot write to an append target.",
+    "solution": "Set all downstream sync targets of this Join to upsert before starting the pipeline."
   }
 }

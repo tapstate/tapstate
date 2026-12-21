@@ -238,7 +238,9 @@ class CloudStatusConfigLatencyIT {
     static class Assembly {
         @Bean AuthenticationMode mode() { return AuthenticationMode.CLOUD; }
         @Bean OperationRegistry operations() { return ControlOperations.registry(); }
-        @Bean ManagedAuthenticationContext.Provider managed(StorageRoot root) { return root::managedAuthentication; }
+        @Bean ManagedAuthenticationContext.Provider managed(StorageRoot root) {
+            return new StorageRootConfiguration().managedAuthenticationContexts(root);
+        }
         @Bean CredentialAuthenticator credentials(StorageRoot root) {
             return CredentialAuthenticator.scoped(root::authenticateCredentials);
         }

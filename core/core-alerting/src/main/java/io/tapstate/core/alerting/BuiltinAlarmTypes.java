@@ -6,6 +6,7 @@ import java.util.Set;
 
 /** The built-in type descriptions. Actual provider capabilities must be supplied separately. */
 public final class BuiltinAlarmTypes {
+    public static final String SRS_LOG_GAP = "srs.log-gap";
     public static final String ENGINE_UNAVAILABLE = "cluster.engine-unavailable";
     public static final String VALIDATION_FAILED = "validation.failed";
     public static final String VALIDATION_SUCCEEDED = "validation.succeeded";
@@ -33,6 +34,7 @@ public final class BuiltinAlarmTypes {
                         CacheRtt.TYPE + ".condition", CacheRtt.TYPE + ".recovery", CacheRtt.TYPE + ".guidance"),
                 state("cluster.config-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
                 state("cluster.cache-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
+                state(SRS_LOG_GAP, "srs-log", "srs-log-integrity", "condition", AlarmSeverity.MAJOR),
                 state(ENGINE_UNAVAILABLE, "cluster-node", "node-engine-health", "condition", AlarmSeverity.MAJOR),
                 state(VALIDATION_FAILED, "validation-task", "validation-run-health", "condition", AlarmSeverity.MAJOR),
                 new AlarmTypeCatalog.Type(VALIDATION_SUCCEEDED,1,AlarmTypeCatalog.Kind.EVENT,Set.of("validation-task"),

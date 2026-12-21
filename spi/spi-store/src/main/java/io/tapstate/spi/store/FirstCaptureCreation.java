@@ -4,6 +4,8 @@ package io.tapstate.spi.store;
 public interface FirstCaptureCreation {
     CapturePreparation preparation();
     CapturePreparationRequest request();
+    default boolean sourceOwned() { return false; }
+    default WorkloadClaimFence originalNode() { return request().originalNode(); }
     String retention();
     /** This CONFIG commit proved that the new shared capture has no earlier incarnation. */
     default boolean newSharedHistory() { return false; }

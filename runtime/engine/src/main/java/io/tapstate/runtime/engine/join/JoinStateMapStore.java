@@ -53,6 +53,7 @@ final class JoinStateMapStore implements MapStore<Object, Object>, MapLoaderLife
      * which is the one thing the substrate offers a store built this way.
      */
     private KeyedStateStore store;
+    private boolean versioned;
 
     private JoinStateStats stats;
 
@@ -82,6 +83,7 @@ final class JoinStateMapStore implements MapStore<Object, Object>, MapLoaderLife
     public void init(HazelcastInstance member, Properties properties, String mapName) {
         boolean required = scoped || io.tapstate.runtime.engine.OperatorMapBindings.required(properties);
         var bindings = io.tapstate.runtime.engine.OperatorMapBindings.resolve(member, required);
+        versioned = bindings != null;
         this.store = bindings == null ? JoinStateMapStoreFactory.boundTo(member)
                 : required ? bindings.initializingJoin(namespace) : bindings.join(namespace);
         this.stats = JoinStateStats.of(member);
@@ -100,7 +102,7 @@ final class JoinStateMapStore implements MapStore<Object, Object>, MapLoaderLife
     public Object load(Object key) {
         long began = System.nanoTime();
         Object state = store.load(namespace, JoinStateKeys.nameOf(key))
-                .map(JoinStateMapStore::fromBytes).orElse(null);
+                .map(this::fromBytes).orElse(null);
         count(1, began);
         return state;
     }
@@ -164,13 +166,9 @@ final class JoinStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         }
     }
 
-    /**
-     * The state as bytes. What is inside belongs to the operator that built it and is written the same
-     * way it already travels between members, so the cold layer introduces no second shape that has to
-     * be kept in step with the first. A state that cannot be written is a defect in the state class,
-     * not something a user did, so it crashes bare.
-     */
-    private static byte[] toBytes(Object value) {
+    // Keep the original Java byte contract for standalone, unscoped stores.
+    private byte[] toBytes(Object value) {
+        if (versioned) return JoinStateEncoding.encode(namespace, value);
         if (!(value instanceof Serializable)) {
             throw new IllegalArgumentException("join state of type " + value.getClass().getName()
                     + " cannot be written to the state layer");
@@ -184,7 +182,8 @@ final class JoinStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         return bytes.toByteArray();
     }
 
-    private static Object fromBytes(byte[] bytes) {
+    private Object fromBytes(byte[] bytes) {
+        if (versioned) return JoinStateEncoding.decode(namespace, bytes);
         try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
             return in.readObject();
         } catch (IOException | ClassNotFoundException cause) {

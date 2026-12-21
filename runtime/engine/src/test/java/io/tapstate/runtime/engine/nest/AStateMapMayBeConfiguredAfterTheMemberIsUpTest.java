@@ -74,7 +74,7 @@ class AStateMapMayBeConfiguredAfterTheMemberIsUpTest {
         running.getConfig().addMapConfig(NestSettings.defaults().withEntriesHeldInMemory(271L).backedStateMaps(NAMESPACE));
 
         IMap<Object, Object> map = running.getMap(NAMESPACE);
-        map.put("k", "v");
+        map.put("k", java.util.Map.of("value", "v"));
 
         // The discriminating half. A config that was accepted but whose factory resolved no store would
         // pass the case above and leave the cold layer silently absent - writes going nowhere and reads
@@ -83,7 +83,7 @@ class AStateMapMayBeConfiguredAfterTheMemberIsUpTest {
         // business, and an assertion spelling it out here would break on a change that broke nothing.
         assertThat(store.count(NAMESPACE)).isEqualTo(1L);
         map.evictAll();
-        assertThat(map.get("k")).isEqualTo("v");
+        assertThat(map.get("k")).isEqualTo(java.util.Map.of("value", "v"));
     }
 
     @Test
@@ -94,7 +94,7 @@ class AStateMapMayBeConfiguredAfterTheMemberIsUpTest {
         // A wiring mistake rather than anything a user did, so it crashes bare rather than being laundered
         // into a code. Degrading to a map that quietly keeps nothing is the outcome worth refusing: the
         // state would be gone at the first eviction and nothing would have said so.
-        assertThatThrownBy(() -> running.getMap(NAMESPACE).put("k", "v"))
+        assertThatThrownBy(() -> running.getMap(NAMESPACE).put("k", java.util.Map.of("value", "v")))
                 .hasStackTraceContaining("no nest state store");
     }
 }

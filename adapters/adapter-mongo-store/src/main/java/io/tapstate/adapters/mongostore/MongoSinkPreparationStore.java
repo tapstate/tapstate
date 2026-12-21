@@ -412,6 +412,39 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     @Override
     public void prepareTargets(List<Input> originalTargets, List<Prepared> originalModels, List<MatchLayout> layout) {
+        publish(originalTargets, originalModels, layout, null);
+    }
+
+    record JoinReplacement(String step, Map<String, String> contracts, Set<String> append,
+            java.security.PublicKey trust) {}
+
+    private void verifyReplacement(ClientSession session, String preparation, List<Input> inputs, JoinReplacement proof) {
+        var scope = access.scope;
+        if (scope.stateGeneration() <= 1 || proof.contracts().isEmpty()) throw fenced();
+        var prior = new PipelineIntentScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation(),
+                scope.pipelineId(), scope.stateGeneration() - 1);
+        var inventory = SystemCollections.CACHE_OPERATOR_CLEANUP.on(access.database)
+                .find(session, new Document("_id", MongoPipelinePreparationFacts.scope(prior))).first();
+        if (inventory == null) throw rebuild(scope);
+        MongoOperatorInventory.frozen(session, access.database, prior, inventory);
+        var retirement = inventory.get("retirement", Document.class);
+        if (!preparation.equals(retirement.get("targetPreparationId"))
+                || !MongoPipelinePreparationFacts.scope(scope).equals(retirement.get("targetScope"))) throw fenced();
+        var left = new HashMap<>(proof.contracts());
+        var history = new HashSet<>(proof.append());
+        for (var input : inputs) {
+            var key = input.key();
+            if (key.purpose() != PipelineNode.Purpose.SYNC || !input.fullLoad()) throw unverified(key);
+            if (history.remove(key.nodeId()) && input.matchFields().isEmpty()) continue;
+            var contract = left.remove(key.nodeId());
+            if (contract == null || MongoJoinResultStore.submission(access, proof.step(), contract, proof.trust(), session)
+                    .challenge().previous() != null) throw unverified(key);
+        }
+        if (!left.isEmpty() || !history.isEmpty()) throw fenced();
+    }
+
+    void publish(List<Input> originalTargets, List<Prepared> originalModels, List<MatchLayout> layout,
+            JoinReplacement proof) {
         var authored = List.copyOf(layout);
         var captured = List.copyOf(originalTargets);
         var sorted = sortedTargets(captured);
@@ -432,7 +465,8 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                         backfillModels(session, table, operation, sorted, bodies, rows);
                         return null;
                     }
-                    requireReplacement(before, captured);
+                    if (proof == null) requireReplacement(before, captured);
+                    else verifyReplacement(session, operation, captured, proof);
                     if (table.find(session, scopeFilter(access.scope)).first() != null)
                         throw rebuild(access.scope);
                     var replacements = new LinkedHashMap<Document, Document>();

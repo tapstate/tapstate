@@ -99,6 +99,15 @@ class NestExtraJoinPredicateIT {
                     .contains("run.completed")
                     .doesNotContain("run.failed");
 
+            // The child has no database primary key. Select the fixture's stable replica key explicitly.
+            String capture = (String) control.srsDetails(SOURCE_ID, "").get("capture");
+            String replicaPath = "/api/sources/" + SOURCE_ID + "/srs/replicas/" + DISCHARGE_TABLE + "?capture=" + capture;
+            Await.until("the saved PostgreSQL capture exposes its replica settings", TIMEOUT,
+                    () -> control.sourceResponse("GET", replicaPath, null, null).statusCode() == 200,
+                    () -> control.srsDetails(SOURCE_ID, "").toString());
+            control.sourceRequest("PUT", replicaPath,
+                    Map.of("enabled", true, "rowKey", Map.of("kind", "SELECTED",
+                            "fields", List.of("hospital_code", "case_no", "create_dtm"))), null, 200);
             control.lifecycle(pipelineId, LifecycleVerb.START);
 
             Document initial = awaitCase(control, mongo, targetUri, "C001",

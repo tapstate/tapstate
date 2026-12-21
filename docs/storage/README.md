@@ -363,6 +363,13 @@ first clearing Stop setting. Restart with the upgraded binaries once the command
 Older binaries refuse to open CONFIG version 5. Rollback requires another full stop and restoration
 of the paired pre-upgrade backup. Verify restored positions and target effects before restarting work.
 
+### Upgrade a Join with private state
+
+Follow the [Join target preparation and upgrade steps](../join/README.md#prepare-and-upgrade-a-current-result-target)
+before rebuilding an incompatible Join. Preserve the old checkpoint until the
+former writer has exited and the destination is ready. A clearing stop retires
+private state only. The target administrator handles existing output rows.
+
 ### Enable CDC startup checks
 
 After storage setup, enable CDC startup checks and durable recording of rejected Start attempts.
@@ -420,6 +427,21 @@ After any preparation write, rehearse on a copy with the exact rollback binary. 
 read and write the retained format and preserve the rules and subscriptions, and every pending
 handoff and frozen batch must be accounted for. If the binary refuses the marker, keep the
 compatible binary and fix forward. Keep the marker, ledger and post-upgrade data intact.
+
+### Skipped shared log ranges
+
+Open **Settings > SRS Management**, choose a Source and table, and expand **Skipped log ranges**.
+Each interval shows the missing sequence numbers, count, event times on either side, cleanup
+time and trigger. Times use UTC. An unknown or out-of-order time cannot establish the exact
+missing event interval. Export CSV includes up to 10,240 ranges per file. Use **Export next CSV**
+to continue. The history has a separate 30-day retention period.
+
+Cleanup crosses an interior gap only when a later record exists and the original table checkpoint
+covers it. An idle table sends no gap notification. The first confirmed gap raises a major
+`srs.log-gap` alert. Further intervals for that table are grouped into five-minute summaries.
+Check the source change history and reconcile affected targets. Cleanup cannot restore missing
+events. Readers still require every sequence and stop when a required position is unavailable.
+Preserve the checkpoint until you have verified recovery or chosen a full reload.
 
 ## Transfer selected configuration
 

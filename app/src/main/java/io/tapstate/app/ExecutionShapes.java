@@ -100,6 +100,11 @@ final class ExecutionShapes {
     /** The shape of {@code pipeline}'s run on {@code members} members within {@code budget}. */
     static ExecutionShape of(String pipelineId, PipelineResource pipeline, int members, ParallelismBudget budget,
             Graph graph, List<Sink> sinks) {
+        return of(pipelineId, pipeline, members, budget, graph, sinks, false);
+    }
+
+    static ExecutionShape of(String pipelineId, PipelineResource pipeline, int members, ParallelismBudget budget,
+            Graph graph, List<Sink> sinks, boolean orderedJoin) {
         Map<String, Map<String, List<String>>> emitted = new LinkedHashMap<>();
         graph.streamOfSourceVertex().forEach((vertex, stream) ->
                 emitted.put(vertex, Map.of(stream, graph.tableKeys().getOrDefault(stream, List.of()))));
@@ -142,7 +147,9 @@ final class ExecutionShapes {
                 emitted.put(step.id(), Map.of(step.id(), graph.assembledKeys().getOrDefault(step.id(), List.of())));
                 ExecutionSpec execution = step.execution();
                 ParallelismRequest request = new ParallelismRequest(step.id(), ParallelismRequest.Kind.TRANSFORM,
-                        writtenIn(execution), null, false, batchOf(execution).effectiveMaxRecords(),
+                        writtenIn(execution), orderedJoin && body instanceof TransformBody.Join
+                                ? ParallelismRequest.Singleton.STATE_HAS_ONE_WRITER : null,
+                        false, batchOf(execution).effectiveMaxRecords(),
                         graph.blockingVertices().getOrDefault(step.id(), 0));
                 nodes.put(step.id(), planned(pipelineId, ParallelismPlanner.plan(request, members, budget)));
                 continue;
@@ -183,10 +190,15 @@ final class ExecutionShapes {
             // Each writer opens a connector of its own: an artifact certified to share one is only known on
             // the member that resolves it, so the budget is worked out for the instances that could open.
             ParallelismRequest request = new ParallelismRequest(sink.vertex(), ParallelismRequest.Kind.SINK,
-                    writtenIn(sink.execution()), singletonOf(sink.targets()), false,
+                    writtenIn(sink.execution()), orderedJoin ? ParallelismRequest.Singleton.STATE_HAS_ONE_WRITER
+                            : singletonOf(sink.targets()), false,
                     batchOf(sink.execution()).effectiveMaxRecords(), 0);
             NodeParallelism parallelism = planned(pipelineId, ParallelismPlanner.plan(request, members, budget));
             nodes.put(sink.vertex(), parallelism);
+            // This vertex receives raw Join inputs. Its single writer verifies the selected
+            // output key against each signed destination after projection. Applying the
+            // generic lane check here would ask the input for a projected column.
+            if (orderedJoin) continue;
             if (parallelism.scope() == NodeParallelism.Scope.NATIVE) {
                 sinkTargets.put(sink.vertex(), sink.targets());
             } else {
@@ -332,11 +344,12 @@ final class ExecutionShapes {
     private static NodeParallelism planned(String pipelineId, ParallelismPlanner.Decision decision) {
         return switch (decision) {
             case ParallelismPlanner.Planned planned -> planned.parallelism();
-            case ParallelismPlanner.Refused refused when refused.singleton() != null ->
+            case ParallelismPlanner.Refused refused -> {
+                if (refused.singleton() != null) {
                     throw new TapstateException(ActuationError.PARALLELISM_NEEDS_A_KEY, Map.of(
                             "pipeline", pipelineId, "node", refused.node(), "requested", refused.requested(),
                             "reason", refused.singleton().id()), null);
-            case ParallelismPlanner.Refused refused -> {
+                }
                 StringJoiner candidates = new StringJoiner("; ");
                 refused.brokenLimits().forEach((local, limit) ->
                         candidates.add(local + " per member breaks " + limit));
