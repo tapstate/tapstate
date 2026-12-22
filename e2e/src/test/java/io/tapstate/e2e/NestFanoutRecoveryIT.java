@@ -153,17 +153,23 @@ class NestFanoutRecoveryIT {
             } finally {
                 Files.deleteIfExists(hold);
             }
-            var expected = new NestRelationFixture.Cut(before.head() + 1, before.head() + 1, before.head() + 1);
-            Await.until("both durable positions after fan-out", Duration.ofSeconds(90),
-                    () -> expected.equals(test.cut("payments")),
-                    () -> test.cut("payments") + " " + test.rows() + " " + test.control.failure("fanout"));
+            // If capture also moved, it can redeliver the last source event. Both positions must
+            // cover the original change and reach the observed head, including any retransmission.
+            Await.until("both durable positions after fan-out", Duration.ofSeconds(90), () -> {
+                var cut = test.cut("payments");
+                return cut.head() >= before.head() + 1 && cut.ack() == cut.head() && cut.durable() == cut.head();
+            }, () -> test.cut("payments") + " " + test.rows() + " " + test.control.failure("fanout"));
+            var settled = test.cut("payments");
+            assertThat(settled.ack()).isEqualTo(settled.head());
+            assertThat(settled.durable()).isEqualTo(settled.head());
+            if (!takeover) assertThat(settled.head()).isEqualTo(before.head() + 1);
             assertThat(test.control.state("fanout")).contains(PipelineState.RUNNING);
             assertTotals(test, 31);
             List<String> writes = test.writes();
             var moved = writes.subList(start, writes.size());
             assertThat(moved).containsOnly("1", "2", "3", "4", "5");
             if (takeover) assertThat(moved.stream().filter("2"::equals).count()).isGreaterThanOrEqualTo(2);
-            System.out.printf("%s settled %s writes=%s%n", tier, expected, test.attempts().subList(start, writes.size()));
+            System.out.printf("%s settled %s writes=%s%n", tier, settled, test.attempts().subList(start, writes.size()));
         }
     }
 
