@@ -35,6 +35,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     static final int MAX_TASKS_PER_PIPELINE = 1024;
     static final String ALERT_REFUSAL_ORDER = "alertRefusalOrder";
     private static final String ALERT_FAILURE_FLOOR = "alertFailureFloor";
+    private static final String PERMISSION_IDENTITY = "identity";
     private static final int MAX_REFUSALS_PER_MODE = 128;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).readPreference(ReadPreference.primary()).build();
@@ -424,7 +425,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             for (var selected : ValidationMode.values()) {
                 var permission = permission(mode(row, selected));
                 if (permission != null) {
-                    owner.closeInTransaction(session, decodeIdentity(permission.get("identity", Document.class)));
+                    owner.closeInTransaction(session, decodeIdentity(permission.get(PERMISSION_IDENTITY, Document.class)));
                 }
             }
         }
@@ -552,10 +553,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             if (watermark == null || watermark.scopeRevision() != saved.revision()) throw unreadable("scheduled-coverage");
             if (watermark.lastDue() != null && !due.isAfter(watermark.lastDue())
                     && !(due.equals(watermark.lastDue()) && watermark.lastCommand().toString().equals(start.commandId())
-                    && watermark.lastSequence() == start.sequence() && held != null && identity(start).equals(held.get("identity")))) return Reservation.STALE;
+                    && watermark.lastSequence() == start.sequence() && held != null && identity(start).equals(held.get(PERMISSION_IDENTITY)))) return Reservation.STALE;
         }
         if (held != null && held.getLong("sequence") == start.sequence()) {
-            if (!identity(start).equals(held.get("identity"))) return Reservation.STALE;
+            if (!identity(start).equals(held.get(PERMISSION_IDENTITY))) return Reservation.STALE;
             if (phase(held).equals("CLOSED")) return Reservation.CLOSED;
             if (snapshot != null && openInTransaction(session, start, snapshot, task, mode, held) == Birth.CLOSED)
                 return Reservation.CLOSED;
@@ -588,7 +589,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         }
         var next = new Document("nextStartSequence", start.sequence() + 1)
                 .append("permission", new Document("sequence", start.sequence())
-                        .append("phase", snapshot == null ? "OPEN" : "BORN").append("identity", identity(start)));
+                        .append("phase", snapshot == null ? "OPEN" : "BORN").append(PERMISSION_IDENTITY, identity(start)));
         if (mode.containsKey("scheduledAdmission")) next.put("scheduledAdmission", mode.get("scheduledAdmission"));
         if (due != null) next.put("scheduledAdmission", MongoValidationTaskCodec.watermark(new ValidationTaskStore.ScheduledAdmission(start.configurationRevision(), due, java.util.UUID.fromString(start.commandId()), start.sequence())));
         updateMode(session, task, start, next);
@@ -698,7 +699,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         for (var selected : ValidationMode.values()) {
             var held = permission(mode(task, selected));
             if (held != null) {
-                var original = decodeIdentity(held.get("identity", Document.class));
+                var original = decodeIdentity(held.get(PERMISSION_IDENTITY, Document.class));
                 if (!original.task().equals(expected) || original.run().mode() != selected
                         || original.configurationRevision() > revision) throw unreadable("permission-scope");
             }
@@ -771,7 +772,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                         new Document("$set", new Document("closed", true))).getMatchedCount() != 1) throw unreadable("task-close");
                 for (var selected : ValidationMode.values()) {
                     var held = permission(mode(row, selected));
-                    if (held != null) closeInTransaction(session, decodeIdentity(held.get("identity", Document.class)));
+                    if (held != null) closeInTransaction(session, decodeIdentity(held.get(PERMISSION_IDENTITY, Document.class)));
                 }
             }
         }
@@ -825,7 +826,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 for (var selected : ValidationMode.values()) {
                     var held = permission(mode(row, selected));
                     if (held != null && !phase(held).equals("CLOSED") && (currentOwner == null
-                            || decodeIdentity(held.get("identity", Document.class)).run().owner().claimGeneration() < currentOwner))
+                            || decodeIdentity(held.get(PERMISSION_IDENTITY, Document.class)).run().owner().claimGeneration() < currentOwner))
                         return false;
                 }
             }
@@ -850,7 +851,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 for (var mode : ValidationMode.values()) {
                     var held = permission(mode(row, mode));
                     if (held != null && !phase(held).equals("CLOSED")) {
-                        var start = decodeIdentity(held.get("identity", Document.class));
+                        var start = decodeIdentity(held.get(PERMISSION_IDENTITY, Document.class));
                         if (start.run().owner().claimGeneration() < current.claimGeneration()) closeInTransaction(session, start);
                     }
                 }
@@ -869,9 +870,9 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         var selected = mode(task, start.run().mode()); var held = permission(selected);
         if (closed) {
             if (held == null || held.getLong("sequence") < start.sequence()
-                    || held.getLong("sequence") == start.sequence() && (!identity(start).equals(held.get("identity")) || !phase(held).equals("CLOSED")))
+                    || held.getLong("sequence") == start.sequence() && (!identity(start).equals(held.get(PERMISSION_IDENTITY)) || !phase(held).equals("CLOSED")))
                 throw unreadable("original-permission-closure");
-        } else if (Boolean.TRUE.equals(task.get("closed")) || held == null || !identity(start).equals(held.get("identity"))
+        } else if (Boolean.TRUE.equals(task.get("closed")) || held == null || !identity(start).equals(held.get(PERMISSION_IDENTITY))
                 || !Set.of("OPEN", "BORN").contains(phase(held))) throw unreadable("original-permission");
         return task;
     }
@@ -969,9 +970,9 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     }
     private static Document permission(Document mode) {
         if (!mode.containsKey("permission")) return null;
-        if (!(mode.get("permission") instanceof Document held) || !held.keySet().equals(Set.of("sequence", "phase", "identity"))
+        if (!(mode.get("permission") instanceof Document held) || !held.keySet().equals(Set.of("sequence", "phase", PERMISSION_IDENTITY))
                 || !(held.get("sequence") instanceof Long sequence) || sequence < 1 || sequence == Long.MAX_VALUE
-                || !(held.get("identity") instanceof Document identity) || !sequence.equals(identity.get("sequence")))
+                || !(held.get(PERMISSION_IDENTITY) instanceof Document identity) || !sequence.equals(identity.get("sequence")))
             throw unreadable("permission");
         phase(held); return held;
     }
@@ -1003,7 +1004,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     }
     private static Document matching(Document mode, Start start) {
         var held = permission(mode);
-        return held != null && held.getLong("sequence") == start.sequence() && identity(start).equals(held.get("identity")) ? held : null;
+        return held != null && held.getLong("sequence") == start.sequence() && identity(start).equals(held.get(PERMISSION_IDENTITY)) ? held : null;
     }
     private void changePhase(ClientSession session, Document task, Start start, Document mode, String phase) {
         var changed = new Document(mode); var permission = new Document(mode.get("permission", Document.class));
