@@ -640,6 +640,50 @@ class ScopedPipelineActuationOwnershipTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"immediate", "elapsed", "peer", "unavailable", "displaced"})
+    void stoppedDeletionCanAcquireOnceAfterATransientWorkerFailure(String outcome) throws Exception {
+        var owner = ownership();
+        var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, Duration.ofSeconds(5)));
+        var thread = new Thread(deletion, "stopped-delete");
+        var timeout = new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "MongoOperationTimeoutException"), null);
+        doThrow(timeout).doAnswer(call -> {
+            if (outcome.equals("displaced")) throw fenced();
+            assertThat(Thread.currentThread()).isSameAs(thread);
+            if (outcome.equals("unavailable")) throw timeout;
+            return raw.acquire(KEY, OWNER, call.getArgument(2), TTL);
+        }).when(store).acquirePipeline(any(), any(), anyLong(), any());
+        try {
+            try (var previous = owner.enterPass(FIRST)) {
+                thread.start();
+                awaitPositionWait(thread, deletion);
+                assertThat(owner.permit(FIRST).granted()).isFalse();
+                assertThat(owner.permit(FIRST).granted()).as("worker probes remain throttled").isFalse();
+                if (outcome.equals("displaced")) {
+                    nanos.addAndGet(RENEW.toNanos());
+                    assertThat(owner.permit(FIRST).granted()).isFalse();
+                }
+                if (outcome.equals("elapsed") || outcome.equals("displaced")) nanos.addAndGet(RENEW.toNanos());
+                if (outcome.equals("peer")) raw.acquire(KEY, new WorkloadOwner("peer", "boot"), 7, TTL);
+            }
+            if (outcome.equals("peer") || outcome.equals("unavailable") || outcome.equals("displaced")) {
+                assertThatThrownBy(() -> deletion.get(3, TimeUnit.SECONDS))
+                        .cause().isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+            } else {
+                try (var control = deletion.get(3, TimeUnit.SECONDS)) {
+                    control.requireActive();
+                    assertThat(control.claim().owner()).isEqualTo(OWNER);
+                }
+            }
+            verify(store, times(2)).acquirePipeline(any(), any(), anyLong(), any());
+        } finally {
+            deletion.cancel(true);
+            thread.join(5000);
+        }
+    }
+
     @Test void aLateDenialBetweenWaitChecksCannotTurnIntoADeleteAcquisition() throws Exception {
         var owner = ownership();
         var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, Duration.ofSeconds(5)));

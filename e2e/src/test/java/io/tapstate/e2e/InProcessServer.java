@@ -657,6 +657,10 @@ final class InProcessServer implements ServerHandle {
 
     /** Start the successor only once DELETE has reserved its wait, then close the old pass during claim IO. */
     void deleteDuringLateClaim(PipelineIntentScope scope, Runnable delete) throws Exception {
+        deleteDuringLateClaim(scope, delete, false);
+    }
+
+    void deleteDuringLateClaim(PipelineIntentScope scope, Runnable delete, boolean timeoutWorker) throws Exception {
         var owner = field(convergenceDriver(), "actuation");
         endClaim(owner, scope);
         var permit = owner.getClass().getDeclaredMethod("permit", PipelineIntentScope.class);
@@ -667,13 +671,19 @@ final class InProcessServer implements ServerHandle {
         var release = new java.util.concurrent.CompletableFuture<Void>();
         var worker = new java.util.concurrent.FutureTask<>(() -> {
             var result = permit.invoke(owner, scope);
+            if (timeoutWorker) {
+                if (field(result, "claim") != null) throw new AssertionError("timed-out worker acquired a claim");
+                return false;
+            }
             if (field(result, "claim") == null) throw new AssertionError("successor claim denied");
             try (var pass = (AutoCloseable) enter.invoke(owner, scope)) { return true; }
         });
         try (var barrier = aroundPipelineClaim((candidate, acquired) -> {
-            if (!acquired && scope.equals(candidate)) {
-                acquiring.complete(null);
+            if (!acquired && scope.equals(candidate) && acquiring.complete(null)) {
                 release.orTimeout(5, java.util.concurrent.TimeUnit.SECONDS).join();
+                if (timeoutWorker) throw new io.tapstate.core.common.TapstateException(
+                        io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                        java.util.Map.of("detail", "MongoOperationTimeoutException"), null);
             }
         })) {
             duringLocalPass(scope, java.util.concurrent.Executors.callable(delete), () -> {

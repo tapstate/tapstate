@@ -114,6 +114,14 @@ class NativePipelineDeleteBudgetIT {
     }
 
     @Test void oneStoppedDeleteWaitsForALateLocalClaimWithinItsCommandBudget() throws Exception {
+        deleteDuringLateClaim(false);
+    }
+
+    @Test void oneStoppedDeleteAcquiresControlAfterALateWorkerClaimTimesOut() throws Exception {
+        deleteDuringLateClaim(true);
+    }
+
+    private void deleteDuringLateClaim(boolean timeoutWorker) throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();
              var server = InProcessServer.startPrepared(storage,
@@ -128,7 +136,7 @@ class NativePipelineDeleteBudgetIT {
             server.awaitStopWorkerIdle(pipeline);
             var scope = configuration.preparations().read(pipeline).orElseThrow().scope();
             String hash = control.contentHash(pipeline);
-            server.deleteDuringLateClaim(scope, () -> control.deleteArtifact(pipeline, hash));
+            server.deleteDuringLateClaim(scope, () -> control.deleteArtifact(pipeline, hash), timeoutWorker);
             assertThat(control.artifact(pipeline)).isEmpty();
             assertThat(READINGS).singleElement().satisfies(receipt ->
                     requireBudget("late-claim", receipt, PREPARED_MAX_COMMANDS));
