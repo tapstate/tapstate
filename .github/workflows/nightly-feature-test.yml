@@ -180,9 +180,10 @@ jobs:
 
   cli-native:
     if: ${{ !inputs.candidate-op-web-sha }}
-    needs: prepare
+    needs: [prepare, maven-inputs]
     uses: ./.github/workflows/cli-native.yml
     with:
+      nightly-maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
       max-parallel: ${{ inputs.batch-source && 3 || 4 }}
       source-sha: ${{ needs.prepare.outputs.source-sha }}
       release-version: ${{ needs.prepare.outputs.version }}
