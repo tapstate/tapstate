@@ -1823,7 +1823,9 @@ class MongoCachePipelineRebuildsIT {
                     java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"), 0)));
             var pending = f.configuration.retirements().begin(request);
             assertThat(pending.privateScopesCount()).isEqualTo(2);
-            assertThat(pending.privateScopesHash()).isEqualTo(MongoPipelineRetirementFacts.notesHash(List.of(capture, sync)));
+            // SHA-256 of [[1,"pdk.state.flow.capture.one",1],[1,"pdk.state.flow.sync.two",1]].
+            assertThat(pending.privateScopesHash())
+                    .isEqualTo("4aefb4a5d1037642c0aa22cf3f80591c5be333acd425d47dfe2cb7f8386d4fc7");
             var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
 
             var released = notes.retirements(f.scope, request.operationId()).stream()
