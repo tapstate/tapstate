@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
+import io.tapstate.control.core.ArtifactMutationService;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
@@ -635,6 +636,23 @@ final class InProcessServer implements ServerHandle {
             if (!call.isDone()) call.cancel(true);
             worker.join(5000);
         }
+    }
+
+    /** Pause the audited action on its request thread, preserving the original prepared command. */
+    AutoCloseable beforeDeletionRuns(Runnable barrier) throws ReflectiveOperationException {
+        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var mutations = business.getBean(ArtifactMutationService.class);
+        var slot = ArtifactMutationService.class.getDeclaredField("pipelineDeletion");
+        slot.setAccessible(true);
+        var original = (ArtifactMutationService.PipelineDeletion) slot.get(mutations);
+        slot.set(mutations, (ArtifactMutationService.PipelineDeletion) (pipeline, hash) -> {
+            var command = original.prepare(pipeline, hash);
+            return () -> {
+                barrier.run();
+                command.run();
+            };
+        });
+        return () -> slot.set(mutations, original);
     }
 
     /** Start the successor only once DELETE has reserved its wait, then close the old pass during claim IO. */

@@ -67,24 +67,16 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
         return purge == null ? null : new PurgeHandoff(purge, node.get());
     }
 
-    private record PreparedOperation(String id, boolean stopped) {}
-
-    private PreparedOperation verifyPreparedOperation(PipelineResource original, PipelineStateMapping mapping,
+    private String verifyPreparedOperation(PipelineResource original, PipelineStateMapping mapping,
             PipelineIntentScope scope, MongoConfigurationDomain.PipelineDeletionSnapshot settledSnap) {
         if (mapping.phase() == PipelineStateMapping.Phase.RETIRING) {
             var pending = lifecycle.pending(scope, mapping.operationId()).orElseThrow(NativePipelineDeletion::fenced);
             if (!pending.request().definitionHash().equals(CanonicalHash.of(original))) throw fenced();
-            return new PreparedOperation(mapping.operationId(), false);
+            return mapping.operationId();
         }
         if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) throw fenced();
-        var preparation = settledSnap != null && settledSnap.preparation() != null ? settledSnap.preparation()
-                : configuration.preparations().read(scope.pipelineId()).orElseThrow(NativePipelineDeletion::fenced);
-        var checkpoint = resolveCheckpoint(scope, preparation, null);
-        var intent = requireRest(scope, preparation, settledSnap, checkpoint);
-        boolean stopped = checkpoint != null && StateJson.parse(checkpoint.stateJson()) == PipelineState.STOPPED
-                && intent.filter(value -> value.desired().targetState() == PipelineState.STOPPED
-                        && !value.desired().purgeState()).isPresent();
-        return new PreparedOperation(UUID.randomUUID().toString(), stopped);
+        requireRest(scope, settledSnap != null ? settledSnap.preparation() : null, settledSnap, null);
+        return UUID.randomUUID().toString();
     }
 
     private record PurgeHandoff(PipelineIntentSnapshot intent, WorkloadClaimFence node) {}
@@ -156,7 +148,7 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
 
     private record DeletionContext(PipelineResource original, String expectedHash, PipelineIntentScope scope,
             PipelineStateMapping mapping, Optional<PipelineRetirementPreparation> pending,
-            PipelinePreparation preparation, boolean firstClear, boolean alreadyRetired, PurgeHandoff handoff) {
+            PipelinePreparation preparation, boolean firstClear, boolean alreadyRetired, boolean stopped, PurgeHandoff handoff) {
         boolean unprepared() {
             return alreadyRetired || preparation.phase() == PipelinePreparation.Phase.UNASSIGNED;
         }
@@ -170,13 +162,11 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
             PipelineActuationOwnership.Control control, WorkloadClaimFence ceiling) {}
 
     private void delete(PipelineResource original, String expectedHash, PipelineIntentScope scope,
-            PreparedOperation operation, PurgeHandoff handoff) {
-        var ctx = loadDeletionContext(original, expectedHash, scope, operation.id(), handoff);
-        boolean stopped = operation.stopped() && ctx.mapping().phase() == PipelineStateMapping.Phase.ACTIVE
-                && ctx.preparation().phase() == PipelinePreparation.Phase.COMPLETE && scope.equals(ctx.preparation().scope());
-        try (var control = stopped ? ownership.controlForStoppedDelete(scope, LOCAL_PASS_WAIT)
+            String operation, PurgeHandoff handoff) {
+        var ctx = loadDeletionContext(original, expectedHash, scope, operation, handoff);
+        try (var control = ctx.stopped() ? ownership.controlForStoppedDelete(scope, LOCAL_PASS_WAIT)
                 : ownership.controlAfterPass(scope, ctx.unprepared(), LOCAL_PASS_WAIT)) {
-            deleteUnderControl(ctx, operation.id(), control);
+            deleteUnderControl(ctx, operation, control);
         }
     }
 
@@ -196,7 +186,19 @@ final class NativePipelineDeletion implements ArtifactMutationService.PipelineDe
                 : configuration.preparations().read(original.id()).orElseThrow(NativePipelineDeletion::fenced);
         validatePreparationBeforeControl(preparation, handoff, firstClear, scope);
         boolean alreadyRetired = isAlreadyRetired(pending);
-        return new DeletionContext(original, expectedHash, scope, mapping, pending, preparation, firstClear, alreadyRetired, handoff);
+        // A stop can settle during audit. This observation selects the wait only, never retirement authority.
+        boolean stopped = mapping.phase() == PipelineStateMapping.Phase.ACTIVE
+                && preparation.phase() == PipelinePreparation.Phase.COMPLETE && scope.equals(preparation.scope())
+                && hasSettledStop(scope, beforeSnap);
+        return new DeletionContext(original, expectedHash, scope, mapping, pending, preparation,
+                firstClear, alreadyRetired, stopped, handoff);
+    }
+
+    private boolean hasSettledStop(PipelineIntentScope scope, MongoConfigurationDomain.PipelineDeletionSnapshot snapshot) {
+        var intent = snapshot != null ? snapshot.intent() : configuration.intents().load(scope.pipelineId());
+        return intent.filter(value -> !value.deleted() && scope.equals(value.scope())
+                        && value.desired().targetState() == PipelineState.STOPPED && !value.desired().purgeState()).isPresent()
+                && StateJson.parse(state(scope).stateJson()) == PipelineState.STOPPED;
     }
 
     private void requireMatchingMapping(PipelineStateMapping mapping, PipelineIntentScope scope, String operation) {

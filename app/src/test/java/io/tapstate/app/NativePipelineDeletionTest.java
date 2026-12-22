@@ -177,6 +177,41 @@ class NativePipelineDeletionTest {
         verify(ownership,never()).controlAfterPass(any(),anyBoolean(),any());
     }
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void deletionSelectsTheHandoffFromThePostAuditIntent(boolean nowStopped) {
+        var configuration = mock(MongoConfigurationDomain.class, RETURNS_DEEP_STUBS);
+        var cache = mock(MongoCacheDomain.class, RETURNS_DEEP_STUBS);
+        var ownership = mock(PipelineActuationOwnership.class);
+        var original = new PipelineResource("pipeline", null, List.of(), null, null, null, null, null);
+        var hash = CanonicalHash.of(original);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var mapping = new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null);
+        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        var preparation = new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.COMPLETE,
+                scope, UUID.randomUUID().toString(), node);
+        var stopped = Optional.of(new PipelineIntentSnapshot(scope, 1, new io.tapstate.core.lifecycle.DesiredState(
+                "pipeline", io.tapstate.core.lifecycle.PipelineState.STOPPED, hash)));
+        when(configuration.pipelineDeletionSnapshot("pipeline", false)).thenReturn(
+                new MongoConfigurationDomain.PipelineDeletionSnapshot(mapping, preparation,
+                        nowStopped ? Optional.empty() : stopped, Optional.empty()));
+        when(configuration.pipelineDeletionSnapshot("pipeline", true)).thenReturn(
+                new MongoConfigurationDomain.PipelineDeletionSnapshot(mapping, preparation,
+                        nowStopped ? stopped : Optional.empty(), Optional.of(original)));
+        when(cache.pipelineStates(scope).read("pipeline")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.CheckpointDoc(
+                "pipeline", "STOPPED", 1L, java.time.Instant.EPOCH)));
+        var refusal = ThreeLayerStorePort.refused();
+        when(nowStopped ? ownership.controlForStoppedDelete(scope, Duration.ofSeconds(5))
+                : ownership.controlAfterPass(scope, false, Duration.ofSeconds(5))).thenThrow(refusal);
+        var deletion = new NativePipelineDeletion(configuration, cache, new CacheBusinessScope("cluster", 1, "cache"),
+                ownership, () -> node, () -> {}, mock(Engine.class), mock(EngineLifecycleActuator.class),
+                mock(HazelcastOperatorReadiness.class), mock(HazelcastExecutionPlans.class), mock(ConnectorProvisioner.class));
+
+        var command = deletion.prepare(original, hash);
+        assertThatThrownBy(command::run).isSameAs(refusal);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
             "generation,false", "definition,false", "preparation,false", "running-intent,false",
             "generation,true", "definition,true", "preparation,true", "running-intent,true"})

@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -131,6 +132,47 @@ class NativePipelineDeleteBudgetIT {
             assertThat(control.artifact(pipeline)).isEmpty();
             assertThat(READINGS).singleElement().satisfies(receipt ->
                     requireBudget("late-claim", receipt, PREPARED_MAX_COMMANDS));
+        } finally { READINGS.clear(); }
+    }
+
+    @Test void oneDeleteWaitsForALateClaimWhenThePipelineStopsDuringAudit() throws Exception {
+        READINGS.clear();
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()));
+             var configuration = MongoConfigurationDomain.openExisting(
+                     new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            var running = RunningPipeline.applied(control, directory);
+            String pipeline = running.pipelineId();
+            String hash = control.contentHash(pipeline);
+            var prepared = new CompletableFuture<Void>();
+            var resume = new CompletableFuture<Void>();
+            try (var barrier = server.beforeDeletionRuns(() -> {
+                prepared.complete(null);
+                resume.orTimeout(25, TimeUnit.SECONDS).join();
+            })) {
+                var deletion = CompletableFuture.runAsync(() -> control.deleteArtifact(pipeline, hash));
+                try {
+                    CompletableFuture.anyOf(prepared, deletion).get(5, TimeUnit.SECONDS);
+                    assertThat(prepared).isCompleted();
+                    running.start();
+                    running.stopAndSettle(false);
+                    assertThat(server.stopPublishingObservations()).isOne();
+                    server.awaitStopWorkerIdle(pipeline);
+                    var scope = configuration.preparations().read(pipeline).orElseThrow().scope();
+                    server.deleteDuringLateClaim(scope, () -> {
+                        resume.complete(null);
+                        deletion.join();
+                    });
+                } finally {
+                    resume.completeExceptionally(new IllegalStateException("test interrupted"));
+                }
+            }
+            assertThat(control.artifact(pipeline)).isEmpty();
+            assertThat(READINGS).singleElement().satisfies(receipt ->
+                    requireBudget("stop-during-audit", receipt, PREPARED_MAX_COMMANDS));
         } finally { READINGS.clear(); }
     }
 
