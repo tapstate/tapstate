@@ -70,18 +70,27 @@ class UpgradeFromPublishedImageIT {
 
             var config = client.getDatabase(NativeUpgradeInstallation.CONFIG);
             assertThat(UpgradeStoreImage.configVersion(config)).containsEntry("installedVersion", 4);
-            var stopped = snapshot(client);
             String explicitUri = "--tapstate.store.mongo.uri=" + mongo.uriForContainers(NativeUpgradeInstallation.CONFIG);
-            for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
-                    List.of("migrate", "--status", explicitUri))) {
-                String report = installation.runCommand(jar, args.toArray(String[]::new));
-                assertThat(report.lines().dropWhile(line -> !line.startsWith("installed:")).toList())
-                        .as("offline CONFIG inspection with %s", args)
-                        .containsExactly("installed: 4", "supported: 6",
-                                args.contains("--dry-run") ? "would run: none" : "pending:   none");
-                assertThat(snapshot(client)).as("%s leaves the stopped installation intact", args)
-                        .isEqualTo(stopped);
-            }
+            assertOfflineInspection(installation, jar, client, 4, explicitUri);
+
+            SystemCollections.SCHEMA_MIGRATIONS.on(config).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("installedVersion", 7)));
+            assertOfflineInspection(installation, jar, client, 7, explicitUri);
+        }
+    }
+
+    private static void assertOfflineInspection(NativeUpgradeInstallation installation, Path jar,
+            MongoClient client, int installed, String explicitUri) throws IOException, InterruptedException {
+        var stopped = snapshot(client);
+        for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
+                List.of("migrate", "--status", explicitUri))) {
+            String report = installation.runCommand(jar, args.toArray(String[]::new));
+            assertThat(report.lines().dropWhile(line -> !line.startsWith("installed:")).toList())
+                    .as("offline CONFIG inspection with %s", args)
+                    .containsExactly("installed: " + installed, "supported: 6",
+                            args.contains("--dry-run") ? "would run: none" : "pending:   none");
+            assertThat(snapshot(client)).as("%s leaves the stopped installation intact", args)
+                    .isEqualTo(stopped);
         }
     }
 

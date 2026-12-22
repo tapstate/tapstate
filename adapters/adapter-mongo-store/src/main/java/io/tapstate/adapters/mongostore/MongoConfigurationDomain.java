@@ -105,7 +105,12 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         MongoDatabase database = connection.database();
         OpeningFacts facts = openingFacts(connection.client(), database);
         Document schema = facts.schema();
-        this.installedSchemaVersion = verifiedSchemaVersion(facts.identity(), schema, clusterId);
+        int installed = verifiedSchemaVersion(facts.identity(), schema, clusterId);
+        if (installed > SCHEMA_VERSION) {
+            throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
+                    Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
+        }
+        this.installedSchemaVersion = installed;
         this.firstClearingStopEnabled = MongoFirstClearingStopSchema.enabled(schema, clusterId);
         this.durableStopCompletion = MongoStartAdmissionSchema.baseVersion(schema) == MongoStopReservation.CONFIG_VERSION;
         this.openedWithAiOnlySchema = MongoValidationSchema.isAiOnlyVersion(schema);
@@ -148,10 +153,6 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         if (schema == null || !(schema.get("installedVersion") instanceof Integer installed) || installed < 1) {
             throw unreadable("config", "installedVersion");
         }
-        if (installed > SCHEMA_VERSION) {
-            throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
-                    Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
-        }
         return installed;
     }
 
@@ -170,7 +171,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
                         .find(session, new Document("_id", "config")).first();
                 int installed = verifiedSchemaVersion(identity, schema, clusterId);
-                MongoFirstClearingStopSchema.enabled(schema, clusterId);
+                // Only interpret feature markers for schema versions this build understands.
+                if (installed <= SCHEMA_VERSION) MongoFirstClearingStopSchema.enabled(schema, clusterId);
                 return new SchemaVersions(installed, SCHEMA_VERSION);
             });
         }

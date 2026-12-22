@@ -62,12 +62,14 @@ class MongoConfigurationSchemaInspectionTest {
     }
 
     @Test
+    void refusesAMissingBaseVersionForTheSupportedSchema() {
+        assertUnreadable(identity(), new Document("installedVersion", 6), "config", "startAdmissionBaseVersion");
+    }
+
+    @Test
     void reportsBothVersionsWhenTheStoreIsNewerThanTheBinary() {
-        assertThatThrownBy(() -> inspect(identity(), new Document("installedVersion", 7)))
-                .isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code()).isEqualTo(MigrationError.DATA_NEWER_THAN_BINARY);
-                    assertThat(error.args()).isEqualTo(Map.of("installed", "7", "supported", "6"));
-                });
+        assertThat(inspect(identity(), new Document("installedVersion", 7)))
+                .isEqualTo(new MongoConfigurationDomain.SchemaVersions(7, 6));
     }
 
     private static Document identity() {
