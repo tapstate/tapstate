@@ -525,6 +525,68 @@ class NestMembershipTest {
         for (var doc : moved) assertThat(patientOf(doc)).containsEntry("paid", null).containsEntry("count", 1L);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 16, 17})
+    void aWideCardIsChargedPerAccountAndStreamedOneRootAtATime(int roots) throws Exception {
+        var card = keyed(embed("cards", "group", "group", EmbedAs.ARRAY, "cards", null), List.of("card"));
+        var account = keyed(embed("accounts", "owner", "customer", EmbedAs.ARRAY, "accounts", null, card),
+                List.of("account"));
+        var tree = NestTopology.compile("p", "doc", nest("customers", List.of("customer"), account),
+                alias -> new NestTable(alias, List.of()));
+        var observed = new Observed<NestMember>();
+        var settings = NestSettings.defaults().withElementLimit(tree.assembler().mapName(), 4);
+        var step = new NestMembership(tree, observed, links, settings, lookup -> new HeapNestStore<>());
+        var assembler = new AssemblerProcessor(tree.assembler(), tree.slots(), new HeapNestStore<>(), "doc");
+        assembler.init(output, new TestProcessorContext());
+        for (int i = 1; i <= roots; i++) {
+            for (int j = 0; j < 2; j++) {
+                feed(step, read("accounts", row("owner", i, "account", 2 * i + j, "group", 7)));
+            }
+            deliver(step, assembler, output, read("customers", row("customer", i)));
+        }
+        observed.reset();
+        var payload = "x".repeat(1280 * 1024);
+        var change = Envelope.insert(1, "cards", row("card", 1, "group", 7, "payload", payload), null)
+                .withPosition(new ChainPosition(at(101), "card-change"));
+        var cursor = step.apply("cards", change);
+        var seen = new java.util.HashSet<Integer>();
+        while (cursor.hasNext()) {
+            var update = cursor.next();
+            if (seen.isEmpty()) {
+                assertThat(observed.bytes).as("only one root may expand before the first handoff").isLessThan(4L << 20);
+            }
+            assembler.process(0, new TestInbox(List.of(Tuple2.tuple2(change, update))));
+            var rendered = new ArrayList<Object>();
+            output.drainQueueAndReset(0, rendered, false);
+            assertThat(rendered).hasSize(1);
+            var doc = (Envelope) rendered.getFirst();
+            int owner = (int) doc.after().get("customer");
+            assertThat(seen.add(owner)).isTrue();
+            assertThat(doc.positions()).isEqualTo(seen.size() == roots ? change.positions() : Map.of());
+            var accounts = (List<?>) doc.after().get("accounts");
+            assertThat(accounts).hasSize(2);
+            var ids = new java.util.HashSet<Integer>();
+            for (var element : accounts) {
+                var item = (Map<?, ?>) element;
+                ids.add((Integer) item.get("account"));
+                var cards = (List<?>) item.get("cards");
+                assertThat(cards).hasSize(1);
+                var value = (Map<?, ?>) cards.getFirst();
+                assertThat(value.get("card")).isEqualTo(1);
+                assertThat(payload.equals(value.get("payload"))).isTrue();
+            }
+            assertThat(ids).containsExactlyInAnyOrder(2 * owner, 2 * owner + 1);
+        }
+        assertThat(seen).containsExactlyInAnyOrderElementsOf(java.util.stream.IntStream.rangeClosed(1, roots).boxed().toList());
+        assertThat(observed.count()).isEqualTo(3L * roots + 1);
+        System.out.printf("Wide card roots=%d contributions=%d logicalBytes=%d rowBytes=%d%n",
+                roots, roots * 2, payload.length() * roots * 2, observed.bytes);
+        var extra = Envelope.insert(2, "cards", row("card", 2, "group", 7, "payload", "extra"), null)
+                .withOrder(at(102));
+        assertThatThrownBy(() -> step.apply("cards", extra).next()).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(NestError.ROOT_FANOUT_LIMIT_EXCEEDED));
+    }
+
     @Test void earlyChildrenReattachAfterColdParentMovesAndRepeatedRegistration() {
         var step = open();
         var initial = payment(11, 10, 7);
