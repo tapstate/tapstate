@@ -1202,6 +1202,23 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void sharedSourceDiagnosticDoesNotGuessWhichTableNodeNeedsAttention() {
+        var customers = new PipelineDraft.Node("customer-input", "source", "shop", "customers", Map.of(), Map.of());
+        var orders = new PipelineDraft.Node("order-input", "source", "shop", "orders", Map.of(), Map.of());
+        var viewport = new PipelineDraft.Viewport(0, 0, 1);
+        var diagnostic = new ValidationDiagnostic("TS0350019",
+                Map.of("source", "shop", "node", "shop", "operator", "aggregate"));
+        var shared = dagDraft(new PipelineDraft.Graph(List.of(customers, orders), List.of(), viewport));
+        assertThat(PipelineDraftCompiler.graphSourceBindings(shared, shared.graph(), null))
+                .containsOnlyKeys("customer-input", "order-input")
+                .allSatisfy((id, source) -> assertThat(source.binding()).isEqualTo("shop"));
+        assertThat(PipelineDraftCompiler.authoringNode(shared, null, diagnostic)).isNull();
+
+        var single = dagDraft(new PipelineDraft.Graph(List.of(orders), List.of(), viewport));
+        assertThat(PipelineDraftCompiler.authoringNode(single, null, diagnostic)).isEqualTo("order-input");
+    }
+
+    @Test
     void preservesExplicitReadModesForEachGraphSourceBinding() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("direct", "source", "crm", "orders", Map.of(),

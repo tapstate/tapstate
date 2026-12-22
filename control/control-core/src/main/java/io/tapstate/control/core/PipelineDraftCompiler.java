@@ -2003,9 +2003,11 @@ public final class PipelineDraftCompiler {
     static String authoringNode(PipelineDraft draft, PipelineResource previous, ValidationDiagnostic diagnostic) {
         if (draft.graph() == null) return null;
         if (diagnostic.params().get("node") instanceof String binding) {
-            return graphSourceBindings(draft, draft.graph(), previous).entrySet().stream()
+            // A shared source binding does not identify a particular table node.
+            var matches = graphSourceBindings(draft, draft.graph(), previous).entrySet().stream()
                     .filter(entry -> entry.getValue().binding().equals(binding))
-                    .map(Map.Entry::getKey).findFirst().orElse(null);
+                    .map(Map.Entry::getKey).limit(2).toList();
+            return matches.size() == 1 ? matches.getFirst() : null;
         }
         Object step = diagnostic.params().get("step");
         return draft.graph().nodes().stream()

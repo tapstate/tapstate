@@ -87,16 +87,38 @@ class NativePipelineCatalogBudgetIT {
                     new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)))) {
                 configuration.artifacts().saveAll(unrelated);
             }
-            var after = control.sourceRequest("POST", path, savedRequest, null, 200);
-            assertThat(JsonReader.parse(after.body())).isEqualTo(JsonReader.parse(before.body()));
-            assertThat(configurationCheckBudget(storage, requestReading())).isEqualTo(baseline);
-            var transientCheck = control.sourceRequest("POST", path,
-                    Map.of("revision", 1, "configurationCheck", true, "candidate", draft), null, 200);
-            assertThat(transientCheck.body()).contains("TS0010025");
-            assertThat(configurationCheckBudget(storage, requestReading())).isEqualTo(baseline);
+            try (var client = com.mongodb.client.MongoClients.create(storage.configurationUri())) {
+                var config = client.getDatabase(storage.configurationDatabase());
+                config.runCommand(new org.bson.Document("profile", 2));
+                try {
+                    var after = control.sourceRequest("POST", path, savedRequest, null, 200);
+                    assertThat(JsonReader.parse(after.body())).isEqualTo(JsonReader.parse(before.body()));
+                    assertThat(configurationCheckBudget(storage, requestReading())).isEqualTo(baseline);
+                    var transientCheck = control.sourceRequest("POST", path,
+                            Map.of("revision", 1, "configurationCheck", true, "candidate", draft), null, 200);
+                    assertThat(transientCheck.body()).contains("TS0010025");
+                    assertThat(configurationCheckBudget(storage, requestReading())).isEqualTo(baseline);
+                } finally {
+                    config.runCommand(new org.bson.Document("profile", 0));
+                }
+                assertNoUnrelatedPipelineReads(config);
+            }
         } finally {
             READINGS.clear();
         }
+    }
+
+    private static void assertNoUnrelatedPipelineReads(com.mongodb.client.MongoDatabase config) {
+        // The checked draft is unpublished. Every Pipeline document in this fixture is unrelated.
+        var pipelines = SystemCollections.PIPELINES.on(config).getNamespace();
+        var reads = config.getCollection("system.profile").find(new org.bson.Document("ns", pipelines.getFullName())
+                .append("command.autocommit", false)).into(new ArrayList<>());
+        assertThat(reads).filteredOn(read -> read.get("command", org.bson.Document.class).containsKey("aggregate"))
+                .as("inventory lookups for the saved draft and the transient candidate").hasSize(2);
+        assertThat(reads).allSatisfy(read -> {
+            assertThat(read.get("docsExamined", Number.class).longValue()).isZero();
+            assertThat(read.get("nreturned", Number.class).longValue()).isZero();
+        });
     }
 
     private static List<String> configurationCheckBudget(PreparedNativeStore storage, Map<String, Object> reading) {
