@@ -156,7 +156,8 @@ class MigrateCommandIT {
             var result = mode.isEmpty() ? run("migrate", directory) : run("migrate", mode, directory);
             assertThat(result.exitCode()).as(result.err()).isZero();
             assertThat(result.out().lines().toList()).containsExactly("installed: 4", "supported: 6",
-                    mode.equals("--dry-run") ? "would run: none" : "pending:   none");
+                    (mode.equals("--dry-run") ? "would run: none" : "pending:   none")
+                            + " (manual CONFIG activations excluded)");
             assertThat(snapshot(database)).isEqualTo(before);
         }
 

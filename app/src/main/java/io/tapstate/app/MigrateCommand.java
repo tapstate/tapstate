@@ -246,8 +246,9 @@ final class MigrateCommand {
                     OnPremInstallation.settings(files, properties), stage.scope().clusterId());
             out.println("installed: " + versions.installed());
             out.println("supported: " + versions.supported());
-            // CONFIG feature activation requires an explicit maintenance command.
-            printChangeSets(out, given.contains(DRY_RUN) ? "would run" : "pending", List.of());
+            String automatic = versions.installed() < versions.supported()
+                    ? "none (manual CONFIG activations excluded)" : "none";
+            printChangeSets(out, given.contains(DRY_RUN) ? "would run" : "pending", List.of(automatic));
             return;
         }
         try (MongoConnection connection = new MongoConnection(new MongoConnectionSettings(

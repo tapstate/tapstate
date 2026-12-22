@@ -252,16 +252,21 @@ class MigrateCommandCloudConfigTest {
         String explicit = "--tapstate.store.mongo.uri=" + uri;
         var settings = new MongoConnectionSettings(uri, files.caFile().toString(), java.time.Duration.ofSeconds(7));
         try (var config = mockStatic(MongoConfigurationDomain.class); var clients = mockStatic(MongoClients.class)) {
+            var behind = new MongoConfigurationDomain.SchemaVersions(5, 6);
             config.when(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()))
-                    .thenReturn(new MongoConfigurationDomain.SchemaVersions(5, 6));
+                    .thenReturn(behind, behind, new MongoConfigurationDomain.SchemaVersions(6, 6));
             var status = run("migrate", directory, "--tapstate.store.mongo.server-selection-timeout=7s");
             assertThat(status.exitCode()).as(status.err()).isZero();
-            assertThat(status.out()).contains("installed: 5", "pending:   none");
+            assertThat(status.out()).contains("installed: 5", "pending:   none (manual CONFIG activations excluded)");
             var dryRun = run("migrate", "--dry-run", directory, explicit, "--tapstate.store.mongo.server-selection-timeout=7s");
             assertThat(dryRun.exitCode()).as(dryRun.err()).isZero();
-            assertThat(dryRun.out()).contains("installed: 5", "supported: 6", "would run: none");
+            assertThat(dryRun.out()).contains("installed: 5", "supported: 6",
+                    "would run: none (manual CONFIG activations excluded)");
+            var current = run("migrate", "--status", directory, "--tapstate.store.mongo.server-selection-timeout=7s");
+            assertThat(current.exitCode()).as(current.err()).isZero();
+            assertThat(current.out().lines()).containsExactly("installed: 6", "supported: 6", "pending:   none");
             config.verify(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()),
-                    org.mockito.Mockito.times(2));
+                    org.mockito.Mockito.times(3));
 
             var mismatch = run("migrate", "--status", directory, "--tapstate.store.mongo.uri=mongodb://other.invalid/config");
             assertThat(mismatch.exitCode()).isOne();
