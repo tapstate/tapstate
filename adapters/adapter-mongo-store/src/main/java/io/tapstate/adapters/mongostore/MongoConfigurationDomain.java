@@ -1681,8 +1681,17 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     /** The deployment has shut down and isolated legacy writers before this business startup. */
-    public void prepareClusterRecoveryStorage(io.tapstate.spi.store.CachePreparation original,
-            MongoCacheDomain cache, Runnable local) {
+    public void prepareClusterRecoveryStorage(CachePreparation original, MongoCacheDomain cache, Runnable local) {
+        prepareClusterRecoveryStorage(original, cache, local, false);
+    }
+
+    /** Ordinary startup can defer a retained rate-history TTL mismatch to history access. */
+    public void openClusterRecoveryStorage(CachePreparation original, MongoCacheDomain cache, Runnable local) {
+        prepareClusterRecoveryStorage(original, cache, local, true);
+    }
+
+    private void prepareClusterRecoveryStorage(CachePreparation original, MongoCacheDomain cache, Runnable local,
+            boolean ordinaryStartup) {
         requireOpen(); local.run();
         var binding = bindings.load().orElseThrow(MongoCacheIdentity::fenced);
         bindings.requireAuthenticationPublished(original);
@@ -1692,8 +1701,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 .find(new Document("_id", "config")).first());
         String validationOperation = MongoValidationSchema.configurationDeclaresValidation(schema)
                 ? MongoValidationSchema.readyConfiguration(schema).getString("operationId") : null;
-        cache.prepareLegacyClusterRecoveryInputs(original, validationOperation, local);
-        cache.prepareClusterRecoveryStorage(original, local, cursor -> StoreIo.call(() -> {
+        boolean published = cache.prepareLegacyClusterRecoveryInputs(original, validationOperation, local);
+        cache.prepareClusterRecoveryStorage(original, local, ordinaryStartup && published, cursor -> StoreIo.call(() -> {
             try (var session = connection.client().startSession()) {
                 return session.withTransaction(() -> {
                     local.run();

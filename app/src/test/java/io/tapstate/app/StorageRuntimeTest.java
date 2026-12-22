@@ -29,6 +29,28 @@ class StorageRuntimeTest {
             assertThat(committed).isTrue();assertThat(root.business()).contains(business);
         }
     }
+    @Test void onlyOrdinaryReopenAndItsRetryCanDeferHistoryRetention() {
+        var config = configuration();
+        var cache = mock(MongoCacheDomain.class);
+        var business = mock(StorageRuntime.Business.class);
+        when(business.available()).thenReturn(true);
+        doThrow(StorageRuntime.unavailable()).when(config).prepareClusterRecoveryStorage(any(), any(), any());
+        doThrow(StorageRuntime.unavailable()).doNothing().when(config).openClusterRecoveryStorage(any(), any(), any());
+        try (var runtime = new StorageRuntime(config, ignored -> cache)) {
+            var bound = runtime.loadBound().orElseThrow();
+            bound.verifyAuthentication();
+            assertThatThrownBy(() -> runtime.startInitialBusiness(bound, ignored -> business)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> runtime.startRecoveredBusiness(bound, ignored -> business, null, () -> {}))
+                    .isInstanceOf(TapstateException.class);
+            verify(config, times(2)).prepareClusterRecoveryStorage(eq(PREPARATION), same(cache), any());
+            assertThatThrownBy(() -> runtime.startBusiness(bound, ignored -> business)).isInstanceOf(TapstateException.class);
+            verify(business, never()).start();
+            runtime.startBusiness(bound, ignored -> business);
+            verify(config, times(2)).openClusterRecoveryStorage(eq(PREPARATION), same(cache), any());
+            assertThat(runtime.businessStarted()).isTrue();
+        }
+    }
+
     @Test void aCacheStillBeingCreatedCannotOutliveClientClosure() throws Exception {
         var config=configuration();var cache=mock(MongoCacheDomain.class);
         var entered=new java.util.concurrent.CountDownLatch(1);var release=new java.util.concurrent.CountDownLatch(1);
