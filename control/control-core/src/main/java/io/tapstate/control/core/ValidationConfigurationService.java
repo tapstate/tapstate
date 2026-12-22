@@ -72,6 +72,13 @@ public final class ValidationConfigurationService {
     }
     public record ScheduleObservation(String node,String boot,String member,String context,String observedAt,String nextDue,String lastDue,String state,String reason,String command,String run,String sequence) {}
     public record Occurrence(String at,String local,String offset,String weekday) {}
+    private static final String OUTCOME_CONFLICT = "CONFLICT";
+    private static final String OUTCOME_ALREADY_CLOSED = "ALREADY_CLOSED";
+    public record Dependencies(io.tapstate.runtime.probe.ValidationOperation.Context context,
+            io.tapstate.spi.store.ValidationScheduleObservations observations,
+            Function<ValidationTaskStore.Snapshot,OwnerLease> ownerLeases,
+            io.tapstate.spi.store.ValidationReports reports,
+            io.tapstate.runtime.probe.ValidationStopProbe stops) {}
     public record Preview(String base,String inputRevision,String zoneId,String rulesVersion,List<Occurrence> occurrences) {}
     private final String cluster;private final ValidationTaskStore tasks;private final ValidationEvaluationProbe evaluations;
     private final ValidationSchedule.Calculator schedules;private final AuditGate audit;private final Clock clock;
@@ -91,15 +98,14 @@ public final class ValidationConfigurationService {
     public ValidationConfigurationService(String cluster,ValidationTaskStore tasks,ValidationEvaluationProbe evaluations,
             ValidationSchedule.Calculator schedules,AuditGate audit,Clock clock,io.tapstate.runtime.probe.ValidationOperation.Context context,
             io.tapstate.spi.store.ValidationScheduleObservations observations,Function<ValidationTaskStore.Snapshot,OwnerLease> ownerLeases){
-        this(cluster,tasks,evaluations,schedules,audit,clock,context,observations,ownerLeases,null,null);
+        this(cluster,tasks,evaluations,schedules,audit,clock,new Dependencies(context,observations,ownerLeases,null,null));
     }
     public ValidationConfigurationService(String cluster,ValidationTaskStore tasks,ValidationEvaluationProbe evaluations,
-            ValidationSchedule.Calculator schedules,AuditGate audit,Clock clock,io.tapstate.runtime.probe.ValidationOperation.Context context,
-            io.tapstate.spi.store.ValidationScheduleObservations observations,Function<ValidationTaskStore.Snapshot,OwnerLease> ownerLeases,
-            io.tapstate.spi.store.ValidationReports reports,io.tapstate.runtime.probe.ValidationStopProbe stops){
-        this.context=context;this.observations=Objects.requireNonNull(observations);
-        this.ownerLeases=Objects.requireNonNull(ownerLeases);
-        this.reports=reports;this.stops=stops;
+            ValidationSchedule.Calculator schedules,AuditGate audit,Clock clock,Dependencies dependencies){
+        Objects.requireNonNull(dependencies);
+        this.context=dependencies.context();this.observations=Objects.requireNonNull(dependencies.observations());
+        this.ownerLeases=Objects.requireNonNull(dependencies.ownerLeases());
+        this.reports=dependencies.reports();this.stops=dependencies.stops();
         this.cluster=Objects.requireNonNull(cluster);this.tasks=Objects.requireNonNull(tasks);this.evaluations=Objects.requireNonNull(evaluations);
         this.schedules=Objects.requireNonNull(schedules);this.audit=Objects.requireNonNull(audit);this.clock=Objects.requireNonNull(clock);
     }
@@ -112,7 +118,7 @@ public final class ValidationConfigurationService {
         if(command==null||command.input()==null||command.fingerprint()==null||!command.fingerprint().matches("[a-f0-9]{64}"))throw invalid("save");
         var checked=check(command.input());var id=uuid(command.commandId());
         return audit.dispatch(ControlOperations.VALIDATION_SAVE,new AuditContext(principal,checked.task.pipelineId()+"/"+checked.task.taskId()),()->{
-            final ValidationTaskStore.Snapshot previous;try{previous=previous(checked,id);}catch(StaleDefinition stale){return new Saved("CONFLICT",null,null);}
+            final ValidationTaskStore.Snapshot previous;try{previous=previous(checked,id);}catch(StaleDefinition stale){return new Saved(OUTCOME_CONFLICT,null,null);}
             var configured=schedule(command.schedule());
             if(configured!=null)schedules.preview(configured,clock.instant(),Math.max(1,checked.revision),ValidationSchedule.SearchBudget.DEFAULT);
             var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(checked.method,1,configured,command.scheduleEnabled(),command.historyLimit()),
@@ -126,7 +132,7 @@ public final class ValidationConfigurationService {
                 // even when metadata revalidation detects it before the fingerprint comparison.
                 if (failure.code() != ValidationError.RULE_UNSUPPORTED
                         || !"key-domain-mismatch".equals(failure.args().get("rule"))) throw failure;
-                return new Saved("CONFLICT", null, null, new Finding(failure.code().code(), Map.of(
+                return new Saved(OUTCOME_CONFLICT, null, null, new Finding(failure.code().code(), Map.of(
                         "node", String.valueOf(failure.args().get("node")), "field", String.valueOf(failure.args().get("field")),
                         "rule", "key-domain-mismatch")));
             }
@@ -174,7 +180,9 @@ public final class ValidationConfigurationService {
         name(pipeline);name(task);return tasks.read(pipeline,task).map(this::projectTask);
     }
     public TaskPage list(String pipeline,String offset,String limit,boolean includeClosed){
-        name(pipeline);long start=number(offset,true);long size=number(limit,false);
+        name(pipeline);
+        long start=number(offset,true);
+        long size=number(limit,false);
         if(start>1024||size>20)throw invalid("page");
         var page=tasks.list(pipeline,(int)start,(int)size,includeClosed);
         Map<String,io.tapstate.spi.store.ValidationReports.Summary> latest=Map.of();
@@ -188,45 +196,70 @@ public final class ValidationConfigurationService {
         return new TaskPage(items,Long.toString(page.total()),page.offset(),page.limit());
     }
     public Closed close(String principal,Close input){
-        if(input==null)throw invalid("close");name(input.pipeline());name(input.task());
-        var generation=uuid(input.taskGeneration());long revision=number(input.expectedRevision(),false);var command=uuid(input.command());
+        if(input==null){throw invalid("close");}
+        name(input.pipeline());
+        name(input.task());
+        var generation=uuid(input.taskGeneration());
+        long revision=number(input.expectedRevision(),false);
+        var command=uuid(input.command());
         var original=new ValidationReportAdmission.Task(cluster,input.pipeline(),input.task(),generation);
-        return audit.dispatch(ControlOperations.VALIDATION_CLOSE,new AuditContext(principal,input.pipeline()+"/"+input.task()),()->{
-            var current=tasks.read(input.pipeline(),input.task()).orElse(null);
-            if(current==null||!current.task().equals(original))return new Closed("CONFLICT",null,null,command.toString(),null);
-            if(current.closed())return new Closed("ALREADY_CLOSED",generation.toString(),Long.toString(current.revision()),command.toString(),true);
-            boolean sameDisableRetry=current.revision()==revision+1&&command.equals(current.commandId())&&!current.settings().full().scheduleEnabled();
-            if(current.revision()!=revision&&!sameDisableRetry)return new Closed("CONFLICT",null,null,command.toString(),null);
-            long effectiveRevision=current.revision();
-            if(current.settings().full().scheduleEnabled()){
-                var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
-                if(disabled==ValidationTaskStore.Write.APPLIED||disabled==ValidationTaskStore.Write.DUPLICATE){
-                    effectiveRevision=revision+1;
-                }else if(disabled==ValidationTaskStore.Write.CLOSED){
-                    return new Closed("ALREADY_CLOSED",generation.toString(),Long.toString(effectiveRevision),command.toString(),true);
-                }else{
-                    return new Closed("CONFLICT",null,null,command.toString(),null);
-                }
+        return audit.dispatch(ControlOperations.VALIDATION_CLOSE,new AuditContext(principal,input.pipeline()+"/"+input.task()),
+                ()->executeClose(original,revision,command));
+    }
+    private Closed executeClose(ValidationReportAdmission.Task original,long revision,UUID command){
+        var current=tasks.read(original.pipelineId(),original.taskId()).orElse(null);
+        if(current==null||!current.task().equals(original)){
+            return new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
+        }
+        if(current.closed()){
+            return new Closed(OUTCOME_ALREADY_CLOSED,original.generation().toString(),Long.toString(current.revision()),command.toString(),true);
+        }
+        boolean sameDisableRetry=current.revision()==revision+1&&command.equals(current.commandId())&&!current.settings().full().scheduleEnabled();
+        if(current.revision()!=revision&&!sameDisableRetry){
+            return new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
+        }
+        long effectiveRevision=current.revision();
+        if(current.settings().full().scheduleEnabled()){
+            var disabled=disableScheduleForClose(original,revision,command,effectiveRevision);
+            if(disabled!=null){
+                return disabled;
             }
-            var active=current.full().permission();
-            if(active!=null&&active.phase()!=ValidationTaskStore.Phase.CLOSED){
-                if(stops==null||context==null)return new Closed("STOPPING",generation.toString(),Long.toString(effectiveRevision),command.toString(),false);
-                var op=new io.tapstate.runtime.probe.ValidationOperation(context,input.pipeline(),input.task(),
-                        active.start().task().generation(),active.start().configurationRevision(),active.start().sequence(),uuid(active.start().commandId()));
-                try(var stopped=stops.stop(op)){
-                    var status=stopped.value();
-                    if(status.controlUnknown()||status.drain()!=io.tapstate.runtime.probe.ValidationOperation.Drain.DRAINED){
-                        return new Closed("STOPPING",generation.toString(),Long.toString(effectiveRevision),command.toString(),false);
-                    }
-                }
-            }
-            var closure=tasks.close(original);
-            return switch(closure){
-                case CLOSED -> new Closed("CLOSED",generation.toString(),Long.toString(effectiveRevision),command.toString(),true);
-                case ALREADY_CLOSED -> new Closed("ALREADY_CLOSED",generation.toString(),Long.toString(effectiveRevision),command.toString(),true);
-                case STALE -> new Closed("CONFLICT",null,null,command.toString(),null);
-            };
-        });
+            effectiveRevision=revision+1;
+        }
+        var active=current.full().permission();
+        if(active!=null&&active.phase()!=ValidationTaskStore.Phase.CLOSED&&!isDrainedForClose(original,active)){
+            return new Closed("STOPPING",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),false);
+        }
+        return finalizeClose(original,effectiveRevision,command);
+    }
+    private Closed disableScheduleForClose(ValidationReportAdmission.Task original,long revision,UUID command,long effectiveRevision){
+        var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
+        if(disabled==ValidationTaskStore.Write.APPLIED||disabled==ValidationTaskStore.Write.DUPLICATE){
+            return null;
+        }
+        if(disabled==ValidationTaskStore.Write.CLOSED){
+            return new Closed(OUTCOME_ALREADY_CLOSED,original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
+        }
+        return new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
+    }
+    private boolean isDrainedForClose(ValidationReportAdmission.Task original,ValidationTaskStore.Permission active){
+        if(stops==null||context==null){
+            return false;
+        }
+        var op=new io.tapstate.runtime.probe.ValidationOperation(context,original.pipelineId(),original.taskId(),
+                active.start().task().generation(),active.start().configurationRevision(),active.start().sequence(),uuid(active.start().commandId()));
+        try(var stopped=stops.stop(op)){
+            var status=stopped.value();
+            return !status.controlUnknown()&&status.drain()==io.tapstate.runtime.probe.ValidationOperation.Drain.DRAINED;
+        }
+    }
+    private Closed finalizeClose(ValidationReportAdmission.Task original,long effectiveRevision,UUID command){
+        var closure=tasks.close(original);
+        return switch(closure){
+            case CLOSED -> new Closed("CLOSED",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
+            case ALREADY_CLOSED -> new Closed(OUTCOME_ALREADY_CLOSED,original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
+            case STALE -> new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
+        };
     }
     private Task projectTask(ValidationTaskStore.Snapshot value){
         return projectTask(value,null);

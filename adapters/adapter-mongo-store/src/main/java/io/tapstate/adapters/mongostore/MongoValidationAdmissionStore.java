@@ -32,6 +32,10 @@ import java.util.function.Function;
 
 /** Prepared CONFIG resources only. Neither missing tasks nor missing reports are recreated by retry. */
 final class MongoValidationAdmissionStore implements ValidationReportAdmission {
+    private static final String FIELD_CLOSED = "closed";
+    private static final String FIELD_CLUSTER_ID = "_id.clusterId";
+    private static final String FIELD_PIPELINE_ID = "_id.pipelineId";
+    private static final String FIELD_FORMAT_VERSION = "formatVersion";
     static final int MAX_TASKS_PER_PIPELINE = 1024;
     static final String ALERT_REFUSAL_ORDER = "alertRefusalOrder";
     private static final String ALERT_FAILURE_FLOOR = "alertFailureFloor";
@@ -82,10 +86,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             // could miss a permission committed before this failure was observed.
             var current = tasks.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LINEARIZABLE)
                     .find(new Document("_id", taskId(task)))
-                    .projection(new Document("taskGeneration", 1).append("revision", 1).append("closed", 1).append("modes.full", 1))
+                    .projection(new Document("taskGeneration", 1).append("revision", 1).append(FIELD_CLOSED, 1).append("modes.full", 1))
                     .maxTime(2, java.util.concurrent.TimeUnit.SECONDS).first();
             requireActive.run();
-            if (current == null || !Boolean.FALSE.equals(current.get("closed"))
+            if (current == null || !Boolean.FALSE.equals(current.get(FIELD_CLOSED))
                     || !task.generation().toString().equals(current.get("taskGeneration"))
                     || scheduleRevision != null && !scheduleRevision.equals(current.get("revision")))
                 return Optional.empty();
@@ -105,7 +109,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return transaction(session -> {
             if (!new MongoValidationSuccessHandoffStore(database, clusterId).enabled(session)) return observedFloor;
             var task = tasks.find(session, new Document("_id", taskId(start.task()))).first();
-            if (task == null || !Boolean.FALSE.equals(task.get("closed"))
+            if (task == null || !Boolean.FALSE.equals(task.get(FIELD_CLOSED))
                     || !start.task().generation().toString().equals(task.get("taskGeneration"))) return Optional.empty();
             long floor = Math.max(observedFloor.orElseThrow(), mode(task, ValidationMode.FULL).getLong("nextStartSequence"));
             var original = new Document("_id", reportId(start.run()));
@@ -179,7 +183,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (needed > MongoValidationTaskCodec.MAX_TASK_BYTES) throw Definitions.taskLimit("validation.taskBytes");
         var samePipeline = new Document("$eq", java.util.List.of("$_id.pipelineId", new Document("$literal", pipeline)));
         var size = MongoValidationTaskCodec.reservedBytesExpression();
-        var sums = tasks.aggregate(session, java.util.List.of(new Document("$match", new Document("_id.clusterId", clusterId)),
+        var sums = tasks.aggregate(session, java.util.List.of(new Document("$match", new Document(FIELD_CLUSTER_ID, clusterId)),
                 new Document("$group", new Document("_id", null).append("clusterBytes", new Document("$sum", size))
                         .append("pipelineBytes", new Document("$sum", new Document("$cond", java.util.List.of(samePipeline, size, 0L))))
                         .append("pipelineCount", new Document("$sum", new Document("$cond", java.util.List.of(samePipeline, 1L, 0L))))))).first();
@@ -201,8 +205,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             io.tapstate.core.alerting.ValidationFaultEvidence.Task task, Long scheduleRevision) {
         var identity=new Task(cluster,task.pipelineId(),task.taskId(),task.generation());
         var row=SystemCollections.VALIDATION_TASKS.on(database).find(session,new Document("_id",taskId(identity)))
-                .projection(new Document("taskGeneration",1).append("closed",1).append("revision",1)).first();
-        return row!=null && Boolean.FALSE.equals(row.get("closed")) && task.generation().toString().equals(row.get("taskGeneration"))
+                .projection(new Document("taskGeneration",1).append(FIELD_CLOSED,1).append("revision",1)).first();
+        return row!=null && Boolean.FALSE.equals(row.get(FIELD_CLOSED)) && task.generation().toString().equals(row.get("taskGeneration"))
                 && (scheduleRevision == null || scheduleRevision.equals(row.get("revision")));
     }
 
@@ -236,13 +240,13 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             identifier(pipeline);if(offset<0||offset>MAX_TASKS_PER_PIPELINE||limit<1||limit>20)throw taskLimit("validation.taskPage");
             return call(session->{
                 boolean covered=MongoValidationSchema.scheduledReady(owner.database,session);
-                var filter=new Document("_id.clusterId",owner.clusterId).append("_id.pipelineId",pipeline);
-                if(!includeClosed)filter.append("closed",new Document("$ne",true));
+                var filter=new Document(FIELD_CLUSTER_ID,owner.clusterId).append(FIELD_PIPELINE_ID,pipeline);
+                if(!includeClosed)filter.append(FIELD_CLOSED,new Document("$ne",true));
                 var result=new java.util.ArrayList<Snapshot>();
                 try(var cursor=owner.tasks.find(session,filter).sort(new Document("_id.taskId",1)).skip(offset).limit(limit).iterator()){
                     while(cursor.hasNext()){
                         var row=cursor.next();
-                        if(covered!=Integer.valueOf(2).equals(row.get("formatVersion")))throw MongoValidationSchema.unreadable("scheduled-task-coverage");
+                        if(covered!=Integer.valueOf(2).equals(row.get(FIELD_FORMAT_VERSION)))throw MongoValidationSchema.unreadable("scheduled-task-coverage");
                         result.add(MongoValidationTaskCodec.snapshot(row,owner.clusterId));
                     }
                 }
@@ -253,7 +257,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         @Override public java.util.List<String> taskIds(String pipeline,String after,int limit){
             identifier(pipeline);if(after!=null)identifier(after);if(limit<1||limit>20)throw taskLimit("validation.taskPage");
             return call(session->{
-                var filter=new Document("_id.clusterId",owner.clusterId).append("_id.pipelineId",pipeline);
+                var filter=new Document(FIELD_CLUSTER_ID,owner.clusterId).append(FIELD_PIPELINE_ID,pipeline);
                 if(after!=null)filter.put("_id.taskId",new Document("$gt",after));var result=new java.util.ArrayList<String>();
                 for(var row:owner.tasks.find(session,filter).projection(new Document("_id.taskId",1)).sort(new Document("_id.taskId",1)).limit(limit)){
                     var id=row.get("_id",Document.class).getString("taskId");identifier(id);result.add(id);
@@ -264,7 +268,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         @Override public java.util.List<String> pipelines(String after,int limit){
             if(after!=null)identifier(after);if(limit<1||limit>64)throw taskLimit("validation.pipelinePage");
             return call(session->{
-                var filter=new Document("_id.clusterId",owner.clusterId);if(after!=null)filter.put("_id.pipelineId",new Document("$gt",after));
+                var filter=new Document(FIELD_CLUSTER_ID,owner.clusterId);if(after!=null)filter.put(FIELD_PIPELINE_ID,new Document("$gt",after));
                 var stages=java.util.List.of(new Document("$match",filter),new Document("$group",new Document("_id","$_id.pipelineId")),
                         new Document("$sort",new Document("_id",1)),new Document("$limit",limit));
                 var result=new java.util.ArrayList<String>();
@@ -402,13 +406,13 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 var row = owner.tasks.find(session, new Document("_id", taskId(task))).projection(taskHeader()).first();
                 if (row == null || validateTask(row, task, true) == null) return Closure.STALE;
                 MongoValidationSchema.requireTaskCoverage(owner.database, session, row);
-                boolean wasClosed = Boolean.TRUE.equals(row.get("closed"));
+                boolean wasClosed = Boolean.TRUE.equals(row.get(FIELD_CLOSED));
                 boolean pending = false;
                 for (var selected : ValidationMode.values()) { var permission = permission(mode(row, selected)); if (permission != null && !phase(permission).equals("CLOSED")) pending = true; }
                 if (wasClosed && !pending) return Closure.ALREADY_CLOSED;
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);
                 if (owner.tasks.updateOne(session, new Document("_id", row.get("_id")).append("taskGeneration", row.get("taskGeneration"))
-                        .append("revision", row.get("revision")), new Document("$set", new Document("closed", true))).getMatchedCount() != 1) throw unreadable("task-close");
+                        .append("revision", row.get("revision")), new Document("$set", new Document(FIELD_CLOSED, true))).getMatchedCount() != 1) throw unreadable("task-close");
                 for (var selected : ValidationMode.values()) { var permission = permission(mode(row, selected)); if (permission != null) owner.closeInTransaction(session, decodeIdentity(permission.get("identity", Document.class))); }
                 return Closure.CLOSED;
             });
@@ -509,7 +513,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         requireActive.run();
         var filter = new Document("_id", taskId(start.task()))
                 .append("taskGeneration", start.task().generation().toString())
-                .append("revision", start.configurationRevision()).append("closed", false)
+                .append("revision", start.configurationRevision()).append(FIELD_CLOSED, false)
                 .append("definition", new Document("$exists", true))
                 .append("modes.full.nextStartSequence", start.sequence());
         // This read selects the transaction path only. All admission decisions are transactional.
@@ -522,11 +526,11 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         var task = task(session, start); if (task == null) return Reservation.STALE;
         // task() has already checked coverage in this same CONFIG snapshot.
         if (validation == null || !validation.manualCount()) MongoValidationSchema.requireTaskCoverage(database, session, task);
-        if (Boolean.TRUE.equals(task.get("closed"))) return Reservation.CLOSED;
+        if (Boolean.TRUE.equals(task.get(FIELD_CLOSED))) return Reservation.CLOSED;
         var mode = mode(task, start.run().mode()); var held = permission(mode);
         if (due != null) {
             if (start.run().mode() != ValidationMode.FULL || !MongoValidationSchema.scheduledReady(database, session)
-                    || !Integer.valueOf(2).equals(task.get("formatVersion"))) return Reservation.STALE;
+                    || !Integer.valueOf(2).equals(task.get(FIELD_FORMAT_VERSION))) return Reservation.STALE;
             var fullRow = definitionDocument(session, start.task().pipelineId(), start.task().taskId());
             var saved = MongoValidationTaskCodec.snapshot(fullRow, clusterId);
             var full = saved.settings().full();
@@ -551,7 +555,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (held != null && !phase(held).equals("CLOSED")) return Reservation.MODE_BUSY;
         if (task.get("definition") instanceof Document definition
                 && Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(
-                        definition.get("comparison", Document.class).get("formatVersion"))
+                        definition.get("comparison", Document.class).get(FIELD_FORMAT_VERSION))
                 && (!MongoValidationTaskCodec.canWrite(database) || start.run().mode() != ValidationMode.FULL)) return Reservation.STALE;
         if (!matchingDefinition(task, start)) return Reservation.STALE;
         boolean fenceDefinition = validation != null && task.containsKey("definition");
@@ -587,7 +591,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         requireStart(start);
         return transaction(true, () -> {}, session -> {
             var task = task(session, start); if (task == null) return Birth.STALE;
-            if (Boolean.TRUE.equals(task.get("closed"))) return Birth.CLOSED;
+            if (Boolean.TRUE.equals(task.get(FIELD_CLOSED))) return Birth.CLOSED;
             var mode = mode(task, start.run().mode()); var held = matching(mode, start);
             if (held == null) return Birth.STALE;
             return openInTransaction(session, start, snapshot, task, mode, held);
@@ -601,7 +605,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (phase(held).equals("BORN")) {
             requireReport(existing, start);
             if (task.containsKey("definition")) requireSnapshot(existing, start);
-            return existing.getBoolean("closed") ? Birth.CLOSED : Birth.DUPLICATE;
+            return existing.getBoolean(FIELD_CLOSED) ? Birth.CLOSED : Birth.DUPLICATE;
         }
         if (existing != null) throw unreadable("unexpected-report-before-birth");
         if (task.containsKey("definition") && snapshot == null) throw new TapstateException(ValidationError.INVALID_CONTRACT,
@@ -612,8 +616,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     }
 
     private void insertReport(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
-        var report = new Document("_id", reportId(start.run())).append("formatVersion", 1)
-                .append("admission", identity(start)).append("openVersion", start.sequence()).append("closed", false)
+        var report = new Document("_id", reportId(start.run())).append(FIELD_FORMAT_VERSION, 1)
+                .append("admission", identity(start)).append("openVersion", start.sequence()).append(FIELD_CLOSED, false)
                 .append("publicationRevision", 0L).append("rootCount", 0L).append("resultBytes", 0L);
         if (snapshot != null) {
             MongoValidationTaskCodec.requireWritable(snapshot.task(), database);
@@ -640,7 +644,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             } else {
                 requireReport(report, start);
                 if (reports.updateOne(session, original.append("admission", identity(start)).append("openVersion", start.sequence()),
-                        new Document("$set", new Document("closed", true))).getMatchedCount() != 1) throw unreadable("report-seal");
+                        new Document("$set", new Document(FIELD_CLOSED, true))).getMatchedCount() != 1) throw unreadable("report-seal");
             }
             changePhase(session, task, start, mode, "CLOSED");
             return Closure.CLOSED;
@@ -648,15 +652,15 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
 
     boolean bornInTransaction(ClientSession session, Start start) {
         var task = task(session, start); if (task == null) return false;
-        if (Boolean.TRUE.equals(task.get("closed"))) return false;
+        if (Boolean.TRUE.equals(task.get(FIELD_CLOSED))) return false;
         var held = matching(mode(task, start.run().mode()), start);
         return held != null && phase(held).equals("BORN");
     }
 
     private Document task(ClientSession session, Start start) {
         requireStart(start);
-        var task = tasks.find(session, new Document("_id", taskId(start.task()))).projection(new Document("_id", 1).append("formatVersion", 1)
-                .append("taskGeneration", 1).append("revision", 1).append("modes", 1).append("closed", 1)
+        var task = tasks.find(session, new Document("_id", taskId(start.task()))).projection(new Document("_id", 1).append(FIELD_FORMAT_VERSION, 1)
+                .append("taskGeneration", 1).append("revision", 1).append("modes", 1).append(FIELD_CLOSED, 1)
                 .append("lastMutationId", 1).append("schedulingRevision", 1).append("schedulingCommandId", 1)
                 .append("definition.formatVersion", 1).append("definition.comparison.formatVersion", 1).append("definition.comparison.fingerprint", 1).append("definition.comparison.mappingRevision", 1)
                 .append("definition.comparison.comparisonRulesVersion", 1).append("definition.comparison.pipelineId", 1)
@@ -670,10 +674,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return validateTask(task, expected, validation != null || recovery != null);
     }
     private static Document validateTask(Document task, Task expected, boolean requireClosureFlag) {
-        if ((!Integer.valueOf(1).equals(task.get("formatVersion")) && !Integer.valueOf(2).equals(task.get("formatVersion"))) || !(task.get("revision") instanceof Long revision) || revision < 1
+        if ((!Integer.valueOf(1).equals(task.get(FIELD_FORMAT_VERSION)) && !Integer.valueOf(2).equals(task.get(FIELD_FORMAT_VERSION))) || !(task.get("revision") instanceof Long revision) || revision < 1
                 || !(task.get("taskGeneration") instanceof String generation) || !(task.get("modes") instanceof Document modes)
-                || !modes.keySet().equals(Set.of("full", "incremental")) || task.containsKey("closed") && !(task.get("closed") instanceof Boolean)
-                || requireClosureFlag && !(task.get("closed") instanceof Boolean)) throw unreadable("task");
+                || !modes.keySet().equals(Set.of("full", "incremental")) || task.containsKey(FIELD_CLOSED) && !(task.get(FIELD_CLOSED) instanceof Boolean)
+                || requireClosureFlag && !(task.get(FIELD_CLOSED) instanceof Boolean)) throw unreadable("task");
         try {
             if (!java.util.UUID.fromString(generation).toString().equals(generation)) throw unreadable("task-generation");
         } catch (IllegalArgumentException invalid) { throw unreadable("task-generation"); }
@@ -688,7 +692,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                         || original.configurationRevision() > revision) throw unreadable("permission-scope");
             }
         }
-        if (Integer.valueOf(2).equals(task.get("formatVersion"))) {
+        if (Integer.valueOf(2).equals(task.get(FIELD_FORMAT_VERSION))) {
             if (!(modes.get("full", Document.class).get("scheduledAdmission") instanceof Document scheduled)) throw unreadable("scheduled-watermark");
             var watermark = MongoValidationTaskCodec.watermark(scheduled);
             if (watermark.scopeRevision() != revision || watermark.lastSequence() != null && watermark.lastSequence() >= modes.get("full", Document.class).getLong("nextStartSequence")
@@ -701,7 +705,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     }
 
     private static Document taskHeader() {
-        return new Document("_id", 1).append("formatVersion", 1).append("taskGeneration", 1).append("revision", 1).append("modes", 1).append("closed", 1)
+        return new Document("_id", 1).append(FIELD_FORMAT_VERSION, 1).append("taskGeneration", 1).append("revision", 1).append("modes", 1).append(FIELD_CLOSED, 1)
                 .append("lastMutationId", 1).append("schedulingRevision", 1).append("schedulingCommandId", 1)
                 .append("definition.formatVersion", 1).append("definition.comparison.formatVersion", 1).append("definition.comparison.fingerprint", 1).append("definition.comparison.mappingRevision", 1)
                 .append("definition.comparison.comparisonRulesVersion", 1).append("definition.comparison.pipelineId", 1)
@@ -712,7 +716,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (!typed) return;
         try {
             var definition = task.get("definition", Document.class); var comparison = definition.get("comparison", Document.class);
-            if (!Integer.valueOf(1).equals(definition.get("formatVersion")) || !(definition.get("keyInputsPresent") instanceof Boolean) || !(task.get("closed") instanceof Boolean)
+            if (!Integer.valueOf(1).equals(definition.get(FIELD_FORMAT_VERSION)) || !(definition.get("keyInputsPresent") instanceof Boolean) || !(task.get(FIELD_CLOSED) instanceof Boolean)
                     || !task.get("_id", Document.class).get("pipelineId").equals(comparison.get("pipelineId"))
                     || !(task.get("schedulingRevision") instanceof Long scheduling) || scheduling < 1 || scheduling > revision
                     || !(comparison.get("mappingRevision") instanceof Long mapping) || mapping < 1 || mapping == Long.MAX_VALUE
@@ -729,8 +733,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         var method = start.run().mode() == ValidationMode.FULL
                 ? io.tapstate.core.validation.ValidationMethod.valueOf(definition.get("full", Document.class).getString("method"))
                 : io.tapstate.core.validation.ValidationMethod.FULL_COLUMN;
-        boolean deferredFull = start.run().mode() == ValidationMode.FULL && (Integer.valueOf(2).equals(comparison.get("formatVersion"))
-                || Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(comparison.get("formatVersion")));
+        boolean deferredFull = start.run().mode() == ValidationMode.FULL && (Integer.valueOf(2).equals(comparison.get(FIELD_FORMAT_VERSION))
+                || Integer.valueOf(MongoValidationTaskCodec.OPERATOR_FORMAT).equals(comparison.get(FIELD_FORMAT_VERSION)));
         if (method != io.tapstate.core.validation.ValidationMethod.COUNT && !definition.getBoolean("keyInputsPresent") && !deferredFull)
             return false;
         return start.run().keyMappingRevision() == comparison.getLong("mappingRevision")
@@ -753,7 +757,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 validateTask(row, original); MongoValidationSchema.requireTaskCoverage(database, session, row);
                 if (recovery == null && tasks.updateOne(session, new Document("_id", row.get("_id")).append("taskGeneration", row.get("taskGeneration"))
                         .append("revision", row.get("revision")).append("modes", row.get("modes")),
-                        new Document("$set", new Document("closed", true))).getMatchedCount() != 1) throw unreadable("task-close");
+                        new Document("$set", new Document(FIELD_CLOSED, true))).getMatchedCount() != 1) throw unreadable("task-close");
                 for (var selected : ValidationMode.values()) {
                     var held = permission(mode(row, selected));
                     if (held != null) closeInTransaction(session, decodeIdentity(held.get("identity", Document.class)));
@@ -789,7 +793,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
 
     private static boolean pipelinePermissionsCurrent(ClientSession session, MongoDatabase database, String cluster, String pipeline,
             Long currentOwner, boolean reuseCoverage) {
-        var filter = new Document("_id.clusterId", cluster).append("_id.pipelineId", pipeline);
+        var filter = new Document(FIELD_CLUSTER_ID, cluster).append(FIELD_PIPELINE_ID, pipeline);
         int count = 0;
         Boolean covered = null;
         var query = SystemCollections.VALIDATION_TASKS.on(database).find(session, filter).projection(taskHeader())
@@ -821,7 +825,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     boolean closeObsoletePermissionsInTransaction(ClientSession session, io.tapstate.core.validation.ValidationOwner current, int maximum) {
         if (validation == null || validation.closing() || !validation.pipelineId().equals(current.pipelineId())
                 || !clusterId.equals(current.clusterId()) || maximum < 1 || maximum > 20) throw unreadable("obsolete-permission-closure");
-        var filter = new Document("_id.clusterId", clusterId).append("_id.pipelineId", current.pipelineId()).append("$or", java.util.List.of(
+        var filter = new Document(FIELD_CLUSTER_ID, clusterId).append(FIELD_PIPELINE_ID, current.pipelineId()).append("$or", java.util.List.of(
                 new Document("modes.full.permission.phase", new Document("$in", java.util.List.of("OPEN", "BORN")))
                         .append("modes.full.permission.identity.owner.claimGeneration", new Document("$lt", current.claimGeneration())),
                 new Document("modes.incremental.permission.phase", new Document("$in", java.util.List.of("OPEN", "BORN")))
@@ -856,7 +860,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             if (held == null || held.getLong("sequence") < start.sequence()
                     || held.getLong("sequence") == start.sequence() && (!identity(start).equals(held.get("identity")) || !phase(held).equals("CLOSED")))
                 throw unreadable("original-permission-closure");
-        } else if (Boolean.TRUE.equals(task.get("closed")) || held == null || !identity(start).equals(held.get("identity"))
+        } else if (Boolean.TRUE.equals(task.get(FIELD_CLOSED)) || held == null || !identity(start).equals(held.get("identity"))
                 || !Set.of("OPEN", "BORN").contains(phase(held))) throw unreadable("original-permission");
         return task;
     }
@@ -872,8 +876,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         requireStart(start);
         if (validation == null || !validation.manualCount()) throw unreadable("count-report-authority");
         var reportId = reportId(start.run());
-        var reportFields = new Document("formatVersion", 1).append("admission", 1).append("openVersion", 1)
-                .append("closed", 1).append("publicationRevision", 1).append("rootCount", 1).append("resultBytes", 1)
+        var reportFields = new Document(FIELD_FORMAT_VERSION, 1).append("admission", 1).append("openVersion", 1)
+                .append(FIELD_CLOSED, 1).append("publicationRevision", 1).append("rootCount", 1).append("resultBytes", 1)
                 .append("specSnapshot", 1);
         var row = tasks.aggregate(session, java.util.List.of(
                 new Document("$match", new Document("_id", taskId(start.task()))),
@@ -912,7 +916,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (held == null || !phase(held).equals("BORN")) throw unreadable("original-report-birth");
         requireReport(report, start);
         if (task.containsKey("definition")) requireSnapshot(report, start);
-        if (report.getBoolean("closed")) throw unreadable("original-report-closed");
+        if (report.getBoolean(FIELD_CLOSED)) throw unreadable("original-report-closed");
     }
     boolean requireRunSnapshotInTransaction(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
         return requireDirectStart(session, start, snapshot, false);
@@ -926,7 +930,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return requireHandoffReservation(session, start);
     }
     boolean savedDelayInTransaction(ClientSession session, Start start, long revision, java.util.UUID command, long delayMillis) {
-        var task = task(session, start); if (task == null || Boolean.TRUE.equals(task.get("closed"))) return false;
+        var task = task(session, start); if (task == null || Boolean.TRUE.equals(task.get(FIELD_CLOSED))) return false;
         var held = matching(mode(task, start.run().mode()), start);
         if (held == null || !Set.of("OPEN", "BORN").contains(phase(held))) return false;
         try {
@@ -1005,9 +1009,9 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (tasks.updateOne(session, filter, update).getMatchedCount() != 1) throw unreadable("permission-cas");
     }
     private static void requireReport(Document report, Start start) {
-        if (report == null || !reportId(start.run()).equals(report.get("_id")) || !Integer.valueOf(1).equals(report.get("formatVersion"))
+        if (report == null || !reportId(start.run()).equals(report.get("_id")) || !Integer.valueOf(1).equals(report.get(FIELD_FORMAT_VERSION))
                 || !identity(start).equals(report.get("admission")) || !Long.valueOf(start.sequence()).equals(report.get("openVersion"))
-                || !(report.get("closed") instanceof Boolean) || !(report.get("publicationRevision") instanceof Long revision) || revision < 0
+                || !(report.get(FIELD_CLOSED) instanceof Boolean) || !(report.get("publicationRevision") instanceof Long revision) || revision < 0
                 || !(report.get("rootCount") instanceof Long roots) || roots < 0
                 || !(report.get("resultBytes") instanceof Long bytes) || bytes < 0)
             throw unreadable("original-report");
@@ -1107,20 +1111,20 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     static ScheduledUpgradeProgress advanceScheduledUpgradeTask(ClientSession session, MongoDatabase database, String cluster, String operation, Document upgrade) {
         var tasks = SystemCollections.VALIDATION_TASKS.on(database);
         long initialized = upgrade.getLong("initializedTasks");
-        if (tasks.countDocuments(session, new Document("_id.clusterId", cluster).append("formatVersion", 2)) != initialized)
+        if (tasks.countDocuments(session, new Document(FIELD_CLUSTER_ID, cluster).append(FIELD_FORMAT_VERSION, 2)) != initialized)
             throw MongoValidationSchema.unreadable("scheduled-initialized-tasks");
-        var query = new Document("_id.clusterId", cluster); var cursor = upgrade.get("cursor", Document.class);
-        if (cursor != null) query.put("$or", java.util.List.of(new Document("_id.pipelineId", new Document("$gt", cursor.getString("pipelineId"))),
-                new Document("_id.pipelineId", cursor.getString("pipelineId")).append("_id.taskId", new Document("$gt", cursor.getString("taskId")))));
-        var row = tasks.find(session, query).sort(new Document("_id.pipelineId", 1).append("_id.taskId", 1)).limit(1).first();
+        var query = new Document(FIELD_CLUSTER_ID, cluster); var cursor = upgrade.get("cursor", Document.class);
+        if (cursor != null) query.put("$or", java.util.List.of(new Document(FIELD_PIPELINE_ID, new Document("$gt", cursor.getString("pipelineId"))),
+                new Document(FIELD_PIPELINE_ID, cursor.getString("pipelineId")).append("_id.taskId", new Document("$gt", cursor.getString("taskId")))));
+        var row = tasks.find(session, query).sort(new Document(FIELD_PIPELINE_ID, 1).append("_id.taskId", 1)).limit(1).first();
         String phase;
         if (row == null) { verifyScheduledUpgradeRows(session, database, cluster, true); phase = "READY"; }
         else {
-            if (!Integer.valueOf(1).equals(row.get("formatVersion"))) throw MongoValidationSchema.unreadable("scheduled-upgrade-row");
+            if (!Integer.valueOf(1).equals(row.get(FIELD_FORMAT_VERSION))) throw MongoValidationSchema.unreadable("scheduled-upgrade-row");
             var saved = scheduledUpgradeRow(row, cluster);
             if (saved.revision() >= Long.MAX_VALUE - 1) throw MongoValidationSchema.refused();
             var command = java.util.UUID.nameUUIDFromBytes(("validation-scheduled-upgrade-v1\n" + operation + "\n" + saved.task().generation()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            var next = new Document(row).append("formatVersion", 2).append("revision", saved.revision() + 1).append("lastMutationId", command.toString());
+            var next = new Document(row).append(FIELD_FORMAT_VERSION, 2).append("revision", saved.revision() + 1).append("lastMutationId", command.toString());
             var modes = new Document(row.get("modes", Document.class));
             modes.put("full", new Document(modes.get("full", Document.class)).append("scheduledAdmission",
                     MongoValidationTaskCodec.watermark(new io.tapstate.spi.store.ValidationTaskStore.ScheduledAdmission(saved.revision() + 1, null, null, null))));
@@ -1145,10 +1149,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     static void verifyScheduledUpgradeRows(ClientSession session, MongoDatabase database, String cluster, boolean covered) {
         var tasks = SystemCollections.VALIDATION_TASKS.on(database); long totalBytes = 0;
         String pipeline = null; long pipelineBytes = 0; int pipelineCount = 0;
-        try (var rows = tasks.find(session, new Document("_id.clusterId", cluster)).sort(new Document("_id.pipelineId", 1).append("_id.taskId", 1)).batchSize(20).iterator()) {
+        try (var rows = tasks.find(session, new Document(FIELD_CLUSTER_ID, cluster)).sort(new Document(FIELD_PIPELINE_ID, 1).append("_id.taskId", 1)).batchSize(20).iterator()) {
             while (rows.hasNext()) {
                 var row = rows.next(); var saved = scheduledUpgradeRow(row, cluster);
-                if (!Integer.valueOf(covered ? 2 : 1).equals(row.get("formatVersion"))) throw MongoValidationSchema.unreadable("scheduled-upgrade-coverage");
+                if (!Integer.valueOf(covered ? 2 : 1).equals(row.get(FIELD_FORMAT_VERSION))) throw MongoValidationSchema.unreadable("scheduled-upgrade-coverage");
                 long bytes = MongoValidationTaskCodec.reservedBytes(row);
                 if (bytes > MongoValidationTaskCodec.MAX_TASK_BYTES) throw MongoValidationSchema.refused();
                 if (!saved.task().pipelineId().equals(pipeline)) { pipeline = saved.task().pipelineId(); pipelineBytes = 0; pipelineCount = 0; }
@@ -1188,7 +1192,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             maximumModes.put(entry.getKey(), mode);
         }
         var metadata = new Document("taskGeneration", task.get("taskGeneration")).append("modes", maximumModes);
-        if (task.containsKey("closed")) metadata.append("closed", task.get("closed"));
+        if (task.containsKey(FIELD_CLOSED)) metadata.append(FIELD_CLOSED, task.get(FIELD_CLOSED));
         for (var field : java.util.List.of("lastMutationId", "schedulingRevision", "schedulingCommandId"))
             if (task.containsKey(field)) metadata.append(field, task.get(field));
         return metadata;

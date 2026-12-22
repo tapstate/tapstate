@@ -135,10 +135,10 @@ class ValidationMultiTaskApiIT {
                 assertThat(afterAll).containsEntry("total", "2");
                 var allItems = listOfMaps(afterAll.get("items"));
                 assertThat(allItems).hasSize(2);
-                assertThat(((Map<?, ?>) allItems.getFirst().get("task")).get("taskGeneration"))
-                        .isEqualTo(savedA.get("taskGeneration"));
-                assertThat(((Map<?, ?>) allItems.getLast().get("task")).get("closed")).isEqualTo(true);
-                assertThat(((Map<?, ?>) allItems.getLast().get("task")).get("scheduleEnabled")).isEqualTo(false);
+                assertThat(parseObject(allItems.getFirst().get("task")))
+                        .containsEntry("taskGeneration", savedA.get("taskGeneration"));
+                assertThat((Boolean) parseObject(allItems.getLast().get("task")).get("closed")).isTrue();
+                assertThat((Boolean) parseObject(allItems.getLast().get("task")).get("scheduleEnabled")).isFalse();
             } finally {
                 try (var mongo = MongoClients.create(targetUri)) {
                     mongo.getDatabase(targetName).drop();
@@ -221,6 +221,11 @@ class ValidationMultiTaskApiIT {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> parse(String json) {
         return (Map<String, Object>) JsonReader.parse(json);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseObject(Object value) {
+        return (Map<String, Object>) value;
     }
 
     @SuppressWarnings("unchecked")

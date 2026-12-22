@@ -992,8 +992,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 NativeValidationStartCoordinator coordinator,MemoryValidationSchedules observations){
             var entry=coordinator.context();var origin=new io.tapstate.spi.store.ValidationScheduleObservations.Origin(entry.node(),entry.boot(),entry.member(),entry.incarnation());
             return new io.tapstate.control.core.ValidationConfigurationService(owner.configuration.clusterId(),
-                    owner.configuration.validationTasks(owner.memberStorage::requireNode),evaluations,new ValidationScheduleCalculator(),audit,clock,entry,observations.view(origin),coordinator::permissionOwnerLease,
-                    owner.configuration.validationReports(owner.memberStorage::requireNode),coordinator::stop);
+                    owner.configuration.validationTasks(owner.memberStorage::requireNode),evaluations,new ValidationScheduleCalculator(),audit,clock,
+                    new io.tapstate.control.core.ValidationConfigurationService.Dependencies(entry,observations.view(origin),coordinator::permissionOwnerLease,
+                            owner.configuration.validationReports(owner.memberStorage::requireNode),coordinator::stop));
         }
         @Bean io.tapstate.runtime.probe.ValidationEvaluationProbe validationEvaluationProbe(NativeValidationMetadata metadata,org.springframework.beans.factory.ObjectProvider<NativeValidationStartCoordinator> controls){
             return new NativeValidationEvaluation(metadata,()->controls.getObject().context());

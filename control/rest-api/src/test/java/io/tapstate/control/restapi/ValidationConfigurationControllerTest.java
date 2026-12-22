@@ -118,7 +118,8 @@ class ValidationConfigurationControllerTest {
             @Override public Instant nextAfter(ValidationSchedule schedule, Instant after, ValidationSchedule.SearchBudget budget) { throw new AssertionError("unused"); }
         };
         var service = new ValidationConfigurationService("cluster", store, probe, calculator, new AuditGate(ignored -> {}, CLOCK),
-                CLOCK, null, ValidationScheduleObservations.EMPTY, ignored -> ValidationOperation.OwnerLease.UNKNOWN, reports, stops);
+                CLOCK, new ValidationConfigurationService.Dependencies(null, ValidationScheduleObservations.EMPTY,
+                        ignored -> ValidationOperation.OwnerLease.UNKNOWN, reports, stops));
         var beans = new DefaultListableBeanFactory();
         beans.registerSingleton("config", service);
         return new ValidationConfigurationController(

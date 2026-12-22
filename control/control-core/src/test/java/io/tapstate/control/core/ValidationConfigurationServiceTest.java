@@ -36,7 +36,8 @@ class ValidationConfigurationServiceTest {
         return new ValidationConfigurationService("cluster",store,probe,new ValidationSchedule.Calculator(){
             @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){throw new AssertionError("no schedule");}
             @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw new AssertionError("no scheduler");}
-        },new AuditGate(audit,CLOCK),CLOCK,context,ValidationScheduleObservations.EMPTY,leases,reports,stops);
+        },new AuditGate(audit,CLOCK),CLOCK,new ValidationConfigurationService.Dependencies(
+                context,ValidationScheduleObservations.EMPTY,leases,reports,stops));
     }
     private static final class Probe implements ValidationEvaluationProbe {
         ValidationEvaluation.Request last;
@@ -311,7 +312,7 @@ class ValidationConfigurationServiceTest {
             @Override public Cleanup retain(Retention command){throw new AssertionError("unused");}
         };
         var page=service(store,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,reports,null).list("flow","0","20",false);
-        assertThat(page.items()).allSatisfy(item->assertThat(item.latestReport()).satisfies(latest->{
+        assertThat(page.items()).isNotEmpty().allSatisfy(item->assertThat(item.latestReport()).satisfies(latest->{
             assertThat(latest.rootCount()).isEqualTo("0");
             assertThat(latest.countedTables()).isEqualTo("0");
             assertThat(latest.mismatchedTables()).isEqualTo("0");
@@ -391,5 +392,81 @@ class ValidationConfigurationServiceTest {
         assertThat(closed.closed()).isTrue();
         assertThat(closed.revision()).isEqualTo("5");
         assertThat(closeCalls).hasValue(1);
+    }
+    @Test void closeHandlesMissingTaskInvalidInputStoreRacesAndUnavailableStopProbe(){
+        var comparison=comparison("a".repeat(64));
+        var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);
+        var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
+        var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,ValidationMethod.COUNT);
+        var run=new ValidationRunIdentity(owner,"task","active-run",ValidationMode.FULL,spec.fingerprint(),1,comparison.comparisonRulesVersion());
+        var activePermission=new ValidationTaskStore.Permission(new ValidationReportAdmission.Start(task,4,1,UUID.randomUUID().toString(),run),ValidationTaskStore.Phase.OPEN);
+        var cmd=UUID.randomUUID().toString();
+
+        var missing=service(new Store(),new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null);
+        assertThatThrownBy(()->missing.close("alice",null)).isInstanceOf(TapstateException.class);
+        assertThat(missing.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"1",cmd)).outcome())
+                .isEqualTo("CONFLICT");
+
+        var scheduleConflictStore=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                var full=new ValidationTaskStore.Full(ValidationMethod.COUNT,1,
+                        new ValidationSchedule.Interval(10,ValidationSchedule.Unit.MINUTES,Instant.EPOCH,"UTC"),true,10);
+                return Optional.of(new Snapshot(task,4,UUID.randomUUID(),comparison,
+                        new ValidationTaskStore.Settings(full,new ValidationTaskStore.Incremental(0,10)),1,UUID.randomUUID(),false,
+                        new Mode(1,null),new Mode(1,null)));
+            }
+            @Override public Write disableSchedule(DisableSchedule command){return Write.CONFLICT;}
+        };
+        assertThat(service(scheduleConflictStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
+                .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("CONFLICT");
+
+        var scheduleClosedStore=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                var full=new ValidationTaskStore.Full(ValidationMethod.COUNT,1,
+                        new ValidationSchedule.Interval(10,ValidationSchedule.Unit.MINUTES,Instant.EPOCH,"UTC"),true,10);
+                return Optional.of(new Snapshot(task,4,UUID.randomUUID(),comparison,
+                        new ValidationTaskStore.Settings(full,new ValidationTaskStore.Incremental(0,10)),1,UUID.randomUUID(),false,
+                        new Mode(1,null),new Mode(1,null)));
+            }
+            @Override public Write disableSchedule(DisableSchedule command){return Write.CLOSED;}
+        };
+        assertThat(service(scheduleClosedStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
+                .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("ALREADY_CLOSED");
+
+        var activeStore=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                return Optional.of(new Snapshot(task,4,UUID.randomUUID(),comparison,ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),
+                        1,UUID.randomUUID(),false,new Mode(2,activePermission),new Mode(1,null)));
+            }
+        };
+        assertThat(service(activeStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
+                .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("STOPPING");
+
+        var staleCloseStore=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                return Optional.of(new Snapshot(task,4,UUID.randomUUID(),comparison,ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),
+                        1,UUID.randomUUID(),false,new Mode(1,null),new Mode(1,null)));
+            }
+            @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task target){return ValidationReportAdmission.Closure.STALE;}
+        };
+        assertThat(service(staleCloseStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
+                .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("CONFLICT");
+
+        var alreadyClosedStore=new Store(){
+            @Override public Optional<Snapshot> read(String pipeline,String taskId){
+                return Optional.of(new Snapshot(task,4,UUID.randomUUID(),comparison,ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,10),
+                        1,UUID.randomUUID(),false,new Mode(1,null),new Mode(1,null)));
+            }
+            @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task target){return ValidationReportAdmission.Closure.ALREADY_CLOSED;}
+        };
+        assertThat(service(alreadyClosedStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
+                .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("ALREADY_CLOSED");
+
+        var emptyListStore=new Store(){
+            @Override public Page list(String pipeline,int offset,int limit,boolean includeClosed){return new Page(List.of(),0,offset,limit);}
+        };
+        var emptyPage=service(emptyListStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null).list("flow","0","20",false);
+        assertThat(emptyPage.items()).isEmpty();
+        assertThat(emptyPage.total()).isEqualTo("0");
     }
 }
