@@ -177,8 +177,45 @@ class NativePipelineDeletionTest {
         verify(ownership,never()).controlAfterPass(any(),anyBoolean(),any());
     }
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"generation","definition","preparation","running-intent"})
-    void aWaitingDeletionRevalidatesItsOriginalAuthorityBeforeRetirement(String changed) {
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void deletionSelectsTheHandoffFromThePostAuditIntent(boolean nowStopped) {
+        var configuration = mock(MongoConfigurationDomain.class, RETURNS_DEEP_STUBS);
+        var cache = mock(MongoCacheDomain.class, RETURNS_DEEP_STUBS);
+        var ownership = mock(PipelineActuationOwnership.class);
+        var original = new PipelineResource("pipeline", null, List.of(), null, null, null, null, null);
+        var hash = CanonicalHash.of(original);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var mapping = new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null);
+        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        var preparation = new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.COMPLETE,
+                scope, UUID.randomUUID().toString(), node);
+        var stopped = Optional.of(new PipelineIntentSnapshot(scope, 1, new io.tapstate.core.lifecycle.DesiredState(
+                "pipeline", io.tapstate.core.lifecycle.PipelineState.STOPPED, hash)));
+        when(configuration.pipelineDeletionSnapshot("pipeline", false)).thenReturn(
+                new MongoConfigurationDomain.PipelineDeletionSnapshot(mapping, preparation,
+                        nowStopped ? Optional.empty() : stopped, Optional.empty()));
+        when(configuration.pipelineDeletionSnapshot("pipeline", true)).thenReturn(
+                new MongoConfigurationDomain.PipelineDeletionSnapshot(mapping, preparation,
+                        nowStopped ? stopped : Optional.empty(), Optional.of(original)));
+        when(cache.pipelineStates(scope).read("pipeline")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.CheckpointDoc(
+                "pipeline", "STOPPED", 1L, java.time.Instant.EPOCH)));
+        var refusal = ThreeLayerStorePort.refused();
+        when(nowStopped ? ownership.controlForStoppedDelete(scope, Duration.ofSeconds(5))
+                : ownership.controlAfterPass(scope, false, Duration.ofSeconds(5))).thenThrow(refusal);
+        var deletion = new NativePipelineDeletion(configuration, cache, new CacheBusinessScope("cluster", 1, "cache"),
+                ownership, () -> node, () -> {}, mock(Engine.class), mock(EngineLifecycleActuator.class),
+                mock(HazelcastOperatorReadiness.class), mock(HazelcastExecutionPlans.class), mock(ConnectorProvisioner.class));
+
+        var command = deletion.prepare(original, hash);
+        assertThatThrownBy(command::run).isSameAs(refusal);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "generation,false", "definition,false", "preparation,false", "running-intent,false",
+            "generation,true", "definition,true", "preparation,true", "running-intent,true"})
+    void aWaitingDeletionRevalidatesItsOriginalAuthorityBeforeRetirement(String changed, boolean stopped) {
         var configuration=mock(MongoConfigurationDomain.class); var cache=mock(MongoCacheDomain.class);
         var artifacts=mock(ArtifactStore.class); var mappings=mock(PipelineStateMappings.class);
         var preparations=mock(PipelineStatePreparations.class); var intents=mock(PipelineIntentStore.class);
@@ -206,7 +243,20 @@ class NativePipelineDeletionTest {
         when(cache.pipelineRetirements(any(),any())).thenReturn(retirement);
         var srs=mock(SrsStores.class); when(cache.srs(any(),any())).thenReturn(srs);
         when(srs.consumers()).thenReturn(mock(SrsConsumerStore.class));
-        when(ownership.controlAfterPass(scope,true,java.time.Duration.ofSeconds(5))).thenAnswer(call -> {
+        if (stopped) {
+            var nodeFence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                    new WorkloadOwner("node", "boot"), 1, 0, 1);
+            preparation.set(new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.COMPLETE, scope,
+                    UUID.randomUUID().toString(), nodeFence));
+            intent.set(new PipelineIntentSnapshot(scope, 1, new io.tapstate.core.lifecycle.DesiredState(
+                    "pipeline", io.tapstate.core.lifecycle.PipelineState.STOPPED, CanonicalHash.of(original))));
+            var state = mock(StateStore.class);
+            when(cache.pipelineStates(scope)).thenReturn(state);
+            when(state.read("pipeline")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.CheckpointDoc(
+                    "pipeline", "STOPPED", 1L, java.time.Instant.EPOCH)));
+        }
+        when(stopped ? ownership.controlForStoppedDelete(scope, Duration.ofSeconds(5))
+                : ownership.controlAfterPass(scope, true, Duration.ofSeconds(5))).thenAnswer(call -> {
             switch (changed) {
                 case "generation" -> generation.set(2);
                 case "definition" -> definition.set(new PipelineResource("pipeline",null,List.of(io.tapstate.core.model.SourceRef.bare("another_source")),null,null,null,null,null));
@@ -224,6 +274,7 @@ class NativePipelineDeletionTest {
         var command=deletion.prepare(original,CanonicalHash.of(original));
         assertThatThrownBy(command::run).isInstanceOf(TapstateException.class);
         verify(lifecycle,never()).begin(any());
+        verify(lifecycle,never()).begin(any(), any());
         verify(retirement,never()).retire(any(),any(),any());
         verify(control).close();
     }
@@ -804,7 +855,7 @@ class NativePipelineDeletionTest {
         when(cache.pipelineStates(gen2Scope).read("pipeline")).thenReturn(Optional.of(stopped));
         when(cache.pipelineRetirements(any(), any())).thenReturn(retirement);
         when(cache.srs(any(), any()).consumers()).thenReturn(consumers);
-        when(ownership.controlAfterPass(gen2Scope, false, Duration.ofSeconds(5))).thenReturn(control);
+        when(ownership.controlForStoppedDelete(gen2Scope, Duration.ofSeconds(5))).thenReturn(control);
         when(control.claim()).thenReturn(claim);
         when(engine.captureRun("pipeline")).thenAnswer(call -> Optional.ofNullable(observedRun.get()));
         when(operators.isolate(eq(gen2Scope), eq(claim), any())).thenAnswer(call -> {
