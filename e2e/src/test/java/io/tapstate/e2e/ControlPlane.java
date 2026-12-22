@@ -312,16 +312,7 @@ final class ControlPlane {
     List<Map<String, Object>> preview(
             String pipelineId, String outputId, int rootLimit, String sampleId, List<PreviewDraft> drafts,
             String language) {
-        List<Map<String, String>> encodedDrafts = drafts.stream()
-                .map(draft -> Map.of("source", draft.source(), "content", draft.content()))
-                .toList();
-        Map<String, Object> request = new LinkedHashMap<>();
-        request.put("pipelineId", pipelineId);
-        request.put("outputId", outputId);
-        request.put("rootLimit", rootLimit);
-        request.put("sampleId", sampleId);
-        request.put("drafts", encodedDrafts);
-        HttpResponse<String> response = sourceResponse("POST", "/api/artifacts:preview", request, null, language);
+        var response = previewResponse(pipelineId, outputId, rootLimit, sampleId, drafts, language);
         expect(response, 200, "preview Pipeline " + pipelineId);
         String contentType = response.headers().firstValue("content-type").orElse("");
         if (!contentType.startsWith("application/x-ndjson")) {
@@ -338,6 +329,21 @@ final class ControlPlane {
             throw new AssertionError("Pipeline preview returned no events");
         }
         return List.copyOf(events);
+    }
+
+    HttpResponse<String> previewResponse(
+            String pipelineId, String outputId, int rootLimit, String sampleId, List<PreviewDraft> drafts,
+            String language) {
+        List<Map<String, String>> encodedDrafts = drafts.stream()
+                .map(draft -> Map.of("source", draft.source(), "content", draft.content()))
+                .toList();
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("pipelineId", pipelineId);
+        request.put("outputId", outputId);
+        request.put("rootLimit", rootLimit);
+        request.put("sampleId", sampleId);
+        request.put("drafts", encodedDrafts);
+        return sourceResponse("POST", "/api/artifacts:preview", request, null, language);
     }
 
     /**

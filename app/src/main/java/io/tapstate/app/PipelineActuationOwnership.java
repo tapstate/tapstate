@@ -193,6 +193,8 @@ final class PipelineActuationOwnership {
         }
     }
     private final Map<String, Pass> passes = new HashMap<>();
+    // A null value reserves this exact scope for the first worker to acquire or reuse a claim.
+    private final Map<PipelineIntentScope, Held> deletionHandoffs = new HashMap<>();
     private final Set<String> waitingControls = java.util.concurrent.ConcurrentHashMap.newKeySet();
     final class Pass implements AutoCloseable {
         private final String pipeline;
@@ -244,10 +246,17 @@ final class PipelineActuationOwnership {
     }
 
     synchronized Pass enterPass(PipelineIntentScope scope) {
-        if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId())
-                || advancing(scope.pipelineId())
-                || waitingControls.contains(scope.pipelineId())) throw ThreeLayerStorePort.refused();
-        var pass = new Pass(scope.pipelineId()); passes.put(scope.pipelineId(), pass); return pass;
+        String pipeline = scope.pipelineId();
+        var state = held.get(pipeline);
+        boolean originalWorker = state != null && scope.equals(state.scope)
+                && state.pendingPassThread == Thread.currentThread().threadId();
+        boolean handingOff = originalWorker && deletionHandoffs.get(scope) == state;
+        if (originalWorker) state.pendingPassThread = 0;
+        if (closing || !accepts(scope) || controls.containsKey(pipeline) || passes.containsKey(pipeline)
+                || advancing(pipeline) || (waitingControls.contains(pipeline) && !handingOff)) {
+            throw ThreeLayerStorePort.refused();
+        }
+        var pass = new Pass(pipeline); passes.put(pipeline, pass); return pass;
     }
     Control control(PipelineIntentScope scope) {return admittedCall(()->controlOwned(scope),()->{throw ThreeLayerStorePort.refused();});}
     private synchronized Control controlOwned(PipelineIntentScope scope) {
@@ -259,39 +268,100 @@ final class PipelineActuationOwnership {
     }
     /** Waits only for a local pass; the original durable admission is attempted once after it returns. */
     Control controlAfterPass(PipelineIntentScope scope, boolean unprepared, Duration timeout) {
+        return controlAfterPass(scope, unprepared, timeout, false);
+    }
+
+    Control controlForStoppedDelete(PipelineIntentScope scope, Duration timeout) {
+        return controlAfterPass(scope, false, timeout, true);
+    }
+
+    // A competing permit must not take the worker's place between grant and enterPass.
+    private void markPendingPass(PipelineIntentScope scope, Held candidate) {
+        if (candidate.pendingPassThread != 0) return;
+        candidate.pendingPassThread = Thread.currentThread().threadId();
+        deletionHandoffs.replace(scope, null, candidate);
+    }
+
+    private void reserveStopHandoff(PipelineIntentScope scope) {
+        String pipeline = scope.pipelineId();
+        var acquisition = acquisitions.get(pipeline);
+        var candidate = acquisition == null ? held.get(pipeline) : acquisition.candidate();
+        boolean pending = candidate != null && candidate.pendingPassThread != 0 && scope.equals(candidate.scope)
+                && candidate.pendingPassThread != Thread.currentThread().threadId();
+        deletionHandoffs.put(scope, pending ? candidate : null);
+    }
+
+    private boolean awaitingStopPass(PipelineIntentScope scope, long started, long budget) {
+        var candidate = deletionHandoffs.get(scope);
+        if (candidate == null) return false;
+        String pipeline = scope.pipelineId();
+        if (System.nanoTime() - started >= budget) throw ThreeLayerStorePort.refused();
+        var acquisition = acquisitions.get(pipeline);
+        if (acquisition != null && acquisition.candidate() == candidate) return true;
+        var state = held.get(pipeline);
+        if (state != null && state.retryableHandoff == candidate && state.claim == null) {
+            // Let this DELETE probe once despite the worker's backoff. The same monitor
+            // stays locked through control(scope), which starts a fresh probe interval.
+            state.contacted = false;
+            return false;
+        }
+        // A denied or displaced acquisition must not turn into another attempt by DELETE.
+        if (state != candidate || candidate.claim == null) throw ThreeLayerStorePort.refused();
+        return candidate.pendingPassThread != 0;
+    }
+
+    private Control controlAfterPass(PipelineIntentScope scope, boolean unprepared, Duration timeout, boolean stoppedDelete) {
         long budget = Objects.requireNonNull(timeout, "timeout").toNanos();
         if (budget < 0) throw new IllegalArgumentException("the local pass wait must not be negative");
         String pipeline = scope.pipelineId();
-        if(!admission.enter())throw ThreeLayerStorePort.refused();
-        boolean reserved=false;
+        if (!admission.enter()) throw ThreeLayerStorePort.refused();
+        boolean reserved = false;
         try {
-            admittedCall(()->{synchronized(this){
-                if(closing || !accepts(scope) || controls.containsKey(pipeline) || !membership.businessEligible()
-                        || !waitingControls.add(pipeline))throw ThreeLayerStorePort.refused();
-                return true;
-            }},()->{throw ThreeLayerStorePort.refused();});
-            reserved=true;long started=System.nanoTime();
-            for(;;) {
-                var result=admittedCall(()->{synchronized(this){
-                    if(closing || !accepts(scope) || !membership.businessEligible())throw ThreeLayerStorePort.refused();
-                    var pass=passes.get(pipeline);
-                    if(pass!=null) {
-                        if(pass.thread==Thread.currentThread() || budget-(System.nanoTime()-started)<=0)
-                            throw ThreeLayerStorePort.refused();
-                        return null;
-                    }
-                    return unprepared?unpreparedControl(scope):control(scope);
-                }},()->{throw ThreeLayerStorePort.refused();});
-                if(result!=null)return result;
-                long remaining=Math.min(admission.remainingNanos(),budget-(System.nanoTime()-started));
-                if(remaining<=0 || Thread.currentThread().isInterrupted())throw ThreeLayerStorePort.refused();
-                java.util.concurrent.locks.LockSupport.parkNanos(Math.min(remaining,java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(25)));
-                }
+            reserved = admittedCall(() -> reserveControlWait(scope, stoppedDelete), () -> { throw ThreeLayerStorePort.refused(); });
+            long started = System.nanoTime();
+            for (;;) {
+                var result = admittedCall(() -> tryControlAfterPass(scope, unprepared, stoppedDelete, started, budget),
+                        () -> { throw ThreeLayerStorePort.refused(); });
+                if (result != null) return result;
+                long remaining = Math.min(admission.remainingNanos(), budget - (System.nanoTime() - started));
+                if (remaining <= 0 || Thread.currentThread().isInterrupted()) throw ThreeLayerStorePort.refused();
+                java.util.concurrent.locks.LockSupport.parkNanos(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(25)));
+            }
         } finally {
-            if(reserved)waitingControls.remove(pipeline);
+            if (reserved && stoppedDelete) {
+                synchronized (this) {
+                    var state = held.get(pipeline);
+                    if (state != null) state.retryableHandoff = null;
+                    deletionHandoffs.remove(scope);
+                    waitingControls.remove(pipeline);
+                }
+            } else if (reserved) {
+                waitingControls.remove(pipeline);
+            }
             admission.leave();
         }
     }
+
+    private synchronized boolean reserveControlWait(PipelineIntentScope scope, boolean stoppedDelete) {
+        String pipeline = scope.pipelineId();
+        if (closing || !accepts(scope) || controls.containsKey(pipeline) || !membership.businessEligible()
+                || !waitingControls.add(pipeline)) throw ThreeLayerStorePort.refused();
+        if (stoppedDelete) reserveStopHandoff(scope);
+        return true;
+    }
+
+    private synchronized Control tryControlAfterPass(PipelineIntentScope scope, boolean unprepared,
+            boolean stoppedDelete, long started, long budget) {
+        if (closing || !accepts(scope) || !membership.businessEligible()) throw ThreeLayerStorePort.refused();
+        var pass = passes.get(scope.pipelineId());
+        if (pass != null || (stoppedDelete && awaitingStopPass(scope, started, budget))) {
+            if ((pass != null && pass.thread == Thread.currentThread()) || System.nanoTime() - started >= budget)
+                throw ThreeLayerStorePort.refused();
+            return null;
+        }
+        return unprepared ? unpreparedControl(scope) : control(scope);
+    }
+
     /** Holds a proven ended tuple locally without acquiring another durable tenure or execution permission. */
     Control retiredControl(PipelineIntentScope scope,WorkloadClaimFence original) {
         return admittedCall(()->retiredControlOwned(scope,original),()->{throw ThreeLayerStorePort.refused();});
@@ -379,6 +449,8 @@ final class PipelineActuationOwnership {
     /** One pipeline's local view: the claim this member proved, and when the next round trip is due. */
     private static final class Held {
         private final PipelineIntentScope scope;
+        private long pendingPassThread;
+        private Held retryableHandoff;
         /** Highest candidate already probed; lower retries share its bounded contact interval. */
         private PipelineIntentScope probedScope;
         private long nextScopeProbeNanos;
@@ -551,14 +623,20 @@ final class PipelineActuationOwnership {
                 }
                 state = held.computeIfAbsent(scope.pipelineId(), ignored -> new Held(scope));
                 long now = nanoTime.getAsLong();
-                if (scope.equals(state.scope) && state.claim != null) return permit(scope.pipelineId(), state, false);
+                if (scope.equals(state.scope) && state.claim != null) {
+                    var grant = permit(scope.pipelineId(), state, false);
+                    if (!initialStart && grant.granted()) markPendingPass(scope, state);
+                    return grant;
+                }
                 acquisition = reserveAcquisition(scope, state, now);
                 if (acquisition == null) return Permit.denied();
+                // Bind before store IO, even if the reply arrives between two checks by DELETE.
+                if (!initialStart) markPendingPass(scope, acquisition.candidate());
             }
             long started = nanoTime.getAsLong();
             var planned = membership.committed();
             if (planned == null) return Permit.denied();
-            var grant = requestClaim(scope.pipelineId(), scope, planned.revision(), initialStart);
+            var grant = requestClaim(scope.pipelineId(), scope, planned.revision(), initialStart, acquisition);
             if (grant.isEmpty()) return Permit.denied();
             var claim = grant.orElseThrow();
             PendingRelease pending;
@@ -577,10 +655,15 @@ final class PipelineActuationOwnership {
             if (pending != null) releasePending(pending);
             return Permit.denied();
         } finally {
-            if (acquisition != null) {
-                synchronized (this) { acquisitions.remove(scope.pipelineId(), acquisition); }
-            }
+            if (acquisition != null) finishAcquisition(scope, acquisition);
             admission.leave();
+        }
+    }
+
+    private synchronized void finishAcquisition(PipelineIntentScope scope, ScopedAcquisition acquisition) {
+        acquisitions.remove(scope.pipelineId(), acquisition);
+        if (deletionHandoffs.get(scope) != acquisition.candidate()) {
+            acquisition.previous().retryableHandoff = null;
         }
     }
 
@@ -690,6 +773,7 @@ final class PipelineActuationOwnership {
             state.probedScope = scope;
             state.nextScopeProbeNanos = now + renewIntervalNanos;
         }
+        state.retryableHandoff = null;
         var candidate = new Held(scope);
         if (scope.equals(state.scope)) {
             candidate.runMembers = state.runMembers;
@@ -1292,7 +1376,7 @@ final class PipelineActuationOwnership {
                     return false;
                 }
                 failed = true;
-                retry = retryableRenewal(failure);
+                retry = retryableClaimFailure(failure);
                 confirm = confirm || claimIoTimedOut(failure) || failure instanceof WorkloadClaimRenewalException renewal
                         && renewal.reason() == WorkloadClaimRenewalException.Reason.UNCONFIRMED;
                 if (!lease.retry()) LOG.log(System.Logger.Level.WARNING,
@@ -1359,7 +1443,7 @@ final class PipelineActuationOwnership {
         return Optional.of(new TapstateException(code, Map.of("pipeline", scope.pipelineId()), null));
     }
 
-    private static boolean retryableRenewal(RuntimeException failure) {
+    private static boolean retryableClaimFailure(RuntimeException failure) {
         return failure instanceof WorkloadClaimRenewalException || claimIoTimedOut(failure) || failure instanceof TapstateException coded
                 && coded.code() == IoError.STORE_UNAVAILABLE
                 && coded.args().get("detail") instanceof String detail && detail.endsWith(" code=112");
@@ -1510,32 +1594,42 @@ final class PipelineActuationOwnership {
                 || !clusterId.equals(expected.key().clusterId())
                 || (scope != null && !scope.pipelineId().equals(expected.key().resourceId()))) return false;
         long askedAt = nanoTime.getAsLong();
-        Optional<WorkloadClaimReading> reading;
+        var reading = readClaimForProof(scope, expected, retryTimeout);
+        if (reading.isEmpty() || closing || !membership.businessEligible()) return false;
+        return matchesLiveClaim(scope, expected, compareTopology, reading.get(), askedAt);
+    }
+
+    private Optional<WorkloadClaimReading> readClaimForProof(PipelineIntentScope scope, WorkloadClaimFence expected,
+            boolean retryTimeout) {
         for (int attempt = 0; ; attempt++) {
             try {
-                reading = scope == null ? claims.read(expected.key()) : claims.readPipeline(scope);
-                break;
+                return scope == null ? claims.read(expected.key()) : claims.readPipeline(scope);
             } catch (RuntimeException unavailable) {
-                if (scope != null && !retryTimeout && retryableRenewal(unavailable)) {
-                    if (unavailable instanceof TapstateException coded && coded.code() == IoError.STORE_UNAVAILABLE) throw coded;
-                    throw new TapstateException(IoError.STORE_UNAVAILABLE,
-                            Map.of("detail", "pipeline claim read timed out"), unavailable);
-                }
-                if (!retryTimeout || !claimIoTimedOut(unavailable)) return false;
+                if (!retryProofRead(scope, retryTimeout, unavailable)) return Optional.empty();
                 if (attempt != 0 || !admission.current()) {
                     throw new TapstateException(IoError.STORE_UNAVAILABLE,
                             Map.of("detail", "startup claim read timed out"), unavailable);
                 }
             }
         }
-        if (reading.isEmpty()) return false;
-        if (closing || !membership.businessEligible()) return false;
-        Duration remaining = reading.get().leaseRemaining();
+    }
+
+    private static boolean retryProofRead(PipelineIntentScope scope, boolean retryTimeout, RuntimeException unavailable) {
+        if (retryTimeout) return claimIoTimedOut(unavailable);
+        if (scope == null || !retryableClaimFailure(unavailable)) return false;
+        if (unavailable instanceof TapstateException coded && coded.code() == IoError.STORE_UNAVAILABLE) throw coded;
+        throw new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "pipeline claim read timed out"), unavailable);
+    }
+
+    private boolean matchesLiveClaim(PipelineIntentScope scope, WorkloadClaimFence expected, boolean compareTopology,
+            WorkloadClaimReading reading, long askedAt) {
+        Duration remaining = reading.leaseRemaining();
         long bound = remaining.compareTo(ttl) < 0 ? remaining.toNanos() : ttl.toNanos();
         long checkedAt = nanoTime.getAsLong();
         Held state = held.get(expected.key().resourceId());
         WorkloadClaim local = state == null ? null : state.claim;
-        WorkloadClaim claim = reading.get().claim();
+        WorkloadClaim claim = reading.claim();
         if (closing || bound <= 0 || checkedAt - askedAt >= bound || state == null
                 || !Objects.equals(state.scope, scope) || local == null || state.executionAdvancing) return false;
         // Recheck the mutable ownership facts after comparing the store and local claims.
@@ -1930,6 +2024,7 @@ final class PipelineActuationOwnership {
     }
 
     private Permit acquire(String pipelineId, Held state, long now) {
+        state.retryableHandoff = null;
         state.contacted = true;
         state.nextContactNanos = now + renewIntervalNanos;
         var planned = membership.committed();
@@ -1946,10 +2041,11 @@ final class PipelineActuationOwnership {
     }
 
     private Optional<WorkloadClaim> requestClaim(String pipelineId, PipelineIntentScope scope, long revision) {
-        return requestClaim(pipelineId, scope, revision, false);
+        return requestClaim(pipelineId, scope, revision, false, null);
     }
 
-    private Optional<WorkloadClaim> requestClaim(String pipelineId, PipelineIntentScope scope, long revision, boolean initialStart) {
+    private Optional<WorkloadClaim> requestClaim(String pipelineId, PipelineIntentScope scope, long revision,
+            boolean initialStart, ScopedAcquisition acquisition) {
         var key = new WorkloadClaimKey(clusterId, WorkloadClaimType.PIPELINE_ACTUATION, pipelineId);
         Optional<WorkloadClaimAttempt> attempt;
         try {
@@ -1957,6 +2053,12 @@ final class PipelineActuationOwnership {
             else if (nodeSession != null) attempt = claims.acquireNodeBackedPipeline(scope, nodeSession, revision, initialStart);
             else attempt = claims.acquirePipeline(scope, owner, revision, ttl, initialStart);
         } catch (RuntimeException unreachable) {
+            if (scope != null && acquisition != null && !initialStart && acquisition.original() == null
+                    && scope.equals(acquisition.previous().scope) && retryableClaimFailure(unreachable)) {
+                synchronized (this) {
+                    acquisition.previous().retryableHandoff = acquisition.candidate();
+                }
+            }
             return Optional.empty();
         }
         return attempt.filter(WorkloadClaimAttempt::acquired).map(WorkloadClaimAttempt::claim)

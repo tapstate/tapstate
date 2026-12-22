@@ -181,6 +181,11 @@ jobs:
           fi
           echo "clean: no quickstart volumes"
 
+      - uses: ./.github/actions/restore-maven-dependencies
+        if: github.event_name == 'schedule' && matrix.server == 'from-source'
+        with:
+          token: ${{ github.token }}
+          seed: nightly-m2
       - name: Install the locked native CLI build JDK
         if: matrix.server == 'from-source'
         run: bash .github/scripts/install-liberica-nik.sh linux-x64
@@ -209,7 +214,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: maven
+          cache: ${{ github.event_name != 'schedule' && 'maven' || '' }}
 
       - name: Build the server from this checkout, under the tag the compose file pins
         if: matrix.server == 'from-source'
