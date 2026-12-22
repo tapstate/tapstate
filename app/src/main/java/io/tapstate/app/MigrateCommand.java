@@ -218,7 +218,8 @@ final class MigrateCommand {
             return;
         }
         // An explicit URI still selects the legacy store, even with an inherited installation directory.
-        if (!cloud.cloud() && !environment.containsProperty("tapstate.store.mongo.uri")) {
+        String explicitUri = environment.getProperty("tapstate.store.mongo.uri");
+        if (!cloud.cloud() && (explicitUri == null || explicitUri.isBlank())) {
             String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
             if (directory != null && !directory.isBlank()) {
                 var files = installationFiles(directory);

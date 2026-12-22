@@ -159,6 +159,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     /** Offline inspection reads only the original cluster identity and CONFIG marker in one snapshot. */
     public static SchemaVersions inspectSchema(MongoConnectionSettings settings, String clusterId) {
+        Objects.requireNonNull(clusterId, "expectedClusterId");
+        if (clusterId.isBlank()) throw new IllegalArgumentException("expected Cluster identity must not be blank");
         try (var connection = MongoConnection.forConfiguration(settings)) {
             connection.verifyConnectivity();
             var database = connection.database();
