@@ -7,7 +7,9 @@ import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.messages.MessageCatalog;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftSummary;
@@ -31,6 +33,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.net.URI;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.Objects;
@@ -42,11 +45,14 @@ class PipelineDraftController {
     private final ObjectProvider<PipelineDraftService> service;
     private final ObjectMapper json;
     private final ObjectProvider<DraftNodeModels> models;
+    private final MessageCatalog catalog;
 
-    PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json, ObjectProvider<DraftNodeModels> models) {
+    PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json,
+            ObjectProvider<DraftNodeModels> models, MessageCatalog catalog) {
         this.models = models;
         this.service = Objects.requireNonNull(service, "service");
         this.json = Objects.requireNonNull(json, "json");
+        this.catalog = Objects.requireNonNull(catalog, "catalog");
     }
 
     @Verb("pipeline.id-availability")
@@ -130,6 +136,9 @@ class PipelineDraftController {
     Map<String, Object> preview(@PathVariable("id") String id,
             @RequestBody(required = false) Map<String, Object> body) {
         long expected = body == null ? currentRevision(id) : number(body.get("revision"), "revision");
+        if (body != null && Boolean.TRUE.equals(body.get("configurationCheck"))) {
+            return configurationCheck(id, expected, body.get("candidate"));
+        }
         PipelineResource artifact;
         if (body != null && body.containsKey("candidate")) {
             artifact = service().previewCandidate(id,
@@ -139,6 +148,30 @@ class PipelineDraftController {
         }
         return Map.of("pipelineId", id, "revision", expected, "artifact", artifact,
                 "dsl", new CanonicalWriter().write(artifact));
+    }
+
+    private Map<String, Object> configurationCheck(String id, long revision, Object candidate) {
+        var result = service().checkConfiguration(id, revision,
+                candidate == null ? null : parseCandidate(id, revision, candidate));
+        return Map.of("pipelineId", id, "revision", revision,
+                "candidateFingerprint", draftFingerprint(id, revision, candidate),
+                "dependencyVersions", result.dependencyVersions(),
+                "findings", result.findings().stream().map(this::configurationFinding).toList());
+    }
+
+    private Map<String, Object> configurationFinding(PipelineDraftService.ConfigurationFinding finding) {
+        var diagnostic = finding.diagnostic();
+        var rendered = ApiError.render(diagnostic.code(), diagnostic.params(), Map.of(),
+                catalog, ApiExceptionHandler.requestLocale());
+        Map<String, Object> subject = new LinkedHashMap<>();
+        subject.put("step", diagnostic.params().get("step"));
+        subject.put("target", diagnostic.params().get("sync"));
+        subject.put("path", diagnostic.params().get("path"));
+        if (finding.nodeId() != null) subject.put("nodeId", finding.nodeId());
+        var response = rendered.fields();
+        response.put("subject", subject);
+        response.put("behavior", "BLOCK");
+        return response;
     }
 
     @Verb("pipeline-draft.node-models")
@@ -161,11 +194,15 @@ class PipelineDraftController {
         boolean unsaved = body.get("candidate") != null;
         var candidate = unsaved ? parseCandidate(id, revision, body.get("candidate")) : null;
         var draft = service().modelCandidate(id, revision, candidate);
-        // Transient identity covers the whole submitted edit, including changes at the same saved revision.
-        var identity = unsaved ? body.get("candidate") : Map.of("pipelineId", id, "revision", revision);
-        String fingerprint = io.tapstate.core.model.canonical.CanonicalHash.ofText(json.writer()
-                .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
+        String fingerprint = draftFingerprint(id, revision, body.get("candidate"));
         return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
+    }
+
+    private String draftFingerprint(String id, long revision, Object candidate) {
+        // Different transient edits can be based on the same saved revision.
+        var identity = candidate == null ? Map.of("pipelineId", id, "revision", revision) : candidate;
+        return CanonicalHash.ofText(json.writer()
+                .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
     }
 
     private PipelineDraft parseCandidate(String id, long revision, Object value) {

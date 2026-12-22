@@ -9,6 +9,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.CapabilityRules;
 import io.tapstate.core.dsl.DiscoveredTable;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.NestTopologyRules;
@@ -912,6 +913,46 @@ public final class ApplyService {
         }
         List<ArtifactOutcome> outcomes = planned.artifacts().stream().map(this::outcome).toList();
         return new ArtifactValidationResult(true, outcomes, List.of(), planned.warnings());
+    }
+
+    record DraftDefinitionCheck(Map<String, String> dependencyVersions, List<ValidationDiagnostic> findings) {}
+
+    /** Uses the authored dependency slice without deriving schemas or requesting runtime proof. */
+    DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline) {
+        var dependencies = store.draftPublicationInventory(pipeline)
+                .map(ArtifactStore.ReadableInventory::resources)
+                .orElseGet(() -> readDraftDependencies(pipeline));
+        List<Resource> candidate = new ArrayList<>();
+        candidate.add(pipeline);
+        dependencies.stream().filter(resource -> !resource.id().equals(pipeline.id()))
+                .forEach(candidate::add);
+        List<Resource> inputs = validationResources(candidate, List.of(pipeline), ValidationScope.ONLINE_SOURCE);
+        Map<String, String> versions = new LinkedHashMap<>();
+        for (Resource resource : inputs) {
+            if (!resource.id().equals(pipeline.id())) versions.put(resource.id(), storedHash(resource));
+        }
+        try {
+            Workspace.of(inputs);
+            return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
+        } catch (DslException refusal) {
+            if (refusal.code() != DslError.UNWIND_NEEDS_AN_UPSERT_TARGET) throw refusal;
+            return new DraftDefinitionCheck(Map.copyOf(versions),
+                    List.of(new ValidationDiagnostic(refusal.code().code(), refusal.args())));
+        }
+    }
+
+    private List<Resource> readDraftDependencies(PipelineResource pipeline) {
+        Set<String> directIds = new LinkedHashSet<>();
+        ReferenceGraph.declaredReferences(pipeline).forEach(reference -> directIds.add(reference.id()));
+        Map<String, Resource> direct = store.getAll(directIds);
+        // A named Serve can refer to additional destination Sources.
+        Set<String> targetIds = new LinkedHashSet<>();
+        direct.values().forEach(resource -> ReferenceGraph.declaredReferences(resource)
+                .forEach(reference -> targetIds.add(reference.id())));
+        targetIds.removeAll(directIds);
+        List<Resource> resources = new ArrayList<>(direct.values());
+        if (!targetIds.isEmpty()) resources.addAll(store.getAll(targetIds).values());
+        return resources;
     }
 
     /** Validates and materializes one typed resource against the stored workspace without writing it. */

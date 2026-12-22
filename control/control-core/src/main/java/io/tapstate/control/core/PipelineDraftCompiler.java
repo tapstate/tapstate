@@ -2000,6 +2000,13 @@ public final class PipelineDraftCompiler {
         return stepId == null ? node.id() : stepId;
     }
 
+    static String authoringStepNode(PipelineDraft draft, String step) {
+        if (draft.graph() == null) return null;
+        return draft.graph().nodes().stream()
+                .filter(node -> isGraphTransform(node) && graphStepId(node).equals(step))
+                .map(PipelineDraft.Node::id).findFirst().orElse(null);
+    }
+
     private static Map<String, List<String>> graphInputRenames(List<String> inputIds, GraphInputs graph) {
         var nodes = graph.nodes();
         var bindings = graph.bindings();

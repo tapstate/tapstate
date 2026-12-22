@@ -49,6 +49,102 @@ class CdcStartAdmissionIT {
     static void requireTargetConnector() { RealConnectorGate.require("mongodb"); }
 
     @Test
+    void aDraftConflictCanBeSavedAndAnAcceptedPublicationSurvivesStartRefusal(@TempDir Path directory)
+            throws Exception {
+        String flow = "draft_unwind";
+        String recording = "tapstate.test.cdc-draft." + UUID.randomUUID();
+        try (var storage = PreparedNativeStore.create()) {
+            MongoConfigurationDomain.enableStartAdmission(new MongoConnectionSettings(storage.configurationUri(), null,
+                    Duration.ofSeconds(5)), storage.clusterId());
+            try (var server = InProcessServer.startPrepared(storage,
+                    List.of("--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + CONNECTOR));
+                    var mongo = MongoClients.create(storage.masterUri())) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(CONNECTOR, Files.readAllBytes(connectorJar(directory)));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.apply(Map.of("source.tap.yml", endpoint("draft_source", "NONE", recording, false)
+                        + "srs: { enabled: false }\n", "target.tap.yml", target(storage)));
+                control.discoverSchema("draft_source", CONNECTOR, sourceConfig("NONE", recording));
+
+                String draftPath = "/api/pipelines/" + flow + "/draft";
+                var append = unwindDraft(flow, "append");
+                var upsert = unwindDraft(flow, "upsert");
+                assertThat(control.createPipelineDraft(flow, append)).containsEntry("revision", 1L)
+                        .containsEntry("publishedDraftRevision", null);
+
+                var savedCheck = Document.parse(control.sourceRequest("POST", draftPath + ":preview",
+                        Map.of("revision", 1, "configurationCheck", true), null, 200).body());
+                var findings = savedCheck.getList("findings", Document.class);
+                assertThat(findings).singleElement().satisfies(finding -> {
+                    assertThat(finding).containsEntry("code", "TS0010025").containsEntry("behavior", "BLOCK");
+                    assertThat(finding.get("subject", Document.class)).containsEntry("nodeId", "unwind-node")
+                            .containsEntry("step", "expanded").containsEntry("target", "sink");
+                    assertThat(finding.getString("solution")).contains("upsert");
+                });
+                assertThat(savedCheck.get("dependencyVersions", Document.class)).containsKeys("draft_source", "target");
+                var candidateCheck = Document.parse(control.sourceRequest("POST", draftPath + ":preview",
+                        Map.of("revision", 1, "configurationCheck", true, "candidate", upsert), null, 200).body());
+                assertThat(candidateCheck.getList("findings", Document.class)).isEmpty();
+                assertThat(candidateCheck.get("candidateFingerprint")).isNotEqualTo(savedCheck.get("candidateFingerprint"));
+                assertThat(control.pipelineDraft(flow).orElseThrow()).containsEntry("revision", 1L)
+                        .containsEntry("publishedDraftRevision", null);
+                var refusedPublication = Document.parse(control.sourceRequest("POST", draftPath + ":publish",
+                        Map.of("revision", 1), null, 400).body());
+                assertThat(refusedPublication).containsEntry("code", findings.getFirst().getString("code"))
+                        .containsEntry("params", findings.getFirst().get("params"));
+
+                control.sourceRequest("PUT", draftPath, upsert, "\"1\"", 200);
+                control.sourceRequest("POST", draftPath + ":preview",
+                        Map.of("revision", 1, "configurationCheck", true, "candidate", upsert), null, 412);
+                var published = Document.parse(control.sourceRequest("POST", draftPath + ":publish",
+                        Map.of("revision", 2), null, 200).body());
+                String hash = published.getString("artifactHash");
+                assertThat(published).containsEntry("revision", 2).containsEntry("published", true);
+                assertThat(System.getProperty(recording + ".probe")).isNull();
+
+                var rows = mongo.getDatabase(storage.masterDatabase()).getCollection(TABLE);
+                rows.insertOne(new Document("_id", "keep"));
+                var started = control.start(flow, List.of(), hash);
+                assertThat(started.status()).as("start response: %s", started.body()).isEqualTo(409);
+                assertCdcBlock(started.findings(), "draft_source");
+                assertThat(rows.find().into(new ArrayList<>())).containsExactly(new Document("_id", "keep"));
+                assertNoDesired(storage, flow);
+                assertThat(System.getProperty(recording + ".reader")).isNull();
+                assertThat(control.pipelineDraft(flow).orElseThrow()).containsEntry("publishedDraftRevision", 2L)
+                        .containsEntry("publishedArtifactHash", hash);
+
+                var publishedDraft = control.pipelineDraft(flow).orElseThrow();
+                long currentRevision = ((Number) publishedDraft.get("revision")).longValue();
+                control.sourceRequest("PUT", draftPath, append, "\"" + currentRevision + "\"", 200);
+                control.sourceRequest("POST", draftPath + ":publish",
+                        Map.of("revision", currentRevision + 1, "artifactHash", hash), null, 400);
+                assertThat(control.pipelineDraft(flow).orElseThrow()).containsEntry("revision", currentRevision + 1)
+                        .containsEntry("publishedDraftRevision", 2L).containsEntry("publishedArtifactHash", hash);
+                assertThat(control.contentHash(flow)).isEqualTo(hash);
+            } finally {
+                System.clearProperty(recording + ".probe");
+                System.clearProperty(recording + ".reader");
+            }
+        }
+    }
+
+    private static Map<String, Object> unwindDraft(String id, String mode) {
+        return Map.of("pipelineId", id, "mode", "dag", "name", id,
+                "settings", Map.of("readMode", "cdc_only"),
+                "graph", Map.of("nodes", List.of(
+                        Map.of("id", "in", "type", "source", "sourceId", "draft_source", "table", TABLE),
+                        Map.of("id", "unwind-node", "type", "unwind",
+                                "config", Map.of("path", "items", "includeArrayIndex", "ordinal", "elementType", "string"),
+                                "metadata", Map.of("stepId", "expanded")),
+                        Map.of("id", "sink", "type", "target", "sourceId", "target", "table", TABLE,
+                                "config", Map.of("writeMode", mode, "onFullLoad", "clear"))),
+                        "edges", List.of(Map.of("id", "input", "source", "in", "target", "unwind-node"),
+                                Map.of("id", "output", "source", "unwind-node", "target", "sink")),
+                        "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+    }
+
+    @Test
     void previewAndStartRejectInsufficientUnwindImagesWithoutPublishingDesiredState(@TempDir Path directory) throws Exception {
         String recording = "tapstate.test.cdc-admission." + UUID.randomUUID();
         try (var storage = PreparedNativeStore.create()) {

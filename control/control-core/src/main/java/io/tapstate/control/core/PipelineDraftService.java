@@ -325,6 +325,24 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, candidate);
     }
 
+    public record ConfigurationCheck(Map<String, String> dependencyVersions, List<ConfigurationFinding> findings) {}
+
+    public record ConfigurationFinding(ValidationDiagnostic diagnostic, String nodeId) {}
+
+    /** Checks the exact saved revision or a transient editor candidate against stored definitions. */
+    public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate) {
+        PipelineDraft draft = modelCandidate(pipelineId, revision, candidate);
+        PipelineResource definition = compile(pipelineId, draft, requireMatchingExistingPipeline(draft));
+        if (validation == null) {
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
+        }
+        var checked = validation.checkDraftDefinition(definition);
+        var findings = checked.findings().stream().map(diagnostic -> new ConfigurationFinding(diagnostic,
+                PipelineDraftCompiler.authoringStepNode(draft, (String) diagnostic.params().get("step")))).toList();
+        return new ConfigurationCheck(checked.dependencyVersions(), findings);
+    }
+
     /** Reads the saved authoring revision once and applies the same candidate-mode and marker checks as preview. */
     public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate) {
         var saved = find(id).orElseThrow(() -> new TapstateException(PipelineDraftError.NOT_FOUND, Map.of("id", id), null));
