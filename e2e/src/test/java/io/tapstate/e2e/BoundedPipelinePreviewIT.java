@@ -571,6 +571,11 @@ class BoundedPipelinePreviewIT {
                     "fields", "case_no, hospital_code",
                     "parentKey", "hospital_code");
 
+            // With an explicit parent key the same error is known before the NDJSON stream opens.
+            var explicit = compositeNestDrafts(unreachable, target, alternatives, "key: [hospital_code]");
+            assertCompositeNestRefusal(control, explicit, "en", expectedParams,
+                    "Embed items lists orOn alternatives, and one of them matches on case_no, hospital_code, which identifies its parent (hospital_code).",
+                    "Use orOn only where the parent points at one shared row, such as a location looked up by code or by hub id. An embed that gathers several rows under its parent matches on one condition; give it a single on.");
             List<Map<String, Object>> englishEvents = previewCompositeNest(
                     control, unreachable, target, alternatives, "en");
             assertThat(englishEvents).extracting(event -> event.get("kind"))
@@ -609,8 +614,28 @@ class BoundedPipelinePreviewIT {
         }
     }
 
+    private static void assertCompositeNestRefusal(
+            ControlPlane control, List<ControlPlane.PreviewDraft> drafts, String language,
+            Map<String, Object> expectedParams, String message, String solution) {
+        var response = control.previewResponse(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
+                drafts, language);
+        assertThat(response.statusCode()).as("preview refusal for %s: %s", language, response.body()).isEqualTo(400);
+        assertThat(response.headers().firstValue("content-type").orElse("")).startsWith("application/json");
+        assertThat(JsonReader.parse(response.body())).asInstanceOf(InstanceOfAssertFactories.MAP)
+                .containsEntry("code", "TS0490028")
+                .containsEntry("params", expectedParams)
+                .containsEntry("message", message)
+                .containsEntry("solution", solution);
+    }
+
     private static List<Map<String, Object>> previewCompositeNest(
             ControlPlane control, Path source, Path target, String relation, String language) {
+        return control.preview(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
+                compositeNestDrafts(source, target, relation, ""), language);
+    }
+
+    private static List<ControlPlane.PreviewDraft> compositeNestDrafts(
+            Path source, Path target, String relation, String key) {
         String sourceDraft = """
                 version: tapstate/v1
                 kind: source
@@ -635,17 +660,17 @@ class BoundedPipelinePreviewIT {
                     from: { c: case_fields, i: items }
                     root:
                       from: c
+                      %s
                       embed:
                         - { from: i, %s, as: array, path: items }
                 serve:
                   from: case_tree
                   sync:
                     - { id: preview_sync, source: preview_target }
-                """.formatted(relation);
-        return control.preview(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
-                List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
-                        new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
-                        new ControlPlane.PreviewDraft("target.tap.yml", targetYaml(target))), language);
+                """.formatted(key, relation);
+        return List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
+                new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                new ControlPlane.PreviewDraft("target.tap.yml", targetYaml(target)));
     }
 
     private static List<Map<String, Object>> previewCompositeAssociation(
