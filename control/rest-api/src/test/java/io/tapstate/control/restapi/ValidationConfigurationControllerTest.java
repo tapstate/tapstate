@@ -40,11 +40,11 @@ class ValidationConfigurationControllerTest {
                 ValidationMethod.COUNT, true, ValidationRunState.COMPLETED, Instant.EPOCH, Instant.EPOCH.plusSeconds(10),
                 null, 0, 64, 2, 0)));
         var budget = new ValidationMetadataBudget();
-        reports.beforeRead = () -> assertThat(budget.inUse()).isEqualTo(2);
+        reports.beforeRead = () -> assertThat(budget.inUse()).isOne();
         var controller = controller(store, reports, null, budget);
         var response = new MockHttpServletResponse() {
             @Override public jakarta.servlet.ServletOutputStream getOutputStream() {
-                assertThat(budget.inUse()).isEqualTo(2);
+                assertThat(budget.inUse()).isOne();
                 return super.getOutputStream();
             }
         };
@@ -63,14 +63,29 @@ class ValidationConfigurationControllerTest {
                 .isInstanceOf(BadRequestCodedException.class);
         var disconnected = new MockHttpServletResponse() {
             @Override public jakarta.servlet.ServletOutputStream getOutputStream() {
-                assertThat(budget.inUse()).isEqualTo(2);
+                assertThat(budget.inUse()).isOne();
                 throw new java.io.UncheckedIOException(new java.io.IOException("disconnected"));
             }
         };
         assertThatThrownBy(() -> controller.list("flow", "0", "20", false, disconnected))
                 .isInstanceOf(java.io.UncheckedIOException.class);
-        try (var first = budget.acquire(this); var second = budget.acquire(this); var third = budget.acquire(this)) {
-            assertThatThrownBy(() -> controller.list("flow", "0", "20", false, response))
+        assertThat(budget.inUse()).isZero();
+        verifyControlHeadroom(controller, reports, budget);
+    }
+
+    private static void verifyControlHeadroom(ValidationConfigurationController controller, StubReports reports,
+            ValidationMetadataBudget budget) throws Exception {
+        try (var first = budget.acquireRetained(controller); var second = budget.acquireRetained(controller)) {
+            reports.beforeRead = () -> {
+                try (var stop = budget.acquire(controller)) {
+                    assertThat(budget.inUse()).isEqualTo(4);
+                }
+            };
+            controller.list("flow", "0", "20", false, new MockHttpServletResponse());
+            assertThat(budget.inUse()).isEqualTo(2);
+        }
+        try (var first = budget.acquireRetained(controller); var second = budget.acquireRetained(controller); var third = budget.acquireWork(controller)) {
+            assertThatThrownBy(() -> controller.list("flow", "0", "20", false, new MockHttpServletResponse()))
                     .isInstanceOf(io.tapstate.core.common.TapstateException.class);
             assertThat(budget.inUse()).isEqualTo(3);
         }

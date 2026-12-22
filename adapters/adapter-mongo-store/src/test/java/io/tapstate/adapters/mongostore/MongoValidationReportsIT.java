@@ -567,6 +567,7 @@ class MongoValidationReportsIT {
 
             assertThat(fullCommands).as("list + batch latestSummaries stays constant across page size and unrelated data")
                     .hasSameSizeAs(smallCommands);
+            verifyReportCursorContinuation(f, created, reports);
             assertThat(f.tasks.list("flow",0,20,true).total()).isEqualTo(6);
             assertThat(f.tasks.list("flow",0,20).total()).isEqualTo(6);
             assertThat(reports.latestSummaries("flow",List.of(),ValidationMode.FULL)).isEmpty();
@@ -574,6 +575,25 @@ class MongoValidationReportsIT {
                     .isInstanceOf(io.tapstate.core.common.TapstateException.class);
             assertThatThrownBy(()->reports.latestSummaries("flow",Collections.nCopies(21,"task-0"),ValidationMode.FULL))
                     .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+    private static void verifyReportCursorContinuation(MongoValidationTaskStoreIT.Fixture f,
+            List<ValidationTaskStore.Create> created, ValidationReports reports) {
+        for (int index = 3; index < created.size(); index++) {
+            var extra = open(f, created.get(index).task(), "extra-" + index);
+            var known = retire(extra, ValidationRunState.STOPPED);
+            reports.mirror(new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null));
+        }
+        var batches = new ArrayList<Integer>();
+        MongoCommandObservation.CURSOR_BATCHES.set((name, size) -> {
+            if (name.endsWith(".validation_reports")) batches.add(size);
+        });
+        try {
+            var allIds = created.stream().map(command -> command.task().taskId()).toList();
+            assertThat(reports.latestSummaries("flow", allIds, ValidationMode.FULL)).containsOnlyKeys(allIds);
+            assertThat(batches).containsExactly(4, 1);
+        } finally {
+            MongoCommandObservation.CURSOR_BATCHES.remove();
         }
     }
     @Test void closeFenceRejectsANewRevisionOrAdmissionSinceTheDrainCheck() {

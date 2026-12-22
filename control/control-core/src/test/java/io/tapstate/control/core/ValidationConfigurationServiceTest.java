@@ -407,6 +407,32 @@ class ValidationConfigurationServiceTest {
         assertThat(closed.revision()).isEqualTo("5");
         assertThat(closeCalls).hasValue(1);
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void concurrentCloseReturnsOnlyTheStoredRevisionOfTheOriginalGeneration(boolean replaced) {
+        var comparison = comparison("a".repeat(64));
+        var store = new Store() {
+            private boolean closed;
+            @Override public Optional<Snapshot> read(String pipeline, String taskId) {
+                var generation = closed && replaced ? UUID.randomUUID() : GENERATION;
+                var task = new ValidationReportAdmission.Task("cluster", pipeline, taskId, generation);
+                var full = new Full(ValidationMethod.COUNT, 1,
+                        new ValidationSchedule.Interval(10, ValidationSchedule.Unit.MINUTES, Instant.EPOCH, "UTC"), !closed, 10);
+                return Optional.of(new Snapshot(task, closed ? 5 : 4, UUID.randomUUID(), comparison,
+                        new Settings(full, new Incremental(0, 10)), 1, UUID.randomUUID(), closed,
+                        new Mode(1, null), new Mode(1, null)));
+            }
+            @Override public Write disableSchedule(DisableSchedule command) {
+                closed = true;
+                return Write.CLOSED;
+            }
+        };
+        var result = service(store, new Probe(), ignored -> {}, null, ignored -> ValidationOperation.OwnerLease.UNKNOWN, null, null)
+                .close("alice", new ValidationConfigurationService.Close("flow", "task", GENERATION.toString(), "4", UUID.randomUUID().toString()));
+        assertThat(result.outcome()).isEqualTo(replaced ? "CONFLICT" : "ALREADY_CLOSED");
+        assertThat(result.revision()).isEqualTo(replaced ? null : "5");
+    }
+
     @Test void closeHandlesMissingTaskInvalidInputStoreRacesAndUnavailableStopProbe(){
         var comparison=comparison("a".repeat(64));
         var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);
@@ -433,19 +459,6 @@ class ValidationConfigurationServiceTest {
         };
         assertThat(service(scheduleConflictStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
                 .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("CONFLICT");
-
-        var scheduleClosedStore=new Store(){
-            @Override public Optional<Snapshot> read(String pipeline,String taskId){
-                var full=new ValidationTaskStore.Full(ValidationMethod.COUNT,1,
-                        new ValidationSchedule.Interval(10,ValidationSchedule.Unit.MINUTES,Instant.EPOCH,"UTC"),true,10);
-                return Optional.of(new Snapshot(task,4,UUID.randomUUID(),comparison,
-                        new ValidationTaskStore.Settings(full,new ValidationTaskStore.Incremental(0,10)),1,UUID.randomUUID(),false,
-                        new Mode(1,null),new Mode(1,null)));
-            }
-            @Override public Write disableSchedule(DisableSchedule command){return Write.CLOSED;}
-        };
-        assertThat(service(scheduleClosedStore,new Probe(),ignored->{},null,ignored->ValidationOperation.OwnerLease.UNKNOWN,null,null)
-                .close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",cmd)).outcome()).isEqualTo("ALREADY_CLOSED");
 
         var activeStore=new Store(){
             @Override public Optional<Snapshot> read(String pipeline,String taskId){

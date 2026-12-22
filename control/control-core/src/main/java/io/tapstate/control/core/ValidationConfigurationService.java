@@ -222,7 +222,7 @@ public final class ValidationConfigurationService {
         }
         long effectiveRevision=current.revision();
         if(current.settings().full().scheduleEnabled()){
-            var disabled=disableScheduleForClose(original,revision,command,effectiveRevision);
+            var disabled=disableScheduleForClose(original,revision,command);
             if(disabled!=null){
                 return disabled;
             }
@@ -234,13 +234,17 @@ public final class ValidationConfigurationService {
         }
         return finalizeClose(current,effectiveRevision,command);
     }
-    private Closed disableScheduleForClose(ValidationReportAdmission.Task original,long revision,UUID command,long effectiveRevision){
+    private Closed disableScheduleForClose(ValidationReportAdmission.Task original,long revision,UUID command){
         var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
         if(disabled==ValidationTaskStore.Write.APPLIED||disabled==ValidationTaskStore.Write.DUPLICATE){
             return null;
         }
         if(disabled==ValidationTaskStore.Write.CLOSED){
-            return new Closed(OUTCOME_ALREADY_CLOSED,original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
+            var stored = tasks.read(original.pipelineId(), original.taskId()).orElse(null);
+            if (stored != null && stored.closed() && original.equals(stored.task())) {
+                return new Closed(OUTCOME_ALREADY_CLOSED, original.generation().toString(),
+                        Long.toString(stored.revision()), command.toString(), true);
+            }
         }
         return new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
     }

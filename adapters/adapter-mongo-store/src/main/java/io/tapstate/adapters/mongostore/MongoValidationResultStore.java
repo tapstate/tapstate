@@ -80,7 +80,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         return admission.transaction(session->{
             var stages=MongoValidationListQuery.latest(clusterId,pipeline,List.copyOf(ids),mode);
             var result=new java.util.LinkedHashMap<String,Summary>();
-            try(var cursor=reports.withDocumentClass(RawBsonDocument.class).aggregate(session,stages).batchSize(ids.size()+1).iterator()){
+            // Bound raw cursor batches to 8 MiB alongside at most twenty 256 KiB tasks. Decode one header at a time.
+            try(var cursor=reports.withDocumentClass(RawBsonDocument.class).aggregate(session,stages).batchSize(4).iterator()){
                 while(cursor.hasNext()){
                     var summary=readSummary(cursor.next());
                     result.put(summary.reference().taskId(),summary);

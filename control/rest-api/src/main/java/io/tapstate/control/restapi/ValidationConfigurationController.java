@@ -59,12 +59,10 @@ class ValidationConfigurationController {
             @RequestParam(value="includeClosed",defaultValue="false") boolean includeClosed,
             HttpServletResponse response) throws IOException {
         var configuration = service();
-        var budget = budgets.getObject();
-        // One frame for the task page, another for the report cursor and decoded header.
-        try (var tasks = budget.acquire(response); var reports = budget.acquire(response)) {
+        // Keep the foreground slot available for a stop or an exact owner probe.
+        try (var frame = budgets.getObject().acquireWork(response)) {
             var page = input(() -> configuration.list(pipeline, offset, limit, includeClosed));
-            tasks.requireRetained(response);
-            reports.requireRetained(response);
+            frame.requireRetained(response);
             write(response, page);
         }
     }
