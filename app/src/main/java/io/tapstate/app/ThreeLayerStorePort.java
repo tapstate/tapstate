@@ -46,6 +46,16 @@ final class ThreeLayerStorePort implements StorePort {
         }
     }
 
+    void requireInitialJoinExport(String pipeline) {
+        active();
+        if (control == null || control.models() == null || control.scope().stateGeneration() != 1
+                || configuration.intents().load(pipeline).isPresent()
+                || configuration.cacheRecoveries().read(pipeline).isPresent()
+                || draftAuthoringScope(pipeline).filter(control.scope()::equals).isEmpty()
+                || configuration.bindings().cachePreparation().filter(binding -> business().equals(binding.businessScope())).isEmpty())
+            throw refused();
+    }
+
     io.tapstate.adapters.mongostore.MongoJoinResultStore requestJoinTarget(String step, String destination,
             io.tapstate.adapters.mongostore.JoinTargetAllocation authority) {
         active();

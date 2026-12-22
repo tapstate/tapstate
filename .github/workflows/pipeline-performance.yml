@@ -135,6 +135,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      scheduled: ${{ needs.eligibility.outputs.scheduled }}
       batches: ${{ steps.prepare.outputs.batches }}
       measurement_stop: ${{ steps.prepare.outputs.measurement_stop }}
     steps:
@@ -228,15 +229,26 @@ jobs:
       - name: Bind the Maven cache to the build inputs
         env:
           MAVEN_INPUTS: ${{ hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/setup-ci-maven.sh', 'benchmarks/actions_maven.py') }}
-        run: echo "CACHE_PREFIX=perf-maven-v2-${RUNNER_OS}-${RUNNER_ARCH}-${MAVEN_INPUTS}-" >> "$GITHUB_ENV"
+          SCHEDULED: ${{ needs.prepare.outputs.scheduled }}
+        run: |
+          if [[ "$SCHEDULED" == true ]]; then
+            MAVEN_INPUTS=$(printf '%s' "nightly-central-$MAVEN_INPUTS" | sha256sum | cut -d' ' -f1)
+          fi
+          echo "CACHE_PREFIX=perf-maven-v2-${RUNNER_OS}-${RUNNER_ARCH}-${MAVEN_INPUTS}-" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v5
         id: previous
         with:
           path: ${{ env.STORE }}
           key: ${{ env.CACHE_PREFIX }}bootstrap
           restore-keys: ${{ env.CACHE_PREFIX }}
+      - uses: ./.github/actions/restore-maven-dependencies
+        if: steps.previous.outputs.cache-matched-key == '' && needs.prepare.outputs.scheduled == 'true'
+        id: shared
+        with:
+          token: ${{ github.token }}
+          seed: performance-seed
       - uses: actions/cache/restore@v4
-        if: steps.previous.outputs.cache-matched-key == ''
+        if: steps.previous.outputs.cache-matched-key == '' && needs.prepare.outputs.scheduled != 'true'
         id: legacy
         with:
           path: ${{ env.LEGACY_REPOSITORY }}
@@ -253,8 +265,15 @@ jobs:
         id: seed
         env:
           WARM_KEY: ${{ steps.previous.outputs.cache-matched-key }}
-          LEGACY_HIT: ${{ steps.legacy.outputs.cache-hit }}
+          LEGACY_HIT: ${{ steps.legacy.outputs.cache-hit || steps.shared.outputs.cache-hit }}
+          SHARED_HIT: ${{ steps.shared.outputs.cache-hit }}
         run: |
+          if [[ "${{ needs.prepare.outputs.scheduled }}" == true && -z "$WARM_KEY" ]]; then
+            python3 -B .github/scripts/nightly-maven-releases.py configure "$MAVEN_HOME/conf/settings.xml" "$MAVEN_HOME/conf/settings.xml"
+          fi
+          if [[ "$SHARED_HIT" == 'true' ]]; then
+            LEGACY_REPOSITORY="$RUNNER_TEMP/performance-seed"
+          fi
           legacy=()
           if [[ "$LEGACY_HIT" == 'true' ]]; then
             legacy=(--legacy-hit)

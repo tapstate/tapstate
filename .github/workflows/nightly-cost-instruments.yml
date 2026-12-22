@@ -56,7 +56,12 @@ jobs:
           # setup-java registers the installed JDK in ~/.m2/toolchains.xml.
           distribution: temurin
           java-version: "21"
-          cache: maven
+          cache: ${{ github.event_name != 'schedule' && 'maven' || '' }}
+      - uses: ./.github/actions/restore-maven-dependencies
+        if: github.event_name == 'schedule'
+        with:
+          token: ${{ github.token }}
+          seed: nightly-m2
 
       - name: Run the cost instruments
         # The selector is a pattern rather than a list of names, so a bench added later runs here

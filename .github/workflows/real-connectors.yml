@@ -86,6 +86,9 @@ jobs:
           if-no-files-found: error
 
   connector-jars:
+    permissions:
+      contents: read
+      actions: read
     outputs:
       artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}
     needs: connector-plan
@@ -94,21 +97,28 @@ jobs:
     env:
       CONNECTOR_MODULES: mysql=connectors/mysql-connector,mongodb=connectors/mongodb-connector,postgres=connectors/postgres-connector,oracle=connectors/oracle-connector,sqlserver=connectors/mssql-connector,mongodb-atlas=connectors/mongodb-atlas-connector,aws-rds-mysql=connectors/aws-rds-mysql-connector
     steps:
-      - uses: actions/checkout@v4
+      - name: Load verified dependency tools from the workflow revision
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source-sha }}
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/download-maven-inputs
+            .github/scripts
+      - uses: ./.github/actions/download-maven-inputs
+        if: env.CONNECTOR_INPUT_MODE == 'upstream'
+        with:
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
+          artifact-id: ${{ inputs.maven-input-id }}
+          source-sha: ${{ inputs.source-sha }}
+          release-seed: connector-m2
       - name: Connector JDK compatible with its pinned Lombok
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-          cache: maven
-          cache-dependency-path: |
-            **/pom.xml
-            .github/scripts/connector-cache.sh
-            scripts/build-real-connectors.sh
-            .github/maven-settings-connectors.xml
       - name: Pin the connector Maven toolchain
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         env:
@@ -125,12 +135,11 @@ jobs:
           maven_home="$RUNNER_TEMP/apache-maven-$MAVEN_VERSION"
           echo "$maven_home/bin" >> "$GITHUB_PATH"
           echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
+          python3 -B .github/scripts/nightly-maven-releases.py configure "$maven_home/conf/settings.xml" "$maven_home/conf/settings.xml"
           "$maven_home/bin/mvn" --version
-      - name: Seed isolated connector dependencies
-        if: env.CONNECTOR_INPUT_MODE == 'upstream'
-        run: |
-          mkdir -p "$HOME/.m2/repository" "$RUNNER_TEMP/connector-m2"
-          rsync -a --exclude='/io/tapstate/' --exclude='/io/tapdata/' "$HOME/.m2/repository/" "$RUNNER_TEMP/connector-m2/"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-sha }}
       - name: Load connector branch resolver for a historical source
         if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha
         uses: actions/checkout@v4
@@ -219,9 +228,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/connector-m2/io/tapdata
           key: pdk-inputs-${{ runner.os }}-${{ steps.source.outputs.oss_sha }}-${{ steps.source.outputs.enterprise_sha }}-${{ hashFiles('.github/scripts/connector-cache.sh', 'scripts/build-real-connectors.sh', '.github/maven-settings-connectors.xml') }}
-      - name: Retain only third-party Maven dependencies
-        if: env.CONNECTOR_INPUT_MODE == 'upstream' && (always())
-        run: rsync -a --exclude='/io/tapstate/' --exclude='/io/tapdata/' "$RUNNER_TEMP/connector-m2/" "$HOME/.m2/repository/"
       - name: Prepare verified published connector inputs
         if: env.CONNECTOR_INPUT_MODE == 'release'
         env:

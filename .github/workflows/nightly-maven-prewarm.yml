@@ -20,5 +20,7 @@ jobs:
       contents: write
       actions: read
     uses: ./.github/workflows/maven-dependency-cache.yml
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
     with:
       mode: ${{ inputs.mode }}
