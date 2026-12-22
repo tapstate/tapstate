@@ -27,6 +27,8 @@ public final class WriteTableWitness {
             long ordinal = sequence.incrementAndGet();
             Path hold = file.resolveSibling("hold");
             boolean blocked = false;
+            boolean unconfirmed = false;
+            String selected = Files.exists(hold) ? Files.readString(hold) : "";
             for (var event : events) {
                 var row = switch (event) {
                     case TapInsertRecordEvent insert -> insert.getAfter();
@@ -38,7 +40,8 @@ public final class WriteTableWitness {
                         ? row.get("hospital_code") + "/" + row.get("case_no")
                         : row.getOrDefault("customer_id", row.get("id"));
                 if (key == null) throw new AssertionError("Missing root key on " + table.getId());
-                if (Files.exists(hold) && Files.readString(hold).equals(key.toString())) blocked = true;
+                if (selected.equals(key.toString())) blocked = true;
+                if (selected.equals("after:" + key)) unconfirmed = true;
                 batch.append(table.getId()).append(":").append(key).append('\t')
                         .append(writer).append('\t').append(ordinal).append('\n');
             }
@@ -50,6 +53,10 @@ public final class WriteTableWitness {
                 ObservedMongoConnector.awaitTailRelease(hold);
             }
             delegate.writeRecord(context, events, table, consumer);
+            if (unconfirmed) {
+                Files.writeString(file.resolveSibling("unconfirmed"), writer);
+                ObservedMongoConnector.awaitTailRelease(hold);
+            }
         };
     }
 

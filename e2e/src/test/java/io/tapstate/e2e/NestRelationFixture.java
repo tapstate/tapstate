@@ -284,7 +284,18 @@ final class NestRelationFixture implements AutoCloseable {
     record Cut(long head, long ack, long durable) {}
 
     Cut cut(String table) {
-        var offset = positions.consumerOffset(chain, consumer);
+        return cut(table, consumer);
+    }
+
+    Cut peerCut(String table, String id) {
+        var member = positions.pipelineMembership(id, "relations").get("_id", Document.class);
+        assertThat(member).containsEntry("chain", chain);
+        assertThat(member.getString("consumer")).isNotEqualTo(consumer);
+        return cut(table, member.getString("consumer"));
+    }
+
+    private Cut cut(String table, String identity) {
+        var offset = positions.consumerOffset(chain, identity);
         return new Cut(positions.largestSequence(chain, table),
                 sequence(offset.get("progress", Document.class), "sinkAckedByTable", table),
                 sequence(offset, "ringDoneThrough", table));

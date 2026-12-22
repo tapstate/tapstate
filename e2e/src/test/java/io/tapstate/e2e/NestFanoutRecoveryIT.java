@@ -26,6 +26,66 @@ class NestFanoutRecoveryIT {
         verify(Tiers.REAL_PROCESS, directory, true);
     }
 
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void correctDocumentsAndAnotherConsumerCannotConfirmAnOutstandingWrite(Tiers tier, @TempDir Path dir)
+            throws Exception {
+        try (var test = new NestRelationFixture(tier, dir)) {
+            test.seed();
+            test.sql("DELETE FROM payments WHERE payment_id='M1'");
+            test.prepare("cases, patients, hospital_data, visits, payments, patient_ext");
+            var definition = NestRelationFixture.example("case_documents")
+                    .replace("      write_mode: upsert", "      write_mode: upsert\n      execution: { parallelism: 4 }");
+            test.publish("case_documents", "cases", definition, false);
+            test.landed(6);
+            var peer = definition.replace("id: case_documents", "id: peer_cases")
+                    .replace("- source: documents", "- source: documents\n      rename: { prefix: peer_ }");
+            test.control.sourceRequest("POST", "/api/artifacts:apply", java.util.Map.of("resolveStored", true,
+                    "drafts", List.of(java.util.Map.of("source", "peer.tap.yml", "content", peer))), null, 200);
+            test.control.lifecycle("peer_cases", io.tapstate.core.lifecycle.LifecycleVerb.START);
+            Await.until("the independent reader to finish its snapshot", () -> {
+                var snapshot = test.control.snapshotTables("peer_cases");
+                return snapshot.size() == 6 && snapshot.values().stream()
+                        .allMatch(io.tapstate.core.lifecycle.TableSnapshot::landed);
+            }, () -> test.control.failure("peer_cases").toString());
+            assertThat(paid(test, 20)).isTrue();
+            var before = test.cut("payments");
+            long sequence = before.head() + 1;
+            int prior = test.writes().size();
+            var complete = new NestRelationFixture.Cut(sequence, sequence, sequence);
+            var hold = Files.writeString(dir.resolve("hold"), "after:H2/7");
+            try {
+                test.sql("INSERT INTO payments VALUES ('M1','N1',10)");
+                Await.until("both target rows and the other consumer to finish while the write is held",
+                        () -> Files.exists(dir.resolve("unconfirmed")) && paid(test, 30)
+                                && complete.equals(test.peerCut("payments", "peer_cases")),
+                        () -> test.rows() + " " + test.cut("payments") + " " + test.peerCut("payments", "peer_cases"));
+                var pending = test.cut("payments");
+                System.out.printf("%s correct targets, held=%s peer=%s writers=%s%n", tier, pending,
+                        test.peerCut("payments", "peer_cases"), test.writers("payments"));
+                assertThat(pending.head()).isEqualTo(sequence);
+                assertThat(pending.ack()).isLessThan(sequence);
+                assertThat(pending.durable()).isLessThan(sequence);
+            } finally {
+                Files.deleteIfExists(hold);
+            }
+            Await.until("the original consumer to settle without another input",
+                    () -> complete.equals(test.cut("payments")), () -> test.cut("payments").toString());
+            assertThat(paid(test, 30)).isTrue();
+            var writes = test.writes();
+            assertThat(writes.subList(prior, writes.size())).containsOnly("H1/7", "H2/7");
+        }
+    }
+
+    private boolean paid(NestRelationFixture test, long amount) {
+        var rows = test.rows();
+        if (rows.size() != 3) return false;
+        return rows.stream().filter(row -> "7".equals(row.get("case_no")))
+                .filter(row -> row.get("patient", org.bson.Document.class).get("paid") instanceof Number paid
+                        && paid.longValue() == amount)
+                .map(row -> row.getString("hospital_code")).sorted().toList().equals(List.of("H1", "H2"));
+    }
+
     private void verify(Tiers tier, Path dir, boolean takeover) throws Exception {
         try (var test = new NestRelationFixture(tier, dir)) {
             test.sql("CREATE TABLE roots (id INT PRIMARY KEY, group_no INT)");
