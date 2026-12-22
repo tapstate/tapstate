@@ -345,7 +345,7 @@
           }
         },
         "mode": {
-          "description": "Write mode for the parent stream, such as append-only or upsert.",
+          "description": "Omit for final-state synchronization. The legacy append mode is rejected.",
           "type": "string"
         },
         "trackKeyChanges": {

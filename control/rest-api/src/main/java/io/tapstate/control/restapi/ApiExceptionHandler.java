@@ -333,6 +333,7 @@ class ApiExceptionHandler {
                 NestErrorDefinitions.KEY_AMBIGUOUS,
                 NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
                 NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
+                NestErrorDefinitions.APPEND_MODE_REMOVED,
                 NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
                 NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
                 NestErrorDefinitions.ROLLUP_FIELD_CONFLICT)) {

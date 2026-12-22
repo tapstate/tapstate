@@ -48,6 +48,20 @@ class NestDiagnosticContractTest {
         }
     }
 
+    @Test void savedAppendRootsExplainTheMigrationInEachLocale() {
+        var definition = new TransformBody.Nest(null, null, new NestRoot("orders", List.of("id"), "append", null, null));
+        var failure = catchThrowableOfType(TapstateException.class,
+                () -> NestTopology.compile("p", "doc", definition, alias -> null));
+        var reported = PipelineFailures.of("p", failure);
+        assertThat(reported.code()).isEqualTo("TS0490045");
+        var catalog = MessageCatalog.bundled();
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var text = catalog.render(reported.code(), new HashMap<>(reported.params()), locale);
+            assertThat(text.message()).contains("root.mode", "append", "orders");
+            assertThat(text.solution()).contains("root.mode").doesNotContain("write_mode", "trackKeyChanges");
+        }
+    }
+
     @Test void conflictRemediesIdentifyTheOffendingIdentitySetting() {
         var catalog = MessageCatalog.bundled();
         var params = Map.<String, Object>of("alias", "cards", "table", "bank_cards", "path", "accounts.cards",
@@ -67,12 +81,12 @@ class NestDiagnosticContractTest {
     @Test void remainingDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = new ArrayList<TapstateErrorCode>();
         codes.addAll(List.of(NestError.values()));
-        assertThat(codes).hasSize(36);
+        assertThat(codes).hasSize(37);
         var canonicalOnly = Set.of(NestError.ROOT_HANDOVER_UNCONFIRMED,
                 NestError.UNSUPPORTED_KEY_TYPE, NestError.STATE_VALUE_NOT_SERIALIZABLE,
                 NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED, NestError.ROOT_DELETE_UNPROVEN,
                 NestError.ROW_KEY_COLLISION, NestError.ELEMENT_KEY_COLLISION,
-                NestError.OBJECT_CARDINALITY_VIOLATION);
+                NestError.OBJECT_CARDINALITY_VIOLATION, NestError.APPEND_MODE_REMOVED);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "nest." + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');

@@ -46,7 +46,7 @@ class AQuietNestTableResumesAfterRestartIT {
     }
 
     @Test
-    void appendRootPreservesEachChangeWhileTheReplicaIsAhead() throws Exception {
+    void retiredAppendRootIsRefusedAndTargetAppendStillReceivesTheFinalState() throws Exception {
         String uri = SharedMongo.replicaSetUrl("ahead_input");
         var input = EndpointAddress.uri(uri);
         try (var mongo = new MongoEndpoints(); var storage = PreparedNativeStore.create().retainingConnectorDirectory();
@@ -70,6 +70,13 @@ class AQuietNestTableResumesAfterRestartIT {
                         .replace("  primary_key: id", "  primary_key: id\n  write_mode: append");
                 control.apply(Map.of(SOURCE + ".tap.yml", source));
                 control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
+                var refused = control.applyExpectingRefusal(Map.of(SOURCE + ".tap.yml", source, PIPELINE + ".tap.yml", pipeline));
+                assertThat(refused.status()).isEqualTo(400);
+                assertThat(refused.code()).isEqualTo("TS0490045");
+                assertThat(refused.params()).containsEntry("rootAlias", "o");
+                assertThat(target.countDocuments()).isZero();
+                pipeline = pipeline.replace("      mode: append\n", "");
+                assertThat(pipeline).contains("write_mode: append");
                 String peer = "retaining_nest";
                 String peerView = "retaining_view";
                 var retained = definition
@@ -81,7 +88,7 @@ class AQuietNestTableResumesAfterRestartIT {
                         && control.snapshotTables(peer).values().stream().allMatch(TableSnapshot::landed),
                         () -> control.failure(peer).toString());
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
-                Await.until("the private append snapshot", WAIT, () -> target.countDocuments() >= 1
+                Await.until("the initial target snapshot", WAIT, () -> target.countDocuments() >= 1
                         && control.snapshotTables(PIPELINE).size() == 2
                         && control.snapshotTables(PIPELINE).values().stream().allMatch(TableSnapshot::landed),
                         () -> control.failure(PIPELINE) + " " + target.find().into(new java.util.ArrayList<>()));
@@ -114,13 +121,8 @@ class AQuietNestTableResumesAfterRestartIT {
                 var master = client.getDatabase(storage.masterDatabase());
                 master.runCommand(new Document("profile", 1).append("filter", new Document("ns",
                         storage.masterDatabase() + "." + VIEW).append("op", new Document("$in", List.of("insert", "update")))));
-                // Independent table readers can resume in either order. Observe the accepted changes
-                // in the private state before checking the corresponding writes in the target.
-                String stateNs = SystemCollections.CACHE_NEST_STATE.on(cache).getNamespace().getFullName();
-                cache.runCommand(new Document("profile", 1).append("filter",
-                        new Document("ns", stateNs).append("op", "update")));
                 control.lifecycle(PIPELINE, LifecycleVerb.RESUME);
-                Await.until("two ordered append outputs and their own confirmations", WAIT,
+                Await.until("both original inputs to be confirmed", WAIT,
                         () -> documents.consumerOffset(chain, consumer).getList("ringDoneThrough", Document.class)
                                 .stream().allMatch(entry -> entry.getLong("sequence") >= 0),
                         () -> control.failure(PIPELINE) + " " + target.find().into(new java.util.ArrayList<>()));
@@ -130,29 +132,11 @@ class AQuietNestTableResumesAfterRestartIT {
                         .map(doc -> doc.get("command", Document.class)).into(new java.util.ArrayList<>());
                 var changes = observed.stream().map(row -> row.get("u") instanceof Document u ? u : row)
                         .map(row -> row.get("$set") instanceof Document changeset ? changeset : row).toList();
-                var orders = cache.getCollection("system.profile").find(new Document("ns", stateNs)
-                                .append("command.u._id.placement.scope.pipelineId", PIPELINE)
-                                .append("command.u.state.kind", "root"))
-                        .sort(new Document("$natural", 1))
-                        .map(entry -> entry.get("command", Document.class).get("u", Document.class)
-                                .get("state", Document.class).get("payload", Document.class))
-                        .map(state -> List.of(state.get("rootOrder", Document.class).getLong("sequence"),
-                                state.getList("nodes", Document.class).getFirst().get("order", Document.class).getLong("sequence")))
-                        .into(new java.util.ArrayList<>());
-                long snapshot = io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ;
-                assertThat(orders).hasSize(2);
-                assertThat(orders.getFirst()).isIn(List.of(0L, snapshot), List.of(snapshot, 0L));
-                assertThat(orders.getLast()).containsExactly(0L, 0L);
-                assertThat(changes).hasSize(2);
-                for (int index = 0; index < 2; index++) {
-                    var version = orders.get(index);
-                    var change = changes.get(index);
-                    assertThat(change).containsEntry("id", 101L)
-                            .containsEntry("note", version.getFirst() == snapshot ? "original" : "edited");
-                    assertThat(change.getList("items", Document.class)).singleElement()
-                            .satisfies(item -> assertThat(item).containsEntry("id", 42L)
-                                    .containsEntry("qty", version.getLast() == snapshot ? 1L : 2L));
-                }
+                // A final-state root may fold intermediate versions or read an advanced replica.
+                assertThat(changes).isNotEmpty();
+                assertThat(changes.getLast()).containsEntry("id", 101L).containsEntry("note", "edited");
+                assertThat(changes.getLast().getList("items", Document.class)).singleElement()
+                        .satisfies(item -> assertThat(item).containsEntry("id", 42L).containsEntry("qty", 2L));
                 assertThat(initial).hasSize(1);
                 assertThat(target.find().first().getList("items", Document.class).getFirst()).containsEntry("qty", 2L);
             }
@@ -161,7 +145,7 @@ class AQuietNestTableResumesAfterRestartIT {
             try (var server = Tiers.REAL_PROCESS.launch(storage)) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
-                Await.until("append to resume from cold state", WAIT,
+                Await.until("the append target to resume from cold state", WAIT,
                         () -> control.state(PIPELINE).orElse(null) == PipelineState.RUNNING, () -> control.failure(PIPELINE).toString());
                 mongo.update(input, QUIET, Map.of("id", 42), Map.of("qty", 3));
                 Await.until("the next version to land once", WAIT, () -> log.countDocuments() > count
@@ -677,7 +661,7 @@ class AQuietNestTableResumesAfterRestartIT {
     }
 
     @Test
-    void appendRootRendersOrderedSharedLogChangesAndContinuesFromColdState(@TempDir Path plugins) throws Exception {
+    void removingTheRetiredRootModeAllowsSharedLogChangesAndColdRestart(@TempDir Path plugins) throws Exception {
         String uri = SharedMongo.replicaSetUrl("append_nest_input");
         var input = EndpointAddress.uri(uri);
         try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
@@ -696,6 +680,11 @@ class AQuietNestTableResumesAfterRestartIT {
                         "      from: o\n", "      from: o\n      mode: append\n"));
                 control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
                 control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri));
+                var refusal = control.applyExpectingRefusal(resources);
+                assertThat(refusal.status()).isEqualTo(400);
+                assertThat(refusal.code()).isEqualTo("TS0490045");
+                assertThat(refusal.params()).containsEntry("rootAlias", "o");
+                resources.put(PIPELINE + ".tap.yml", workspace(uri).get(PIPELINE + ".tap.yml"));
                 control.apply(resources);
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 Await.until("the snapshot root and child to land", WAIT, () -> {
@@ -724,7 +713,7 @@ class AQuietNestTableResumesAfterRestartIT {
             try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
-                Await.until("the append root to resume", WAIT,
+                Await.until("the corrected root to resume", WAIT,
                         () -> control.state(PIPELINE).filter(state -> state == PipelineState.RUNNING
                                 || state == PipelineState.FAILED).isPresent(), () -> control.failure(PIPELINE).toString());
                 assertThat(control.state(PIPELINE)).as("recovery outcome: %s", control.failure(PIPELINE))

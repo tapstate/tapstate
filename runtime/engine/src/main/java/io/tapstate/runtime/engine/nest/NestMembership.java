@@ -29,7 +29,7 @@ final class NestMembership {
             Map<String, Map<Object, Map<String, Object>>> references, boolean last) implements Serializable {}
 
     private record Change(NestStream stream, List<Object> oldKey, List<Object> key,
-            Map<String, Object> before, NestMember next) {}
+            Map<String, Object> before, NestMember next, boolean redrawOnly) {}
     private record Route(List<Object> key, List<List<Object>> parents) {}
 
     private final NestTopology topology;
@@ -147,7 +147,14 @@ final class NestMembership {
         var oldKey = tracked && before != null ? key(stream, before) : key;
         var current = row(stream, key);
         var old = key.equals(oldKey) ? current : row(stream, oldKey);
-        if (later(current, event) || later(old, event)) return null;
+        if (later(current, event) || later(old, event)) {
+            // The writer may be ahead of the sink. A replayed move still owes its old parents
+            // a redraw even if another move (or reuse of the key) has replaced the row.
+            // The log selects the affected tuples only. Build from the current registrations.
+            if (stream.isRoot() || event.op() == Op.READ) return null;
+            return new Change(stream, oldKey, key, before,
+                    new NestMember(event.src(), order, List.of(), event.after()), true);
+        }
         var physical = owner(stream, image);
         var prior = owner(stream, before);
         if (live(current) && !current.owner().isEmpty() && !physical.isEmpty() && !current.owner().equals(physical)) {
@@ -164,7 +171,7 @@ final class NestMembership {
             image = current.image();
         }
         return new Change(stream, oldKey, key, before, new NestMember(event.src(), order, physical,
-                NestKeys.isDeletion(event) ? null : image));
+                NestKeys.isDeletion(event) ? null : image), false);
     }
 
     private static boolean later(NestMember held, Envelope event) {
@@ -240,8 +247,9 @@ final class NestMembership {
             var change = check(stream, event);
             if (change != null) changes.add(change);
         }
-        for (var change : changes) checkLocalKeys(change);
+        for (var change : changes) if (!change.redrawOnly()) checkLocalKeys(change);
         for (var change : changes) {
+            if (change.redrawOnly()) continue;
             var stream = change.stream();
             if (!change.oldKey().equals(change.key()))
                 rows.save(address(stream, change.oldKey()), new NestMember(event.src(), change.next().order(), List.of(), null));

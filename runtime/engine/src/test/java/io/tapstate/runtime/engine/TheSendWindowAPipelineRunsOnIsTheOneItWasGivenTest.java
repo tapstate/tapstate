@@ -63,9 +63,7 @@ import org.junit.jupiter.api.Test;
  * that configured a window runs without it, and nothing anywhere says so.
  *
  * <p>Two sends is what a folded run costs: the first change goes out on its own leading edge, and what the
- * rest of them add up to goes out when the inputs run out. Six is what no window costs. The append run
- * takes the same long window and still costs six, which is what makes it a test of the root's mode rather
- * than of the number beside it.
+ * rest of them add up to goes out when the inputs run out. Six is what no window costs.
  */
 class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
 
@@ -300,15 +298,11 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
     }
 
     @Test
-    void anAppendRootIsNotFoldedHoweverLongTheWindowIs() {
-        member.getJet().newJob(job(NestSettings.defaults()
-                        .withSendWindow(documentNamespace(true), LONGER_THAN_THE_RUN), true))
-                .join();
-
-        assertThat(WRITTEN)
-                .describedAs("same window as the run above and the opposite answer: under append every send "
-                        + "is a new record, so a merged version is a row the reader never sees")
-                .hasSize(CHANGES);
+    void anAppendRootCannotStartEvenWithAnExplicitWindow() {
+        var settings = NestSettings.defaults().withSendWindow(documentNamespace(false), LONGER_THAN_THE_RUN);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> job(settings, true))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class).hasMessageContaining("TS0490045");
+        assertThat(WRITTEN).isEmpty();
     }
 
     // ---- the pipeline under test ------------------------------------------------------

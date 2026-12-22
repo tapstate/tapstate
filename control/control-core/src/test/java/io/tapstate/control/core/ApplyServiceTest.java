@@ -129,11 +129,24 @@ class ApplyServiceTest {
     }
 
     @Test
-    void publishingAnAppendNestLeavesAnOmittedTrackingSwitchOff() {
+    void aLegacyAppendNestStaysEditableButCannotBeValidatedOrPublished() {
         String append = nestPipeline(null).replace("key: [id]", "key: [id]\n      mode: append");
-        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(append)));
-
+        var batch = List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(append));
+        var legacy = new DslParser().parse(append);
+        store.saveAll(List.of(legacy));
+        service.apply("author", List.of(draft(NEST_SOURCE), draft(TGT_MG)));
         assertThat(stored("nested_orders")).contains("mode: append").doesNotContain("trackKeyChanges:");
+        var validation = service.validate(batch);
+        assertThat(validation.valid()).isFalse();
+        assertThat(validation.diagnostics()).containsExactly(
+                new ValidationDiagnostic("TS0490045", Map.of("rootAlias", "c")));
+        assertThatThrownBy(() -> service.plan(batch)).hasMessageContaining("TS0490045");
+        assertThatThrownBy(() -> service.apply("author", batch)).hasMessageContaining("TS0490045");
+        assertThatThrownBy(() -> service.planDraftPublication((PipelineResource) legacy))
+                .hasMessageContaining("TS0490045");
+        assertThat(stored("nested_orders")).contains("mode: append");
+        service.apply("author", nestBatch(null));
+        assertThat(stored("nested_orders")).doesNotContain("mode: append").contains("trackKeyChanges: true");
     }
 
     @Test

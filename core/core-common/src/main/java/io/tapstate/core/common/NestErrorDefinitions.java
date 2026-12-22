@@ -113,6 +113,9 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition OBJECT_CARDINALITY_VIOLATION =
             DEFINITIONS.define(44, Severity.ERROR, Set.of("embedPath", "rows"));
 
+    public static final ProductErrorDefinition APPEND_MODE_REMOVED =
+            DEFINITIONS.define(45, Severity.ERROR, Set.of("rootAlias"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

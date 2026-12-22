@@ -567,6 +567,7 @@ class ApiExceptionHandlerTest {
                 io.tapstate.core.common.NestErrorDefinitions.KEY_AMBIGUOUS,
                 io.tapstate.core.common.NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
                 io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
+                io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_REMOVED,
                 io.tapstate.core.common.NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
                 io.tapstate.core.common.NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
                 io.tapstate.core.common.NestErrorDefinitions.ROLLUP_FIELD_CONFLICT)) {

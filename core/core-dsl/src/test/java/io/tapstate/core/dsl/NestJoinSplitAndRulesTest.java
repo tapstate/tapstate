@@ -247,13 +247,13 @@ class NestJoinSplitAndRulesTest {
         NestTopologyRules.validateNest(refWithChildren, meta::get, false);
         NestTopologyRules.validateNest(refWithChildren, meta::get, true);
 
-        // TS0490012: append mode conflicts with key tracking
+        // TS0490045: append mode has been retired
         TransformBody.Nest appendTracked = new TransformBody.Nest(null, null,
                 new NestRoot("c", List.of("hospital_code", "case_no"), "append", Boolean.TRUE, List.of(
                         new Embed("p", Map.of("patient_key", "patient_key"), EmbedAs.OBJECT, "Patient",
                                 null, null, null, null, null))));
         assertNestError(appendTracked, alias -> null, false,
-                NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING.code());
+                NestErrorDefinitions.APPEND_MODE_REMOVED.code());
 
         // TS0490028: orOn alternative covering parentKey (superset)
         TransformBody.Nest orOnParent = new TransformBody.Nest(null, null,

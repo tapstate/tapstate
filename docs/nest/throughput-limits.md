@@ -42,10 +42,6 @@ changes a second sees. One taking 50 sees rather less, one taking 800 rather mor
 **A deletion is never folded.** It goes out immediately and ends the window, because the
 key it names can be gone before the window is.
 
-**An append root folds nothing at all.** There every send is a new record, so merging two
-versions would lose one rather than save a write. Under `mode: append` every change is
-sent on its own, whatever the window is set to.
-
 ## What a nest promises its reader
 
 **A nest emits a final-state changelog. It does not promise that every version is visible.**
@@ -61,9 +57,10 @@ same place whether it saw one version or ten.
 | another `nest` downstream, taking this output as a child table | yes - it converges on the same end state |
 | **an append-only target, or an audit that must see every version** | **no - not a supported combination** |
 
-If you need every version, set the root's `mode: append`, which turns folding off entirely
-for that nest. What this is judged on is that root's own mode and nothing else: a nest does
-not look downstream to work out whether something further along wanted every version.
+Existing definitions with `root.mode: append` fail validation and startup with
+`TS0490045`. Remove the root's `mode` and publish again to opt into final-state
+synchronization. The destination's `write_mode` is independent. If you need
+every intermediate version for an audit, keep that history outside Nest.
 
 ## The four limits
 
@@ -189,5 +186,4 @@ Raising the window folds more and caps a hot root lower, at the cost of a docume
 most that old when a reader looks. Lowering it towards zero removes the cap: the send rate
 of a hot root becomes its change rate.
 
-Two things the window cannot help with: limits 2, 3 and 4 above, and a root under
-`mode: append`, which is never folded.
+Changing the window has no effect on limits 2, 3 and 4 above.

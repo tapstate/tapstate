@@ -592,7 +592,7 @@ public final class NestDag {
         NestDeadLetter deadLetter = binding.deadLetter();
         ChainAxes axes = frontier == null ? null : frontier.axes();
         // The window is named per namespace in the settings, which is where everything a deployment sets
-        // about a nest is named. Append roots and a zero window must send every change, including
+        // about a nest is named. A zero window must send every change, including
         // changes arriving in the same drain.
         long windowMillis = binding.settings().sendWindowIn(spec.mapName());
         NestSendPolicy sending = topology.foldingAllowed() && windowMillis > 0

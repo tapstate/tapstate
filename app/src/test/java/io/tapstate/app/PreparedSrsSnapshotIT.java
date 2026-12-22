@@ -791,6 +791,19 @@ class PreparedSrsSnapshotIT {
                             .satisfies(item -> assertThat(item.row().after()).isEqualTo(latest));
                     assertThat(afterBlockedLookup.get()).isNull();
 
+                    var unchanged = consumers.progress(run.context()).orElseThrow();
+                    var otherKey = new ScopedNestReplicaLookups.Input(run, "source", f.chain(), "sales", "", table,
+                            input.floor(), input.keyVersion() + 1, input.rowKey(), input.preservedIdField());
+                    for (var wrong : List.of(
+                            new ScopedNestReplicaLookups.SnapshotInput(input, 1, table, ready.generation() + 1, 1, 16, 8192),
+                            new ScopedNestReplicaLookups.SnapshotInput(otherKey, 1, table, ready.generation(), 1, 16, 8192))) {
+                        var stale = new ScopedNestReplicaLookups(Map.of(), Map.of(owner, List.of(wrong)), null,
+                                Map.of(owner, tree.snapshotBranches()), Map.of(owner, 1));
+                        assertThatThrownBy(() -> stale.bindSnapshot(hz, tree.assembler()).read(List.of(root)))
+                                .isInstanceOfSatisfying(TapstateException.class,
+                                        failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+                        assertThat(consumers.progress(run.context())).contains(unchanged);
+                    }
                     var beforeFailure = controls.load(id).orElseThrow();
                     var orphaned = beforeFailure.beginWrite("job", new SrsReplicaControl.Write("orphaned", 103));
                     assertThat(controls.replace(beforeFailure, orphaned)).isTrue();
@@ -812,6 +825,105 @@ class PreparedSrsSnapshotIT {
                     .containsExactlyInAnyOrder("t1", table);
             assertThat(nextSequenceAfterRestart(f, table)).isEqualTo(101);
         });
+    }
+
+    @Test void fanOutResumesAtTheOriginalEventUntilEveryTargetWriterLands() throws Exception {
+        withFixture(99L, false, f -> {
+            var run = f.run;
+            var table = "t2";
+            var ring = SrsRingbuffer.ringName(f.chain(), table);
+            var log = f.stores.log();
+            var models = new LinkedHashMap<String, SrsModelKey>();
+            for (var name : List.of("t1", table)) {
+                var key = new SrsModelKey(f.chain(), name, run.cacheScope().cacheIncarnation(), 1, 0);
+                var shape = new SourceTable(name, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+                f.stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(f.chain(), name), shape, 0), f.capture);
+                models.put(name, key);
+            }
+            var store = f.stores.consumers();
+            var initial = store.progress(run.context()).orElseThrow();
+            assertThat(store.pinSnapshot(run.context(), run.membershipRevision(), initial.revision(),
+                    new SrsSnapshotPin(1, "seam", models), run.originalClaim())).isTrue();
+            var old = Map.<String, Object>of("id", 5, "amount", 20);
+            var changed = Map.<String, Object>of("id", 5, "amount", 30);
+            log.storeAll(ring, 100, List.of(new SrsLogRecord("opaque-z", Op.INSERT, 100, null, old, 0, f.capture, 1),
+                    new SrsLogRecord("opaque-a", Op.UPDATE, 101, old, changed, 0, f.capture, 1)));
+            var previous = new ChainPosition(new SourceOrder(1, 100), "opaque-z");
+            var tail = new ChainPosition(new SourceOrder(1, 101), "opaque-a");
+            var roster = List.of("one.A", "one.B", "one.C", "one.D", "two.A");
+            var factory = new ScopedSrsSinkAckFactory(Map.of(table, new ScopedSrsSinkAckFactory.Source(run, table),
+                    "t1", new ScopedSrsSinkAckFactory.Source(run, "t1")), "fanout");
+            var hz = member(log);
+            try (var authorization = ExecutionAuthorization.scoped(run.cacheScope(), f.domain.workloadClaims(run.cacheScope()),
+                    Duration.ofSeconds(2), System::nanoTime, () -> true)) {
+                hz.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+                hz.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
+                var claim = run.originalClaim();
+                factory.beginRun(hz, Map.of(table, roster, "t1", List.of("two.A")), claim);
+                var ack = factory.resolve(hz);
+                for (var writer : roster) ack.forWriter(writer).advance(table, previous, claim);
+                assertCut(store, run, table, previous);
+                ack.forWriter("one.C").advance(table, tail, claim);
+                for (var writer : List.of("one.A", "one.D", "two.A"))
+                    ack.forWriter(writer).bounded(table, tail.order(), claim);
+                var reports = store.progress(run.context()).orElseThrow().writerRun().progress().get(table);
+                assertThat(reports).containsOnlyKeys(roster);
+                assertThat(reports.get("one.C").lastTokened()).isEqualTo(tail);
+                for (var writer : roster) assertThat(reports.get(writer).durableThrough())
+                        .isEqualTo(writer.equals("one.B") ? previous.order() : tail.order());
+                assertCut(store, run, table, previous);
+            } finally {
+                hz.shutdown();
+            }
+            var claims = f.domain.workloadClaims(run.cacheScope());
+            var current = claims.read(run.originalClaim().key()).orElseThrow().claim();
+            var claim = WorkloadClaimFence.from(claims.advanceExecution(current, 1, Set.of(run.ownerNodeId())).orElseThrow());
+            var replacement = SrsConsumerRun.of(run.scope(), store.attach(run.context(), run.membershipRevision(),
+                    Set.of("t1", table), claim).orElseThrow());
+            assertThat(claim.executionGeneration()).isGreaterThan(run.executionGeneration());
+            try (var reopened = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "replay-it")) {
+                var durable = reopened.srs(run.cacheScope(), () -> {});
+                var restarted = member(durable.log());
+                try (var authorization = ExecutionAuthorization.scoped(run.cacheScope(), reopened.workloadClaims(run.cacheScope()),
+                        Duration.ofSeconds(2), System::nanoTime, () -> true)) {
+                    restarted.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+                    restarted.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, reopened);
+                    assertCut(durable.consumers(), run, table, previous);
+                    var recovery = new ScopedSrsReadCursorPublisherFactory(replacement, table).recoveryProgress(restarted);
+                    var reader = SrsRingReader.resumingAfter(new SrsRingbuffer(restarted.getRingbuffer(ring)),
+                            recovery.sequence().orElseThrow(), recovery.confirmed().orElseThrow(), ignored -> {}, ring, durable.log());
+                    assertThat(reader.fill((item, seq) -> {
+                        assertThat(seq).isEqualTo(101);
+                        assertThat(item.srcPos().token()).isEqualTo(tail.token());
+                        assertThat(item.before()).isEqualTo(old);
+                        assertThat(item.after()).isEqualTo(changed);
+                    }, 2)).isOne();
+                    var resumed = new ScopedSrsSinkAckFactory(Map.of(table, new ScopedSrsSinkAckFactory.Source(replacement, table),
+                            "t1", new ScopedSrsSinkAckFactory.Source(replacement, "t1")), "replayed");
+                    resumed.beginRun(restarted, Map.of(table, roster, "t1", List.of("two.A")), claim);
+                    assertThatThrownBy(() -> factory.resolve(restarted).forWriter("one.B")
+                            .bounded(table, tail.order(), run.originalClaim())).isInstanceOf(TapstateException.class);
+                    assertCut(durable.consumers(), replacement, table, previous);
+                    var ack = resumed.resolve(restarted);
+                    ack.forWriter("one.C").advance(table, tail, claim);
+                    for (var writer : List.of("one.A", "one.B", "one.D")) {
+                        ack.forWriter(writer).bounded(table, tail.order(), claim);
+                        assertCut(durable.consumers(), run, table, previous);
+                    }
+                    ack.forWriter("two.A").advance(table, tail, claim);
+                    assertCut(durable.consumers(), run, table, tail);
+                } finally {
+                    restarted.shutdown();
+                }
+            }
+            assertThat(nextSequenceAfterRestart(f, table, replacement)).isEqualTo(102);
+        });
+    }
+
+    private static void assertCut(SrsConsumerStore store, SrsConsumerRun run, String table, ChainPosition expected) {
+        var progress = store.progress(run.context()).orElseThrow();
+        assertThat(progress.cursor().sinkAckedByTable()).containsEntry(table, expected);
+        assertThat(progress.ringDoneThrough()).containsEntry(table, expected.order().seq());
     }
 
     @Test void aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog() throws Exception {
@@ -909,7 +1021,10 @@ class PreparedSrsSnapshotIT {
     }
 
     private static long nextSequenceAfterRestart(Fixture f, String table) {
-        var run = f.run;
+        return nextSequenceAfterRestart(f, table, f.run);
+    }
+
+    private static long nextSequenceAfterRestart(Fixture f, String table, SrsConsumerRun run) {
         var log = f.stores.log();
         String ringName = SrsRingbuffer.ringName(run.miningChainId(), table);
         var restarted = member(log);

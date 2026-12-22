@@ -112,6 +112,9 @@ final class DescCmd implements Callable<Integer> {
             return Validation.valid();
         } catch (DslException e) {
             return Validation.invalid(e.code(), e.args(), e.source(), e.line(), e.column());
+        } catch (io.tapstate.core.common.TapstateException e) {
+            if (!e.code().code().equals(io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_REMOVED.code())) throw e;
+            return Validation.invalid(e.code(), e.args(), null, 0, 0);
         } catch (UncheckedIOException e) {
             Throwable cause = e.getCause();
             return Validation.error(cause != null ? cause.getMessage() : e.getMessage());

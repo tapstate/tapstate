@@ -91,6 +91,12 @@ public final class NestTopologyRules {
      */
     public static void validate(
             Collection<Resource> batch, Map<String, List<DiscoveredTable>> tablesBySource) {
+        validate(batch, tablesBySource, batch.stream().map(Resource::id).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    /** A stored definition pulled into an unrelated publication must remain editable. */
+    public static void validate(Collection<Resource> batch, Map<String, List<DiscoveredTable>> tablesBySource,
+            Set<String> submitted) {
         Objects.requireNonNull(batch, "batch");
         Objects.requireNonNull(tablesBySource, "tablesBySource");
         Map<String, Resource> byId = new LinkedHashMap<>();
@@ -99,9 +105,25 @@ public final class NestTopologyRules {
         }
         for (Resource resource : batch) {
             if (resource instanceof PipelineResource pipeline) {
-                validatePipeline(pipeline, byId, tablesBySource);
+                validatePipeline(pipeline, byId, tablesBySource, submitted);
+            } else if (resource instanceof TransformResource transform && submitted.contains(resource.id())) {
+                requireSupportedMode(transform.body());
             }
         }
+    }
+
+    private static boolean retired(NestRoot root) {
+        return WriteMode.APPEND.yaml().equalsIgnoreCase(root.mode());
+    }
+
+    /** Check saved definitions without changing their canonical form or requiring table discovery. */
+    public static void requireSupportedMode(TransformBody body) {
+        if (body instanceof TransformBody.Nest nest) requireSupportedMode(nest.root(), NestTopologyRules::defaultErrorCode);
+    }
+
+    private static void requireSupportedMode(NestRoot root, Function<ProductErrorDefinition, TapstateErrorCode> errors) {
+        if (retired(root)) throw new TapstateException(errors.apply(NestErrorDefinitions.APPEND_MODE_REMOVED),
+                Map.of(ARG_ROOT_ALIAS, root.from()), null);
     }
 
     /** Validates one nest transform using the default error-code mapping. */
@@ -166,7 +188,7 @@ public final class NestTopologyRules {
     private static void validatePipeline(
             PipelineResource pipeline,
             Map<String, Resource> byId,
-            Map<String, List<DiscoveredTable>> tablesBySource) {
+            Map<String, List<DiscoveredTable>> tablesBySource, Set<String> submitted) {
         List<Step> steps = pipeline.transforms();
         if (steps == null || steps.isEmpty()) {
             return;
@@ -177,6 +199,7 @@ public final class NestTopologyRules {
             if (!(body instanceof TransformBody.Nest nest)) {
                 continue;
             }
+            if (retired(nest.root()) && !submitted.contains(pipeline.id())) continue;
             Map<String, FromRef> aliases = step.from() instanceof FromClause.Aliases mapped
                     ? mapped.aliases() : Map.of();
             validateNest(nest, alias -> resolver.resolve(aliases.get(alias)), false,
@@ -377,6 +400,7 @@ public final class NestTopologyRules {
 
         private Analysis analyze(TransformBody.Nest nest) {
             NestRoot root = nest.root();
+            requireSupportedMode(root, errorMapper);
             List<Embed> declared = childrenOf(root.embed());
             if (declared.isEmpty()) {
                 return new Analysis(null, List.of(), Map.of());
@@ -399,7 +423,6 @@ public final class NestTopologyRules {
             checkRollupOnReference(all);
 
             checkAlternativeLevelsAreLeaves(all);
-            checkAppendMode(root, all);
 
             Map<List<String>, AnalyzedNode> analyzed = new LinkedHashMap<>();
             for (TreeNode node : all) {
@@ -669,22 +692,6 @@ public final class NestTopologyRules {
                         Map.of(ARG_EMBED_PATH, renderPath(node.pathId),
                                 ARG_TABLE, tableNameOf(node.embed.from()),
                                 "children", String.join(", ", beneath)));
-            }
-        }
-
-        private void checkAppendMode(NestRoot root, List<TreeNode> all) {
-            if (!WriteMode.APPEND.yaml().equals(root.mode())) {
-                return;
-            }
-            for (TreeNode node : all) {
-                if (Boolean.TRUE.equals(node.embed.trackKeyChanges())) {
-                    throw error(NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
-                            Map.of(ARG_ROOT_ALIAS, root.from(), ARG_EMBED_PATH, renderPath(node.pathId)));
-                }
-            }
-            if (Boolean.TRUE.equals(root.trackKeyChanges())) {
-                throw error(NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
-                        Map.of(ARG_ROOT_ALIAS, root.from(), ARG_EMBED_PATH, ROOT_NAMESPACE));
             }
         }
 

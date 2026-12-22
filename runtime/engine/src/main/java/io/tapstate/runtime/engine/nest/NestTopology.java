@@ -16,7 +16,6 @@ import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.TransformBody;
-import io.tapstate.core.model.WriteMode;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -42,10 +41,7 @@ import java.util.function.Function;
  * <p>The tree is checked while it is compiled, and everything an author can get wrong is refused with a
  * code. A tree that compiles is one the runtime can assume is well formed.
  *
- * @param foldingAllowed whether two versions of one document may go out as one. False under an append
- *        root, where every send is a new record and merging two versions loses one rather than saving a
- *        write. It is read off the tree here because that is where the root's mode is known, and it
- *        decides how the assembler sends rather than what it assembles.
+ * @param foldingAllowed whether this topology permits combining updates to a document
  */
 public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, List<EmbedSlot> slots,
         List<NestLookup> lookups, boolean foldingAllowed, Map<String, SourceIdentity> sources) implements Serializable {
@@ -94,6 +90,9 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(nodeId, "nodeId");
         Objects.requireNonNull(tables, "tables");
+        NestTopologyRules.Analysis analysis = NestTopologyRules.analyze(
+                nest, alias -> toTableMeta(tables.apply(alias)), true, NestTopology::errorCode);
+
         NestRoot root = nest.root();
         List<Embed> declared = childrenOf(root.embed());
         if (declared.isEmpty()) {
@@ -101,9 +100,6 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             // folded is not a question it has.
             return new NestTopology(List.of(), List.of(), List.of(), List.of(), true);
         }
-
-        NestTopologyRules.Analysis analysis = NestTopologyRules.analyze(
-                nest, alias -> toTableMeta(tables.apply(alias)), true, NestTopology::errorCode);
 
         List<Node> top = new ArrayList<>();
         for (Embed embed : declared) {
@@ -344,7 +340,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             if (table != null) sources.put(stream.alias(), new SourceIdentity(table.name(), table.primaryKey()));
         }
         return new NestTopology(vertices, streams, slotsOf(pipelineId, nodeId, top), lookups,
-                !WriteMode.APPEND.yaml().equals(root.mode()), sources);
+                true, sources);
     }
 
     private static void addReferencedLookups(

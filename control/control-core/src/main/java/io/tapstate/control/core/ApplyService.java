@@ -438,7 +438,7 @@ public final class ApplyService {
         WriteKeyRules.validate(validationResources, discovered, (pipeline, definitions) ->
                 derivation.writesJoinOutput(pipeline, new SchemaDerivation.PublishedInputs(
                         definitions, observedModels, managedSource)));
-        NestTopologyRules.validate(validationResources, discovered);
+        NestTopologyRules.validate(validationResources, discovered, submittedIds);
         // Judged over the submitted resources and resolved against the whole candidate workspace.
         // The two differ on both sides here: the typed path's validation set is a reference closure
         // that reaches stored referrers, which must not be refused for an edit they were pulled into,

@@ -99,6 +99,10 @@ final class ValidateCmd implements Callable<Integer> {
         } catch (DslException e) {
             emitInvalid(e);
             return EXIT_INVALID;
+        } catch (io.tapstate.core.common.TapstateException e) {
+            if (!e.code().code().equals(io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_REMOVED.code())) throw e;
+            emitInvalid(e.code(), e.args(), null, 0, 0);
+            return EXIT_INVALID;
         } catch (UncheckedIOException e) {
             // a filesystem fault on user-supplied input (e.g. an unreadable artifact): render a
             // clean diagnostic rather than letting a raw stack trace reach the user boundary. A

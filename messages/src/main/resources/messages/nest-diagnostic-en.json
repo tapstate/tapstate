@@ -180,5 +180,9 @@
   "TS0490044": {
     "message": "The object embed {embedPath} matched {rows} live rows for one parent.",
     "solution": "Narrow the on conditions to match at most one row, or use as: array to keep all matches."
+  },
+  "TS0490045": {
+    "message": "Nest root {rootAlias} no longer supports root.mode: append.",
+    "solution": "Remove root.mode and republish the pipeline to synchronize final state. Use a target that updates by key. Intermediate versions may be combined."
   }
 }

@@ -111,15 +111,13 @@ rows arrive, find no parent, and are not shown anywhere.
 This is not the nest failing to follow the move - it is the nest reporting, faithfully,
 that the source's own rows are now orphaned. Nothing guesses that they meant to follow.
 
-## Append-only roots cannot track key changes
+## Upgrading a legacy root
 
-`root.mode: append` and `trackKeyChanges` are refused together, when the pipeline is
-checked, with `TS0490012`.
-
-A move has to hold a document back until the rows land, and holding changes back is the one
-thing an append-only root forbids: under append every change is a record of its own, so
-folding several into one loses the ones in between. The two cannot both be honoured, so the
-combination is refused rather than silently doing one of them.
+Nest no longer accepts `root.mode: append`, with or without key tracking. The old
+definition remains readable. Validation, publication and startup report `TS0490045`.
+Remove the root's `mode` and republish only if final-state synchronization meets
+your needs. Check that the destination updates by key. A target configured to
+append cannot recover intermediate versions that Nest combines.
 
 ## While a move is in flight
 

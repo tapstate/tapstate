@@ -179,10 +179,10 @@ class NestTreeWellFormednessTest {
                 List.of(policy)));
 
         assertThatThrownBy(() -> compile(tree))
-                .describedAs("moving a subtree holds emissions back, which is what append-only forbids")
+                .describedAs("the retired mode takes precedence over any tracking settings")
                 .isInstanceOf(TapstateException.class)
-                .hasMessageContaining("TS0490012")
-                .hasMessageContaining("embedPath=policies.claims");
+                .hasMessageContaining("TS0490045")
+                .hasMessageContaining("rootAlias=customer");
     }
 
     @Test
@@ -191,16 +191,18 @@ class NestTreeWellFormednessTest {
                 List.of(embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies",
                         List.of("policy_no")))));
 
-        assertThat(codeOf(tree)).isEqualTo(NestError.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING);
+        assertThat(codeOf(tree)).isEqualTo(NestError.APPEND_MODE_REMOVED);
     }
 
     @Test
-    void acceptsAnAppendOnlyRootThatTracksNothing() {
+    void rejectsAnAppendOnlyRootThatTracksNothing() {
         TransformBody.Nest tree = nest(new NestRoot("customer", List.of("customer_id"), "append", null,
                 List.of(embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies",
                         List.of("policy_no")))));
 
-        assertThat(compile(tree).assembler().partitionKey()).containsExactly("customer_id");
+        assertThat(codeOf(tree).code()).isEqualTo("TS0490045");
+        assertThat(codeOf(nest(new NestRoot("customer", List.of("customer_id"), "append", null, List.of()))).code())
+                .isEqualTo("TS0490045");
     }
 
     @Test

@@ -35,12 +35,16 @@ class NestMembershipTest {
 
     private static final class Cold<S> implements NestStore<S> {
         final Map<String, byte[]> data = new LinkedHashMap<>();
+        boolean interruptAfterRemove;
         @Override public void save(Object key, S state) { data.put(NestStateKeys.nameOf(key), NestStateEncoding.encode(state)); }
         @Override @SuppressWarnings("unchecked") public S load(Object key) {
             var bytes = data.get(NestStateKeys.nameOf(key));
             return bytes == null ? null : (S) NestStateEncoding.decode("fixture", bytes);
         }
-        @Override public void remove(Object key) { data.remove(NestStateKeys.nameOf(key)); }
+        @Override public void remove(Object key) {
+            data.remove(NestStateKeys.nameOf(key));
+            if (interruptAfterRemove) throw new IllegalStateException("interrupted after withdrawal");
+        }
         @Override public long count() { return data.size(); }
     }
 
@@ -64,6 +68,182 @@ class NestMembershipTest {
     }
     private static Map<String, Object> payment(int id, int amount, int number) {
         return row("physical", id, "payment", "K", "amount", amount, "number", number);
+    }
+
+    private final Cold<RootAssembly> assemblies = new Cold<>();
+    private final TestOutbox output = new TestOutbox(16);
+
+    private AssemblerProcessor reopenAssembler() throws Exception {
+        var assembler = new AssemblerProcessor(TREE.assembler(), TREE.slots(), assemblies, "doc")
+                .withOutputTargets(List.of(new NestBinding.OutputTarget("sink", "cases", "origin",
+                        List.of("hospital", "case"), List.of())));
+        assembler.init(output, new TestProcessorContext());
+        return assembler;
+    }
+
+    private void prepare(NestMembership step, int... patients) throws Exception {
+        var assembler = reopenAssembler();
+        feed(step, read("payments", payment(11, 20, 1)));
+        for (int i = 0; i < patients.length; i++) {
+            int patient = patients[i];
+            feed(step, read("patients", row("id", patient, "number", patient)));
+            var root = read("cases", row("hospital", i + 1, "case", 1, "patient", patient));
+            var result = deliver(step, assembler, output, root);
+            assertThat(result).singleElement().satisfies(doc -> assertThat(patientOf(doc))
+                    .containsEntry("payments", patient == 1 ? List.of(payment(11, 20, 1)) : List.of()));
+        }
+    }
+
+    @Test void replayAfterOneDeliveryRedrawsBothRootsWithoutAnotherInput() throws Exception {
+        var step = open();
+        prepare(step, 1, 1, 2);
+        var event = Envelope.update(1, "payments", payment(11, 20, 1), payment(11, 30, 1), null)
+                .withPosition(new ChainPosition(at(101), "opaque-101"));
+        var cursor = step.apply("payments", event);
+        var first = cursor.next();
+        assertThat(first.last()).isFalse();
+        assertThat(cursor.hasNext()).isTrue();
+        reopenAssembler().process(0, new TestInbox(List.of(Tuple2.tuple2(event, first))));
+        var partial = new ArrayList<Object>();
+        output.drainQueueAndReset(0, partial, false);
+        assertThat(partial).singleElement().satisfies(item -> {
+            var doc = (Envelope) item;
+            assertThat(doc.positions()).isEmpty();
+            assertThat(patientOf(doc)).containsEntry("payments", List.of(event.after()));
+        });
+        var replay = deliver(open(), reopenAssembler(), output, event);
+        assertThat(replay).extracting(doc -> doc.after().get("hospital")).containsExactlyInAnyOrder(1, 2);
+        assertThat(replay).allSatisfy(doc -> assertThat(patientOf(doc)).containsEntry("payments", List.of(event.after())));
+        assertThat(replay.getFirst().positions()).isEmpty();
+        assertThat(replay.getLast().positions()).isEqualTo(event.positions());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void registrationAheadOfDeliveryStillWithdrawsTheOriginalContribution(boolean reuse) throws Exception {
+        var step = open();
+        prepare(step, 1, 2, 3, 4);
+        var old = payment(11, 20, 1);
+        var middle = payment(11, 20, 2);
+        var latest = payment(reuse ? 12 : 11, 30, 3);
+        var first = (reuse ? Envelope.delete(1, "payments", old, null)
+                : Envelope.update(1, "payments", old, middle, null))
+                .withPosition(new ChainPosition(at(101), "opaque-z"));
+        var second = (reuse ? Envelope.insert(2, "payments", latest, null)
+                : Envelope.update(2, "payments", middle, latest, null))
+                .withPosition(new ChainPosition(at(102), "opaque-a"));
+        // The outbound channel accepted the first wave. Neither wave reached the target.
+        assertThat(feed(step, first)).hasSize(reuse ? 1 : 2);
+        assertThat(step.apply("payments", second).hasNext()).isTrue();
+        var resumed = open();
+        var assembler = reopenAssembler();
+        var ahead = new LinkedHashMap<>(rows.data);
+        var registered = new LinkedHashMap<>(links.data);
+        var withdrawals = deliver(resumed, assembler, output, first);
+        assertThat(rows.data).containsExactlyEntriesOf(ahead);
+        assertThat(links.data).containsExactlyEntriesOf(registered);
+        var arrivals = deliver(resumed, assembler, output, second);
+        assertThat(arrivals).extracting(doc -> doc.after().get("hospital"))
+                .containsExactlyInAnyOrderElementsOf(reuse ? List.of(3) : List.of(2, 3));
+        assertThat(arrivals.getLast().positions()).isEqualTo(second.positions());
+        assertThat(arrivals).allSatisfy(doc -> assertThat(patientOf(doc)).containsEntry("payments",
+                doc.after().get("hospital").equals(3) ? List.of(latest) : List.of()));
+        assertThat(withdrawals).extracting(doc -> doc.after().get("hospital")).containsExactlyInAnyOrderElementsOf(reuse ? List.of(1) : List.of(1, 2));
+        assertThat(withdrawals).allSatisfy(doc -> assertThat(patientOf(doc)).containsEntry("payments", List.of()));
+        assertThat(withdrawals.getLast().positions()).isEqualTo(first.positions());
+    }
+
+    @Test void aMoveReplayedBetweenRemovalAndRegistrationRepairsBothSides() throws Exception {
+        var step = open();
+        prepare(step, 1, 2, 3);
+        var move = Envelope.update(1, "payments", payment(11, 20, 1), payment(11, 20, 2), null)
+                .withPosition(new ChainPosition(at(101), "original"));
+        var count = links.count();
+        links.interruptAfterRemove = true;
+        assertThatThrownBy(() -> step.apply("payments", move)).hasMessage("interrupted after withdrawal");
+        assertThat(links.count()).isEqualTo(count - 1);
+        links.interruptAfterRemove = false;
+        var replay = deliver(open(), reopenAssembler(), output, move);
+        assertThat(replay).extracting(doc -> doc.after().get("hospital")).containsExactly(1, 2);
+        assertThat(patientOf(replay.getFirst())).containsEntry("payments", List.of());
+        assertThat(replay.getFirst().positions()).isEmpty();
+        assertThat(patientOf(replay.getLast())).containsEntry("payments", List.of(move.after()));
+        assertThat(replay.getLast().positions()).isEqualTo(move.positions());
+        assertThat(links.count()).isEqualTo(count);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void firstRegistrationReadsTheCurrentSubtreeOnEitherSideOfTheCut(boolean registered) throws Exception {
+        var step = open();
+        prepare(step, 1, 1, 3);
+        var former = row("hospital", 1, "case", 1, "patient", 1);
+        var patient = row("id", 9, "number", 7);
+        var changed = row("id", 9, "number", 8);
+        feed(step, read("patients", patient));
+        var payment1 = row("physical", 13, "payment", "X", "amount", 10, "number", 8);
+        var payment2 = row("physical", 14, "payment", "Y", "amount", 20, "number", 8);
+        for (var input : List.of(payment1, payment2)) assertThat(feed(step, read("payments", input))).isEmpty();
+        assertThat(feed(step, Envelope.update(1, "patients", patient, changed, null).withOrder(at(41)))).isEmpty();
+        assertThat(feed(open(), read("patients", patient))).isEmpty();
+        var move = Envelope.update(2, "cases", former, row("hospital", 1, "case", 1, "patient", 9), null)
+                .withPosition(new ChainPosition(at(101), "new-patient"));
+        if (registered) assertThat(open().apply("cases", move).hasNext()).isTrue();
+        assertThat(output.queue(0)).isEmpty();
+        var result = deliver(open(), reopenAssembler(), output, move);
+        assertThat(result).singleElement().satisfies(doc -> {
+            assertThat(doc.after()).containsEntry("hospital", 1);
+            assertThat(patientOf(doc)).containsEntry("number", 8);
+            assertThat(patientOf(doc).get("payments")).asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.LIST)
+                    .containsExactlyInAnyOrder(payment1, payment2);
+            assertThat(doc.positions()).isEqualTo(move.positions());
+        });
+        var oldNumber = row("physical", 15, "payment", "Z", "amount", 5, "number", 7);
+        assertThat(feed(open(), Envelope.insert(3, "payments", oldNumber, null).withOrder(at(102)))).isEmpty();
+        assertThat(feed(open(), Envelope.delete(4, "payments", payment1, null).withOrder(at(103))))
+                .extracting(NestMembership.Update::key).containsExactly(List.of(1, 1));
+    }
+
+    @Test void replayAtTheConflictCutStillRefusesBothLiveRowsBeforeDelivery() throws Exception {
+        var tree = NestTopology.compile("p", "doc", nest("cases", List.of("id"),
+                keyed(embed("patients", "number", "number", EmbedAs.OBJECT, "patient", null), List.of("id"))),
+                name -> new NestTable(name, List.of("id")));
+        java.util.function.Supplier<NestMembership> owner = () -> new NestMembership(tree, rows, links,
+                NestSettings.defaults(), ignored -> new HeapNestStore<>());
+        var step = owner.get();
+        var patient = row("id", 1, "number", 7);
+        var other = row("id", 2, "number", 7);
+        var assembler = new AssemblerProcessor(tree.assembler(), tree.slots(), assemblies, "doc");
+        assembler.init(output, new TestProcessorContext());
+        feed(step, read("patients", patient));
+        var root = read("cases", row("id", 9, "number", 7));
+        assertThat(patientOf(deliver(step, assembler, output, root).getFirst())).isEqualTo(patient);
+        var change = Envelope.insert(1, "patients", other, null).withOrder(at(41));
+        var saved = new LinkedHashMap<>(assemblies.data);
+        assertThat(step.apply("patients", change).hasNext()).isTrue();
+        for (int i = 0; i < 2; i++) {
+            var cold = new AssemblerProcessor(tree.assembler(), tree.slots(), assemblies, "doc");
+            cold.init(output, new TestProcessorContext());
+            assertThatThrownBy(() -> deliver(owner.get(), cold, output, change))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(NestError.OBJECT_CARDINALITY_VIOLATION));
+            assertThat(output.queue(0)).isEmpty();
+            assertThat(assemblies.data).containsExactlyEntriesOf(saved);
+        }
+        var removal = Envelope.delete(2, "patients", patient, null).withOrder(at(42));
+        assertThat(patientOf(deliver(owner.get(), assembler, output, removal).getFirst())).isEqualTo(other);
+    }
+
+    @Test void theGeneralPathAlsoRejectsAppendBeforeRegisteringAnything() {
+        var nest = nest(new io.tapstate.core.model.NestRoot(
+                "cases", List.of("hospital", "case"), "append", null,
+                List.of(keyed(embed("patients", "id", "patient", EmbedAs.OBJECT, "patient", null,
+                        keyed(embed("payments", "number", "number", EmbedAs.ARRAY, "payments", null),
+                                List.of("payment"))), List.of("id")))));
+        assertThatThrownBy(() -> NestTopology.compile("p", "doc", nest, alias -> {
+            throw new AssertionError("must not request metadata");
+        })).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(NestError.APPEND_MODE_REMOVED));
     }
 
     @Test void oneProjectionDrivesSharedObjectsFlatFieldsAndIndependentTotals() throws Exception {

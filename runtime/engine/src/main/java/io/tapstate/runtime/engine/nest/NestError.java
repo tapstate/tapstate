@@ -103,10 +103,9 @@ public enum NestError implements TapstateErrorCode {
      */
     CHAIN_AXIS_LIMIT_EXCEEDED(NestErrorDefinitions.CHAIN_AXIS_LIMIT_EXCEEDED),
 
-    /**
-     * Checking the tree: an append-only root cannot also track structural key changes, because moving a
-     * subtree has to hold emissions back until it lands, and holding them back is what append-only forbids.
-     */
+    APPEND_MODE_REMOVED(NestErrorDefinitions.APPEND_MODE_REMOVED),
+
+    /** Retained to render failures recorded before the removal of append roots. */
     APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING(NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING),
 
     /** Checking the tree: a nest may not pass its snapshot reads straight to the sink, unassembled. */
