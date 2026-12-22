@@ -749,9 +749,11 @@ class ScopedPipelineActuationOwnershipTest {
         var owner = ownership();
         doAnswer(call -> {
             var contender = new FutureTask<>(() -> {
-                assertThatThrownBy(() -> owner.controlForStoppedDelete(scope(2), Duration.ofSeconds(5)))
+                var otherGeneration = scope(2);
+                var timeout = Duration.ofSeconds(5);
+                assertThatThrownBy(() -> owner.controlForStoppedDelete(otherGeneration, timeout))
                         .isInstanceOf(TapstateException.class);
-                assertThatThrownBy(() -> owner.controlAfterPass(FIRST, false, Duration.ofSeconds(5)))
+                assertThatThrownBy(() -> owner.controlAfterPass(FIRST, false, timeout))
                         .isInstanceOf(TapstateException.class);
                 return true;
             });
