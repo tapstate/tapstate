@@ -294,6 +294,8 @@ public enum SystemCollections {
             new IndexSpec(List.of("_id.scope.clusterId","_id.scope.bindingVersion","_id.scope.cacheIncarnation","_id.scope.pipelineId","_id.scope.stateGeneration"),false,"sink_preparation_scope")),
     CAPTURE_PREPARATIONS("capture_preparations", Database.CONFIG, MongoCaptureStatePreparations.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("_id.clusterId","_id.bindingVersion","_id.capture"),false,"capture_preparation_history")),
+    CAPTURE_CANCELLATIONS("capture_cancellations", Database.CONFIG, MongoCaptureStatePreparations.class, Strategy.MIGRATED, 1),
+    CACHE_CAPTURE_CANCELLATION_RECEIPTS("capture_cancellation_receipts", Database.CACHE, MongoCaptureCachePreparations.class, Strategy.MIGRATED, 1),
     CACHE_SNAPSHOT_ORDERS("snapshot_orders",Database.CACHE,MongoSnapshotStateStore.class,Strategy.MIGRATED,1),
     CACHE_SNAPSHOT_COUNTS("snapshot_counts",Database.CACHE,MongoSnapshotStateStore.class,Strategy.MIGRATED,1,
             new IndexSpec(List.of("_id.scope"),false,"snapshot_scope")),

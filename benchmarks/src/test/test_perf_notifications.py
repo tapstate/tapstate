@@ -178,17 +178,16 @@ class NotificationTest(unittest.TestCase):
             for expected in ("2026-11-22", "42 \u5206\u949f",
                              "\u8ba1\u5212 12 \u9879 · \u6210\u529f 7 \u9879 · \u8fd0\u884c\u5931\u8d25 4 \u9879 · \u672a\u8fd0\u884c 1 \u9879",
                              "\u53ef\u6bd4 6 \u9879 · \u7591\u4f3c\u56de\u9000 4 \u9879 · \u4e0d\u53ef\u6bd4 1 \u9879 · \u4e0d\u53ef\u7528 5 \u9879",
-                             "batch summary missing or unreadable", "**\u8fd0\u884c\u5931\u8d25\u793a\u4f8b** `basic`",
-                             "load · different target keys", "**\u7591\u4f3c\u56de\u9000\u793a\u4f8b** `operators` `memory`",
-                             "100 → 130 ns (+30.0%)"):
+                             "\u6279\u6b21\u6c47\u603b\u7f3a\u5931\u6216\u65e0\u6cd5\u8bfb\u53d6", "**\u8fd0\u884c\u5931\u8d25\u793a\u4f8b** \u590d\u5236 · \u5168\u91cf · \u6a21\u62df\u6e90\u57fa\u7ebf · \u6807\u51c6\u89c4\u6a21",
+                             "\u52a0\u8f7d · \u76ee\u6807\u952e\u4e0d\u4e00\u81f4", "**\u7591\u4f3c\u56de\u9000\u793a\u4f8b** \u590d\u5236 · \u5168\u91cf · \u57fa\u7840 · \u5bbd\u8868",
+                             "100 → 130 \u7eb3\u79d2 (+30.0%)"):
                 self.assertIn(expected, text)
             self.assertEqual("https://github.com/example/repo/actions/runs/211/attempts/1",
                              action["actions"][0]["url"])
-            self.assertEqual("\u67e5\u770b Actions \u8be6\u60c5", action["actions"][0]["text"]["content"])
+            self.assertEqual("\u67e5\u770b\u8fd0\u884c\u8be6\u60c5", action["actions"][0]["text"]["content"])
             self.assertEqual(1, text.count("**\u8fd0\u884c\u5931\u8d25\u793a\u4f8b**"))
             self.assertEqual(1, text.count("**\u7591\u4f3c\u56de\u9000\u793a\u4f8b**"))
-            for case_id in (CASE_IDS[0], CASE_IDS[4]):
-                self.assertIn(notifications.short(report["case_context"][case_id]["scenario"], 72), text)
+            self.assertNotRegex(text, "[A-Za-z]")
             self.assertLess(len(text), 650)
             self.assertIn("observed-java-out-of-memory", summary)
             self.assertIn("observed-op-oom-kill", summary)
@@ -286,7 +285,11 @@ class NotificationTest(unittest.TestCase):
                 actions_watch.prepare_test(output, REPOSITORY, performance["id"], None)
 
             body = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
-            self.assertIn("**Primary comparisons complete** 2/2", body)
+            self.assertIn("**\u4e3b\u6bd4\u5bf9\u5b8c\u6210** 2/2", body)
+            self.assertIn("**\u5168\u91cf** 1/1", body)
+            self.assertIn("**\u589e\u91cf** \u53c2\u8003\u5339\u914d 1/1 · \u5b8c\u6210\u6bd4\u5bf9 1/1", body)
+            self.assertIn("**\u53ef\u81ea\u52a8\u5224\u5b9a\u56de\u9000** 1/2", body)
+            self.assertNotRegex(body, "[A-Za-z]")
             self.assertNotIn("\u6bd4\u8f83\u4e0d\u53ef\u7528", body)
             self.assertIn("| Primary comparisons complete | 2/2 |", actions_report.summary(report, REPOSITORY))
 
@@ -526,7 +529,7 @@ class NotificationTest(unittest.TestCase):
                 self.assertEqual(send, (output / "card.json").exists())
                 if send:
                     content = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
-                    self.assertIn("exceeded its deadline" if index == 0 else "**\u6062\u590d** \u6d41\u7a0b", content)
+                    self.assertIn("\u6027\u80fd\u6d4b\u8bd5\u8d85\u65f6" if index == 0 else "**\u6062\u590d** \u6d41\u7a0b", content)
                     with patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')):
                         actions_watch.send(output, "https://example.invalid")
                     state = catalog.read_json(output / "state.json")
@@ -603,7 +606,7 @@ class NotificationTest(unittest.TestCase):
                         self.assertEqual([status], [slot["status"] for slot in state["settled_slots"].values()])
                     else:
                         card = catalog.read_json(output / "card.json")
-                        self.assertIn("Report for this attempt missing", card["card"]["elements"][0]["content"])
+                        self.assertIn("\u672c\u6b21\u8fd0\u884c\u7f3a\u5c11\u62a5\u544a", card["card"]["elements"][0]["content"])
 
     def test_archive_disappearance_rechecks_inventory_and_first_upload(self):
         nightly, original, now = scheduled(21)
@@ -731,6 +734,38 @@ class NotificationTest(unittest.TestCase):
         self.assertIn("steps.notification-intent.outcome == 'success'", send)
         self.assertIn("steps.health.outcome == 'success'", send)
 
+    def test_card_translates_failures_and_keeps_unrecognized_diagnostics_in_the_report(self):
+        case = "js.snapshot.basic.large"
+        report = {"selected_ids": [case], "case_counts": {"failed": 1}, "errors": [
+            {"reason": "Maven preparation failed (Maven Central returned HTTP 429 during dependency resolution)"}]}
+        health = {"status": "reported", "report": report, "due_at": "2026-12-21T01:06:00+08:00"}
+        failure = {"kind": "execution", "case_id": case, "stage": "initial-state",
+                   "context": {"suites": ["operators"], "scenario": "Run a script"},
+                   "reason": "could not read the status of perf_copy: expected HTTP 200, got 500 - raw detail"}
+        for reason, expected in ((failure["reason"], "\u8bfb\u53d6\u4efb\u52a1\u72b6\u6001\u5931\u8d25\uff08\u72b6\u6001\u7801 500\uff09"),
+                                 ("unexpected driver detail", "\u8bf7\u67e5\u770b\u8fd0\u884c\u8be6\u60c5")):
+            with self.subTest(reason=reason):
+                card = notifications.card(health, [dict(failure, reason=reason)], "https://example.com")
+                text = card["card"]["elements"][0]["content"]
+                self.assertIn("\u4f9d\u8d56\u4e0b\u8f7d\u88ab\u9650\u6d41\uff08\u72b6\u6001\u7801 429\uff09", text)
+                self.assertIn("\u811a\u672c · \u5168\u91cf · \u57fa\u7840 · \u5927\u89c4\u6a21", text)
+                self.assertIn(expected, text)
+                self.assertNotRegex(text, "[A-Za-z]")
+
+    def test_case_names_distinguish_join_profiles_and_unknown_cases_without_raw_text(self):
+        cases = ["join.live.basic.standard", "join.live.late-dimension.standard", "future.live.basic.standard"]
+        report = {"selected_ids": cases}
+        names = [notifications.case_label(case, report) for case in cases]
+        self.assertEqual(["\u5173\u8054 · \u5b9e\u65f6\u589e\u91cf · \u57fa\u7840 · \u6807\u51c6\u89c4\u6a21", "\u5173\u8054 · \u5b9e\u65f6\u589e\u91cf · \u7ef4\u8868\u8fdf\u5230 · \u6807\u51c6\u89c4\u6a21",
+                          "\u6d4b\u8bd5\u6e05\u5355\u7b2c 3 \u9879"], names)
+
+    def test_missing_basic_and_missing_performance_identify_the_missing_run(self):
+        for status, message in (("missing-basic", "\u672a\u627e\u5230\u5339\u914d\u7684\u57fa\u7840\u6d4b\u8bd5"),
+                                ("missing-handoff", "\u6027\u80fd\u6d4b\u8bd5\u672a\u542f\u52a8")):
+            health = {"status": status, "due_at": "2026-12-21T01:06:00+08:00"}
+            card = notifications.card(health, [], "https://example.com")
+            self.assertIn(message, card["card"]["elements"][0]["content"])
+
     def test_one_formal_comparison_gap_creates_a_delivery_without_a_regression(self):
         case_id = "filter.snapshot.basic.large"
         report = {"errors": [], "case_counts": {"completed": 1}, "selected_ids": [case_id],
@@ -742,9 +777,14 @@ class NotificationTest(unittest.TestCase):
         health = {"status": "reported", "report": report, "due_at": "2026-12-07T01:06:00+08:00"}
         active, _ = notifications.signals(health)
         self.assertEqual({f"comparison-gap:{case_id}"}, set(active))
-        card = json.dumps(notifications.card(health, list(active.values()), "https://example.com"))
-        self.assertIn("Comparison gaps 1", card)
-        self.assertIn("Regression assessment unavailable", card)
+        card = notifications.card(health, list(active.values()), "https://example.com")["card"]["elements"][0]["content"]
+        self.assertIn("\u65e0\u6cd5\u6bd4\u5bf9 1", card)
+        self.assertIn("\u6682\u65e0\u53ef\u81ea\u52a8\u5224\u5b9a\u7684\u7528\u4f8b", card)
+        report["snapshot_coverage"][case_id]["reasons"].extend(["environment-mismatch", "unknown-cause"])
+        active, _ = notifications.signals(health)
+        text = notifications.card(health, list(active.values()), "https://example.com")["card"]["elements"][0]["content"]
+        self.assertIn("\u7f3a\u5c11\u5339\u914d\u7684\u53c2\u8003\u6570\u636e · \u6d4b\u8bd5\u73af\u5883\u4e0d\u5339\u914d · \u8bf7\u67e5\u770b\u8fd0\u884c\u8be6\u60c5", text)
+        self.assertNotIn("unknown-cause", text)
         report["snapshot_coverage"][case_id].update(comparable=True, complete=True, reasons=[])
         self.assertEqual({}, notifications.signals(health)[0])
 
@@ -781,11 +821,11 @@ class NotificationTest(unittest.TestCase):
             return tags.setdefault(tag, (value, sha))
 
         cases = (
-            (20, (175, 180), {}, "completion_nanos"),
-            (21, (175, 180), {}, "completion_nanos"),
-            (22, (100, 100), {"failures": True}, "different target keys"),
+            (20, (175, 180), {}, "\u5b8c\u6210\u8017\u65f6"),
+            (21, (175, 180), {}, "\u5b8c\u6210\u8017\u65f6"),
+            (22, (100, 100), {"failures": True}, "\u76ee\u6807\u952e\u4e0d\u4e00\u81f4"),
             (23, (100, 100), {"baseline_memory": memory_observation(40, 5),
-                             "observed_memory": memory_observation(70, 15)}, "rss_"),
+                             "observed_memory": memory_observation(70, 15)}, "\u5185\u5b58"),
             (24, (100, 100), {}, "\u6267\u884c"),
         )
         webhook = "https://example.invalid/webhook"
@@ -918,7 +958,7 @@ class NotificationTest(unittest.TestCase):
             self.assertEqual("accepted", actions_delivery.deliver_one(REPOSITORY, repository, run_id,
                                                                       "https://example.invalid",
                                                                       now + timedelta(minutes=20)))
-            self.assertIn("Report for this attempt missing", send.call_args.args[0].data.decode())
+            self.assertIn("\u672c\u6b21\u8fd0\u884c\u7f3a\u5c11\u62a5\u544a", json.loads(send.call_args.args[0].data)["card"]["elements"][0]["content"])
 
     def test_uncertain_alert_allows_an_independent_alert_and_clears_on_healthy_evidence(self):
         nightly, run, now = scheduled(21)
@@ -1048,7 +1088,7 @@ class NotificationTest(unittest.TestCase):
             self.assertEqual({"pressure-regression"}, {item["kind"] for item in updates})
             self.assertNotIn(f"pressure-regression:{cdc}", state)
             text = notifications.card(health, updates, "https://example.invalid")["card"]["elements"][0]["content"]
-            self.assertIn("CDC pressure regressions 1", text)
+            self.assertIn("\u589e\u91cf\u538b\u529b\u56de\u9000 1", text)
 
     def test_banking_snapshot_rate_shows_confirmed_roots_per_second(self):
         row = {"case_id": "nest.snapshot.banking.deep", "mode": "snapshot", "status": "completed",
@@ -1117,7 +1157,7 @@ class NotificationTest(unittest.TestCase):
             late_report = raw_results(root / "prior-report", older_nightly, complete, {CASE_IDS[4]: (130, 132)}, self.cases)
             state = {"active": {}, "updated_at": now.isoformat()}
             for index, (run, expected) in enumerate((
-                (queued, "Performance handoff missing"), (complete, "\u7591\u4f3c\u56de\u9000\u793a\u4f8b"), (complete, None),
+                (queued, "\u6027\u80fd\u6d4b\u8bd5\u672a\u542f\u52a8"), (complete, "\u7591\u4f3c\u56de\u9000\u793a\u4f8b"), (complete, None),
             )):
                 output = root / f"poll-{index}"
                 with patch.object(actions_watch, "api", side_effect=[

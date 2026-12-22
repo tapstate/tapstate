@@ -32,6 +32,7 @@ import java.util.Set;
 class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(90);
+    private static final int INDEX_SAMPLE_ROWS = 240;
 
     private static final long SEEDED_ROWS = 5;
     private static final String COLLECTION = "orders";
@@ -196,6 +197,9 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
             MongoCollection<Document> index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(stored);
             Document directFilter = new Document("_id.scope.pipelineId", pipeline);
 
+            Await.until("both physical source change streams to open before the direct marker", TIMEOUT,
+                    () -> sourceChangeStreams(source, database) >= 2,
+                    () -> "open source change streams: " + sourceChangeStreams(source, database));
             rename(source, database, 1, "acknowledged-direct");
             awaitName(mongo, target, 1, "acknowledged-direct", "direct marker");
             Await.until("natural direct receipt", TIMEOUT,
@@ -313,6 +317,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 var stored = cache.getDatabase(storage.cacheDatabase());
                 var direct = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(stored);
                 var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(stored);
+                var events = SystemCollections.SRS_EVENTS.on(stored);
                 var directFilter = new Document("_id.scope.pipelineId", pipeline);
 
                 Await.until("the original connector to open both physical source change streams", TIMEOUT,
@@ -320,34 +325,34 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                         () -> "open source change streams: " + sourceChangeStreams(source, database));
                 rename(source, database, 1, "older-match");
                 awaitName(mongo, target, 1, "older-match", "original marker before stalling the index");
-                var shared = Await.answered("an older committed shared table boundary", TIMEOUT, () ->
-                        java.util.Optional.ofNullable(index.find(new Document("chain", chain)
-                                .append("tables", new Document("$elemMatch", new Document("table", COLLECTION)
-                                        .append("sequence", new Document("$gte", 0L))))).first()));
-                String older = shared.getString("token");
+                var marker = Await.answered("older-match in the shared event log", TIMEOUT, () ->
+                        java.util.Optional.ofNullable(events.find(new Document("$or", List.of(
+                                new Document("after.name", "older-match"),
+                                new Document("rowDelta.set.name", "older-match")))).first()));
+                long committedBeforeFault = marker.get("_id", Document.class).getLong("seq");
+                Await.until("the committed shared index to cover older-match", TIMEOUT,
+                        () -> indexedTableCheckpoint(documents, chain, index, committedBeforeFault),
+                        () -> "shared table frontier: " + committedTableSequence(documents, chain));
+                String older = documents.sourceReadOffset(chain);
+                String olderDirect = Await.answered("the direct receipt for older-match", TIMEOUT, () ->
+                        java.util.Optional.ofNullable(directToken(direct.find(directFilter).first())));
                 var admin = cache.getDatabase("admin");
-                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
-                        .append("data", new Document("failCommands", List.of("update")).append("errorCode", 2)
-                                .append("namespace", index.getNamespace().getFullName())));
+                long entered = rejectCheckpointInserts(admin, index);
                 try {
                     rename(source, database, 1, "latest-direct");
                     awaitName(mongo, target, 1, "latest-direct", "the marker missing from the stalled index");
+                    awaitRejectedCheckpointInsert(admin, entered);
                     Await.until("new direct checkpoint with no equivalent index record", TIMEOUT, () -> {
                         String token = directToken(direct.find(directFilter).first());
-                        return token != null && !older.equals(token)
+                        return token != null && !olderDirect.equals(token)
                                 && index.find(new Document("chain", chain).append("token", token)).first() == null;
                     }, () -> "the newest direct checkpoint did not leave the older indexed boundary");
                     control.lifecycle(pipeline, LifecycleVerb.PAUSE);
                     awaitState(control, pipeline, PipelineState.PAUSED);
                     var original = direct.find(directFilter).first();
-                    var before = control.srsDetails(SOURCE_ID, "/logs/" + COLLECTION + "?capture="
-                            + documents.chain(chain).getString("captureId"));
                     insert(source, database, 6, "withheld-until-direct-recovery");
-                    String capture = documents.chain(chain).getString("captureId");
-                    Await.until("shared log to append despite the stalled index", TIMEOUT, () -> {
-                        var detail = control.srsDetails(SOURCE_ID, "/logs/" + COLLECTION + "?capture=" + capture);
-                        return ((Number) detail.get("largestWritten")).longValue() > ((Number) before.get("largestWritten")).longValue();
-                    }, () -> "shared log made no progress");
+                    assertThat(committedTableSequence(documents, chain)).as("a rejected index write cannot publish this table's new position")
+                            .isEqualTo(committedBeforeFault);
                     control.apply(workspace(pipeline, sourceUri, targetUri, true));
                     control.lifecycle(pipeline, LifecycleVerb.RESUME);
                     var failure = Await.answered("a coded refusal before starting a shared reader", TIMEOUT,
@@ -359,6 +364,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                     assertThat(direct.find(directFilter).first().get("writerRun")).isEqualTo(original.get("writerRun"));
                     assertThat(documents.consumerOffset(chain, SrsConsumerId.of(pipeline, SOURCE_ID).value())).isNull();
                     assertThat(namesOf(mongo, target, 6)).isEmpty();
+                    assertThat(committedTableSequence(documents, chain)).isEqualTo(committedBeforeFault);
                 } finally {
                     admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
                 }
@@ -402,6 +408,41 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
         return ack == null ? null : ack.getString("token");
     }
 
+    private static long rejectCheckpointInserts(MongoDatabase admin, MongoCollection<Document> index) {
+        var fault = admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
+                .append("data", new Document("failCommands", List.of("insert")).append("errorCode", 112)
+                        .append("errorLabels", List.of("TransientTransactionError"))
+                        .append("namespace", index.getNamespace().getFullName())));
+        return fault.get("count", Number.class).longValue();
+    }
+
+    private static void awaitRejectedCheckpointInsert(MongoDatabase admin, long entered) {
+        admin.runCommand(new Document("waitForFailPoint", "failCommand").append("timesEntered", entered + 1)
+                .append("maxTimeMS", TIMEOUT.toMillis()));
+    }
+
+    private static long committedTableSequence(StoreDocuments documents, String chain) {
+        return tableSequence(documents.chain(chain).get("checkpoint", Document.class));
+    }
+
+    private static long tableSequence(Document checkpoint) {
+        if (checkpoint == null) return -1;
+        return checkpoint.getList("tables", Document.class).stream()
+                .filter(table -> COLLECTION.equals(table.getString("table")))
+                .mapToLong(table -> table.getLong("sequence")).findFirst().orElse(-1);
+    }
+
+    private static boolean indexedTableCheckpoint(StoreDocuments documents, String chain,
+            MongoCollection<Document> index, long expectedSequence) {
+        var checkpoint = documents.chain(chain).get("checkpoint", Document.class);
+        if (tableSequence(checkpoint) != expectedSequence) return false;
+        var batch = new Document("chain", chain).append("epoch", checkpoint.getLong("epoch"))
+                .append("batch", checkpoint.getLong("sequence"));
+        return index.countDocuments(new Document("_id", batch).append("token", checkpoint.getString("token"))
+                .append("tables", new Document("$elemMatch", new Document("table", COLLECTION)
+                        .append("sequence", expectedSequence)))) == 1;
+    }
+
     /** Opens the saved Source and starts a Pipeline with the requested initial read route. */
     @Test
     @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "tapstate.e2e.srs-index-sample", matches = "true")
@@ -411,7 +452,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
         String output = pipeline + "_tgt";
         String sourceUri = SharedMongo.replicaSetUrl(database);
         String targetUri = SharedMongo.replicaSetUrl(output);
-        byte[] connector = ConnectorJars.bytesFor("mongodb");
+        byte[] connector = ConnectorJars.srsReleaseMongoBytes();
         assertThat(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(connector)))
                 .isEqualTo("7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4");
         try (var stateMongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
@@ -427,7 +468,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 seed(source, database);
                 var targetRows = target.getDatabase(output).getCollection(COLLECTION);
                 targetRows.drop();
-                var control = start(server, storage, pipeline, sourceUri, targetUri);
+                var control = start(server, storage, pipeline, sourceUri, workspace(pipeline, sourceUri, targetUri, true), connector);
                 var sourceRows = source.getDatabase(database).getCollection(COLLECTION);
                 Await.until("the shared Copy to finish its baseline snapshot", TIMEOUT,
                         () -> targetRows.countDocuments() == SEEDED_ROWS, () -> control.failure(pipeline).toString());
@@ -436,28 +477,31 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(state);
                 var events = SystemCollections.SRS_EVENTS.on(state);
                 insert(source, database, 50, "warmup");
-                Await.until("the ordinary index to publish its warmup batch", TIMEOUT,
-                        () -> index.countDocuments(new Document("chain", chain).append("token", documents.sourceReadOffset(chain))) == 1
-                                && targetRows.countDocuments(new Document("oid", 50)) == 1,
-                        () -> control.srsDetails(SOURCE_ID, "").toString());
-                measureExternally(sourceRows, events, targetRows, "normal", 1000);
+                Await.until("the ordinary index to publish its warmup batch", TIMEOUT, () -> {
+                    long frontier = committedTableSequence(documents, chain);
+                    return frontier >= 0 && indexedTableCheckpoint(documents, chain, index, frontier)
+                            && targetRows.countDocuments(new Document("oid", 50)) == 1;
+                }, () -> control.srsDetails(SOURCE_ID, "").toString());
+                long committedBeforeFault = committedTableSequence(documents, chain) + INDEX_SAMPLE_ROWS;
+                measureExternally(sourceRows, events, targetRows, "normal", 1000, () -> {});
+                Await.until("the normal sample to commit its entire table frontier", TIMEOUT,
+                        () -> committedTableSequence(documents, chain) == committedBeforeFault,
+                        () -> "committed table sequence: " + committedTableSequence(documents, chain));
                 var admin = cache.getDatabase("admin");
-                long entered = ((Number) admin.runCommand(new Document("configureFailPoint", "failCommand")
-                        .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("update"))
-                                .append("errorCode", 2).append("namespace", index.getNamespace().getFullName()))).get("count")).longValue();
+                long entered = rejectCheckpointInserts(admin, index);
                 try {
-                    measureExternally(sourceRows, events, targetRows, "index-stalled", 2000);
-                    admin.runCommand(new Document("waitForFailPoint", "failCommand")
-                            .append("timesEntered", entered + 1).append("maxTimeMS", 5000));
-                    String newest = documents.sourceReadOffset(chain);
-                    assertThat(index.countDocuments(new Document("chain", chain).append("token", newest))).isZero();
+                    measureExternally(sourceRows, events, targetRows, "index-stalled", 2000, () -> {
+                        awaitRejectedCheckpointInsert(admin, entered);
+                        assertThat(committedTableSequence(documents, chain)).isEqualTo(committedBeforeFault);
+                        admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                    });
                 } finally {
                     admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
                 }
-                String newest = documents.sourceReadOffset(chain);
-                Await.until("the latest checkpoint index entry to catch up", TIMEOUT,
-                        () -> index.countDocuments(new Document("chain", chain).append("token", newest)) == 1,
-                        () -> "last source checkpoint still has no index entry");
+                Await.until("the recovered sample frontier and its index entry to commit", TIMEOUT,
+                        () -> indexedTableCheckpoint(documents, chain, index, committedBeforeFault + INDEX_SAMPLE_ROWS),
+                        () -> "committed table sequence " + committedTableSequence(documents, chain)
+                                + ", expected " + (committedBeforeFault + INDEX_SAMPLE_ROWS));
                 var sourceValues = sourceRows.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>());
                 assertThat(targetRows.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>()))
                         .containsExactlyInAnyOrderElementsOf(sourceValues);
@@ -467,8 +511,8 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     private static void measureExternally(com.mongodb.client.MongoCollection<Document> source,
             com.mongodb.client.MongoCollection<Document> log, com.mongodb.client.MongoCollection<Document> target,
-            String label, int firstId) throws InterruptedException {
-        int count = 240;
+            String label, int firstId, Runnable afterWrites) throws InterruptedException {
+        int count = INDEX_SAMPLE_ROWS;
         var match = new Document("$match", new Document("fullDocument.name", label));
         var logMatch = new Document("$match", new Document("fullDocument.after.name", label));
         try (var sourceChanges = source.watch(List.of(match)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor();
@@ -480,6 +524,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 source.insertOne(new Document("_id", id).append("oid", id).append("name", label));
                 SourceTrafficPacing.waitUntil(started + (i + 1) * 50_000_000L);
             }
+            afterWrites.run();
             var sourceTimes = observedWallTimes(sourceChanges, count, false);
             var logTimes = observedWallTimes(logChanges, count, true);
             var targetTimes = observedWallTimes(targetChanges, count, false);
@@ -524,9 +569,15 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
     private static ControlPlane start(
             ServerHandle server, PreparedNativeStore storage, String pipelineId, String sourceUri,
             Map<String, String> definitions) {
+        return start(server, storage, pipelineId, sourceUri, definitions, ConnectorJars.bytesFor("mongodb"));
+    }
+
+    private static ControlPlane start(
+            ServerHandle server, PreparedNativeStore storage, String pipelineId, String sourceUri,
+            Map<String, String> definitions, byte[] connector) {
         ControlPlane control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
-        control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+        control.registerConnector("mongodb", connector);
 
         control.apply(definitions);
         control.discoverSchema(SOURCE_ID, "mongodb",

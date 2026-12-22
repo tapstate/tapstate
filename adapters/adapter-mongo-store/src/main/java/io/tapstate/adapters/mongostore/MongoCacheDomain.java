@@ -10,6 +10,10 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.CaptureCachePreparations;
+import io.tapstate.spi.store.CaptureCreationResult;
+import io.tapstate.spi.store.CapturePreparationRequest;
+import io.tapstate.spi.store.CaptureStatePreparations;
 import io.tapstate.spi.store.WorkloadClaimStore;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -307,6 +311,25 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoCacheCloudSessionStore(facts(scope), connection.database(), budget);
     }
 
+    /** Check exact CACHE inputs between CONFIG transactions, before reserving a new shared capture. */
+    public static CaptureCreationResult issueSharedCapture(CaptureStatePreparations configuration,
+            CaptureCachePreparations cache, CapturePreparationRequest request, String startupChain) {
+        if (startupChain != null) {
+            var scope = request.pipeline();
+            MongoCaptureCancellation.resume(configuration, cache,
+                    new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()),
+                    io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(startupChain));
+        }
+        try {
+            return startupChain == null ? configuration.issueFirstCreate(request)
+                    : configuration.issueForStartup(request, startupChain);
+        } catch (MongoPipelineStateRebuilds.StartProofMismatch mismatch) {
+            if (!(configuration instanceof MongoCaptureStatePreparations config)
+                    || !(cache instanceof MongoCaptureCachePreparations preparations)) throw mismatch;
+            return config.issueFirstCreate(request, preparations.matchingTarget(request));
+        }
+    }
+
     /** Verifies a fixed business identity and its schema; individual facets verify their own structures. */
     public io.tapstate.spi.store.CaptureCachePreparations capturePreparations(CacheBusinessScope scope,Runnable requireActive) {
         Objects.requireNonNull(requireActive,"requireActive");return new MongoCaptureCachePreparations(client,database,scope,targetFingerprint,() -> {businessActive();requireActive.run();},rateRetention);
@@ -358,6 +381,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 && "READY".equals(validation.getString("phase"))) required.addAll(MongoValidationSchema.CACHE);
         var selected = java.util.EnumSet.copyOf(required);
         selected.add(SystemCollections.SRS_CDC_CAPABILITIES);
+        selected.add(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS);
         var result = new ArrayList<>(MongoStructureInspection.inspect(database,
                 MongoStructureInspection.namespaces(selected, required, rateRetention), budget));
         var scope = new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation());
@@ -563,16 +587,20 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         loadBusinessScope(expected);
     }
 
-    void prepareClusterRecoveryStorage(CachePreparation original, Runnable active,
+    void prepareClusterRecoveryStorage(CachePreparation original, Runnable active, boolean retainedStartup,
             java.util.function.Function<String, MongoCacheClusterRecoveryPreparation.Page> configuration) {
         Runnable guard = () -> { businessActive(); active.run(); };
-        new MongoCacheClusterRecoveryPreparation(client, database, original, rateRetention, guard).prepare(configuration);
+        new MongoCacheClusterRecoveryPreparation(client, database, original, rateRetention, guard).prepare(configuration, retainedStartup);
     }
 
-    void prepareLegacyClusterRecoveryInputs(CachePreparation original, String validationOperation, Runnable active) {
+    /** Only the first observation counts. A concurrent publication still belongs to the upgrade path. */
+    boolean prepareLegacyClusterRecoveryInputs(CachePreparation original, String validationOperation, Runnable active) {
         var schema = clusterRecoverySchema();
-        if (schema == null || schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)
-                || MongoCacheClusterRecoveryPreparation.published(schema)) return;
+        if (MongoCacheClusterRecoveryPreparation.published(schema)) {
+            MongoCacheClusterRecoveryPreparation.requireMarker(schema, original.businessScope(), "READY");
+            return true;
+        }
+        if (schema == null || schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)) return false;
         try {
             if (validationOperation != null) resumeValidationSchema(original, validationOperation);
             verifyStoppedBusiness(original);
@@ -591,6 +619,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             MongoCacheClusterRecoveryPreparation.requireMarker(current, original.businessScope(),
                     MongoCacheClusterRecoveryPreparation.published(current) ? "READY" : "PREPARING");
         }
+        return false;
     }
 
     private Document clusterRecoverySchema() {
