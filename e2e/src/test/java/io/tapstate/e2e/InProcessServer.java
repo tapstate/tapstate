@@ -12,6 +12,7 @@ import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -675,8 +676,17 @@ final class InProcessServer implements ServerHandle {
                 if (field(result, "claim") != null) throw new AssertionError("timed-out worker acquired a claim");
                 return false;
             }
-            if (field(result, "claim") == null) throw new AssertionError("successor claim denied");
-            try (var pass = (AutoCloseable) enter.invoke(owner, scope)) { return true; }
+            var claim = (WorkloadClaim) field(result, "claim");
+            if (claim == null) throw new AssertionError("successor claim denied");
+            synchronized (owner) {
+                // Run the next tick after the handoff pass closes but before DELETE polls again.
+                ((AutoCloseable) enter.invoke(owner, scope)).close();
+                var next = (WorkloadClaim) field(permit.invoke(owner, scope), "claim");
+                if (next == null || !WorkloadClaimFence.from(claim).equals(WorkloadClaimFence.from(next))) {
+                    throw new AssertionError("next tick did not reuse the handed-off claim");
+                }
+                try (var pass = (AutoCloseable) enter.invoke(owner, scope)) { return true; }
+            }
         });
         try (var barrier = aroundPipelineClaim((candidate, acquired) -> {
             if (!acquired && scope.equals(candidate) && acquiring.complete(null)) {

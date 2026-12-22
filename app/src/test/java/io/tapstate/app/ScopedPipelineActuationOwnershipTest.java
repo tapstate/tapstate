@@ -590,7 +590,10 @@ class ScopedPipelineActuationOwnershipTest {
             assertThat(granted.granted()).isTrue();
             if (!duringStoreCall) thread.start();
             awaitPositionWait(thread, deletion);
-            var competing = new FutureTask<>(() -> owner.enterPass(FIRST));
+            var competing = new FutureTask<>(() -> {
+                owner.permit(FIRST);
+                return owner.enterPass(FIRST);
+            });
             Thread.startVirtualThread(competing);
             assertThatThrownBy(() -> competing.get(3, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
             try (var pass = owner.enterPass(FIRST)) {
@@ -603,6 +606,40 @@ class ScopedPipelineActuationOwnershipTest {
             }
             verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
             try (var next = owner.enterPass(FIRST)) { assertThat(next).isNotNull(); }
+        } finally {
+            deletion.cancel(true);
+            thread.join(5000);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void stoppedDeletionWaitsForAWorkerReusingTheHeldClaim(boolean alreadyWaiting) throws Exception {
+        var owner = ownership();
+        var original = owner.permit(FIRST);
+        var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, Duration.ofSeconds(5)));
+        var thread = new Thread(deletion, "stopped-delete");
+        try {
+            var previous = owner.enterPass(FIRST);
+            if (alreadyWaiting) {
+                thread.start();
+                awaitPositionWait(thread, deletion);
+            }
+            synchronized (owner) {
+                previous.close();
+                assertThat(owner.permit(FIRST).claim()).isEqualTo(original.claim());
+            }
+            if (!alreadyWaiting) thread.start();
+            awaitPositionWait(thread, deletion);
+            try (var pass = owner.enterPass(FIRST)) {
+                assertThat(pass.relinquishStopped(FIRST, WorkloadClaimFence.from(original.claim()))).isNull();
+                assertThat(deletion.isDone()).isFalse();
+            }
+            try (var control = deletion.get(3, TimeUnit.SECONDS)) {
+                assertThat(control.claim()).isEqualTo(WorkloadClaimFence.from(original.claim()));
+                control.requireActive();
+            }
+            verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
         } finally {
             deletion.cancel(true);
             thread.join(5000);
