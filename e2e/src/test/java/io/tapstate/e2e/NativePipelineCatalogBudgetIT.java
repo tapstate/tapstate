@@ -89,31 +89,80 @@ class NativePipelineCatalogBudgetIT {
         }
     }
 
+    @Test void firstJoinExportSurvivesAnUnrelatedPipelineSave() throws Exception {
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        try (var storage = PreparedNativeStore.create();
+             var server = startJoinServer(storage, keys);
+             var configuration = MongoConfigurationDomain.openExisting(
+                     new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
+             var client = com.mongodb.client.MongoClients.create(storage.cacheUri())) {
+            var control = prepareJoin(storage, server);
+            var other = new DslParser().parse(Workspaces.pipelineYaml("other", "src", "target", "orders"));
+            // Settle the Source's own CONFIG write so the unrelated save is the only change in flight.
+            var preparations = SystemCollections.CAPTURE_PREPARATIONS.on(client.getDatabase(storage.configurationDatabase()));
+            Await.until("saved Source log preparation", () -> preparations.countDocuments() == 1,
+                    () -> "preparations=" + preparations.countDocuments());
+            long revision = configuration.configurationRevision();
+            // The specification vocabulary cannot schedule a CONFIG write inside a statement request.
+            Runnable save = () -> configuration.artifacts().saveAll(List.of(other));
+            try (var ignored = server.afterStartInventory("join_resume", () ->
+                    java.util.concurrent.CompletableFuture.runAsync(save).join())) {
+                var response = control.sourceResponse("POST", "/api/pipelines/join_resume:request-join-target",
+                        joinRequest(), null);
+                assertThat(configuration.configurationRevision()).isEqualTo(revision + 1);
+                assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+                var statement = (String) ((Map<?, ?>) JsonReader.parse(response.body())).get("statement");
+                assertThat(statement).contains("orders-only", "dedicated");
+                checkJoinBudget(storage, "export-during-save", 2);
+            }
+            var cache = client.getDatabase(storage.cacheDatabase());
+            assertThat(SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache).countDocuments()).isOne();
+            assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
+        } finally {
+            READINGS.clear();
+        }
+    }
+
+    private static InProcessServer startJoinServer(PreparedNativeStore storage, java.security.KeyPair keys)
+            throws Exception {
+        return InProcessServer.startPrepared(storage, List.of(
+                "--spring.main.sources=" + ProbeConfiguration.class.getName(),
+                "--tapstate.join.target-public-key=" + java.util.Base64.getEncoder().encodeToString(keys.getPublic().getEncoded())));
+    }
+
+    private ControlPlane prepareJoin(PreparedNativeStore storage, InProcessServer server) throws Exception {
+        var source = java.nio.file.Files.createDirectory(directory.resolve("source"));
+        var target = java.nio.file.Files.createDirectory(directory.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve("orders.csv"), "id,seq\n10,1\n11,1\n");
+        FileEndpoints.replaceTable(source.resolve("customers.csv"), "id,seq\n1,7\n");
+        var control = new ControlPlane(server.baseUrl());
+        storage.loginAndAwaitBusiness(control);
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                java.nio.file.Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+        control.apply(AJoinResumesAfterItsTargetConfirmsIT.workspace(source, target));
+        control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+        READINGS.clear();
+        return control;
+    }
+
+    private static Map<String, Object> joinRequest() {
+        return Map.of("step", "joined", "node", "out", "destination", "server/database/orders",
+                "principal", "orders-only", "allocation", "dedicated",
+                "expiresAt", java.time.Instant.now().plusSeconds(180).getEpochSecond());
+    }
+
     @Test void stoppedJoinExchangesAnOfflineReceiptWithoutStartingOrReadingOtherPipelines()
             throws Exception {
         READINGS.clear();
         var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var base64 = java.util.Base64.getEncoder();
-        var source = java.nio.file.Files.createDirectory(directory.resolve("source"));
-        var target = java.nio.file.Files.createDirectory(directory.resolve("target"));
-        FileEndpoints.replaceTable(source.resolve("orders.csv"), "id,seq\n10,1\n11,1\n");
-        FileEndpoints.replaceTable(source.resolve("customers.csv"), "id,seq\n1,7\n");
+        var target = directory.resolve("target");
         try (var storage = PreparedNativeStore.create();
-             var server = InProcessServer.startPrepared(storage, List.of(
-                     "--spring.main.sources=" + ProbeConfiguration.class.getName(),
-                     "--tapstate.join.target-public-key=" + base64.encodeToString(keys.getPublic().getEncoded())));
+             var server = startJoinServer(storage, keys);
              var client = com.mongodb.client.MongoClients.create(storage.cacheUri())) {
-            var control = new ControlPlane(server.baseUrl());
-            storage.loginAndAwaitBusiness(control);
-            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
-                    java.nio.file.Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
-            control.apply(AJoinResumesAfterItsTargetConfirmsIT.workspace(source, target));
-            control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
-            READINGS.clear();
+            var control = prepareJoin(storage, server);
             var base = "/api/pipelines/join_resume:";
-            var request = Map.of("step", "joined", "node", "out", "destination", "server/database/orders",
-                    "principal", "orders-only", "allocation", "dedicated",
-                    "expiresAt", java.time.Instant.now().plusSeconds(180).getEpochSecond());
+            var request = joinRequest();
             var response = control.sourceResponse("POST", base + "request-join-target", request, null);
             assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
             checkJoinBudget(storage, "export", 2);
