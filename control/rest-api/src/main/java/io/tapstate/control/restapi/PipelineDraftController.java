@@ -41,6 +41,11 @@ import java.util.Objects;
 /** HTTP projection for durable Pipeline authoring drafts. */
 @RestController
 class PipelineDraftController {
+    private static final String PIPELINE_ID = "pipelineId";
+    private static final String REVISION = "revision";
+    private static final String CANDIDATE = "candidate";
+    private static final String SOURCE = "source";
+    private static final String TARGET = "target";
 
     private final ObjectProvider<PipelineDraftService> service;
     private final ObjectMapper json;
@@ -135,25 +140,25 @@ class PipelineDraftController {
     @PostMapping("/pipelines/{id}/draft:preview")
     Map<String, Object> preview(@PathVariable("id") String id,
             @RequestBody(required = false) Map<String, Object> body) {
-        long expected = body == null ? currentRevision(id) : number(body.get("revision"), "revision");
+        long expected = body == null ? currentRevision(id) : number(body.get(REVISION), REVISION);
         if (body != null && Boolean.TRUE.equals(body.get("configurationCheck"))) {
-            return configurationCheck(id, expected, body.get("candidate"));
+            return configurationCheck(id, expected, body.get(CANDIDATE));
         }
         PipelineResource artifact;
-        if (body != null && body.containsKey("candidate")) {
+        if (body != null && body.containsKey(CANDIDATE)) {
             artifact = service().previewCandidate(id,
-                    parseCandidate(id, expected, body.get("candidate")));
+                    parseCandidate(id, expected, body.get(CANDIDATE)));
         } else {
             artifact = service().preview(id, expected);
         }
-        return Map.of("pipelineId", id, "revision", expected, "artifact", artifact,
+        return Map.of(PIPELINE_ID, id, REVISION, expected, "artifact", artifact,
                 "dsl", new CanonicalWriter().write(artifact));
     }
 
     private Map<String, Object> configurationCheck(String id, long revision, Object candidate) {
         var result = service().checkConfiguration(id, revision,
                 candidate == null ? null : parseCandidate(id, revision, candidate));
-        return Map.of("pipelineId", id, "revision", revision,
+        return Map.of(PIPELINE_ID, id, REVISION, revision,
                 "candidateFingerprint", draftFingerprint(id, revision, candidate),
                 "dependencyVersions", result.dependencyVersions(),
                 "findings", result.findings().stream().map(this::configurationFinding).toList());
@@ -164,17 +169,17 @@ class PipelineDraftController {
         var rendered = ApiError.render(diagnostic.code(), diagnostic.params(), Map.of(),
                 catalog, ApiExceptionHandler.requestLocale());
         Map<String, Object> subject = new LinkedHashMap<>();
-        if (diagnostic.params().containsKey("source")) {
-            subject.put("source", diagnostic.params().get("source"));
+        if (diagnostic.params().containsKey(SOURCE)) {
+            subject.put(SOURCE, diagnostic.params().get(SOURCE));
             subject.put("node", diagnostic.params().get("node"));
             subject.put("operator", diagnostic.params().get("operator"));
         } else if (diagnostic.params().containsKey("policy")) {
             subject.put("step", diagnostic.params().get("step"));
-            subject.put("target", diagnostic.params().get("target"));
+            subject.put(TARGET, diagnostic.params().get(TARGET));
             subject.put("path", "on_full_load");
         } else {
             subject.put("step", diagnostic.params().get("step"));
-            subject.put("target", diagnostic.params().get("sync"));
+            subject.put(TARGET, diagnostic.params().get("sync"));
             subject.put("path", diagnostic.params().get("path"));
         }
         if (finding.nodeId() != null) subject.put("nodeId", finding.nodeId());
@@ -187,7 +192,7 @@ class PipelineDraftController {
     @Verb("pipeline-draft.node-models")
     @PostMapping("/pipelines/{id}/draft:node-models")
     DraftNodeModels.Answer nodeModels(@PathVariable("id") String id, @RequestBody Map<String, Object> body) {
-        long revision = number(body.get("revision"), "revision");
+        long revision = number(body.get(REVISION), REVISION);
         if (!(body.get("nodeIds") instanceof List<?> values) || values.isEmpty() || values.size() > 1024) {
             throw malformed("nodeIds must select between 1 and 1024 nodes");
         }
@@ -201,16 +206,16 @@ class PipelineDraftController {
             if (!(body.get("table") instanceof String name) || name.isBlank()) throw malformed("table must be a nonblank name");
             table = name;
         }
-        boolean unsaved = body.get("candidate") != null;
-        var candidate = unsaved ? parseCandidate(id, revision, body.get("candidate")) : null;
+        boolean unsaved = body.get(CANDIDATE) != null;
+        var candidate = unsaved ? parseCandidate(id, revision, body.get(CANDIDATE)) : null;
         var draft = service().modelCandidate(id, revision, candidate);
-        String fingerprint = draftFingerprint(id, revision, body.get("candidate"));
+        String fingerprint = draftFingerprint(id, revision, body.get(CANDIDATE));
         return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
     }
 
     private String draftFingerprint(String id, long revision, Object candidate) {
         // Different transient edits can be based on the same saved revision.
-        var identity = candidate == null ? Map.of("pipelineId", id, "revision", revision) : candidate;
+        var identity = candidate == null ? Map.of(PIPELINE_ID, id, REVISION, revision) : candidate;
         return CanonicalHash.ofText(json.writer()
                 .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
     }
@@ -232,13 +237,13 @@ class PipelineDraftController {
     @Verb("pipeline-draft.publish")
     @PostMapping("/pipelines/{id}/draft:publish")
     Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body, HttpServletRequest http) {
-        long expected = number(body.get("revision"), "revision");
+        long expected = number(body.get(REVISION), REVISION);
         String artifactHash = body.get("artifactHash") instanceof String value ? value : null;
         PipelineDraftService.PublishResult result = service().publish(
                 id, expected, artifactHash, AuthenticatedCaller.subject(),
                 AnalyticsContext.of(AnalyticsRetryHeaders.read(http), CloudAnalyticsActor.resolve(http)));
         refuse(result.mutation(), id);
-        return Map.of("pipelineId", id, "revision", expected, "artifactHash", result.artifactHash(),
+        return Map.of(PIPELINE_ID, id, REVISION, expected, "artifactHash", result.artifactHash(),
                 "published", true, "warnings", result.warnings());
     }
 
@@ -246,7 +251,7 @@ class PipelineDraftController {
     @PostMapping("/pipelines/{id}/draft:rebase")
     ResponseEntity<Map<String, Object>> rebase(@PathVariable("id") String id,
             @RequestBody Map<String, Object> body) {
-        long expected = number(body.get("revision"), "revision");
+        long expected = number(body.get(REVISION), REVISION);
         if (!body.containsKey("artifactHash")) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "artifactHash must be provided, as a string or null"), null);
@@ -269,11 +274,11 @@ class PipelineDraftController {
 
     private static Map<String, Object> summaryJson(PipelineDraftSummary draft) {
         Map<String, Object> result = new java.util.LinkedHashMap<>();
-        result.put("pipelineId", draft.pipelineId());
+        result.put(PIPELINE_ID, draft.pipelineId());
         result.put("mode", draft.mode().name().toLowerCase(java.util.Locale.ROOT));
         result.put("name", draft.name());
         result.put("description", draft.description());
-        result.put("revision", draft.revision());
+        result.put(REVISION, draft.revision());
         result.put("baseArtifactHash", draft.baseArtifactHash());
         result.put("publishedDraftRevision", draft.publishedDraftRevision());
         result.put("publishedArtifactHash", draft.publishedArtifactHash());

@@ -73,26 +73,7 @@ class CdcStartAdmissionIT {
                 assertThat(control.createPipelineDraft(flow, append)).containsEntry("revision", 1L)
                         .containsEntry("publishedDraftRevision", null);
 
-                var savedCheck = Document.parse(control.sourceRequest("POST", draftPath + ":preview",
-                        Map.of("revision", 1, "configurationCheck", true), null, 200).body());
-                var findings = savedCheck.getList("findings", Document.class);
-                assertThat(findings).singleElement().satisfies(finding -> {
-                    assertThat(finding).containsEntry("code", "TS0010025").containsEntry("behavior", "BLOCK");
-                    assertThat(finding.get("subject", Document.class)).containsEntry("nodeId", "unwind-node")
-                            .containsEntry("step", "expanded").containsEntry("target", "sink");
-                    assertThat(finding.getString("solution")).contains("upsert");
-                });
-                assertThat(savedCheck.get("dependencyVersions", Document.class)).containsKeys("draft_source", "target");
-                var candidateCheck = Document.parse(control.sourceRequest("POST", draftPath + ":preview",
-                        Map.of("revision", 1, "configurationCheck", true, "candidate", upsert), null, 200).body());
-                assertThat(candidateCheck.getList("findings", Document.class)).isEmpty();
-                assertThat(candidateCheck.get("candidateFingerprint")).isNotEqualTo(savedCheck.get("candidateFingerprint"));
-                assertThat(control.pipelineDraft(flow).orElseThrow()).containsEntry("revision", 1L)
-                        .containsEntry("publishedDraftRevision", null);
-                var refusedPublication = Document.parse(control.sourceRequest("POST", draftPath + ":publish",
-                        Map.of("revision", 1), null, 400).body());
-                assertThat(refusedPublication).containsEntry("code", findings.getFirst().getString("code"))
-                        .containsEntry("params", findings.getFirst().get("params"));
+                var refusedPublication = checkDraftAndRejectPublication(control, flow, draftPath, upsert);
 
                 var typed = Map.of("id", flow, "sources", List.of("draft_source"),
                         "settings", Map.of("readMode", "cdc_only"),
@@ -155,6 +136,32 @@ class CdcStartAdmissionIT {
                 System.clearProperty(recording + ".reader");
             }
         }
+    }
+
+    private static Document checkDraftAndRejectPublication(ControlPlane control, String flow, String draftPath,
+            Map<String, Object> upsert) {
+        var savedCheck = Document.parse(control.sourceRequest("POST", draftPath + ":preview",
+                Map.of("revision", 1, "configurationCheck", true), null, 200).body());
+        var findings = savedCheck.getList("findings", Document.class);
+        assertThat(findings).singleElement().satisfies(finding -> {
+            assertThat(finding).containsEntry("code", "TS0010025").containsEntry("behavior", "BLOCK");
+            assertThat(finding.get("subject", Document.class)).containsEntry("nodeId", "unwind-node")
+                    .containsEntry("step", "expanded").containsEntry("target", "sink");
+            assertThat(finding.getString("solution")).contains("upsert");
+        });
+        assertThat(savedCheck.get("dependencyVersions", Document.class)).containsKeys("draft_source", "target");
+        var candidateCheck = Document.parse(control.sourceRequest("POST", draftPath + ":preview",
+                Map.of("revision", 1, "configurationCheck", true, "candidate", upsert), null, 200).body());
+        assertThat(candidateCheck.getList("findings", Document.class)).isEmpty();
+        assertThat(candidateCheck).containsKey("candidateFingerprint")
+                .doesNotContainEntry("candidateFingerprint", savedCheck.get("candidateFingerprint"));
+        assertThat(control.pipelineDraft(flow).orElseThrow()).containsEntry("revision", 1L)
+                .containsEntry("publishedDraftRevision", null);
+        var refusedPublication = Document.parse(control.sourceRequest("POST", draftPath + ":publish",
+                Map.of("revision", 1), null, 400).body());
+        assertThat(refusedPublication).containsEntry("code", findings.getFirst().getString("code"))
+                .containsEntry("params", findings.getFirst().get("params"));
+        return refusedPublication;
     }
 
     private static void assertSameConflict(String body, Document publication) {

@@ -101,13 +101,14 @@ class NativePipelineCatalogBudgetIT {
 
     private static List<String> configurationCheckBudget(PreparedNativeStore storage, Map<String, Object> reading) {
         assertThat(reading).containsEntry("pending_commands", 0).containsEntry("grouped_as_other", 0);
-        var groups = ((List<?>) reading.get("mongo_groups")).stream().map(group -> (Map<?, ?>) group).toList();
+        @SuppressWarnings("unchecked")
+        var groups = (List<Map<String, Object>>) reading.get("mongo_groups");
         assertThat(groups).isNotEmpty().allSatisfy(group -> {
             if (storage.cacheDatabase().equals(group.get("database"))) {
                 // The native HTTP readiness gates attest the CACHE identity and schema.
                 assertThat(group.get("collection")).isIn(SystemCollections.CACHE_IDENTITY.collectionName(),
                         SystemCollections.CACHE_SCHEMA_MIGRATIONS.collectionName());
-                assertThat(group.get("command")).isEqualTo("find");
+                assertThat(group).containsEntry("command", "find");
             }
             assertThat(group.get("command")).isNotIn("insert", "update", "delete", "findAndModify", "bulkWrite");
             assertThat(((Number) group.get("failures")).longValue()).isZero();

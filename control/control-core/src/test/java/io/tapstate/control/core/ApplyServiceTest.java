@@ -551,8 +551,8 @@ class ApplyServiceTest {
         assertThat(stored("nested_orders")).contains("purchases", "srs: true");
         var rechecked = service.checkDraftDefinition(candidate, existing);
         assertThat(rechecked.findings()).isEmpty();
-        assertThat(rechecked.dependencyVersions().get("src_orders"))
-                .isNotEqualTo(check.dependencyVersions().get("src_orders"));
+        assertThat(rechecked.dependencyVersions()).containsKey("src_orders")
+                .doesNotContainEntry("src_orders", check.dependencyVersions().get("src_orders"));
     }
 
     private void assertSharedRefusal(List<ArtifactDraft> batch, String expected) {
