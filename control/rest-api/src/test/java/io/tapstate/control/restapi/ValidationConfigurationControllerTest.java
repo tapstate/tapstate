@@ -137,6 +137,7 @@ class ValidationConfigurationControllerTest {
 
     private static final class StubStore implements ValidationTaskStore {
         private final Snapshot current;
+        @Override public ValidationReportAdmission.Closure closeIfCurrent(Snapshot observed,long revision){return close(observed.task());}
         private final ValidationReportAdmission.Closure closure;
         StubStore(Snapshot current, ValidationReportAdmission.Closure closure) { this.current = current; this.closure = closure; }
         @Override public Optional<Snapshot> read(String pipeline, String task) { return Optional.ofNullable(current); }

@@ -186,6 +186,11 @@ public interface ValidationTaskStore {
     /** CONFIG only: blocks new starts and seals original permissions/reports; CACHE termination remains separate. */
     ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task);
 
+    /** Close only the observed admissions and effective revision. Unsupported stores fail closed. */
+    default ValidationReportAdmission.Closure closeIfCurrent(Snapshot observed, long revision) {
+        return ValidationReportAdmission.Closure.STALE;
+    }
+
     private static void selectionId(String value,String field){
         if(value==null||value.isBlank())throw invalid(field);ValidationError.fieldName(value,field);
     }

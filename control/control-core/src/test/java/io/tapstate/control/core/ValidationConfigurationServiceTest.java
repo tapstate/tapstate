@@ -20,6 +20,7 @@ class ValidationConfigurationServiceTest {
                     new ValidationTaskSpec.Table("out","target",null,null,"checked_orders",null,null),null)));}
     private static class Store implements ValidationTaskStore {
         Snapshot current;int creates,updates;
+        @Override public ValidationReportAdmission.Closure closeIfCurrent(Snapshot observed,long revision){return close(observed.task());}
         @Override public Optional<Snapshot> read(String pipeline,String task){return Optional.ofNullable(current);}
         @Override public Write create(Create command){creates++;return Write.APPLIED;}
         @Override public Created createFresh(FreshCreate command){

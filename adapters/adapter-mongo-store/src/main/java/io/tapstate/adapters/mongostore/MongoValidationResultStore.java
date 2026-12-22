@@ -28,10 +28,6 @@ import java.util.ArrayList;
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
     private static final String STOP_REASON = "stopReason";
-    private static final String FIELD_CLUSTER_ID = "_id.clusterId";
-    private static final String FIELD_PIPELINE_ID = "_id.pipelineId";
-    private static final String FIELD_TASK_ID = "_id.taskId";
-    private static final String FIELD_ADMISSION_MODE = "admission.mode";
     private static final String REPORT_TASK = "report.task";
     private static final String REPORT_BSON_SIZE = "report-bson-size";
     static final long MAX_REPORT_BYTES = 64L * 1024 * 1024;
@@ -58,51 +54,46 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         Objects.requireNonNull(mode);Objects.requireNonNull(page);admission.requirePipeline(pipeline);
         ValidationError.fieldName(pipeline,"report.pipeline");ValidationError.fieldName(task,REPORT_TASK);
         return admission.transaction(session->{
-            var filter=new Document(FIELD_CLUSTER_ID,clusterId).append(FIELD_PIPELINE_ID,pipeline).append(FIELD_TASK_ID,task).append(FIELD_ADMISSION_MODE,mode.name());
+            var filter=new Document("_id.clusterId",clusterId).append("_id.pipelineId",pipeline).append("_id.taskId",task).append("admission.mode",mode.name());
             var items=new ArrayList<Summary>();
             try(var cursor=reports.withDocumentClass(RawBsonDocument.class).find(session,filter).batchSize(1).sort(new Document("terminalMetadata.endedAt.seconds",-1).append("terminalMetadata.endedAt.nanos",-1).append("_id.runId",1))
                     .skip(page.offset()).limit(page.limit()).iterator()){
                 while(cursor.hasNext()){
-                    var value=snapshot(decodeBounded(cursor.next(),reports.getCodecRegistry().get(Document.class),MAX_REPORT_HEADER_BYTES,REPORT_BSON_SIZE));int mismatches=(int)value.counts().stream().filter(count->count.sourceCount()!=count.targetCount()).count();
-                    items.add(new Summary(value.reference(),value.specification().method(),value.closed(),value.terminal(),value.terminalKnownAt(),
-                            value.endedAt(),value.window(),value.rootCount(),value.retainedBytes(),value.counts().size(),mismatches,value.stopReason()));
+                    items.add(readSummary(cursor.next()));
                 }
             }
             return new Page<>(items,reports.countDocuments(session,filter),page);
         });
     }
+    @Override public java.util.Optional<Snapshot> find(Reference reference){
+        Objects.requireNonNull(reference);admission.requirePipeline(reference.pipelineId());
+        return admission.transaction(session->java.util.Optional.ofNullable(referenced(session,reference)).map(this::snapshot));
+    }
     @Override public Map<String,Summary> latestSummaries(String pipeline,java.util.Collection<String> taskIds,ValidationMode mode){
         Objects.requireNonNull(mode);Objects.requireNonNull(taskIds);
         ValidationError.fieldName(pipeline,"report.pipeline");
         if(taskIds.isEmpty())return Map.of();
+        if(taskIds.size()>20)throw invalid("report.taskIds");
         var ids=new java.util.LinkedHashSet<String>();
         for(var id:taskIds){if(id==null||id.isBlank()){throw invalid(REPORT_TASK);}ValidationError.fieldName(id,REPORT_TASK);ids.add(id);}
-        if(ids.size()>20)throw invalid("report.taskIds");
         admission.requirePipeline(pipeline);
         return admission.transaction(session->{
-            var match=new Document(FIELD_CLUSTER_ID,clusterId).append(FIELD_PIPELINE_ID,pipeline)
-                    .append(FIELD_TASK_ID,new Document("$in",List.copyOf(ids))).append(FIELD_ADMISSION_MODE,mode.name());
-            var stages=List.of(
-                    new Document("$match",match),
-                    new Document("$sort",new Document(FIELD_TASK_ID,1).append("terminalMetadata.endedAt.seconds",-1).append("terminalMetadata.endedAt.nanos",-1).append("_id.runId",1)),
-                    new Document("$group",new Document("_id","$_id.taskId").append("latest",new Document("$first","$$ROOT"))),
-                    new Document("$replaceRoot",new Document("newRoot","$latest")));
+            var stages=MongoValidationListQuery.latest(clusterId,pipeline,List.copyOf(ids),mode);
             var result=new java.util.LinkedHashMap<String,Summary>();
             try(var cursor=reports.withDocumentClass(RawBsonDocument.class).aggregate(session,stages).batchSize(ids.size()+1).iterator()){
                 while(cursor.hasNext()){
-                    var value=snapshot(decodeBounded(cursor.next(),reports.getCodecRegistry().get(Document.class),MAX_REPORT_HEADER_BYTES,REPORT_BSON_SIZE));
-                    int mismatches=(int)value.counts().stream().filter(count->count.sourceCount()!=count.targetCount()).count();
-                    var summary=new Summary(value.reference(),value.specification().method(),value.closed(),value.terminal(),value.terminalKnownAt(),
-                            value.endedAt(),value.window(),value.rootCount(),value.retainedBytes(),value.counts().size(),mismatches,value.stopReason());
-                    result.put(value.reference().taskId(),summary);
+                    var summary=readSummary(cursor.next());
+                    result.put(summary.reference().taskId(),summary);
                 }
             }
             return Map.copyOf(result);
         });
     }
-    @Override public java.util.Optional<Snapshot> find(Reference reference){
-        Objects.requireNonNull(reference);admission.requirePipeline(reference.pipelineId());
-        return admission.transaction(session->java.util.Optional.ofNullable(referenced(session,reference)).map(this::snapshot));
+    private Summary readSummary(RawBsonDocument row) {
+        var value = snapshot(decodeBounded(row, reports.getCodecRegistry().get(Document.class), MAX_REPORT_HEADER_BYTES, REPORT_BSON_SIZE));
+        int mismatches = (int) value.counts().stream().filter(count -> count.sourceCount() != count.targetCount()).count();
+        return new Summary(value.reference(),value.specification().method(),value.closed(),value.terminal(),value.terminalKnownAt(),
+                value.endedAt(),value.window(),value.rootCount(),value.retainedBytes(),value.counts().size(),mismatches,value.stopReason());
     }
     @Override public Page<RootSummary> roots(Reference reference,Paging page){
         Objects.requireNonNull(reference);Objects.requireNonNull(page);admission.requirePipeline(reference.pipelineId());
@@ -258,8 +249,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             for (var item : command.pending()) {
                 if (remaining.put(reference(item.run().admission()), item) != null) return false;
             }
-            var filter = new Document(FIELD_CLUSTER_ID, clusterId).append(FIELD_PIPELINE_ID, command.task().pipelineId())
-                    .append(FIELD_TASK_ID, command.task().taskId()).append(FIELD_ADMISSION_MODE, ValidationMode.FULL.name())
+            var filter = new Document("_id.clusterId", clusterId).append("_id.pipelineId", command.task().pipelineId())
+                    .append("_id.taskId", command.task().taskId()).append("admission.mode", ValidationMode.FULL.name())
                     .append("admission.taskGeneration", command.task().generation().toString());
             try (var cursor = reports.withDocumentClass(RawBsonDocument.class).find(session, filter)
                     .batchSize(4).limit(remaining.size() + 1).iterator()) {
@@ -303,8 +294,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(keep!=command.keep())return new Cleanup(0,0,true);
             var handoffs = new MongoValidationSuccessHandoffStore(database, clusterId);
             boolean protectHandoffs = command.mode() == ValidationMode.FULL && handoffs.enabled(session);
-            var filter=new Document(FIELD_CLUSTER_ID,clusterId).append(FIELD_PIPELINE_ID,command.task().pipelineId()).append(FIELD_TASK_ID,command.task().taskId())
-                    .append(FIELD_ADMISSION_MODE,command.mode().name()).append("admission.taskGeneration",command.task().generation().toString());
+            var filter=new Document("_id.clusterId",clusterId).append("_id.pipelineId",command.task().pipelineId()).append("_id.taskId",command.task().taskId())
+                    .append("admission.mode",command.mode().name()).append("admission.taskGeneration",command.task().generation().toString());
             var rows=reports.find(session,filter).sort(new Document("openVersion",-1)).limit(1025)
                     .projection(new Document("_id",1).append("formatVersion",1).append("admission",1).append("openVersion",1).append("closed",1).append("terminalMetadata",1)).into(new ArrayList<>());
             if(rows.size()>1024)throw MongoValidationObservationCodec.limit();
@@ -575,7 +566,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         var id=new Document("clusterId",clusterId).append("pipelineId",reference.pipelineId()).append("taskId",reference.taskId())
                 .append("runId",reference.runId());
         var row=decodeBounded(reports.withDocumentClass(RawBsonDocument.class).find(session,new Document("_id",id).append("openVersion",reference.sequence())
-                .append("admission.taskGeneration",reference.taskGeneration().toString()).append(FIELD_ADMISSION_MODE,reference.mode().name())).batchSize(1).first(),
+                .append("admission.taskGeneration",reference.taskGeneration().toString()).append("admission.mode",reference.mode().name())).batchSize(1).first(),
                 reports.getCodecRegistry().get(Document.class),MAX_REPORT_HEADER_BYTES,REPORT_BSON_SIZE);
         if(row!=null&&!reference(start(row)).equals(reference))throw unreadable("report-reference");return row;
     }

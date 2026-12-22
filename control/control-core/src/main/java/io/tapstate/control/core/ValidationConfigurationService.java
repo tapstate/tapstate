@@ -72,7 +72,7 @@ public final class ValidationConfigurationService {
     }
     public record ScheduleObservation(String node,String boot,String member,String context,String observedAt,String nextDue,String lastDue,String state,String reason,String command,String run,String sequence) {}
     public record Occurrence(String at,String local,String offset,String weekday) {}
-    private static final String OUTCOME_CONFLICT = "CONFLICT";
+    private static final String OUTCOME_CONFLICT = ValidationTaskStore.Write.CONFLICT.name();
     private static final String OUTCOME_ALREADY_CLOSED = "ALREADY_CLOSED";
     public record Dependencies(io.tapstate.runtime.probe.ValidationOperation.Context context,
             io.tapstate.spi.store.ValidationScheduleObservations observations,
@@ -118,7 +118,7 @@ public final class ValidationConfigurationService {
         if(command==null||command.input()==null||command.fingerprint()==null||!command.fingerprint().matches("[a-f0-9]{64}"))throw invalid("save");
         var checked=check(command.input());var id=uuid(command.commandId());
         return audit.dispatch(ControlOperations.VALIDATION_SAVE,new AuditContext(principal,checked.task.pipelineId()+"/"+checked.task.taskId()),()->{
-            final ValidationTaskStore.Snapshot previous;try{previous=previous(checked,id);}catch(StaleDefinition stale){return new Saved(OUTCOME_CONFLICT,null,null);}
+            final ValidationTaskStore.Snapshot previous;try{previous=previous(checked,id);}catch(StaleDefinition stale){return new Saved("CONFLICT",null,null);}
             var configured=schedule(command.schedule());
             if(configured!=null)schedules.preview(configured,clock.instant(),Math.max(1,checked.revision),ValidationSchedule.SearchBudget.DEFAULT);
             var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(checked.method,1,configured,command.scheduleEnabled(),command.historyLimit()),
@@ -132,7 +132,7 @@ public final class ValidationConfigurationService {
                 // even when metadata revalidation detects it before the fingerprint comparison.
                 if (failure.code() != ValidationError.RULE_UNSUPPORTED
                         || !"key-domain-mismatch".equals(failure.args().get("rule"))) throw failure;
-                return new Saved(OUTCOME_CONFLICT, null, null, new Finding(failure.code().code(), Map.of(
+                return new Saved("CONFLICT", null, null, new Finding(failure.code().code(), Map.of(
                         "node", String.valueOf(failure.args().get("node")), "field", String.valueOf(failure.args().get("field")),
                         "rule", "key-domain-mismatch")));
             }
@@ -230,7 +230,7 @@ public final class ValidationConfigurationService {
         if(active!=null&&active.phase()!=ValidationTaskStore.Phase.CLOSED&&!isDrainedForClose(original,active)){
             return new Closed("STOPPING",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),false);
         }
-        return finalizeClose(original,effectiveRevision,command);
+        return finalizeClose(current,effectiveRevision,command);
     }
     private Closed disableScheduleForClose(ValidationReportAdmission.Task original,long revision,UUID command,long effectiveRevision){
         var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
@@ -253,8 +253,9 @@ public final class ValidationConfigurationService {
             return !status.controlUnknown()&&status.drain()==io.tapstate.runtime.probe.ValidationOperation.Drain.DRAINED;
         }
     }
-    private Closed finalizeClose(ValidationReportAdmission.Task original,long effectiveRevision,UUID command){
-        var closure=tasks.close(original);
+    private Closed finalizeClose(ValidationTaskStore.Snapshot observed,long effectiveRevision,UUID command){
+        var original=observed.task();
+        var closure=tasks.closeIfCurrent(observed,effectiveRevision);
         return switch(closure){
             case CLOSED -> new Closed("CLOSED",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
             case ALREADY_CLOSED -> new Closed(OUTCOME_ALREADY_CLOSED,original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
