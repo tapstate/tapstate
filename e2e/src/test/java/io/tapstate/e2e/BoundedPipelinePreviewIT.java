@@ -568,34 +568,20 @@ class BoundedPipelinePreviewIT {
                     "fields", "case_no",
                     "parentKey", "hospital_code, case_no");
 
-            List<Map<String, Object>> englishEvents = previewCompositeNest(
-                    control, unreachable, target, "case_no: case_no", "en");
-            assertThat(englishEvents).extracting(event -> event.get("kind"))
-                    .as("invalid nest topology events: %s", englishEvents)
-                    .containsExactly("run.accepted", "compile.completed", "run.failed");
-            Map<String, Object> english = payload(englishEvents, "run.failed");
-            assertThat(english)
-                    .containsEntry("code", "TS0490002")
-                    .containsEntry("params", expectedParams);
-            assertThat((String) english.get("reason"))
-                    .contains("items", "case_no", "hospital_code, case_no")
-                    .doesNotContain("the preview could not be completed safely");
-            assertThat((String) english.get("solution"))
-                    .contains("Join on the parent's key.");
+            var invalidDrafts = compositeNestDrafts(unreachable, target, "case_no: case_no");
+            assertCompositeNestRefusal(control, invalidDrafts, "en", expectedParams,
+                    "The embeds under items join on case_no, which does not identify its rows; its key is hospital_code, case_no.",
+                    "Join on the parent's key. If the row above is the one pointing at this table, name that table's own key on its side of on: - the direction is read from which side identifies a row, and neither side does here. Without that, a field that merely refers to another table makes every row sharing a value one identity.");
+            assertCompositeNestRefusal(control, invalidDrafts, "zh-CN", expectedParams,
+                    "items \u4e0b\u7684\u5d4c\u5165\u5173\u8054\u5b57\u6bb5 case_no \u4e0d\u80fd\u6807\u8bc6\u7236\u884c\uff1b\u7236\u952e\u4e3a hospital_code, case_no\u3002",
+                    "\u4f7f\u7528\u7236\u952e\u5173\u8054\u3002\u5982\u679c\u4e0a\u5c42\u884c\u6307\u5411\u6b64\u8868\uff0c\u5728 on: \u7684\u6b64\u8868\u4e00\u4fa7\u6307\u5b9a\u6b64\u8868\u7684\u952e\uff1b\u4e0d\u80fd\u7528\u666e\u901a\u5f15\u7528\u5b57\u6bb5\u4ee3\u66ff\u884c\u8eab\u4efd\u3002");
+            assertCompositeNestRefusal(control, invalidDrafts, "zh-TW", expectedParams,
+                    "items \u4e0b\u7684\u5d4c\u5165\u95dc\u806f\u6b04\u4f4d case_no \u7121\u6cd5\u8b58\u5225\u7236\u5217\uff1b\u7236\u9375\u70ba hospital_code, case_no\u3002",
+                    "\u4f7f\u7528\u7236\u9375\u95dc\u806f\u3002\u5982\u679c\u4e0a\u5c64\u8cc7\u6599\u5217\u6307\u5411\u6b64\u8868\uff0c\u5728 on: \u7684\u6b64\u8868\u4e00\u5074\u6307\u5b9a\u6b64\u8868\u7684\u9375\uff1b\u4e0d\u80fd\u7528\u4e00\u822c\u53c3\u7167\u6b04\u4f4d\u53d6\u4ee3\u8cc7\u6599\u5217\u8eab\u5206\u3002");
 
-            Map<String, Object> simplified = payload(
-                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-CN"), "run.failed");
-            Map<String, Object> traditional = payload(
-                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-TW"), "run.failed");
-            assertThat(simplified).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
-            assertThat(traditional).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
-            assertThat((String) simplified.get("reason")).contains("\u7236\u952e\u4e3a hospital_code, case_no");
-            assertThat((String) simplified.get("solution")).contains("\u4f7f\u7528\u7236\u952e\u5173\u8054");
-            assertThat((String) traditional.get("reason")).contains("\u7236\u9375\u70ba hospital_code, case_no");
-            assertThat((String) traditional.get("solution")).contains("\u4f7f\u7528\u7236\u9375\u95dc\u806f");
-
-            List<Map<String, Object>> repaired = previewCompositeNest(
-                    control, source, target, "hospital_code: hospital_code, case_no: case_no", "en");
+            List<Map<String, Object>> repaired = control.preview(
+                    PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
+                    compositeNestDrafts(source, target, "hospital_code: hospital_code, case_no: case_no"), "en");
             assertThat(repaired).extracting(event -> event.get("kind"))
                     .as("repaired nest preview events: %s", repaired)
                     .startsWith("run.accepted", "compile.completed", "sample.completed")
@@ -606,8 +592,21 @@ class BoundedPipelinePreviewIT {
         }
     }
 
-    private static List<Map<String, Object>> previewCompositeNest(
-            ControlPlane control, Path source, Path target, String joinOn, String language) {
+    private static void assertCompositeNestRefusal(
+            ControlPlane control, List<ControlPlane.PreviewDraft> drafts, String language,
+            Map<String, Object> expectedParams, String message, String solution) {
+        var response = control.previewResponse(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
+                drafts, language);
+        assertThat(response.statusCode()).as("preview refusal for %s: %s", language, response.body()).isEqualTo(400);
+        assertThat(response.headers().firstValue("content-type").orElse("")).startsWith("application/json");
+        assertThat(JsonReader.parse(response.body())).asInstanceOf(InstanceOfAssertFactories.MAP)
+                .containsEntry("code", "TS0490002")
+                .containsEntry("params", expectedParams)
+                .containsEntry("message", message)
+                .containsEntry("solution", solution);
+    }
+
+    private static List<ControlPlane.PreviewDraft> compositeNestDrafts(Path source, Path target, String joinOn) {
         String sourceDraft = """
                 version: tapstate/v1
                 kind: source
@@ -639,10 +638,9 @@ class BoundedPipelinePreviewIT {
                   sync:
                     - { id: preview_sync, source: preview_target }
                 """.formatted(joinOn);
-        return control.preview(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
-                List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
-                        new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
-                        new ControlPlane.PreviewDraft("target.tap.yml", targetYaml(target))), language);
+        return List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
+                new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                new ControlPlane.PreviewDraft("target.tap.yml", targetYaml(target)));
     }
 
     private static List<Map<String, Object>> previewCompositeAssociation(
