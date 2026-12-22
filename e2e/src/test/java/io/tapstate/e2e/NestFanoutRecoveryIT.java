@@ -79,6 +79,11 @@ class NestFanoutRecoveryIT {
                 long pid = Long.parseLong(Files.readString(blocked));
                 System.out.printf("%s blocked pid=%d positions=%s writers=%s rows=%s%n", tier, pid,
                         pending, test.writers("payments"), test.rows());
+                var offered = test.attempts();
+                var current = offered.subList(start, offered.size());
+                System.out.println("Before release (key, process/writer, batch) " + current);
+                assertThat(current.stream().map(line -> line.split("\\t")[1]).distinct().count()).isGreaterThan(1);
+                assertThat(current).anyMatch(line -> line.startsWith("2\t" + pid + "/"));
                 assertThat(pending.head()).isEqualTo(before.head() + 1);
                 assertThat(pending.ack()).isEqualTo(before.head());
                 assertThat(pending.durable()).isEqualTo(before.head());
@@ -98,7 +103,7 @@ class NestFanoutRecoveryIT {
             var moved = writes.subList(start, writes.size());
             assertThat(moved).containsOnly("1", "2", "3", "4", "5");
             if (takeover) assertThat(moved.stream().filter("2"::equals).count()).isGreaterThanOrEqualTo(2);
-            System.out.printf("%s settled %s writes=%s%n", tier, expected, moved);
+            System.out.printf("%s settled %s writes=%s%n", tier, expected, test.attempts().subList(start, writes.size()));
         }
     }
 

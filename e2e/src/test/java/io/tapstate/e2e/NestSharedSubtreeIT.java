@@ -16,6 +16,55 @@ import static org.assertj.core.api.Assertions.assertThat;
 class NestSharedSubtreeIT {
     @ParameterizedTest
     @EnumSource(Tiers.class)
+    void snapshotOnlyUsesBothSidesOfEachRelation(Tiers tier, @TempDir Path directory) throws Exception {
+        try (var test = new NestRelationFixture(tier, directory)) {
+            test.seed();
+            test.prepare("cases, patients, hospital_data, visits, payments, patient_ext");
+            var definition = NestRelationFixture.example("case_documents")
+                    .replace("snapshot_and_cdc", "snapshot_only");
+            test.publish("case_documents", "cases", definition, false);
+            Await.until("snapshot-only Nest completion", java.time.Duration.ofSeconds(90),
+                    () -> test.control.state("case_documents")
+                            .filter(io.tapstate.core.lifecycle.PipelineState.COMPLETED::equals).isPresent(),
+                    () -> test.control.state("case_documents") + " " + test.control.failure("case_documents"));
+            check(test, test.rows());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void aRegionBelowASharedPatientRefreshesOnlyTheCasesThatReferenceIt(Tiers tier, @TempDir Path directory)
+            throws Exception {
+        try (var test = new NestRelationFixture(tier, directory)) {
+            test.seed();
+            test.sql("CREATE TABLE regions (region_id VARCHAR(16) PRIMARY KEY, district VARCHAR(16))");
+            test.sql("INSERT INTO regions VALUES ('N1','north'),('N2','south')");
+            test.prepare("cases, patients, hospital_data, visits, payments, patient_ext, regions");
+            var definition = NestRelationFixture.example("case_documents")
+                    .replace("extension: patient_ext", "extension: patient_ext\n      region: regions")
+                    .replace("            - from: record", "            - from: region\n"
+                            + "              key: [region_id]\n              on: {region_id: patient_no}\n"
+                            + "              as: object\n              path: region\n            - from: record");
+            test.publish("case_documents", "cases", definition, false);
+            test.landed(7);
+            checkRegions(test, "north");
+            test.change("regions", "UPDATE regions SET district='east' WHERE region_id='N1'", "H1/7", "H2/7");
+            checkRegions(test, "east");
+        }
+    }
+
+    private static void checkRegions(NestRelationFixture test, String expected) throws SQLException {
+        var rows = test.rows();
+        check(test, rows);
+        for (var row : rows) {
+            var patient = row.get("patient", org.bson.Document.class);
+            assertThat(patient.get("region", org.bson.Document.class).getString("district"))
+                    .isEqualTo("P1".equals(row.get("patient_id")) ? expected : "south");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
     void sharedPatientsMoveWithoutMultiplyingVisitsOrPayments(Tiers tier, @TempDir Path directory) throws Exception {
         try (var test = new NestRelationFixture(tier, directory)) {
             test.seed();

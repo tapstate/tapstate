@@ -728,9 +728,11 @@ class AQuietNestTableResumesAfterRestartIT {
         }
     }
 
-    @Test
-    void sharedLookupKeepsTheExistingWinnerAndDeletionForTheSameRelation(@TempDir Path plugins) throws Exception {
-        String uri = SharedMongo.replicaSetUrl("nest_lookup_winner");
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sharedLookupKeepsTheExistingWinnerAndDeletionForTheSameRelation(boolean physicalRoot,
+            @TempDir Path plugins) throws Exception {
+        String uri = SharedMongo.replicaSetUrl(physicalRoot ? "nest_lookup_physical" : "nest_lookup_winner");
         var input = EndpointAddress.uri(uri);
         try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
                 var documents = new NativeSrsDocuments(storage); var client = MongoClients.create(storage.cacheUri());
@@ -750,6 +752,11 @@ class AQuietNestTableResumesAfterRestartIT {
                     .replace("- { from: i, on: { order_id: id }, as: array, path: items, arrayKey: [ id ] }", """
                             - { from: c, on: { _id: customer_id }, as: object, path: by_id }
                                     - { from: c, on: { code: customer_code }, as: object, path: by_code, orOn: [ { _id: fallback_id } ] }""");
+            // An independent business identity needs the registration writer. Only the
+            // physical key can use a shared indexed fetch for the two paths.
+            if (physicalRoot) {
+                pipeline = pipeline.replace("key: [ id ]", "key: [ _id ]").replace("primary_key: id", "primary_key: _id");
+            }
             control.apply(Map.of(SOURCE + ".tap.yml", source));
             control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
             control.apply(Map.of(SOURCE + ".tap.yml", source, PIPELINE + ".tap.yml", pipeline));
@@ -782,9 +789,13 @@ class AQuietNestTableResumesAfterRestartIT {
                         .map(command -> command.get("command", Document.class).get("filter", Document.class))
                         .filter(filter -> filter.containsKey("$or") || filter.get("_id") instanceof Document predicate
                                 && predicate.containsKey("$eq")).toList();
-                assertThat(reads).as("one physical customer for two relation keys").singleElement().satisfies(predicate -> {
-                    assertThat(predicate.get("_id", Document.class).get("$eq", Number.class).longValue()).isEqualTo(41L);
-                });
+                if (physicalRoot) {
+                    assertThat(reads).as("one physical customer for two relation keys").singleElement().satisfies(predicate ->
+                            assertThat(predicate.get("_id", Document.class).get("$eq", Number.class).longValue())
+                                    .isEqualTo(41L));
+                } else {
+                    assertThat(reads).as("redraw from registered inputs").isEmpty();
+                }
 
                 mongo.insert(input, "customers", List.of(Map.of("_id", 42, "id", 42, "code", "X", "name", "B")));
                 awaitCustomer(control, mongo, target, "by_code", "B");
@@ -809,7 +820,8 @@ class AQuietNestTableResumesAfterRestartIT {
                         .filter(filter -> filter.get("_id") instanceof Document predicate && predicate.containsKey("$eq"))
                         .count();
                 System.out.printf("Indexed SRS lookup commands: %d%n", lookups);
-                assertThat(lookups).isPositive();
+                if (physicalRoot) assertThat(lookups).isPositive();
+                else assertThat(lookups).isZero();
                 control.stop(PIPELINE, false);
                 Await.until("lookup pipeline to stop", WAIT,
                         () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED,

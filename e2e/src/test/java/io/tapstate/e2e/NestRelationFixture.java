@@ -177,7 +177,9 @@ final class NestRelationFixture implements AutoCloseable {
             String hash = control.contentHash(id);
             List<?> samples = preview ? preview(definition) : List.of();
             var checks = artifactTool(input, output, 4, "pipeline_start_checks", Map.of("id", id));
-            assertThat(checks.get("findings")).as("%s", checks).isInstanceOf(List.class);
+            assertThat(checks.get("outcome")).as("%s", checks).isEqualTo("READY");
+            assertThat((List<?>) checks.get("findings")).allSatisfy(finding ->
+                    assertThat(((Map<?, ?>) finding).get("behavior")).isNotIn("BLOCK", "CONFIRM"));
             artifactTool(input, output, 5, "pipeline_start", Map.of("id", id));
             assertThat(control.contentHash(id)).isEqualTo(hash);
             System.out.printf("%s %s validated, applied, checked and started %s%n", tier, id, hash);
@@ -219,16 +221,22 @@ final class NestRelationFixture implements AutoCloseable {
         var key = new Document("_id.sourceId", "relations").append("_id.table", table)
                 .append("_id.captureBinding", positions.chain(chain).getString("captureId"));
         long head = positions.largestSequence(chain, table);
-        var record = Await.answered("replica of " + table + " at " + head, () ->
-                java.util.Optional.ofNullable(replicas.find(key).first()).filter(row ->
-                        "READY".equals(row.get("phase")) && row.get("write") == null
-                                && row.getLong("acknowledgedThrough") == head));
+        Await.until("replica of " + table + " at " + head, () -> {
+            var row = replicas.find(key).first();
+            return row != null && "READY".equals(row.get("phase")) && row.get("write") == null
+                    && row.getLong("acknowledgedThrough") == head;
+        }, () -> "control=" + replicas.find(key).first() + ", cut=" + cut(table) + ", " + status());
+        var record = replicas.find(key).first();
         var retained = cache.getCollection(record.getString("collection")).find()
                 .projection(new Document("_id", 0)).into(new ArrayList<>());
         var source = query("SELECT * FROM " + table);
+        // The SQL driver exposes signed INT as Integer. The replica stores the same values as BSON int64.
+        for (var row : source) {
+            row.replaceAll((field, value) -> value instanceof Integer number ? number.longValue() : value);
+        }
         assertThat(retained).as("replica %s at %s", table, head).containsExactlyInAnyOrderElementsOf(source);
-        System.out.printf("%s %s generation=%d replica %s at %d rows=%d%n",
-                tier, pipeline, scope.stateGeneration(), table, head, retained.size());
+        System.out.printf("%s %s generation=%d replica %s at %d rows=%d version=%s/%s%n",
+                tier, pipeline, scope.stateGeneration(), table, head, retained.size(), record.get("generation"), record.get("keyVersion"));
     }
 
     void restart() {
@@ -261,6 +269,10 @@ final class NestRelationFixture implements AutoCloseable {
     }
 
     List<String> writes() {
+        return attempts().stream().map(line -> line.substring(0, line.indexOf('\t'))).toList();
+    }
+
+    List<String> attempts() {
         try {
             return Files.exists(ledger) ? Files.readAllLines(ledger).stream()
                     .filter(line -> line.startsWith(root + ":")).map(line -> line.substring(root.length() + 1)).toList() : List.of();

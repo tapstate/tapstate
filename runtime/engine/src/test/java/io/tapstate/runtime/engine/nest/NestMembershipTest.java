@@ -470,6 +470,61 @@ class NestMembershipTest {
         }
     }
 
+    @Test void aPatientRegisteredInSeparateBatchesKeepsEveryRootAndOnlyItsOwnTotals() throws Exception {
+        var visits = new Embed("visits", Map.of("number", "number"), EmbedAs.ARRAY, "visits",
+                List.of("visit"), null, null, true, null,
+                Map.of("count", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
+        var payments = new Embed("payments", Map.of("number", "number"), EmbedAs.ROLLUP, null,
+                List.of("payment"), null, null, true, null,
+                Map.of("paid", RollupField.of(RollupFunction.SUM, "$amount", null, null, null)));
+        var parent = keyed(embed("patients", "id", "patient", EmbedAs.OBJECT, "patient", null, visits, payments),
+                List.of("id"));
+        var tree = NestTopology.compile("p", "doc", nest("cases", List.of("case"), parent),
+                alias -> alias.equals("payments") ? new NestTable(alias, List.of("payment"), List.of(),
+                        List.of("payment", "number", "amount"), Map.of("amount", ValueType.INT64))
+                        : new NestTable(alias, List.of()));
+        var step = new NestMembership(tree, rows, links, NestSettings.defaults(), lookup -> new HeapNestStore<>());
+        var assembler = new AssemblerProcessor(tree.assembler(), tree.slots(), assemblies, "doc");
+        assembler.init(output, new TestProcessorContext());
+        var first = row("payment", 1, "number", 7, "amount", 10L);
+        var p1 = row("id", 1, "number", 7);
+        for (var event : List.of(read("payments", first),
+                read("payments", row("payment", 2, "number", 7, "amount", 20L)),
+                read("visits", row("visit", 11, "number", 7)), read("visits", row("visit", 12, "number", 7)),
+                read("visits", row("visit", 13, "number", 8)), read("patients", p1),
+                read("patients", row("id", 2, "number", 7)), read("patients", row("id", 3, "number", 8)))) {
+            assertThat(feed(step, event)).isEmpty();
+        }
+        for (var batch : List.of(java.util.stream.IntStream.rangeClosed(1, 16).boxed().toList(), List.of(17))) {
+            var pending = new ArrayList<Object>();
+            for (int id : batch) {
+                int patient = id == 1 || id == 17 ? 1 : id <= 3 ? 2 : 3;
+                var root = read("cases", row("case", id, "patient", patient));
+                for (var update : feed(step, root)) pending.add(Tuple2.tuple2(root, update));
+            }
+            assembler.process(0, new TestInbox(pending));
+            var rendered = new ArrayList<Object>();
+            output.drainQueueAndReset(0, rendered, false);
+            var docs = rendered.stream().map(Envelope.class::cast).toList();
+            assertThat(docs).extracting(doc -> (Integer) doc.after().get("case"))
+                    .containsExactlyInAnyOrderElementsOf(batch);
+            for (var doc : docs) {
+                boolean shared = List.of(1, 2, 3, 17).contains(doc.after().get("case"));
+                assertThat(patientOf(doc)).containsEntry("paid", shared ? 30L : null)
+                        .containsEntry("count", shared ? 2L : 1L);
+            }
+            System.out.println("Nest assembled case batch " + batch);
+        }
+        var paid = deliver(step, assembler, output, Envelope.update(1, "payments", first,
+                row("payment", 1, "number", 7, "amount", 15L), null).withOrder(at(101)));
+        assertThat(paid).extracting(doc -> doc.after().get("case")).containsExactlyInAnyOrder(1, 2, 3, 17);
+        for (var doc : paid) assertThat(patientOf(doc)).containsEntry("paid", 35L).containsEntry("count", 2L);
+        var moved = deliver(step, assembler, output, Envelope.update(2, "patients", p1,
+                row("id", 1, "number", 8), null).withOrder(at(102)));
+        assertThat(moved).extracting(doc -> doc.after().get("case")).containsExactlyInAnyOrder(1, 17);
+        for (var doc : moved) assertThat(patientOf(doc)).containsEntry("paid", null).containsEntry("count", 1L);
+    }
+
     @Test void earlyChildrenReattachAfterColdParentMovesAndRepeatedRegistration() {
         var step = open();
         var initial = payment(11, 10, 7);

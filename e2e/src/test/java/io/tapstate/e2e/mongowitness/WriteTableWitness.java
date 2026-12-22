@@ -16,12 +16,15 @@ public final class WriteTableWitness {
 
     /** Record every offered key, including retries that write the same value. */
     static WriteRecordFunction roots(Path file, WriteRecordFunction delegate) {
+        String writer = ProcessHandle.current().pid() + "/" + java.util.UUID.randomUUID();
+        var sequence = new java.util.concurrent.atomic.AtomicLong();
         return (context, events, table, consumer) -> {
             if (!java.util.Set.of("roots", "cases", "customers").contains(table.getId())) {
                 delegate.writeRecord(context, events, table, consumer);
                 return;
             }
             var batch = new StringBuilder();
+            long ordinal = sequence.incrementAndGet();
             Path hold = file.resolveSibling("hold");
             boolean blocked = false;
             for (var event : events) {
@@ -36,7 +39,8 @@ public final class WriteTableWitness {
                         : row.getOrDefault("customer_id", row.get("id"));
                 if (key == null) throw new AssertionError("Missing root key on " + table.getId());
                 if (Files.exists(hold) && Files.readString(hold).equals(key.toString())) blocked = true;
-                batch.append(table.getId()).append(":").append(key).append('\n');
+                batch.append(table.getId()).append(":").append(key).append('\t')
+                        .append(writer).append('\t').append(ordinal).append('\n');
             }
             synchronized (WriteTableWitness.class) {
                 Files.writeString(file, batch, StandardOpenOption.CREATE, StandardOpenOption.APPEND);

@@ -26,6 +26,38 @@ class NestSiblingRelationsIT {
         checkSiblings(tier, directory, true);
     }
 
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void filteredTransactionsAndUnreferencedCardsStayIndependent(Tiers tier, @TempDir Path directory)
+            throws Exception {
+        try (var test = new NestRelationFixture(tier, directory)) {
+            test.seed();
+            test.sql("INSERT INTO transactions VALUES ('hidden','A001')");
+            test.sql("INSERT INTO cards VALUES ('K3',10003),('K4',10003)");
+            test.prepare("customers, accounts, transactions, cards");
+            var mixed = NestRelationFixture.example("customer_documents")
+                    .replace("transforms:", "transforms:\n  - {id: visible, from: transactions, type: filter, "
+                            + "expr: \"after.reference_id != 'hidden'\"}")
+                    .replace("txn: transactions", "txn: visible")
+                    // The selected-key write plan only accepts Nest as the first transform.
+                    // Keep the same upsert key through the customer table's primary key.
+                    .replace("      match_fields: [customer_id]", "");
+            test.publish("customer_documents", "customers", mixed, false);
+            test.landed(4);
+            test.restart();
+            test.change("accounts", "UPDATE accounts SET account_key=10003 WHERE account_id='A001'", "U1");
+            var accounts = test.rows().getFirst().getList("accounts", Document.class);
+            var account = unique(accounts, "account_id", "A001");
+            checkIds(account, "transactions", "reference_id",
+                    test.query("SELECT reference_id FROM transactions WHERE account_id='A001' AND reference_id<>'hidden'"));
+            checkIds(account, "cards", "card_id", test.query("SELECT card_id FROM cards WHERE account_key=10003"));
+            test.change("cards", "DELETE FROM cards WHERE card_id='K3'", "U1");
+            var after = test.rows().getFirst().getList("accounts", Document.class);
+            checkIds(unique(after, "account_id", "A001"), "cards", "card_id",
+                    test.query("SELECT card_id FROM cards WHERE account_key=10003"));
+        }
+    }
+
     private void checkSiblings(Tiers tier, Path directory, boolean legacy) throws Exception {
         try (var test = new NestRelationFixture(tier, directory)) {
             test.seed();
