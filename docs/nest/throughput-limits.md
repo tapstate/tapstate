@@ -1,11 +1,28 @@
+---
+status: engineering-draft
+publication: handoff
+target: https://tapstate.dev/docs/nest/throughput-limits
+---
+
 # Nest throughput limits
 
 A nest assembles rows from several tables into one document. The unit it sends is the
 **whole document**, so a change to any row feeding a root rewrites that root in full.
 This page is how you work out, before you run it, whether your data shape fits.
 
-Everything below is arithmetic you can do on your own numbers. Where a number came from
-a measurement, it says so and says on what.
+The estimates below describe a single-root change with full document state.
+For [shared relations](relations.md), count every affected root. A payment
+shared through one patient by 100 cases can require 100 document writes.
+Registration runs on one writer per Nest step when several parents can match
+or independent identities must be checked. Assembly and target writes can
+still run in parallel by root. Measure registration separately.
+
+Cache space depends on input identities and direct memberships, including
+unmatched rows. Each relation limits direct referrers per value (`TS0490020`).
+The limit applies at each hop. Two parents with two references each can
+produce four root updates. Paging bounds work in flight without truncating
+the result. Compact state, membership writes and different fan-outs change
+the byte and write estimates below.
 
 ## How often a document is sent
 
@@ -55,7 +72,7 @@ same place whether it saw one version or ten.
 | a target upserted on the document key | yes |
 | a stateless `map` / `filter` step, then an upserting target | yes - the end state agrees, even where an intermediate version would have been filtered out |
 | another `nest` downstream, taking this output as a child table | yes - it converges on the same end state |
-| **an append-only target, or an audit that must see every version** | **no - not a supported combination** |
+| a target with `write_mode: append` | accepts emitted versions, including possible retries. It cannot reconstruct a complete audit history. |
 
 Existing definitions with `root.mode: append` fail validation and startup with
 `TS0490045`. Remove the root's `mode` and publish again to opt into final-state
@@ -78,7 +95,7 @@ Example: a 2 MB document with a 50 ms window asks for about 40 MB/s.
 
 The window is the only term here you can turn. **This is the one the throttle reduces.**
 
-The output is not one round trip per document: the sink applies one batch at a time and
+For each acknowledged writer, the sink applies one batch at a time and
 takes up to 1024 documents per batch, so under a backlog the round-trip cost is spread
 across the batch rather than paid per document. Measured, with one write in flight:
 
@@ -168,7 +185,7 @@ Measure it the way you would measure any target: apply the write your sink will 
 at the size your documents actually are, and see what it sustains. Then put that number into
 limits 1 to 4 - they are written so that your number is the only thing missing.
 
-Two properties of the sink side that are ours to state, and are stated above: **one batch is
+Two properties of the sink side that are ours to state, and are stated above: **one batch per acknowledged writer is
 in flight at a time**, and **a batch carries up to 1024 documents**, so the cost of a round
 trip falls as the backlog grows rather than being paid per document.
 
@@ -180,7 +197,7 @@ counts, which travel; a documents-per-second figure from someone else's machine 
 
 | setting | default | effect |
 |---|---|---|
-| send window | 50 ms | how long after a document is sent before the next version of it may be. `0` sends every version as it is assembled. |
+| send window | 50 ms | how long after a document is sent before the next version of it may be. `0` disables this window. Nest still provides final-state synchronization only. |
 
 Raising the window folds more and caps a hot root lower, at the cost of a document being at
 most that old when a reader looks. Lowering it towards zero removes the cap: the send rate

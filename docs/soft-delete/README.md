@@ -69,8 +69,8 @@ transforms:
       from: p
       key: [ player_id ]
       embed:
-        - { from: e, on: { player_id: player_id }, as: array, path: emails, arrayKey: [ email_id ] }
-        - { from: ph, on: { player_id: player_id }, as: array, path: phones, arrayKey: [ phone_id ] }
+        - { from: e, on: { player_id: player_id }, as: array, path: emails, key: [ email_id ] }
+        - { from: ph, on: { player_id: player_id }, as: array, path: phones, key: [ phone_id ] }
 ```
 
 Here a deleted e-mail stays in `emails` marked deleted, a deleted phone leaves `phones`, and a deleted

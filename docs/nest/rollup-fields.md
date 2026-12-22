@@ -14,7 +14,7 @@ parent, beside them: an order's item count, a transaction's total, a player's la
   on: { order_id: id }
   as: array
   path: items
-  arrayKey: [ id ]
+  key: [ id ]
   rollup:
     item_count: { count: true }
     total_qty:  { sum: $qty, default: 0 }
@@ -37,16 +37,18 @@ rollup:
 
 It is allowed on an `as: array` embed and on an `as: rollup` embed. Each field is written on the
 **parent** of the embed: a rollup on a top-level embed lands on the document, one on a nested embed lands
-on each element of the level above.
+on the immediate parent, including a shared object. Each matching parent gets its own total.
 
 `as: rollup` keeps a level's rows only to compute its rollup fields and renders no array. It takes
-`arrayKey` like an array and no `path`, and it must declare at least one rollup field:
+the same effective `key` as an array, omits `path` and requires at least one rollup field.
+An ordinary `on` may match the child key directly. This can give a count of zero or one.
+See [the shared patient example](relations.md#one-patient-shared-by-two-cases).
 
 ```yaml
 - from: r
   on: { trans_id: id }
   as: rollup
-  arrayKey: [ trans_id, rating_type ]
+  key: [ trans_id, rating_type ]
   rollup:
     latest_score: { last: { value: $score, by: [ $model_date, $rating_type ] } }
 ```
@@ -112,7 +114,7 @@ that element's `value`.
 | `by` is a list | compared left to right; a later expression only breaks ties of the earlier ones |
 | an element's `by` (any part of it) is null | the element is not a candidate |
 | the chosen element's `value` is null | the field is null. It does **not** fall back to the next element; write `filter: "=has(after.score)"` to skip such elements |
-| a tie survives every `by` expression | the element key (`arrayKey`, in declared order) decides: smallest for `first`, greatest for `last`. This is a deterministic fallback, not a business rule; put the business tie-breaker in `by` |
+| a tie survives every `by` expression | the effective element key in declared order decides: smallest for `first`, greatest for `last`. This is a deterministic fallback, not a business rule; put the business tie-breaker in `by` |
 | the winner is deleted or its `by` changes | the next render picks the new winner from the live elements |
 
 ## `filter:`
@@ -230,7 +232,7 @@ while they are missing.
 | `TS0010034` | a field names no function, an unknown one, or more than one | one of `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `first`, `last` |
 | `TS0010035` | `rollup:` on `as: object` or `as: flat` | read the row's columns directly |
 | `TS0010036` | `as: rollup` with no `rollup:` | add the fields, or `as: array` to show the rows |
-| `TS0490029` | `rollup:` on an embed its parent points at (it holds one row) | read the referenced columns from the level above: `=after.<path>.<column>` |
+| `TS0490029` | rollup with ordered `orOn` alternatives | use ordinary `on` for the aggregate or read the selected row from the parent |
 | `TS0490030` | the name is already a column, an embed path, a flat field or another rollup field on that level | rename it; these share one namespace per level |
 | `TS0490031` | an argument, `by`, filter, `type:` or default does not check | the message names the part and why |
 | `TS0490032` | a `sum` or `avg` over a value with no discovered numeric type | discover the source, or compute over a typed column |
@@ -244,10 +246,10 @@ with a guessed value.
 
 ## What it costs
 
-Rollup fields add no state and no operator. Every send of a document walks each rollup level's live
-elements once, folding all of that level's fields in the same walk, so the cost grows with the number of
-elements per document, not with the number of fields. An `as: rollup` level holds the same state as the
-same level `as: array`: its elements are stored as whole rows.
+Each render recomputes rollups over the live elements of that branch.
+A pure rollup saves space in the output document but still needs the matched
+members and counts toward the element budget. Measure the cost of the
+expressions and the number of parents sharing those members.
 
 The send itself is the whole document, as for every nest ([throughput limits](throughput-limits.md)): a
 level with many elements is rewritten and re-folded on every change to any of them.
@@ -279,10 +281,9 @@ You are told when a level is past that, twice:
 Beyond that, compute the value outside the document's render: in the target, or with a cross-row computation
 keyed by the parent once one is available.
 
-Independent of rollups, a nest level also meets these limits as it widens: a snapshot that reads more than
-10,000 children before their parent row stops with `TS0490021`; a document holds 20,000
-elements by default (`max_elements_per_document`); and a document's stored state must fit one MongoDB document
-(16 MB) across all its levels together.
+The default document limit is 20,000 elements (`max_elements_per_document`).
+Pending changes waiting for a parent have a separate per-key limit (`TS0490021`).
+Check storage and target document sizes independently.
 
 ## When to use something else
 
@@ -292,8 +293,7 @@ A rollup field summarizes rows that belong in the document anyway. It is the wro
 - the rows per document are very many - a player's total over hundreds of thousands of sessions, which
   would rewrite and re-fold that whole set on every change.
 
-Those are cross-row aggregations. They are not available as a step yet; until they are, compute them in
-the target or in a `js` step.
+For independent groups, see [Aggregate](../aggregate/).
 
 ## Known limits
 

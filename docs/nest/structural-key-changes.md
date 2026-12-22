@@ -6,156 +6,98 @@ target: https://tapstate.dev/docs/nest/structural-key-changes
 
 # Nest structural key changes
 
-A nest files every row by a key it reads off that row. When one of those keys is *edited*,
-the row has not merely changed - it has changed **where it belongs**. This page is what
-that costs, what you have to switch on for it to work at all, and what happens when you
-leave it off.
-
-Publishing an upsert Nest sets `trackKeyChanges: true` on array and rollup embeds that omit the switch.
-Set `trackKeyChanges: false` to opt out for an individual embed. Restarting an already published
-pipeline uses the setting in its stored definition. Republish to apply the new default to omitted
-settings. Root, object, and flat tracking still require an explicit opt-in. Append-mode Nests keep
-tracking off and reject explicit tracking.
+When a payment moves from one patient to another, every case for the first
+patient must lose its contribution and every case for the second must gain it.
+If the payment ID changes too, Nest must remove the old identity. Configure
+tracking on the stream whose fields change.
 
 ## The switch
 
 ```yaml
-transform:
-  nest:
-    root:
-      from: customer
-      key: [customer_id]
-      trackKeyChanges: true       # the root's own key may be edited
-      embed:
-        - from: policy
-          on: { customer_id: customer_id }
-          path: policies
-          arrayKey: [policy_no]
-          trackKeyChanges: true   # this embed's keys may be edited
+- id: customer_policies
+  type: nest
+  from: { customer: customers, policy: policies }
+  root:
+    from: customer
+    key: [customer_id]
+    trackKeyChanges: true
+    embed:
+      - from: policy
+        key: [policy_no]
+        on: { customer_id: customer_id }
+        as: array
+        path: policies
+        trackKeyChanges: true
 ```
 
-The root declares its own because nothing above it does. Each embed declares its own
-because the cost is per stream, and most streams do not need it.
+Here `policy_no` must identify a policy across the entire input. If numbers
+are local to a customer, choose a stable global ID or declare a composite
+`key` that distinguishes the rows.
+
+| Setting | When you publish an inline Nest |
+|---|---|
+| `array` or `rollup` | An omitted `trackKeyChanges` becomes `true`, including on nested embeds. Explicit `false` is preserved. |
+| Root, `object` or `flat` | Set `trackKeyChanges: true` explicitly for structural moves. |
+| `ignoreUpdates: true` on a child | Updates are intentionally skipped. Leave this off when you need moves or content changes. |
+
+Inspect the **published** definition. Restarting an existing pipeline uses its
+stored settings, including omissions. Republish to apply the inline defaults.
+Set tracking explicitly in a reusable transform. If tracking was off, old
+elements or totals may remain after a move. Enabling tracking for future
+events cannot repair earlier results. Reconcile both sides and plan a full
+rebuild if needed.
 
 ## What it requires from the source
 
-**Before images.** The switch is a promise that this stream's updates arrive carrying the
-row as it was, not only as it now is. Without that, a row that moved and a row that had an
-unrelated column edited look exactly the same - a row sitting where it now sits - and
-following the first as if it were the second writes the row into its new place while
-leaving it in the old one. The document then holds a copy the source does not have, and
-nothing downstream can notice.
+Provide complete before images on UPDATE, including the original row identity,
+element identity, child comparison fields and any parent fields used by the
+next level. Keep these columns through upstream projections. For MySQL use
+`binlog_row_image=FULL`. For PostgreSQL use `REPLICA IDENTITY FULL` on the
+affected tables.
 
-| source | what to set |
+Start checks can report missing or unproven capabilities. Connectors can also
+refuse startup. Even after a successful start, an event with insufficient
+evidence can stop the pipeline.
+
+- `TS0490026` identifies the alias, table and missing earlier columns. A
+  present column with a null value differs from an omitted column.
+- `TS0490027` indicates that Nest cannot withdraw a previous reference.
+  Parent registrations and destination history can require earlier values
+  even when the tracking switch is off.
+
+Correct capture and projection first. A sparse update needs a verified
+previous row, a stable identity and complete information about fields set or
+removed. A newer replica row cannot stand in for an old event. Check whether
+the original event can be replayed safely. If the evidence is unavailable,
+preserve the failure and plan a verified reload from a consistent source.
+
+## What moves
+
+| Changed value | What to check after catch-up |
 |---|---|
-| MySQL / MariaDB | `binlog_row_image=FULL` (the default is `FULL`; `MINIMAL` will not do) |
-| PostgreSQL | `REPLICA IDENTITY FULL` on the tables the tree reads |
+| Child row key | The old element disappears and the new identity appears once per matching parent. |
+| Child field in `on` | The row leaves parents that no longer match and joins every new match. Check totals even on branches without arrays. |
+| Parent field in `on` | Its subtree now includes rows matching the new value, including rows that arrived earlier. Other parents can still match the old value. |
+| Root key | Check the old and new document identities using each target's own match fields. |
 
-With the switch off, none of this is needed: no comparison is made, so no source has to
-send anything more.
-
-**A source that cannot supply them stops the pipeline**, rather than letting it carry on: the
-alternative is a document that silently disagrees with its source.
-
-Which end refuses depends on the source, and the two read differently:
-
-| what happens | when | what you see |
-|---|---|---|
-| the connector refuses to start | the server itself is configured without before images - `binlog_row_image=MINIMAL` on MySQL, for one | `TS0060024`, carrying the connector's own sentence naming the setting to change |
-| the tree refuses the update | the source starts and streams, but an individual update arrives carrying no earlier row | `TS0490026`, naming the stream and the table |
-
-On MySQL it is the first: the connector checks `binlog_row_image` as it starts and stops
-there, so no update is produced for the tree to check. Set it to `FULL` (the default) and
-the run proceeds normally.
-
-> **Known limitation.** The check happens when the row arrives, not when you apply the
-> pipeline. Refusing at apply time would need the connector catalog to say whether a source
-> supplies before images, and it does not carry that - so a pipeline whose source is
-> configured wrongly is accepted, starts, and stops on the first update of a tracked stream.
-> The error names what to reconfigure. *(Provisional: whether the catalog should carry such
-> a capability is a product decision that has been raised and not yet settled.)*
-
-## What is followed
-
-Four kinds of edit, all of them under the one switch:
-
-| what was edited | what happens |
-|---|---|
-| an embed's **array key** - the value the document shows the element by | the element is moved to its new slot inside the same document, with everything under it |
-| an embed's **join key** - the value pointing at its parent | the element leaves the document it was in and turns up in the document it now points at, with everything under it |
-| the **root's key** | the whole document changes identity: the old key is removed downstream and everything it held turns up under the new one |
-| **both at once** - where an embed's array key and its join key are the same column | the slot changes first, then the document; the order is fixed so that the element's identity and the move agree |
-
-Rows beneath a moved element travel with it. They have to: the source edited one row and
-considers the rest untouched, so nothing will ever send them again.
-
-## What happens with the switch off
-
-Nothing is detected, and the two edits differ in how they show:
-
-- **Join key edited** - the old parent retains the element. An array can show the row under both
-  parents. With `as: rollup`, the old parent's [rollup fields](rollup-fields.md) still include that row,
-  even though the document displays no child array.
-- **Array key edited** - the element may appear **twice**: once under the value it used to
-  show and once under the new one. Nothing removes the first.
-
-Both are deliberate. Following either one costs before images from the source, and a great
-many trees never edit these columns at all.
-
-## What is not followed even with the switch on
-
-**A child that still points at the old key.** If your source has no `ON UPDATE CASCADE`,
-editing a parent's key leaves the child rows naming a value that no longer exists. Those
-rows arrive, find no parent, and are not shown anywhere.
-
-This is not the nest failing to follow the move - it is the nest reporting, faithfully,
-that the source's own rows are now orphaned. Nothing guesses that they meant to follow.
-
-## Upgrading a legacy root
-
-Nest no longer accepts `root.mode: append`, with or without key tracking. The old
-definition remains readable. Validation, publication and startup report `TS0490045`.
-Remove the root's `mode` and republish only if final-state synchronization meets
-your needs. Check that the destination updates by key. A target configured to
-append cannot recover intermediate versions that Nest combines.
+Descendants follow their own conditions. If a parent ID changes and the
+source leaves child foreign keys unchanged, those children still name the
+old ID. Nest cannot infer a cascade.
 
 ## While a move is in flight
 
-Rows crossing between two documents are, for a moment, in neither. They sit in a parking
-area both sides can reach, and three things are true while they are there:
+Readers can observe changes to different roots at different times. A shared
+row can trigger several batches. A page or a single successful target write
+cannot by itself confirm the source change. The checkpoint must cover all
+required work and writers. After an interruption an upsert can repeat.
 
-- **The durable position does not advance past the change that started the move.** If it
-  did, a restart would resume above that change, nothing would replay the move, and the
-  rows would be gone from both documents with the pipeline running and nothing reporting it.
-- **The document gaining them is not sent until it has them.** A document with its tree
-  missing is one the source never had, and a sink applying it has already written it.
-- **The key being left is removed at once.** The row it named is gone from the source
-  whatever else is in flight.
-
-Two bounds apply, both per namespace and both settable:
-
-| bound | default | what happens at it |
-|---|---|---|
-| how many changes one move may park | 50 000 | the pipeline stops with `TS0490023` |
-| how long a move may sit uncollected | 10 minutes | the rows go to the dead-letter channel and the durable position is let go of |
-
-Reaching the second one usually means the half of the move that collects the rows is not
-being worked. Reaching the first means the structural change is bigger than this deployment
-is set up for; it is worth finding out why before raising it, because those rows are in no
-document while they sit there.
-
-## Cost
-
-A move is not free and does not need to be rare to be affordable, but it is worth knowing
-what you are paying:
-
-- **One extra delivery per tracked stream.** Every row of a tracked stream is delivered
-  twice - once keyed by where it now is, once keyed by where it was - because the state
-  being left is held somewhere the row's new key would never reach. Rows that did not move
-  are discarded on arrival, so what this costs is delivery, not work.
-- **Reading a subtree out and writing it back.** Paid per move, in proportion to how much
-  hung beneath what moved.
-- **A pause on the document gaining it**, for as long as the two halves take to meet.
-
-None of it is paid by a tree with the switch off, and none of it is paid by a row whose
-keys were not edited.
+On paths that park rows during a move, `TS0490023` indicates too many waiting
+changes. The default limit is 50,000 changes per handoff. The default
+protection period is ten minutes. If a parked subtree remains uncollected,
+the resolver sends those changes to the dead-letter channel and releases
+its hold. Check the receiving side and reconcile both documents before
+assuming a move has completed.
+Keep state and investigate incomplete root moves (`TS0490037`) or missing
+target deletion evidence (`TS0490041`). Follow the
+[upgrade instructions](README.md#upgrade-a-pipeline-with-an-older-nest-cache)
+for an incompatible cache or a retired append root.

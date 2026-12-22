@@ -1,0 +1,39 @@
+version: tapstate/v1
+kind: pipeline
+id: customer_documents
+source: relations
+settings: { read_mode: snapshot_and_cdc }
+transforms:
+  - id: assemble_customers
+    type: nest
+    from: { customer: customers, account: accounts, txn: transactions, card: cards }
+    root:
+      from: customer
+      key: [customer_id]
+      trackKeyChanges: true
+      embed:
+        - from: account
+          key: [account_id]
+          on: { customer_id: customer_id }
+          as: array
+          path: accounts
+          trackKeyChanges: true
+          embed:
+            - from: txn
+              key: [reference_id]
+              on: { account_id: account_id }
+              as: array
+              path: transactions
+              trackKeyChanges: true
+            - from: card
+              key: [card_id]
+              on: { account_key: account_key }
+              as: array
+              path: cards
+              trackKeyChanges: true
+serve:
+  from: assemble_customers
+  sync:
+    - source: documents
+      write_mode: upsert
+      match_fields: [customer_id]

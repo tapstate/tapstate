@@ -33,7 +33,7 @@ transforms:
       from: o
       key: [ id ]
       embed:
-        - { from: i, on: { order_id: id }, as: array, path: items, arrayKey: [ id ] }
+        - { from: i, on: { order_id: id }, as: array, path: items, key: [ id ] }
   - id: order_shaped
     type: js
     from: order_doc

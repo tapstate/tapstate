@@ -15,7 +15,7 @@ Sometimes one array in a document is fed by more than one table:
 
 An embed reads one stream. So you merge the tables into one stream before the `nest` and embed that
 stream. There are three things to get right: say which table each row came from, merge the streams,
-and use the table tag together with the row's id as the element's `arrayKey`.
+and use the table tag together with the row's id as the element's `key`.
 
 ## Different tables: tag with `map`, merge with `union`
 
@@ -56,7 +56,7 @@ transforms:
           on: { player_id: id }
           as: array
           path: item_movement
-          arrayKey: [ kind, id ]
+          key: [ kind, id ]
 ```
 
 The `map` steps are also where each table's rows are brought into one shape, if they differ. A
@@ -85,33 +85,30 @@ the row came from, so one step both merges the shards and tags each row:
           on: { player_id: id }
           as: array
           path: sessions
-          arrayKey: [ shard, SessionID ]
+          key: [ shard, SessionID ]
 ```
 
 The source has to select the shards as well, for example `tables: [ players, "/^PlayerSession[0-9]$/" ]`.
 Quote a pattern in YAML; inside `[ ... ]` the brackets of `[0-9]` are otherwise read as YAML.
 
-If the session id is unique across all shards, the tag is not needed for identity, but it costs
-nothing and keeps the document correct if that ever stops being true.
+If session IDs are unique across all shards, the tag is optional. Keeping it also
+distinguishes future rows if shards begin reusing IDs.
 
-## Why `arrayKey` is required here
+## Why the tag belongs in `key`
 
-An embed over a source table can fall back on that table's primary key to tell its elements apart. An
-embed over a step's output, such as a `union`, has no table key to fall back on, so it must declare
-`arrayKey`. Leaving it out is refused when the pipeline starts, with `TS0490007`.
+A union can combine rows whose IDs are unique only in their original tables.
+Use the tag and the original ID together as the row key. This also identifies
+array elements when the merged row has children of its own. Declare `key`
+explicitly when the input has no traceable identity (`TS0490007`).
 
-If the merged level has embeds of its own beneath it, also declare `key` with the same fields: that is
-what the children below it are filed under.
-
-**Leaving the tag out of the key is not reported.** If points and comps both have a row with id 1 and
-the `arrayKey` is only `[ id ]`, the two rows are the same element as far as the nest can tell: the array
-holds whichever was written last, and a delete in one table removes the row of the other. Nothing
-fails, and the document is silently wrong. Always include the tag unless the ids are unique across
-every table you merge.
+With only `[id]`, a point and a comp with ID 1 compete for one identity.
+A proven collision stops the run (`TS0490042`). If the input no longer
+distinguishes the rows from a replay, one can disappear from the result.
+See [input keys and collision diagnostics](relations.md#choose-keys-at-the-right-level).
 
 ## Updates, deletes and moves
 
-With the tag in `arrayKey`, every change reaches exactly its own element:
+With the tag in `key`, every change reaches exactly its own element:
 
 - an update to a row in one table changes that element only, even when other tables have a row with
   the same id;
@@ -127,10 +124,9 @@ on the embed, as for any embed, and a source that supplies before images. See
 - **All elements of one parent are held together.** A merged array is one embed level, so the nest's
   per-document element limit (`max_elements_per_document` on the `nest` step) counts the rows of all
   merged tables together. A parent with many rows across many tables reaches it sooner.
-- **Merge into an embed, not into the root.** Keep the root's `from` a source table, as in the
-  examples above. When the root reads a step's output (a `union`, `map` or `js` step), the assembled
-  documents reach a `serve` target without a key, and the target appends a new document on every
-  change instead of updating the one it has.
+- **Check the target key.** These examples keep the player table as the root. If you merge
+  several tables into a root, verify that the destination can still identify one
+  document after all projections. A Nest key alone cannot guarantee this.
 - **Every change rewrites the whole document.** A new session row sends the whole player document
   again, with every movement and session in it. See [Throughput limits](throughput-limits.md) for
   the arithmetic on your own row counts.
