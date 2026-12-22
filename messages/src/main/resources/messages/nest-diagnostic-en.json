@@ -52,8 +52,8 @@
     "solution": "Let the nest assemble snapshot reads like any other change; passing them through writes unassembled rows."
   },
   "TS0490014": {
-    "message": "Flat embed {embedPath} matched {rows} live rows for one parent document.",
-    "solution": "Make the child-to-parent join one-to-one, reverse a many-to-one relationship so the parent points at one shared row, or use an array embed for a one-to-many relationship. Flat never chooses an arbitrary matching row."
+    "message": "The flat embed {embedPath} matched {rows} live rows for one parent.",
+    "solution": "Narrow the on conditions to match at most one row, or use as: array to keep all matches."
   },
   "TS0490015": {
     "message": "A nest was asked to hold {entries} entries in memory, spread across {partitions} partitions.",
@@ -176,5 +176,9 @@
   "TS0490043": {
     "message": "Two live rows of {alias} ({table}) at {path} share the element key fields {fields} within one parent.",
     "solution": "Correct arrayKey so it identifies one element within each parent."
+  },
+  "TS0490044": {
+    "message": "The object embed {embedPath} matched {rows} live rows for one parent.",
+    "solution": "Narrow the on conditions to match at most one row, or use as: array to keep all matches."
   }
 }

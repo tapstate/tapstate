@@ -1,7 +1,17 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.Severity;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.NestRoot;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.runtime.engine.nest.ElementRef;
 import io.tapstate.runtime.engine.nest.NestError;
+import io.tapstate.runtime.engine.nest.NestTable;
+import io.tapstate.runtime.engine.nest.NestTopology;
+import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.messages.MessageCatalog;
 import org.junit.jupiter.api.Test;
@@ -9,13 +19,44 @@ import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 
 class NestDiagnosticContractTest {
+    @Test void aLiveConflictReachesThePipelineFailureWithConfigurationOnly() {
+        var catalog = MessageCatalog.bundled();
+        for (var shape : List.of(EmbedAs.OBJECT, EmbedAs.FLAT)) {
+            var embed = new Embed("patients", Map.of("owner", "case_id", "site", "region"), shape,
+                    shape == EmbedAs.FLAT ? null : "patient", List.of("id"), null, null, null, null);
+            var body = new TransformBody.Nest(null, null,
+                    new NestRoot("cases", List.of("case_id"), null, null, List.of(embed)));
+            var tree = NestTopology.compile("p", "doc", body, alias -> new NestTable(alias, List.of()));
+            var root = new RootAssembly();
+            root.applyRoot(Map.of("case_id", "private-case", "region", "private-region"), new SourceOrder(1, 40));
+            for (int i = 1; i <= 2; i++) {
+                var ref = new ElementRef(List.of(embed.treeSegment()), null, List.of(i), null);
+                root.applyElement(ref, Map.of("owner", "private-case", "site", "private-region",
+                        "id", i, "note", "private-patient"), new SourceOrder(1, 40 + i), Map.of());
+            }
+            var failure = catchThrowableOfType(TapstateException.class, () -> root.render(tree.slots()));
+            assertThat(failure).isNotNull();
+            var publicFailure = PipelineFailures.of("p", new RuntimeException("private-wrapper", failure), Map.of());
+            assertThat(publicFailure.code()).isEqualTo(shape == EmbedAs.FLAT ? "TS0490014" : "TS0490044");
+            assertThat(publicFailure.params()).containsEntry("rows", "2");
+            for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+                var text = catalog.render(publicFailure.code(), new HashMap<>(publicFailure.params()), locale);
+                assertThat(text.message()).contains(shape.yaml(), embed.treeSegment(), "patients.owner",
+                        "cases.case_id", "patients.site", "cases.region", "2").doesNotContain("private-", "Exception");
+                assertThat(text.solution()).contains("on", "array").doesNotContain("arrayKey");
+            }
+        }
+    }
+
     @Test void conflictRemediesIdentifyTheOffendingIdentitySetting() {
         var catalog = MessageCatalog.bundled();
         var params = Map.<String, Object>of("alias", "cards", "table", "bank_cards", "path", "accounts.cards",
                 "fields", "number");
         for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
-            var global = catalog.render(NestError.ROW_KEY_COLLISION.code(), params, locale);
-            var local = catalog.render(NestError.ELEMENT_KEY_COLLISION.code(), params, locale);
+            var observed = PipelineFailures.of("p", new TapstateException(NestError.ROW_KEY_COLLISION, params, null));
+            var global = catalog.render(observed.code(), new HashMap<>(observed.params()), locale);
+            var element = PipelineFailures.of("p", new TapstateException(NestError.ELEMENT_KEY_COLLISION, params, null));
+            var local = catalog.render(element.code(), new HashMap<>(element.params()), locale);
             assertThat(global.message()).contains("bank_cards", "accounts.cards", "number");
             assertThat(local.message()).contains("bank_cards", "accounts.cards", "number").isNotEqualTo(global.message());
             assertThat(global.solution()).contains("key").doesNotContain("arrayKey");
@@ -26,11 +67,12 @@ class NestDiagnosticContractTest {
     @Test void remainingDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = new ArrayList<TapstateErrorCode>();
         codes.addAll(List.of(NestError.values()));
-        assertThat(codes).hasSize(35);
+        assertThat(codes).hasSize(36);
         var canonicalOnly = Set.of(NestError.ROOT_HANDOVER_UNCONFIRMED,
                 NestError.UNSUPPORTED_KEY_TYPE, NestError.STATE_VALUE_NOT_SERIALIZABLE,
                 NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED, NestError.ROOT_DELETE_UNPROVEN,
-                NestError.ROW_KEY_COLLISION, NestError.ELEMENT_KEY_COLLISION);
+                NestError.ROW_KEY_COLLISION, NestError.ELEMENT_KEY_COLLISION,
+                NestError.OBJECT_CARDINALITY_VIOLATION);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "nest." + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');

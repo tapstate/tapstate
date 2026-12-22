@@ -85,6 +85,9 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     private Iterator<Object> members;
     private Envelope waking;
     private boolean firstWake;
+    private boolean finalPath = true;
+    private long remaining;
+
     private NestTouch offering;
     private final long referrersAllowed;
     private LevelBounds bounds;
@@ -118,6 +121,11 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         var processor = new LookupProcessor(lookup, rows, references, allowed, null, replica);
         if (axes != null) processor.bounds = new LevelBounds(chains, axes, processor::lowestHeld);
         return processor;
+    }
+
+    LookupProcessor finalPath(boolean last) {
+        finalPath = last;
+        return this;
     }
 
     private SourceOrder lowestHeld(String chain) {
@@ -271,7 +279,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     private void processRows(Inbox inbox) {
         while (!inbox.isEmpty()) {
             if (filedRows.isEmpty() && inbox.peek() instanceof SettledPositions settled) {
-                SettledPositions.fold(owingNothing, settled.positions());
+                if (finalPath) SettledPositions.fold(owingNothing, settled.positions());
                 inbox.remove();
                 continue;
             }
@@ -448,7 +456,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         }
         List<Object> key = lookupKey(event, row);
         if (matchesNothing(key)) {
-            SettledPositions.fold(owingNothing, event.positions());
+            if (finalPath) SettledPositions.fold(owingNothing, event.positions());
             return;
         }
         // Left standing as an empty row rather than taken out. A document pointing at a row that is not
@@ -471,10 +479,11 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             Map<List<Object>, NestReferencePages.Range> counts) {
         var range = counts.get(key);
         if (range == null || range.count() == 0) {
-            SettledPositions.fold(owingNothing, event.positions());
+            if (finalPath) SettledPositions.fold(owingNothing, event.positions());
             return;
         }
         NestLimits.refuseFanout(lookup, key, range.count(), referrersAllowed);
+        remaining = range.count();
         members = references.members(key, range);
         waking = event;
         firstWake = firstFiling;
@@ -630,7 +639,12 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         if (replica != null) replica.await(event);
         boolean firstFiling = filed == null;
         store.save(left, NestLookup.gone(), firstFiling);
-        wake(left, event, firstFiling);
+        // A departure precedes the arrival, including when the new key matches nothing.
+        var range = references.count(List.of(left));
+        if (range.get(left).count() > 0) {
+            wake(left, event, firstFiling, range);
+            remaining = 0;
+        }
     }
 
     /** Whether a filed entry is the row an earlier image describes, by what identifies it where that is known. */
@@ -699,7 +713,9 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
                     waking = null;
                     break;
                 }
-                offering = new NestTouch(members.next(), waking.ts(), waking.positions(), false, firstWake);
+                var key = members.next();
+                boolean last = remaining > 0 && --remaining == 0 && finalPath;
+                offering = new NestTouch(key, waking.ts(), waking.positions(), false, firstWake, last);
             }
             if (!tryEmit(offering)) return false;
             offering = null;

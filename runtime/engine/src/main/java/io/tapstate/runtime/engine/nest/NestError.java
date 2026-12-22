@@ -56,6 +56,7 @@ public enum NestError implements TapstateErrorCode {
      */
     ROOT_KEY_REQUIRED(NestErrorDefinitions.ROOT_KEY_REQUIRED),
 
+    OBJECT_CARDINALITY_VIOLATION(NestErrorDefinitions.OBJECT_CARDINALITY_VIOLATION),
     ROW_KEY_COLLISION(NestErrorDefinitions.ROW_KEY_COLLISION),
     ELEMENT_KEY_COLLISION(NestErrorDefinitions.ELEMENT_KEY_COLLISION),
 

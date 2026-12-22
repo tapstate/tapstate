@@ -808,7 +808,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private Envelope recordOutput(RootAssembly assembly, Envelope document) {
         if (initialOutputs == null) return document;
         var projected = NestOutputReplay.project(document, outputStages, vertex);
-        var change = history(assembly).emit(vertex, document, projected);
+        var change = history(assembly).emit(vertex, document, projected,
+                document.after() == null ? document.positions() : assembly.covered());
         assembly.outputHistory(change.next());
         return change.row();
     }
@@ -839,8 +840,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             var fields = new LinkedHashSet<>(snapshotRows.rowKey(branch.ordinal()));
             fields.addAll(branch.identity());
             fields.addAll(branch.relation().rowKey());
+            fields.addAll(branch.relation().on().keySet());
             for (var child : snapshotBranches) {
-                if (child.parentPath().equals(branch.edge().pathId())) fields.addAll(child.parentFields());
+                if (child.parentPath().equals(branch.edge().pathId())) fields.addAll(child.relation().on().values());
             }
             retainedChildKeys.put(branch.ordinal(), List.copyOf(fields));
         }
@@ -1015,12 +1017,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         } else if (update.root()) {
             handle(edge, cause, touched);
         } else {
-            handle(edge, new NestTouch(update.key(), cause.ts(), cause.positions(), false, false), touched);
+            handle(edge, new NestTouch(update.key(), cause.ts(), cause.positions(), false, false, update.last()), touched);
         }
         var document = touched.get(update.key());
         if (document != null && document.assembly.rootPresent()) {
             document.assembly.replaceMembership(update.elements());
-            document.assembly.absorb(cause.positions());
+            if (update.root()) document.assembly.absorb(cause.positions());
         }
         settle(touched, false, false, update.references());
     }
@@ -1850,7 +1852,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if ((word.onlyIfWaiting() || word.firstFiling()) && !waiting.contains(word.key())) {
                 Touched inDrain = touched.get(word.key());
                 if (inDrain == null && recentReferenceStates.get(word.key()) != null) {
-                    if (word.firstFiling()) {
+                    if (word.firstFiling() && word.last()) {
                         SettledPositions.fold(settledAhead, word.positions());
                     }
                     return;
@@ -1863,7 +1865,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 }
                 if (assembly == null || !assembly.mayNeedReferenceUpdate()
                         || !assembly.needsReferenceUpdate(slots, referencesFor(assembly))) {
-                    if (word.firstFiling()) {
+                    if (word.firstFiling() && word.last()) {
                         SettledPositions.fold(settledAhead, word.positions());
                     }
                     return;
@@ -1886,7 +1888,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 positions = new LinkedHashMap<>(positions);
                 positions.entrySet().removeIf(entry -> bounds.hasPassed(entry.getKey(), entry.getValue().order()));
             }
-            document.assembly.absorb(positions);
+            if (!document.assembly.absorb(positions, word.last()) && word.last()) {
+                SettledPositions.fold(settledAhead, positions);
+            }
             return;
         }
         if (edge.isCascade()) {
@@ -2117,6 +2121,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         document.rootDeleted = true;
         document.rootDeparture = true;
+        document.deleteInput = event.positions();
     }
 
     private ParkedSubtree.Move moveIdentity(Touched document, List<Object> from, List<Object> to, SourceOrder order) {
@@ -2622,7 +2627,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     static Envelope outputDocument(long ts, String stream, RootAssembly state,
             List<EmbedSlot> slots, Map<String, Object> rendered) {
         return new Envelope(Op.INSERT, ts, stream, null, rendered, null,
-                state.covered(), state.embedsNotRendered(slots, rendered));
+                state.committable(), state.embedsNotRendered(slots, rendered));
     }
 
     private long stateBytes(Touched document) {
@@ -2692,6 +2697,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 : recordOutput(document.assembly, deletion);
         if (initialOutputs != null && !document.rootDeparture && !document.replayDelete) {
             document.assembly.retainRootDeletion(previous, document.deleteInput, covered, new ArrayList<>((List<?>) key));
+        }
+        if (document.rootDeparture) {
+            var other = new LinkedHashMap<>(covered);
+            document.deleteInput.forEach(other::remove);
+            if (output != null) output = output.withPositions(other);
+            else SettledPositions.fold(settledAhead, other);
         }
         if (output != null) emitRootDelete(key, document, output);
         else if (!document.rootDeparture) SettledPositions.fold(settledAhead, covered);

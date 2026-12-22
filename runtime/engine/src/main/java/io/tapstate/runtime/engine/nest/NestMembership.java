@@ -26,7 +26,7 @@ import java.util.function.Function;
  */
 final class NestMembership {
     record Update(List<Object> key, boolean root, List<NestElement> elements,
-            Map<String, Map<Object, Map<String, Object>>> references) implements Serializable {}
+            Map<String, Map<Object, Map<String, Object>>> references, boolean last) implements Serializable {}
 
     private record Change(NestStream stream, List<Object> oldKey, List<Object> key,
             Map<String, Object> before, NestMember next) {}
@@ -251,8 +251,9 @@ final class NestMembership {
             else if (!stream.isRoot()) register(stream, false, change);
             for (var edge : children.getOrDefault(stream.pathId(), List.of())) register(edge, true, change);
         }
-        return expand(changes.iterator(), change -> {
-            if (change.stream().isRoot()) return List.of(build(change.key(), true)).iterator();
+        // Look ahead by root key only. A blocked handoff must not materialize the next document.
+        Iterator<List<Object>> roots = expand(changes.iterator(), change -> {
+            if (change.stream().isRoot()) return List.of(change.key()).iterator();
             var keys = new LinkedHashSet<List<Object>>();
             keys.add(tuple(change.stream(), change.before(), false));
             keys.add(tuple(change.stream(), change.next().image(), false));
@@ -261,9 +262,17 @@ final class NestMembership {
                     route -> {
                         var rootRow = row(topology.streamAt(List.of()), route.key());
                         if (!live(rootRow) || !firstRoute(rootRow.image(), changes, change, route)) return Collections.emptyIterator();
-                        return List.of(build(route.key(), false)).iterator();
+                        return List.of(route.key()).iterator();
                     }));
         });
+        boolean own = changes.stream().anyMatch(change -> change.stream().isRoot());
+        return new Iterator<>() {
+            @Override public boolean hasNext() { return roots.hasNext(); }
+            @Override public Update next() {
+                var key = roots.next();
+                return build(key, own, !roots.hasNext());
+            }
+        };
     }
 
     /** A missing entry means unseen. Only a withdrawal of the current owner records absence. */
@@ -351,8 +360,8 @@ final class NestMembership {
                 : NestKeys.stateKeyOf(image, stream.arrayKey(), root.mapName(), stream.alias(), "element identity");
     }
 
-    private Update build(List<Object> key, boolean own) {
-        var change = new Update(key, own, new ArrayList<>(), new LinkedHashMap<>());
+    private Update build(List<Object> key, boolean own, boolean last) {
+        var change = new Update(key, own, new ArrayList<>(), new LinkedHashMap<>(), last);
         var held = row(topology.streamAt(List.of()), key);
         if (live(held)) collect(change, List.of(), null, held.image(), new long[]{0, PayloadBytes.ofRow(held.image())});
         return change;

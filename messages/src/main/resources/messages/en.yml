@@ -1089,8 +1089,8 @@ nest.flat-field-conflict:
   message: "Flat embed {embedPath} contributes fields {fields}, already occupied by {occupiedBy}."
   solution: "Rename or drop the conflicting child fields before the nest, or use an object or array embed with its own path. Flat fields never overwrite a parent or sibling field by declaration order."
 nest.flat-cardinality-violation:
-  message: "Flat embed {embedPath} matched {rows} live rows for one parent document."
-  solution: "Make the child-to-parent join one-to-one, reverse a many-to-one relationship so the parent points at one shared row, or use an array embed for a one-to-many relationship. Flat never chooses an arbitrary matching row."
+  message: "The flat embed {embedPath} matched {rows} live rows for one parent."
+  solution: "Narrow the on conditions to match at most one row, or use as: array to keep all matches."
 nest.root-key-required:
   message: "The nest rooted at {rootAlias} has no key: it declares none, and its stream offers neither a primary key nor a single unique index to take one from."
   solution: "Declare root.key: it is the identity children are grouped under, and the assembled document has none without it. A root over a table that already declares one need not repeat it."

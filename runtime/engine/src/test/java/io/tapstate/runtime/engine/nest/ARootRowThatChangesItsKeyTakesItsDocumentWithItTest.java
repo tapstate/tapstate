@@ -112,6 +112,11 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
 
         List<Object> emitted = renamed(losing, gaining, "C1", "C2");
 
+        var moved = customerRenamed(9, "C1", "C2");
+        var rows = emitted.stream().filter(Envelope.class::isInstance).map(Envelope.class::cast).toList();
+        assertThat(rows).hasSize(2);
+        assertThat(rows.getFirst().positions()).doesNotContainKey("customer");
+        assertThat(rows.getLast().positions()).isEqualTo(moved.positions());
         assertThat(emitted)
                 .describedAs("the old document is gone from the source, so the sink is told to remove it")
                 .anyMatch(item -> item instanceof Envelope event

@@ -635,10 +635,20 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             } else {
                 slots.add(new EmbedSlot(embed.treeSegment(), embed.path(), render(node.pathId()), embed.as(),
                         null, null, slotsOf(pipelineId, nodeId, node.children()), node.rollups(),
-                        List.of(), predicates));
+                        List.of(), predicates, relationDescription(node),
+                        node.split().isReference() ? referenceFields(node.split().keyPairs()) : List.of()));
             }
         }
         return slots;
+    }
+
+    // Keep the historical embedPath parameter. Include only configured names, never row values.
+    private static String relationDescription(Node node) {
+        var embed = node.embed();
+        var comparisons = new java.util.StringJoiner(", ", render(node.pathId()) + " (on ", ")");
+        NestJoinSplit.orderedPairs(embed.on()).forEach((child, parent) ->
+                comparisons.add(embed.from() + "." + child + " = " + node.parentAlias() + "." + parent));
+        return comparisons.toString();
     }
 
     /** Where a referenced slot's further alternatives are read from, after its own reference. */

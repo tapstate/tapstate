@@ -184,7 +184,7 @@ class NestExtraEqualityPredicateTest {
     }
 
     @Test
-    void objectAndFlatShapesFilterBeforeLatestSelectionCardinalityAndUnsetTracking() {
+    void objectAndFlatShapesFilterBeforeCardinalityAndUnsetTracking() {
         Embed objEmbed = new Embed("d",
                 orderedMap("hospital_code", "hospital_code", "case_no", "case_no", "specialty", "last_specialty"),
                 EmbedAs.OBJECT, "LatestDischarge", null, List.of("create_dtm"), null, null, null);
@@ -203,6 +203,15 @@ class NestExtraEqualityPredicateTest {
         objAsm.applyElement(new ElementRef(List.of("LatestDischarge"), null, List.of("t3"), null),
                 row("specialty", "SPEC99", "label", "newer-unmatched"), at(10), noPositions());
 
+        assertThatThrownBy(() -> objAsm.render(objTopology.slots()))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(NestError.OBJECT_CARDINALITY_VIOLATION);
+                    assertThat(failure.args()).containsEntry("rows", 2);
+                    assertThat(failure.args().toString()).contains("LatestDischarge", "d.specialty", "c.last_specialty",
+                            "d.case_no", "c.hospital_code").doesNotContain("SPEC53", "C001", "old-match");
+                });
+        objAsm.deleteElement(new ElementRef(List.of("LatestDischarge"), null, List.of("t1"), null),
+                at(4), noPositions());
         Map<String, Object> objRendered = objAsm.render(objTopology.slots()).orElseThrow();
         assertThat(objRendered.get("LatestDischarge"))
                 .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)

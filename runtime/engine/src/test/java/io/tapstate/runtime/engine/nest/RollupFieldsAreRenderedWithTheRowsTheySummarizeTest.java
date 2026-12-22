@@ -76,14 +76,30 @@ class RollupFieldsAreRenderedWithTheRowsTheySummarizeTest {
                 "prize", List.of("id"), null, null, null, List.of(count));
         var rows = new Embed("i", Map.of("transaction_id", "id"), EmbedAs.ARRAY, "items",
                 List.of("id"), null, null, null, List.of(shared),
-                Map.of("total", RollupField.of(RollupFunction.SUM, "$prize.ratings", null, null, null)));
+                Map.of("total", RollupField.of(RollupFunction.SUM, "$prize.ratings", null, null, 99),
+                        "item_count", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
         var model = inferredModel(List.of(rows));
         var tree = compile(rows);
-        var spec = tree.slots().getFirst().rollups().getFirst();
+        var spec = tree.slots().getFirst().rollups().stream()
+                .filter(field -> field.field().equals("total")).findFirst().orElseThrow();
         assertThat(spec.references()).containsExactly("prize");
         assertThat(spec.resultType()).isEqualTo(ValueType.INT64);
         assertThat(model.fields().get("total").type()).isEqualTo(TapstateType.INT64);
         assertThat(tree.snapshotBranches().getLast().parentFields()).containsExactly("prize_value");
+        var root = new RootAssembly();
+        root.applyRoot(row("id", 1L), at(1));
+        var item = new ElementRef(List.of("items"), null, List.of(2L), List.of(2L));
+        root.applyElement(item, itemRow(2L, 1L, 9L, 1L), at(2), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("item_count", 1L)
+                .containsEntry("total", null);
+        var prize = new ElementRef(List.of("items", "prize"), List.of(2L), List.of(9L), List.of(9L));
+        root.applyElement(prize, row("id", 9L, "prize_value", 7L), at(3), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("total", 0L);
+        root.applyElement(new ElementRef(List.of("items", "prize", "$rollup[r]"), List.of(9L),
+                List.of(7L, "A"), null), row("trans_id", 7L, "rating_type", "A"), at(4), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("total", 1L);
+        root.deleteElement(prize, at(5), noPositions());
+        assertThat(root.render(tree.slots()).orElseThrow()).containsEntry("total", null);
     }
 
     @Test

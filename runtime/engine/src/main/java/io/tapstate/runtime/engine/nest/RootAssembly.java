@@ -78,8 +78,8 @@ import java.util.TreeSet;
  * emitting it is the caller's business.
  *
  * <p>An array embed with no live element renders an empty array; an object embed with none omits its
- * field rather than rendering null. A flat embed merges one row into its parent and refuses a second
- * live row rather than choosing one. Object's historical latest-row behavior remains unchanged.
+ * field rather than rendering null. Object and flat both require at most one
+ * matching row at the input position being evaluated.
  *
  * <p>An element's identity is taken when it first appears. A row whose identity value changes later is
  * a structural key change, which this state does not track: its existing children stay where they are.
@@ -369,7 +369,8 @@ public final class RootAssembly implements Serializable {
                 if (!node.fields.containsKey(field)) throw NestStateEncoding.unreadable(edge.alias(), "replica-key");
                 key.put(field, node.fields.get(field));
             }
-            for (var field : retained) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
+            // A missing predicate is a non-match even when a newer replica has acquired the field.
+            for (var field : retained) key.put(field, node.fields.get(field));
             for (var field : edge.keyFields()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
             for (var field : edge.elementKey()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
             node.fields = key;
@@ -407,9 +408,10 @@ public final class RootAssembly implements Serializable {
         nodes.forEach((key, targets) -> {
             var row = selected.get(key);
             for (var node : targets) {
+                // Compact fields are the physical and logical identities, local key and relation columns.
+                var retained = List.copyOf(node.fields.keySet());
                 boolean matches = row != null && !row.isEmpty()
-                        && NestKeys.valuesOf(node.fields, edge.elementKey()).equals(NestKeys.valuesOf(row, edge.elementKey()))
-                        && NestKeys.valuesOf(node.fields, edge.keyFields()).equals(NestKeys.valuesOf(row, edge.keyFields()));
+                        && NestKeys.valuesOf(node.fields, retained).equals(NestKeys.valuesOf(row, retained));
                 node.image = matches ? row : Map.of();
             }
         });
@@ -637,11 +639,17 @@ public final class RootAssembly implements Serializable {
      * changed is already filed, so a root arriving later renders from what the row says now.
      */
     public boolean absorb(Map<String, ChainPosition> positions) {
+        return absorb(positions, true);
+    }
+
+    boolean absorb(Map<String, ChainPosition> positions, boolean last) {
         Objects.requireNonNull(positions, "positions");
         if (!rootPresent) {
             return false;
         }
-        fromRoot.add(positions);
+        // Every outstanding document holds the watermark. Only the logical tail carries the token.
+        if (last) fromRoot.add(positions);
+        else lowest(fromRoot.lowest, positions);
         return true;
     }
 
@@ -1032,9 +1040,20 @@ public final class RootAssembly implements Serializable {
      * so is covered by nothing.
      */
     public Map<String, ChainPosition> covered() {
+        return covered(true);
+    }
+
+    // The old parent keeps the move in its output history. Only the arrival may commit it.
+    Map<String, ChainPosition> committable() {
+        return covered(false);
+    }
+
+    private Map<String, ChainPosition> covered(boolean includeHolds) {
         Map<String, ChainPosition> highest = new LinkedHashMap<>(fromRoot.highest);
+        // Preserve the input hold as evidence for a nonfinal root, never as an outgoing checkpoint.
+        if (includeHolds) highest(highest, fromRoot.lowest);
         for (NestElement held : heldElements) {
-            highest(highest, held.positions());
+            if (includeHolds || !held.departure()) highest(highest, held.positions());
         }
         return highest;
     }
@@ -1858,7 +1877,7 @@ public final class RootAssembly implements Serializable {
             case ARRAY -> renderGatheredArray(document, parentFields, elements, slot, context, occupied);
             case ROLLUP -> writeRollups(document, slot, liveElementsOf(elements, parentFields, slot, context),
                     context.root(), context.level(), occupied);
-            case OBJECT -> latestOf(elements, parentFields, slot)
+            case OBJECT -> onlyLive(elements, parentFields, slot)
                     .ifPresent(element -> document.put(slot.path(), renderOne(element, slot, context)));
             case FLAT -> throw new IllegalStateException("flat slots are rendered in the flat pass");
         }
@@ -1890,7 +1909,7 @@ public final class RootAssembly implements Serializable {
                 flat = new LinkedHashMap<>(row);
             }
         } else {
-            Optional<ElementNode> only = onlyLiveFlat(held.get(slot.stateField()), parentFields, slot);
+            Optional<ElementNode> only = onlyLive(held.get(slot.stateField()), parentFields, slot);
             if (only.isPresent()) {
                 flat = renderOne(only.get(), slot, context);
             }
@@ -1977,7 +1996,7 @@ public final class RootAssembly implements Serializable {
             Map<String, Object> elementFields, Map<String, Object> rendered, List<EmbedSlot> children) {
         Set<String> missing = new LinkedHashSet<>();
         for (EmbedSlot child : children) {
-            if (!child.isReference() || child.path() == null || namesNothing(elementFields, child)) {
+            if (child.path() == null || namesNothing(elementFields, child)) {
                 continue;
             }
             Object at = rendered.get(child.path());
@@ -1994,6 +2013,9 @@ public final class RootAssembly implements Serializable {
      * of them is missing that row when the slot renders absent.
      */
     private static boolean namesNothing(Map<String, Object> fields, EmbedSlot child) {
+        if (!child.isReference()) {
+            return child.subtreeReference().stream().allMatch(field -> fields.get(field) == null);
+        }
         for (EmbedSlot.Reference reference : child.references()) {
             if (!NestKeys.valuesOf(fields, reference.referenceFields()).stream().allMatch(Objects::isNull)) {
                 return false;
@@ -2026,23 +2048,24 @@ public final class RootAssembly implements Serializable {
         }
     }
 
-    /** The one live matching row of a flat embed, refusing a one-to-many relationship at runtime. */
-    private static Optional<ElementNode> onlyLiveFlat(
+    /** Count observed members before using current replica images for the output. */
+    private static Optional<ElementNode> onlyLive(
             Map<List<Object>, ElementNode> elements, Map<String, Object> parentFields, EmbedSlot slot) {
         ElementNode found = null;
         int live = 0;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (element.visible()
-                        && NestKeys.matchesPredicates(element.fields(), parentFields, slot.matchPredicates())) {
-                    found = element;
+                if (!element.deleted()
+                        && NestKeys.matchesPredicates(element.fields, parentFields, slot.matchPredicates())) {
                     live++;
+                    if (element.visible()) found = element;
                 }
             }
         }
         if (live > 1) {
-            throw new TapstateException(NestError.FLAT_CARDINALITY_VIOLATION,
-                    Map.of("embedPath", slot.diagnosticPath(), "rows", live), null);
+            var code = slot.as() == EmbedAs.FLAT ? NestError.FLAT_CARDINALITY_VIOLATION
+                    : NestError.OBJECT_CARDINALITY_VIOLATION;
+            throw new TapstateException(code, Map.of("embedPath", slot.relationDescription(), "rows", live), null);
         }
         return Optional.ofNullable(found);
     }
@@ -2078,21 +2101,6 @@ public final class RootAssembly implements Serializable {
             flatFields = new LinkedHashMap<>();
         }
         return flatFields;
-    }
-
-    private static Optional<ElementNode> latestOf(
-            Map<List<Object>, ElementNode> elements, Map<String, Object> parentFields, EmbedSlot slot) {
-        ElementNode latest = null;
-        if (elements != null) {
-            for (ElementNode element : elements.values()) {
-                if (element.visible()
-                        && NestKeys.matchesPredicates(element.fields(), parentFields, slot.matchPredicates())
-                        && (latest == null || element.order().compareTo(latest.order()) > 0)) {
-                    latest = element;
-                }
-            }
-        }
-        return Optional.ofNullable(latest);
     }
 
     private static boolean wins(SourceOrder candidate, SourceOrder held) {

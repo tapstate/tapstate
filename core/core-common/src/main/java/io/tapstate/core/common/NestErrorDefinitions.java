@@ -110,6 +110,9 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition ELEMENT_KEY_COLLISION =
             DEFINITIONS.define(43, Severity.ERROR, Set.of("alias", "table", "path", "fields"));
 
+    public static final ProductErrorDefinition OBJECT_CARDINALITY_VIOLATION =
+            DEFINITIONS.define(44, Severity.ERROR, Set.of("embedPath", "rows"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

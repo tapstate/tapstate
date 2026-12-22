@@ -155,9 +155,12 @@ public final class NestDag {
         }
         // Drawn after the assembler and never mistaken for it: a lookup takes no part in assembly, and the
         // vertex the rest of the pipeline reads from is the one that renders documents.
+        // Alternatives receive the same source event. Only its final declared path can settle it.
+        var lastLookup = new LinkedHashMap<String, NestLookup>();
+        for (var lookup : topology.lookups()) lastLookup.put(lookup.alias(), lookup);
         for (NestLookup lookup : topology.lookups()) {
             attachLookup(dag, lookup, built, upstream, binding, nextOutbound, frontier, width,
-                    replicas, preparation);
+                    replicas, preparation, lastLookup.get(lookup.alias()) == lookup);
         }
         if (preparation != null) {
             // Prepared rows may contain an entire root. Bound transport separately from source rows.
@@ -313,7 +316,7 @@ public final class NestDag {
     private static void attachLookup(DAG dag, NestLookup lookup, Map<List<String>, Vertex> built,
             Function<String, List<Vertex>> upstream, NestBinding binding,
             ToIntFunction<Vertex> nextOutbound, NestFrontier frontier, NodeWidth width,
-            NestBinding.ReplicaLookups replicas, Vertex preparation) {
+            NestBinding.ReplicaLookups replicas, Vertex preparation, boolean finalPath) {
         List<Vertex> sources = upstream.apply(lookup.alias());
         if (sources == null || sources.isEmpty()) {
             throw new IllegalStateException("nest alias '" + lookup.alias() + "' resolved to no vertex");
@@ -322,7 +325,7 @@ public final class NestDag {
         Vertex vertex = width.sized(dag.newVertex(lookup.name(), width.metaSupplier(lookup.name(),
                 new NestLookupSupplier(lookup, binding.stores(),
                         binding.settings().referrersAllowedIn(lookup.mapName()),
-                        frontier == null ? null : frontier.axes(), chains, replicas),
+                        frontier == null ? null : frontier.axes(), chains, replicas, finalPath),
                 frontier == null ? null : frontier.axes(), chains)));
         width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.max(DrainFolding.MAX_KEYS_HELD, (long) NestReferencePages.READ_WIDTH * NestReferencePages.ROWS)
@@ -632,6 +635,7 @@ public final class NestDag {
         private static final long serialVersionUID = 1L;
 
         private final NestLookup lookup;
+        private final boolean finalPath;
         private final NestBinding.NestStores stores;
 
         /**
@@ -648,7 +652,9 @@ public final class NestDag {
         private transient NestBinding.NestStores bound;
 
         private NestLookupSupplier(NestLookup lookup, NestBinding.NestStores stores, long referrersAllowed,
-                ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, NestBinding.ReplicaLookups replicas) {
+                ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, NestBinding.ReplicaLookups replicas,
+                boolean finalPath) {
+            this.finalPath = finalPath;
             this.lookup = lookup;
             this.replicas = replicas;
             this.stores = stores;
@@ -670,7 +676,7 @@ public final class NestDag {
                 // A level's bounds are worked out per instance, so each processor gets its own: sharing
                 // one would combine what different partitions have seen into a single promise.
                 processors.add(LookupProcessor.bound(lookup, bound.forLookup(lookup),
-                        bound.forReferences(lookup), referrersAllowed, axes, chainsByOrdinal, replica));
+                        bound.forReferences(lookup), referrersAllowed, axes, chainsByOrdinal, replica).finalPath(finalPath));
             }
             return processors;
         }

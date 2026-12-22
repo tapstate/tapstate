@@ -188,11 +188,15 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
 
     /** Direct destinations share the assembled row. Preserve the union of their previous key images. */
     Change emit(NestVertex vertex, Envelope document, Envelope projected) {
+        return emit(vertex, document, projected, document.positions());
+    }
+
+    Change emit(NestVertex vertex, Envelope document, Envelope projected, Map<String, ChainPosition> observed) {
         // Map ports rebuild the row without source positions. Coverage always belongs to
         // the assembled input, including on filter exit and when several inputs coalesce.
         var first = outputs.entrySet().iterator().next();
         var previous = first.getValue();
-        var positions = coverage(previous.positions(), document.positions());
+        var positions = coverage(previous.positions(), observed);
         Map<String, Object> before;
         Map<OutputTarget, Last> next;
         if (outputs.size() == 1) {

@@ -11,6 +11,12 @@ import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import com.hazelcast.jet.datamodel.Tuple2;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.aggregate.ValueType;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.RollupField;
+import io.tapstate.core.model.RollupFunction;
+import io.tapstate.runtime.engine.SettledPositions;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.core.event.Envelope;
@@ -58,6 +64,141 @@ class NestMembershipTest {
     }
     private static Map<String, Object> payment(int id, int amount, int number) {
         return row("physical", id, "payment", "K", "amount", amount, "number", number);
+    }
+
+    @Test void oneProjectionDrivesSharedObjectsFlatFieldsAndIndependentTotals() throws Exception {
+        var visits = new Embed("visits", Map.of("number", "number"), EmbedAs.ARRAY, "visits",
+                List.of("visit"), null, null, true, null,
+                Map.of("visit_count", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
+        var payments = new Embed("payments", Map.of("number", "number"), EmbedAs.ROLLUP, null,
+                List.of("payment"), null, null, true, null,
+                Map.of("paid", RollupField.of(RollupFunction.SUM, "$amount", null, null, null)));
+        var detail = keyed(embed("details", "owner", "id", EmbedAs.FLAT, null, null), List.of("detail"));
+        var patient = keyed(embed("patients", "id", "patient_id", EmbedAs.OBJECT, "patient", null,
+                visits, payments, detail), List.of("id"));
+        var tree = NestTopology.compile("p", "doc", nest("cases", List.of("hospital", "case"), patient),
+                alias -> alias.equals("payments") ? new NestTable(alias, List.of("payment"), List.of(),
+                        List.of("payment", "number", "amount"), Map.of("amount", ValueType.INT64))
+                        : new NestTable(alias, List.of()));
+        var step = new NestMembership(tree, rows, links, NestSettings.defaults(), lookup -> new HeapNestStore<>());
+        var assembler = new AssemblerProcessor(tree.assembler(), tree.slots(), new Cold<>(), "doc");
+        var out = new TestOutbox(16);
+        assembler.init(out, new TestProcessorContext());
+        var first = row("payment", 1, "number", 7, "amount", 10L);
+        var second = row("payment", 2, "number", 7, "amount", 20L);
+        var p1 = row("id", 1, "number", 7);
+        var ext = row("owner", 1, "detail", 9, "tier", "gold");
+        var visit1 = row("visit", 11, "number", 7);
+        var visit2 = row("visit", 12, "number", 7);
+        for (var event : List.of(read("payments", first), read("payments", second), read("payments", first),
+                read("visits", visit1), read("visits", visit2), read("details", ext), read("patients", p1),
+                read("patients", row("id", 2, "number", 8)))) {
+            assertThat(feed(step, event)).isEmpty();
+        }
+        for (int h = 1; h <= 3; h++) {
+            var root = read("cases", row("hospital", h, "case", 1, "patient_id", h == 3 ? 2 : 1));
+            var doc = deliver(step, assembler, out, root).getFirst();
+            var embedded = patientOf(doc);
+            if (h < 3) {
+                assertThat(embedded).containsEntry("paid", 30L).containsEntry("visit_count", 2L)
+                        .containsEntry("tier", "gold").doesNotContainKey("payments");
+                assertThat(embedded.get("visits")).asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.LIST)
+                        .containsExactlyInAnyOrder(visit1, visit2);
+            } else {
+                assertThat(embedded).containsEntry("paid", null).containsEntry("visit_count", 0L)
+                        .containsEntry("visits", List.of()).doesNotContainKey("tier");
+            }
+        }
+        var moved = row("payment", 1, "number", 8, "amount", 10L);
+        var changes = deliver(step, assembler, out, Envelope.update(1, "payments", first, moved, null).withOrder(at(41)));
+        assertThat(changes).extracting(doc -> doc.after().get("hospital")).containsExactlyInAnyOrder(1, 2, 3);
+        assertThat(changes).allSatisfy(doc -> assertThat(patientOf(doc))
+                .containsEntry("paid", doc.after().get("hospital").equals(3) ? 10L : 20L));
+        var cleared = deliver(step, assembler, out, Envelope.delete(2, "details", ext, null).withOrder(at(42)));
+        assertThat(cleared).hasSize(2).allSatisfy(doc -> {
+            assertThat(patientOf(doc)).doesNotContainKey("tier");
+            assertThat(doc.removed()).doesNotContain("tier");
+        });
+        var absent = deliver(step, assembler, out, Envelope.delete(3, "patients", p1, null).withOrder(at(43)));
+        assertThat(absent).hasSize(2).allSatisfy(doc -> {
+            assertThat(doc.after()).doesNotContainKey("patient");
+            assertThat(doc.removed()).containsExactly("patient");
+        });
+        var restored = deliver(step, assembler, out, Envelope.insert(4, "patients", p1, null).withOrder(at(44)));
+        assertThat(restored).hasSize(2).allSatisfy(doc -> assertThat(patientOf(doc))
+                .containsEntry("paid", 20L).containsEntry("visit_count", 2L).doesNotContainKey("tier"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> patientOf(Envelope doc) {
+        return (Map<String, Object>) doc.after().get("patient");
+    }
+
+    private static List<Envelope> deliver(NestMembership step, AssemblerProcessor assembler,
+            TestOutbox out, Envelope event) {
+        var updates = feed(step, event).stream().map(update -> Tuple2.tuple2(event, update)).toList();
+        assembler.process(0, new TestInbox(updates));
+        var result = new ArrayList<Object>();
+        out.drainQueueAndReset(0, result, false);
+        return result.stream().map(Envelope.class::cast).toList();
+    }
+
+    @Test void aFilteredTailSettlesOnceAndEarlierRootsRetainOnlyTheirIndependentPositions() throws Exception {
+        var step = open();
+        feed(step, read("patients", row("id", 1, "number", 7)));
+        var roots = new ArrayList<Tuple2<Envelope, NestMembership.Update>>();
+        for (int h = 1; h <= 2; h++) {
+            var root = read("cases", row("hospital", h, "case", 1, "patient", 1));
+            roots.add(Tuple2.tuple2(root, feed(step, root).getFirst()));
+        }
+        var event = Envelope.insert(1, "payments", payment(11, 10, 7), null)
+                .withPosition(new ChainPosition(at(101), "original-token"));
+        var wave = feed(step, event);
+        assertThat(wave).hasSize(2);
+        var lastHospital = wave.getLast().key().getFirst();
+        var store = new Cold<RootAssembly>();
+        var assembler = new AssemblerProcessor(TREE.assembler(), TREE.slots(), store, "doc")
+                .withOutputTargets(List.of(new NestBinding.OutputTarget("sink", "cases", "origin",
+                        List.of("hospital", "case"), List.of())))
+                .withOutputStages(List.of(new NestBinding.OutputStage("filter",
+                        () -> doc -> lastHospital.equals(doc.after().get("hospital")) ? List.of() : List.of(doc))));
+        var target = new TestOutbox(16);
+        assembler.init(target, new TestProcessorContext());
+        assembler.process(0, new TestInbox(roots));
+        assembler.tryProcess();
+        target.drainQueueAndReset(0, new ArrayList<>(), false);
+
+        var key = wave.getFirst().key();
+        var earlier = store.load(key);
+        var other = Map.of("cases", new ChainPosition(at(57), "other-token"));
+        earlier.absorb(other);
+        store.save(key, earlier);
+        assembler.process(0, new TestInbox(wave.stream().map(u -> Tuple2.tuple2(event, u)).toList()));
+        assembler.tryProcess();
+        var messages = new ArrayList<Object>();
+        target.drainQueueAndReset(0, messages, false);
+        assertThat(messages).hasSize(2);
+        assertThat(((Envelope) messages.getFirst()).positions()).isEqualTo(other);
+        assertThat(messages.getLast()).isEqualTo(new SettledPositions(event.positions()));
+        assertThat(store.load(key).outputHistory().outputs().values().iterator().next().positions())
+                .containsAllEntriesOf(event.positions()).containsAllEntriesOf(other);
+    }
+
+    @Test void nonFinalWorkHoldsTheWatermarkAcrossStorageAndFolding() {
+        var root = new RootAssembly();
+        root.applyRoot(row("id", 1), at(1));
+        var first = Map.of("child", new ChainPosition(at(41), "first"));
+        var second = Map.of("child", new ChainPosition(at(42), "second"));
+        root.absorb(first, false);
+        var reopened = (RootAssembly) NestStateEncoding.decode("p", NestStateEncoding.encode(root));
+        assertThat(reopened.lowestUnsentByChain()).isEqualTo(first);
+        assertThat(reopened.covered()).isEqualTo(first);
+        assertThat(reopened.committable()).isEmpty();
+        reopened.absorb(second);
+        assertThat(reopened.lowestUnsentByChain()).isEqualTo(first);
+        assertThat(reopened.covered()).isEqualTo(second);
+        reopened.documentSent();
+        assertThat(reopened.lowestUnsentByChain()).isEmpty();
     }
 
     @Test void earlyChildrenReattachAfterColdParentMovesAndRepeatedRegistration() {
@@ -160,8 +301,10 @@ class NestMembershipTest {
             processor.process(0, new TestInbox(List.of(read("cases", row("hospital", i, "case", 1, "patient", 1)))));
             out.drainQueueAndReset(0, setup, false);
         }
-        var insert = Envelope.insert(2, "payments", payment(12, 20, 7), null).withOrder(at(42));
-        var delete = Envelope.delete(1, "payments", original, null).withOrder(at(41));
+        var insert = Envelope.insert(2, "payments", payment(12, 20, 7), null)
+                .withPositions(Map.of("payments", new ChainPosition(at(42), "insert-token")));
+        var delete = Envelope.delete(1, "payments", original, null)
+                .withPositions(Map.of("payments", new ChainPosition(at(41), "delete-token")));
         processor.process(3, new TestInbox(List.of(insert)));
         var marker = new Watermark(FrontierOrders.pack("payments", at(42)), axes.axisOf("payments"));
         assertThat(processor.tryProcessWatermark(3, marker)).isTrue();
@@ -178,6 +321,21 @@ class NestMembershipTest {
         var updates = results.stream().filter(Tuple2.class::isInstance).map(Tuple2.class::cast)
                 .map(mail -> (NestMembership.Update) mail.f1()).toList();
         assertThat(updates).hasSize(10);
+        var assembler = new AssemblerProcessor(TREE.assembler(), TREE.slots(), new HeapNestStore<>(), "doc");
+        var target = new TestOutbox(32);
+        assembler.init(target, new TestProcessorContext());
+        assembler.process(0, new TestInbox(setup.stream().filter(Tuple2.class::isInstance).toList()));
+        target.drainQueueAndReset(0, new ArrayList<>(), false);
+        assembler.process(0, new TestInbox(results.stream().filter(Tuple2.class::isInstance).toList()));
+        var rendered = new ArrayList<Object>();
+        target.drainQueueAndReset(0, rendered, false);
+        assertThat(rendered).hasSize(10);
+        for (int i = 0; i < rendered.size(); i++) {
+            var output = (Envelope) rendered.get(i);
+            var expected = i < 5 ? delete : insert;
+            if (i % 5 == 4) assertThat(output.positions()).isEqualTo(expected.positions());
+            else assertThat(output.positions()).doesNotContainKey("payments");
+        }
         for (int i = 0; i < 2; i++) {
             var wave = updates.subList(i * 5, i * 5 + 5);
             assertThat(wave).extracting(NestMembership.Update::key).doesNotHaveDuplicates();
