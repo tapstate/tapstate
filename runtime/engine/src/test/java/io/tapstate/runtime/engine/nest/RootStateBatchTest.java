@@ -76,6 +76,44 @@ class RootStateBatchTest {
         assertThat(replay.positions()).isEqualTo(positions);
     }
 
+    @Test void aResolvedReferenceReleasesTheQuietRootBoundAfterTheDocument() throws Exception {
+        var topology = NestTopology.compile("p", "doc", nest("policy", List.of("policy_id"),
+                embed("customer", "customer_id", "customer_id", EmbedAs.OBJECT, "customer", List.of())), tables());
+        var lookup = topology.lookups().getFirst();
+        var customers = new HeapNestStore<Map<String, Object>>();
+        var axes = ChainAxes.assign(List.of("policy", "customer"));
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(),
+                "doc", axes, Map.of(0, List.of("policy"), lookup.touchOrdinal(), List.of("customer")),
+                ReplayFloor.NONE, NestSettings.defaults(), NestClock.SYSTEM, NestSendPolicy.everyChange(),
+                new HeapNestStore<>(), (from, released) -> { }, Map.of(lookup.mapName(), customers))
+                .withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+                    @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                    @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                        throw new AssertionError("CDC must not start another snapshot");
+                    }
+                });
+        var out = new TestOutbox(1);
+        processor.init(out, new TestProcessorContext());
+        var order = new SourceOrder(1, 0);
+        var bound = new Watermark(FrontierOrders.pack("policy", order), axes.axisOf("policy"));
+        feed(processor, 0, Envelope.insert(1, "policy", row("policy_id", "P1", "customer_id", "C1"), null)
+                .withOrder(order));
+        assertThat(processor.tryProcessWatermark(0, bound)).isTrue();
+        assertThat(processor.tryProcess()).isTrue();
+        assertThat(out.queue(0)).isEmpty();
+        var customer = row("customer_id", "C1", "name", "Bob");
+        customers.save(List.of("C1"), customer);
+        var wake = new TestInbox(List.of(new NestTouch(List.of("P1"), 2, Map.of(), true, false)));
+        processor.process(lookup.touchOrdinal(), wake);
+        assertThat(wake).isEmpty();
+        var emitted = new ArrayList<Object>();
+        out.drainQueueAndReset(0, emitted, false);
+        assertThat(emitted).singleElement().isInstanceOfSatisfying(Envelope.class,
+                row -> assertThat(row.after()).containsEntry("customer", customer));
+        assertThat(processor.tryProcess()).isTrue();
+        assertThat(out.queue(0)).containsExactly(bound);
+    }
+
     @Test void preparedReferenceRowsShareLookupRegistrationAndKeepUnmatchedParents() {
         var topology = NestTopology.compile("p", "doc", nest("policy", List.of("policy_id"),
                 embed("customer", "customer_id", "customer_id", EmbedAs.OBJECT, "customer", List.of())), tables());

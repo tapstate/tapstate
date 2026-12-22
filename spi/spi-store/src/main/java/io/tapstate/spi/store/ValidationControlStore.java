@@ -34,10 +34,13 @@ public interface ValidationControlStore {
             if (admission == null) throw invalid("control.admission"); return admission.report();
         }
     }
-    record Transition(Run run, ValidationRunState expected, ValidationRunState next) {
+    enum StopReason { MANUAL, PROBLEM_LIMIT }
+    record Transition(Run run, ValidationRunState expected, ValidationRunState next, boolean manualStop) {
+        public Transition(Run run, ValidationRunState expected, ValidationRunState next) { this(run, expected, next, false); }
         public Transition {
             Objects.requireNonNull(run, "run"); Objects.requireNonNull(expected, "expected"); Objects.requireNonNull(next, "next");
             expected.requireTransitionTo(next, run.identity().mode());
+            if (manualStop && next != ValidationRunState.STOPPING) throw invalid("control.manualStop");
         }
     }
     record Retirement(Run run, ValidationResultStore.Report sealedReport, ValidationRunState terminal) {
@@ -73,7 +76,8 @@ public interface ValidationControlStore {
 
     enum Join { JOINED, ALREADY_JOINED, MODE_BUSY, GENERATION_CLOSED }
     enum Mutation { APPLIED, ALREADY_APPLIED, STALE }
-    record Status(Run run, ValidationRunState state, boolean retired, java.time.Instant endedAt) {
+    record Status(Run run, ValidationRunState state, boolean retired, java.time.Instant endedAt, StopReason stopReason) {
+        public Status(Run run, ValidationRunState state, boolean retired, java.time.Instant endedAt) { this(run,state,retired,endedAt,null); }
         public Status(Run run, ValidationRunState state, boolean retired){this(run,state,retired,null);}
         public Status { Objects.requireNonNull(run); Objects.requireNonNull(state);
             if (retired && !state.terminal() || endedAt != null && !state.terminal()) throw invalid("control.retiredState"); }

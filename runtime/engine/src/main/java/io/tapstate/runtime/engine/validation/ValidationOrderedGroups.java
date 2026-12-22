@@ -28,10 +28,16 @@ import java.util.function.Function;
  * from another I/O thread. A group must close before the consumer advances.
  */
 public final class ValidationOrderedGroups implements AutoCloseable {
-    public record Key(ValidationKey comparison, ValidationPhysicalIdentity physical) {
+    public record Key(ValidationKey comparison, ValidationPhysicalIdentity physical, ValidationValues.Row original, boolean declarationOnly) {
+        public Key(ValidationKey comparison, ValidationPhysicalIdentity physical, ValidationValues.Row original) {
+            this(comparison,physical,original,false);
+        }
+        public static Key declared(ValidationKey key) {return new Key(key,null,null,true);}
+        public Key(ValidationKey comparison, ValidationPhysicalIdentity physical) { this(comparison, physical, null); }
         public Key {
             Objects.requireNonNull(comparison, "comparison");
-            Objects.requireNonNull(physical, "physical");
+            if (!declarationOnly) Objects.requireNonNull(physical, "physical");
+            else if (physical!=null || original!=null) throw new IllegalArgumentException("declared key has no source row");
         }
     }
 

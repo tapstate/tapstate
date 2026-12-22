@@ -60,6 +60,7 @@ public final class ValidationCountScan {
                 if (!target.table().equals(declared.target())) throw invalid("targetTable");
                 result = new ValidationCountCheck(identity, mapping.id(), declared.outputId(), source.count(), target.count(), source.read(), target.read());
             } catch (ValidationPairException failure) {
+                if (declared.operator() != null) throw failure.diagnosis();
                 check();
                 publishFailure.accept(mapping.id(), failure);
             }

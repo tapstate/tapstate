@@ -2096,6 +2096,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         // Guarded by the coordinator monitor; an attachment invalidates an outstanding demand read.
         long demandRevision;
         long nextDemandCheck = System.nanoTime() + execution.renewal().toNanos();
+        long nextRetentionCheck;
+        long retentionBackoffNanos = RETENTION_IDLE_MIN_NANOS;
+        long lastRetentionDemandRevision = -1;
+        SrsConsumerStore.RetentionSnapshot lastSettledSnapshot;
         volatile Long reportDrainStarted;
         volatile boolean handingOff;
         volatile boolean retireToTrim;
@@ -2977,10 +2981,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             return;
         }
         if (owner.retentionRead != null) return;
+        long now = System.nanoTime();
+        if (owner.demandRevision == owner.lastRetentionDemandRevision && now - owner.nextRetentionCheck < 0) return;
         long revision = owner.demandRevision;
         owner.retentionRead = CompletableFuture.runAsync(() -> {
             try {
-                var sample = readMaintenanceSample(owner, current);
+                var sample = readMaintenanceSample(owner, current, revision);
                 CompletableFuture<Void> reservation;
                 synchronized (this) {
                     // A new attachment, physical replacement or retirement invalidates the sample, including its failure.
@@ -2997,14 +3003,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }, ownerOperations);
     }
 
-    private record MaintenanceSample(SrsStores stores, SrsConsumerStore.RetentionSnapshot snapshot, Throwable failure) {}
+    private static final long RETENTION_IDLE_MIN_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long RETENTION_IDLE_MAX_NANOS = TimeUnit.SECONDS.toNanos(5);
 
-    private MaintenanceSample readMaintenanceSample(Owner owner, SrsStores current) {
+    private record MaintenanceSample(SrsStores stores, SrsConsumerStore.RetentionSnapshot snapshot, Throwable failure, long revision) {}
+
+    private MaintenanceSample readMaintenanceSample(Owner owner, SrsStores current, long revision) {
         try {
             owner.require();
-            return new MaintenanceSample(current, retentionSnapshot(owner, current), null);
+            return new MaintenanceSample(current, retentionSnapshot(owner, current), null, revision);
         } catch (RuntimeException | Error failure) {
-            return new MaintenanceSample(current, null, failure);
+            return new MaintenanceSample(current, null, failure, revision);
         }
     }
 
@@ -3180,36 +3189,88 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         try {
             ensureTail(owner, current, false, snapshot, openingFailure, false);
         } catch (RingNotOpenYet changedSelection) {
+            resetRetentionBackoff(owner);
             return;
         }
         try {
             // An epoch change replaces the physical tail. Read retention floors again for the new epoch.
-            if (snapshot != null && owner.physical == original)
-                runtime.retain(stores.scope(), chainId, owner.fence, owner::require, effectiveRetention(owner, current, snapshot, savedSources.get()));
-            else
+            if (snapshot != null && owner.physical == original) {
+                var effective = effectiveRetention(owner, current, snapshot, savedSources.get());
+                runtime.retain(stores.scope(), chainId, owner.fence, owner::require, effective);
+                recordRetentionSettled(owner, original, effective, sample == null ? -1 : sample.revision());
+            } else {
+                resetRetentionBackoff(owner);
                 runtime.retain(stores.scope(), chainId, owner.fence, owner::require);
+            }
         } catch (TapstateException unavailable) {
+            resetRetentionBackoff(owner);
             if (unavailable.code()!=IoError.STORE_UNAVAILABLE) throw unavailable;
             // Cleanup can retry from current confirmed floors; capture and ownership failures remain fatal.
             owner.require();
             LOG.warn("Retention for capture {} was deferred [{}]",owner.prepared.captureId(),unavailable.code().code());
         }
-        var configuredSources = savedSources.get();
-        if (replicas != null && owner.physical != null && configuredSources != null) {
-            for (String id : replicaSources(owner)) {
-                try {
-                    var saved = configuredSources.artifacts().get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
-                    if (saved == null || !saved.srsEnabled()) continue;
-                    var model = SourceDiscovery.matched(configuredSources.schemas().get(id), saved);
-                    if (model != null && owner.configured != null) {
-                        var port = owner.configured.port(owner.config, stores.notes(), connectors, owner::require);
-                        replicas.reconcile(saved, owner.prepared, owner.config, model, port, owner::require);
-                    }
-                } catch (RuntimeException unavailable) {
-                    LOG.debug("Could not reconcile replicas for Source {}", id, unavailable);
+        reconcileReplicas(owner, savedSources.get());
+    }
+
+    private void reconcileReplicas(Owner owner, SavedSources configuredSources) {
+        if (replicas == null || owner.physical == null || configuredSources == null || owner.configured == null) {
+            return;
+        }
+        for (String id : replicaSources(owner)) {
+            try {
+                var saved = configuredSources.artifacts().get(id)
+                        .filter(SourceResource.class::isInstance)
+                        .map(SourceResource.class::cast)
+                        .orElse(null);
+                if (saved == null || !saved.srsEnabled()) continue;
+                var model = SourceDiscovery.matched(configuredSources.schemas().get(id), saved);
+                if (model != null) {
+                    var port = owner.configured.port(owner.config, stores.notes(), connectors, owner::require);
+                    replicas.reconcile(saved, owner.prepared, owner.config, model, port, owner::require);
                 }
+            } catch (RuntimeException unavailable) {
+                LOG.debug("Could not reconcile replicas for Source {}", id, unavailable);
             }
         }
+    }
+
+    private synchronized void recordRetentionSettled(Owner owner, Physical original,
+            SrsConsumerStore.RetentionSnapshot snapshot, long revision) {
+        if (owners.get(owner.prepared.captureId()) != owner || owner.physical != original
+                || revision < 0 || owner.demandRevision != revision) {
+            resetRetentionBackoffLocked(owner);
+            return;
+        }
+        if (sameRetentionInput(owner.lastSettledSnapshot, snapshot) && owner.lastRetentionDemandRevision == revision) {
+            owner.retentionBackoffNanos = Math.min(RETENTION_IDLE_MAX_NANOS, owner.retentionBackoffNanos * 2);
+        } else {
+            owner.lastSettledSnapshot = snapshot;
+            owner.retentionBackoffNanos = RETENTION_IDLE_MIN_NANOS;
+        }
+        owner.lastRetentionDemandRevision = revision;
+        owner.nextRetentionCheck = System.nanoTime() + owner.retentionBackoffNanos;
+    }
+
+    private static boolean sameRetentionInput(SrsConsumerStore.RetentionSnapshot previous,
+            SrsConsumerStore.RetentionSnapshot current) {
+        if (previous == null) return false;
+        return previous.chain().epoch() == current.chain().epoch()
+                && previous.chain().servingTables().equals(current.chain().servingTables())
+                && previous.chain().requestedTables().equals(current.chain().requestedTables())
+                && Objects.equals(previous.policy(), current.policy())
+                && Objects.equals(previous.reclaimToken(), current.reclaimToken())
+                && previous.consumers().equals(current.consumers());
+    }
+
+    private synchronized void resetRetentionBackoff(Owner owner) {
+        resetRetentionBackoffLocked(owner);
+    }
+
+    private static void resetRetentionBackoffLocked(Owner owner) {
+        owner.lastSettledSnapshot = null;
+        owner.retentionBackoffNanos = RETENTION_IDLE_MIN_NANOS;
+        owner.lastRetentionDemandRevision = -1;
+        owner.nextRetentionCheck = 0;
     }
 
     private synchronized Set<String> replicaSources(Owner owner) {
@@ -3228,7 +3289,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var sources = Map.copyOf(owner.sourceDemand);
         if (sources.isEmpty()) return snapshot;
         var days = scopedRetentionDays(sources, snapshot, configured == null ? null : configured.artifacts());
-        if (days.isEmpty()) return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers());
+        if (days.isEmpty()) {
+            return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers(), null, snapshot.reclaimToken());
+        }
         var effective = days.orElseThrow();
         if (effective.isEmpty()) return snapshot;
         var policy = snapshot.policy();
@@ -3236,7 +3299,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             long revision = policy == null ? 0 : policy.revision();
             policy = stores.chains().setRetentionPolicy(owner.prepared.chainId(), revision, effective, false, owner.fence).orElse(null);
         }
-        return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers(), policy);
+        return new SrsConsumerStore.RetentionSnapshot(snapshot.chain(), snapshot.consumers(), policy, snapshot.reclaimToken());
     }
     static Optional<Map<String, Integer>> scopedRetentionDays(Map<String, SourceLogDemand> sources,
             SrsConsumerStore.RetentionSnapshot snapshot, ArtifactStore artifacts) {

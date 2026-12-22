@@ -4266,15 +4266,15 @@
     },
     {
       "id": "mongo.cache.source_schemas",
-      "resourceVersion": 1,
-      "proposalVersion": 3,
+      "resourceVersion": 2,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. The envelope publishes the table and its optional evidence together. A leading dot puts evidence outside the old Native table range. Readers require the same scope, generation, order and name.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. The envelope publishes the table and its optional evidence together. A leading dot puts evidence outside the old Native table range. Readers require the same scope, generation, order and name. The published generation can also carry a lookup record identifying the original CONFIG Source revision by digest and the actual connector artifact by digest. Optional per-table model and codec binding digests are tied to that same generation. Missing bindings require fresh discovery before operator scans. It carries no connection settings. A named-table read matches both digests and the published generation in a single CACHE snapshot. Discovered keys are historical observations.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
@@ -4284,7 +4284,7 @@
       ],
       "recovery": "derived-cache",
       "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. At most one extra row per indexed table per generation. The next discovery reclaims obsolete generations, including evidence left by an older writer.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. At most one provenance row per source and one extra row per indexed table per generation. A bounded name-digest to ordinal directory in the provenance row covers up to 8192 discovered tables, including at most two bounded binding identifiers per ordinal (256 characters each). Larger generations have no validation lookup. The exact-table reader projects one ordinal and reads the table through its original primary key, with a 64 KiB transfer limit. Duplicate names remain unverified. The next discovery reclaims obsolete generations, including evidence left by an older writer.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSchemaStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSchemaStoreIT.java"
@@ -5719,24 +5719,26 @@
     },
     {
       "id": "mongo.config.validation_tasks",
-      "resourceVersion": 2,
-      "proposalVersion": 6,
+      "resourceVersion": 4,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_tasks"
       ],
-      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison format 2 retains ordered source and target key paths for runtime binding; format 1 remains readable. With prepared handoff storage, the original CONFIG transaction charges one independently bounded handoff for each newly admitted FULL. Capacity refusal rolls back the original permission and scheduled watermark. Incremental admissions still use their original capacity.",
+      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison formats 1 and 2 retain their original direct bindings and fingerprints. A separate bounded format 3 holds method-specific ordered physical and derived keys, relationship scopes, and comparison and connector evidence. Compatible readers precede admission of newly authored format 3 records. An optional bounded relation source physical key is interpreted independently from the embedded comparison member key. The original form with a shared key keeps its fingerprint. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. With prepared handoff storage, the original CONFIG transaction charges one independently bounded handoff for each newly admitted FULL. Capacity refusal rolls back the original permission and scheduled watermark. Incremental admissions still use their original capacity. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore",
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore$Definitions"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore",
+        "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore$Definitions"
       ],
       "recovery": "validation-scheduled-watermark-v2",
       "consistency": "validation-config-scheduled-watermark-v4",
-      "growth": "Two current permissions/counters per task and one FULL watermark <=1 KiB actual BSON, counted inside the existing <=16 KiB admission-metadata allowance. No new collection, index, TTL, event history, lease or per-run tombstone. Existing task/CONFIG total budgets remain unchanged; capacity rejects before mutation. An optional validation-alert refusal receipt retains up to 128 original refusal digests and first FULL floors per current mode frontier. Advance or task-generation replacement fences older refusals. Receipts share existing task, Pipeline, and Cluster byte budgets and preserve the original admission reserve. Refusal-receipt capacity affects alert proof only. No new collection or index. Paths use the existing task comparison and configuration byte bounds.",
+      "growth": "Two current permissions/counters per task and one FULL watermark <=1 KiB actual BSON, counted inside the existing <=16 KiB admission-metadata allowance. No new collection, index, TTL, event history, lease or per-run tombstone. Existing task/CONFIG total budgets remain unchanged; capacity rejects before mutation. Paths use the existing task comparison and configuration byte bounds. A task is limited to 256 KiB, with 16 MiB per Pipeline and 64 MiB per Cluster; these actual BSON limits also cover the new comparison format. An optional validation-alert refusal receipt retains up to 128 original refusal digests and first FULL floors per current mode frontier. Advance or task-generation replacement fences older refusals. Receipts share existing task, Pipeline, and Cluster byte budgets and preserve the original admission reserve. Refusal-receipt capacity affects alert proof only. No new collection or index.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationAdmissionStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java"
@@ -5744,15 +5746,15 @@
     },
     {
       "id": "mongo.config.validation_reports",
-      "resourceVersion": 1,
-      "proposalVersion": 6,
+      "resourceVersion": 3,
+      "proposalVersion": 14,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_reports"
       ],
-      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Report snapshots accept comparison formats 1 and 2. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared.",
+      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Report snapshots read comparison formats 1 through 3 with their original fingerprints. The original report snapshot supplies the scope and version for interpreting roots even after the authored definition changes. No new snapshot is admitted for writing during the compatibility phase. Report snapshots retain the independently bound relation physical key when it differs from the embedded member key. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. The optional terminal stopReason mirrors only the original retired run. Only an isolated installation with compatible history writers may add it on the first mirror. A previously absent reason stays unknown on replay. Explicitly conflicting reasons are rejected. Absent legacy causes remain unknown. Stopped FULL observations are visible only after a confirmed problem limit. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged. A terminal mirror may retain generatedRootIdsV1, an optional bitmap over the original FULL_COLUMN mapping order recording actual use of the target-generated root _id value exemption. Only isolated deployments with compatible readers may add it. If history mirrors the status first, the original execution may supply the evidence with its reading window for the same sealed terminal. A retry preserves existing evidence. Absence is unknown and never inferred from current models.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
@@ -5763,8 +5765,11 @@
       ],
       "recovery": "validation-report-product-codes",
       "consistency": "validation-config-r3",
-      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits.",
+      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/NativeValidationOwnerReservationsIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationReportsIT.java",
+        "app/src/test/java/io/tapstate/app/NativeValidationRelationalApiIT.java",
         "spi/spi-store/src/test/java/io/tapstate/spi/store/ValidationResultStoreContractTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationAdmissionStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationResultStoreIT.java",
@@ -5773,15 +5778,15 @@
     },
     {
       "id": "mongo.config.validation_differences",
-      "resourceVersion": 1,
-      "proposalVersion": 2,
+      "resourceVersion": 3,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_differences"
       ],
-      "responsibility": "Complete atomic root observations for an original report, including typed physical identity, bounded findings/samples and latest repair or read-only annotations.",
+      "responsibility": "Complete atomic root observations for an original report, including typed physical identity, bounded findings/samples and latest repair or read-only annotations. Root payload format 2 records scoped ancestor and member evidence, typed comparison operands and explicit availability states. A declared derived root may lack a physical source row; this is distinct from an omitted optional sample. Existing format 1 retains its original interpretation. Compatible readers recognize both payload versions before new-format publication is enabled. Samples with different physical and embedded member keys are verified against both original bindings and the retained source row. Source samples from a union must match a pinned physical branch and its actual key.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore"
       ],
@@ -5790,7 +5795,7 @@
       ],
       "recovery": "validation-configuration",
       "consistency": "validation-config-r3",
-      "growth": "Bounded root payload and total bytes; active Pipeline problem roots share the 1000 limit. Same root is replaced by a newer complete observation, never appended per field/probe. Original report retention and seven-day consistent/repaired detail retention bound payloads; late writes do not recreate reports.",
+      "growth": "Bounded root payload and total bytes; active Pipeline problem roots share the 1000 limit. Same root is replaced by a newer complete observation, never appended per field/probe. Original report retention and seven-day consistent/repaired detail retention bound payloads; late writes do not recreate reports. Each root is limited to 1 MiB of actual BSON within its report byte limit. Identity and required evidence cannot be dropped to fit the limit.",
       "evidence": [
         "spi/spi-store/src/test/java/io/tapstate/spi/store/ValidationResultStoreContractTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationResultStoreIT.java",
@@ -5826,15 +5831,15 @@
     },
     {
       "id": "mongo.cache.validation_runs",
-      "resourceVersion": 3,
-      "proposalVersion": 5,
+      "resourceVersion": 4,
+      "proposalVersion": 11,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "validation_runs"
       ],
-      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots accept comparison formats 1 and 2; original retirement and recovery retain the same fenced run identity. Before normal expiration of a tracked FULL terminal, settle its exact immutable CACHE result against the original CONFIG handoff. New tracked FULL joins retain one immutable handoff-required boolean witnessed by the exact CONFIG reservation. Legacy rows have no flag. Retirement and freeing the active slot precede the independently committed handoff. Missing CONFIG proof cannot authorize expiration of a flagged success. Absent runs only support handoff cancellation when the original CACHE write generation or preparation is permanently fenced.",
+      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots read bounded comparison formats 1 through 3. Retirement and recovery retain the original fenced run identity and fingerprint. The compatibility phase does not create runs with a new-format snapshot. Run snapshots also retain the independently bound relation physical identity when it differs from the member key. An optional list of up to 64 additional union sources pins each physical table, key, artifact and read strategy. Only nonempty lists extend the fingerprint within the original byte limits. Versioned Nest rules may bind multiple physical inputs to one array path within the existing 64-relation bound. Each relation pins its own table, physical key and model. The ordered rule digests bind the projection to the original definition. Single-source records retain their original interpretation and fingerprint. The original run can carry a bounded stopReason in the same transaction that moves it to stopping. Only the isolated database pair with compatible history writers permits this field for manual or problem-limit stops. The shared problem-limit latch remains unconditional. A problem limit belongs to the affected runs even after the Pipeline counting generation changes. Before normal expiration of a tracked FULL terminal, settle its exact immutable CACHE result against the original CONFIG handoff. New tracked FULL joins retain one immutable handoff-required boolean witnessed by the exact CONFIG reservation. Legacy rows have no flag. Retirement and freeing the active slot precede the independently committed handoff. Missing CONFIG proof cannot authorize expiration of a flagged success. Absent runs only support handoff cancellation when the original CACHE write generation or preparation is permanently fenced. Comparison format 3 can pin a complete batch read for a COUNT side without an ordering requirement. Readers must understand BATCH_SCAN before isolated writes can enable it. Existing strategies and fingerprints are unchanged.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations"
@@ -5845,8 +5850,9 @@
       ],
       "recovery": "validation-control-r3",
       "consistency": "validation-cache-r3",
-      "growth": "One current Pipeline control with <=8 KiB preparation metadata and bounded active-run references. Ended and pending-history controls count toward original retention and byte budgets. No lease/event history; exhausted storage refuses new validation without stopping synchronization. Deferred key paths use the existing bounded immutable snapshot; pair failures are retained in CONFIG reports. Only an independently completed CONFIG success and recovery handoff may clear the original retired run handoff requirement; the mutation pins exact CACHE scope, original run, COMPLETED retirement, and original endedAt. The original control, slots, and collection structure remain unchanged.",
+      "growth": "One current Pipeline control with <=8 KiB preparation metadata and bounded active-run references. Ended and pending-history controls count toward original retention and byte budgets. No lease/event history; exhausted storage refuses new validation without stopping synchronization. Deferred key paths use the existing bounded immutable snapshot; pair failures are retained in CONFIG reports. Each run row is limited to 512 KiB of actual BSON. The Pipeline control is limited to 1 MiB and each Pipeline may retain at most 4096 run rows. Only an independently completed CONFIG success and recovery handoff may clear the original retired run handoff requirement; the mutation pins exact CACHE scope, original run, COMPLETED retirement, and original endedAt. The original control, slots, and collection structure remain unchanged.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/NativeValidationOwnerReservationsIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationControlStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationIndependentPreparationIT.java"

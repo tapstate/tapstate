@@ -109,8 +109,9 @@ public interface SrsLogStore {
     default void acknowledgeGapNotice(GapNotice notice) { }
 
     /** Applies one bounded expiry pass using the current effective revision on the physical chain. */
-    default void trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
+    default boolean trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
             WorkloadClaimFence originalCaptureFence) {
+        return false;
     }
 
     /**

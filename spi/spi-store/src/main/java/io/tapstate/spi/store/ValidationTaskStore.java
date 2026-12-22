@@ -131,8 +131,13 @@ public interface ValidationTaskStore {
     /** Selected CONFIG closure, owned under the caller's metadata frame; never serialize its secret-bearing bodies. */
     final class DeclarationInputs {
         private final Selection selection;private final long configurationRevision;private final UUID parentGeneration;
+        private final String managedSource;
         private final Map<String,String> hashes,canonical;
         public DeclarationInputs(Selection selection,long configurationRevision,Map<String,String> hashes,Map<String,String> canonical,UUID parentGeneration){
+            this(selection,configurationRevision,hashes,canonical,parentGeneration,null);
+        }
+        public DeclarationInputs(Selection selection,long configurationRevision,Map<String,String> hashes,Map<String,String> canonical,UUID parentGeneration,String managedSource){
+            this.managedSource=managedSource;
             this.selection=Objects.requireNonNull(selection);this.parentGeneration=Objects.requireNonNull(parentGeneration);Objects.requireNonNull(hashes);Objects.requireNonNull(canonical);
             if(configurationRevision<0||configurationRevision==Long.MAX_VALUE||hashes.isEmpty()||hashes.size()>1024
                     ||!hashes.containsKey(selection.pipelineId())||!hashes.keySet().equals(canonical.keySet()))throw invalid("selection.inputs");
@@ -146,6 +151,7 @@ public interface ValidationTaskStore {
             this.configurationRevision=configurationRevision;this.hashes=Map.copyOf(hashes);this.canonical=Map.copyOf(canonical);
         }
         public Selection selection(){return selection;}
+        public String managedSource(){return managedSource;}
         public UUID parentGeneration(){return parentGeneration;}
         public long configurationRevision(){return configurationRevision;}
         public Map<String,String> dependencyHashes(){return hashes;}

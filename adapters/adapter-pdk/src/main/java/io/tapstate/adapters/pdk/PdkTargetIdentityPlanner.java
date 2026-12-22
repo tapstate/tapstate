@@ -101,6 +101,36 @@ public final class PdkTargetIdentityPlanner {
                 evidence.signedInt64Columns()));
     }
 
+    /** A generated key omitted from the row stays independent for every appended record. */
+    static void requireAppendable(PdkConnector connector, TargetTable target) {
+        String name = target.name();
+        try {
+            boolean document = hasFlexibleColumns(connector.connectorId());
+            var existing = existingTable(connector, name, document);
+            var shape = targetShape(existing, document);
+            // Any declared unique index can reject an append, even if it cannot prove an exact upsert identity.
+            List<List<String>> constraints = new ArrayList<>();
+            if (!shape.primary().isEmpty()) constraints.add(shape.primary());
+            if (existing != null) {
+                constraints.addAll(document ? PdkIdentityIndexes.mongo(connector, name).keys()
+                        : genericUniqueKeys(connector, existing, true));
+            }
+            var supplied = target.fields().stream().map(field -> field.name()).collect(java.util.stream.Collectors.toSet());
+            for (var key : constraints) {
+                if (key.stream().anyMatch(field -> shape.generated().contains(field) && !supplied.contains(field))) continue;
+                throw new TapstateException(ConnectorError.UNION_APPEND_CONFLICT,
+                        Map.of("table", name, "fields", String.join(", ", key)), null);
+            }
+            connector.requireActive();
+        } catch (TapstateException coded) {
+            throw coded;
+        } catch (Error fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            throw failed(connector.connectorId(), name, failure);
+        }
+    }
+
     private static TapTable existingTable(PdkConnector connector, String table, boolean documentIdentity)
             throws Throwable {
         if (documentIdentity) {
@@ -144,7 +174,7 @@ public final class PdkTargetIdentityPlanner {
         if (!primary.isEmpty()) unique.add(primary);
         if (existing == null) return new PdkIdentityIndexes.Evidence(unique, false, Set.of());
         if (documentIdentity) return PdkIdentityIndexes.mongo(connector, table);
-        unique.addAll(genericUniqueKeys(connector, existing));
+        unique.addAll(genericUniqueKeys(connector, existing, false));
         if (PdkIdentityIndexes.supports(connector.connectorId())) {
             // Partial, expression and prefix indexes are not proof of full-key uniqueness.
             return PdkIdentityIndexes.read(connector, table);
@@ -152,11 +182,17 @@ public final class PdkTargetIdentityPlanner {
         return new PdkIdentityIndexes.Evidence(unique, true, Set.of());
     }
 
-    private static List<List<String>> genericUniqueKeys(PdkConnector connector, TapTable table) throws Throwable {
+    private static List<List<String>> genericUniqueKeys(PdkConnector connector, TapTable table, boolean requireAnswer)
+            throws Throwable {
         List<TapIndex> indexes = new ArrayList<>();
         if (connector.functions().getQueryIndexesFunction() != null) {
+            var answered = new java.util.concurrent.atomic.AtomicBoolean();
             connector.requireActive();
-            connector.functions().getQueryIndexesFunction().query(connector.context(), table, indexes::addAll);
+            connector.functions().getQueryIndexesFunction().query(connector.context(), table, batch -> {
+                answered.set(true);
+                indexes.addAll(batch);
+            });
+            if (requireAnswer && !answered.get()) throw new IllegalStateException("target index query did not answer");
         } else if (table.getIndexList() != null) {
             indexes.addAll(table.getIndexList());
         } else {

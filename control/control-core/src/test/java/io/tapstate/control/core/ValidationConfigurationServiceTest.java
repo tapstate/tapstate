@@ -30,9 +30,10 @@ class ValidationConfigurationServiceTest {
         @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task){throw new AssertionError("close not called");}
     }
     private static final class Probe implements ValidationEvaluationProbe {
+        ValidationEvaluation.Request last;
         int calls,closes;boolean active;String fingerprint="a".repeat(64);ValidationTaskSpec spec=comparison("a".repeat(64));
         @Override public ValidationEvaluation evaluate(ValidationEvaluation.Request request){
-            calls++;active=true;
+            last=request;calls++;active=true;
             assertThat(request.previous()).satisfiesAnyOf(value->assertThat(value).isNull(),value->assertThat(value.pipelineId()).isEqualTo("flow"));
             return new ValidationEvaluation(){
                 @Override public View view(){requireCurrent();return new View("COUNT","9007199254740993","1",fingerprint,List.of(),"INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE","READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT",null);}
@@ -43,16 +44,43 @@ class ValidationConfigurationServiceTest {
             };
         }
     }
-    private static ValidationConfigurationService service(Store store,Probe probe,AuditStore audit){
+    private static ValidationConfigurationService service(Store store,ValidationEvaluationProbe probe,AuditStore audit){
         return service(store,probe,audit,ignored->ValidationOperation.OwnerLease.UNKNOWN);
     }
-    private static ValidationConfigurationService service(Store store,Probe probe,AuditStore audit,
+    private static ValidationConfigurationService service(Store store,ValidationEvaluationProbe probe,AuditStore audit,
             java.util.function.Function<ValidationTaskStore.Snapshot,ValidationOperation.OwnerLease> leases){
         return new ValidationConfigurationService("cluster",store,probe,new ValidationSchedule.Calculator(){
             @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){throw new AssertionError("no schedule");}
             @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw new AssertionError("no scheduler");}
         },new AuditGate(audit,CLOCK),CLOCK,null,ValidationScheduleObservations.EMPTY,leases);
     }
+    @Test void onlyAnExistingReadOnlySelectionMayWaitForMaintenance() {
+        var probe = new Probe();
+        var store = new Store();
+        var service = service(store, probe, ignored -> {});
+        var command = UUID.randomUUID();
+        var task = new ValidationReportAdmission.Task("cluster", "flow", "task", GENERATION);
+        var mode = new ValidationTaskStore.Mode(1, null);
+        var basis = input("1");
+        var read = new ValidationConfigurationService.Input("flow", "task", GENERATION.toString(), "1",
+                "COUNT", basis.mappings(), Map.of(), false);
+        store.current = new ValidationTaskStore.Snapshot(task, 1, command, probe.spec,
+                ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 0), 1, command, false, mode, mode);
+        try (var evaluated = service.evaluate(read)) {
+            assertThat(probe.last.savedRead()).isTrue();
+            assertThat(probe.last.inspectMetadata()).isFalse();
+        }
+        try (var evaluated = service.evaluate(basis)) {
+            assertThat(probe.last.savedRead()).isFalse();
+            assertThat(probe.last.inspectMetadata()).isTrue();
+        }
+        service.save("operator", new ValidationConfigurationService.Save(input("0"), probe.fingerprint,
+                command.toString(), 10, null, false));
+        assertThat(probe.last.inspectMetadata()).isFalse();
+        assertThat(probe.last.savedRead()).isFalse();
+        assertThat(probe.calls).isEqualTo(3);
+    }
+
     @Test void projectionKeepsLeaseUntilConsumerFinishesAndPreservesExactWireRevision(){
         var probe=new Probe();var store=new Store();var service=service(store,probe,ignored->{});
         var evaluated=service.evaluate(input("0"));assertThat(probe.active).isTrue();assertThat(evaluated.view().configurationRevision()).isEqualTo("9007199254740993");
@@ -67,6 +95,28 @@ class ValidationConfigurationServiceTest {
         assertThat(service.save("alice",command).outcome()).isEqualTo("CONFLICT");assertThat(store.creates).isZero();assertThat(probe.calls).isEqualTo(2);assertThat(probe.active).isFalse();
         assertThat(audits).singleElement().satisfies(record->{assertThat(record.operationId()).isEqualTo("validation.save");assertThat(record.principal()).isEqualTo("alice");});
     }
+    @Test void aChangedKeyDomainConflictsOnSaveWithoutHidingOtherEvaluationFailures() {
+        var store = new Store();
+        var original = input("0");
+        var changed = new ValidationConfigurationService.Input("flow", "task", GENERATION.toString(), "0",
+                "UNIQUE_KEY", original.mappings(), Map.of("orders", new ValidationConfigurationService.Confirmation(
+                        UUID.randomUUID().toString(), List.of(new ValidationConfigurationService.Pair("id", "payload")))));
+        var save = new ValidationConfigurationService.Save(changed, "a".repeat(64), UUID.randomUUID().toString(), 10, null, false);
+        var mismatch = new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", "orders", "field", "id", "rule", "key-domain-mismatch"), null);
+        var service = service(store, request -> { throw mismatch; }, ignored -> {});
+        assertThatThrownBy(() -> service.evaluate(changed)).isSameAs(mismatch);
+        var refused = service.save("alice", save);
+        assertThat(refused.outcome()).isEqualTo("CONFLICT");
+        assertThat(refused.finding().code()).isEqualTo(mismatch.code().code());
+        assertThat(refused.finding().params()).containsEntry("node", "orders").containsEntry("field", "id");
+        var other = new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", "orders", "field", "id", "rule", "field-model-unknown"), null);
+        var unrelated = service(store, request -> { throw other; }, ignored -> {});
+        assertThatThrownBy(() -> unrelated.save("alice", save)).isSameAs(other);
+        assertThat(store.creates + store.updates).isZero();
+    }
+
     @Test void failedAuditNeverInvokesMetadataOrConfigMutation(){
         var probe=new Probe();var store=new Store();var service=service(store,probe,ignored->{throw new IllegalStateException("audit unavailable");});
         assertThatThrownBy(()->service.save("alice",new ValidationConfigurationService.Save(input("0"),"a".repeat(64),UUID.randomUUID().toString(),10,null,false)))
@@ -94,6 +144,37 @@ class ValidationConfigurationServiceTest {
         assertThat(result.outcome()).isEqualTo("APPLIED");assertThat(result.receiptRevision()).isEqualTo("8");assertThat(result.scheduleEnabled()).isFalse();
         assertThat(probe.calls).isZero();assertThat(calls).hasValue(1);assertThat(audits).singleElement().satisfies(value->assertThat(value.operationId()).isEqualTo("validation.schedule-disable"));
     }
+    @Test void taskReadReturnsTheExactStoredOperatorKeyConfirmation() {
+        var store = new Store();
+        var probe = new Probe();
+        var confirmation = UUID.randomUUID().toString();
+        var hash = "a".repeat(64);
+        var sourceKey = new ValidationKeyBinding.Component(List.of("_id"), ValidationKey.Kind.EXACT_NUMBER, Set.of());
+        var targetKey = new ValidationKeyBinding.Component(List.of("order_id"), ValidationKey.Kind.EXACT_NUMBER, Set.of());
+        var operator = new ValidationOperatorBinding(
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, List.of(sourceKey), hash, hash),
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, List.of(targetKey), hash, hash),
+                List.of(new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD, null, sourceKey)),
+                List.of(), List.of(new ValidationOperatorBinding.Rule("assemble", "NEST", confirmation, hash)));
+        var base = comparison(hash);
+        var original = base.mappings().getFirst();
+        var comparison = new ValidationTaskSpec(base.pipelineId(), base.dependencyHashes(), 1, "operator-full-v1",
+                List.of(new ValidationTaskSpec.Mapping(original.mappingId(), original.outputKind(), original.outputId(),
+                        original.source(), original.target(), null, operator)));
+        var task = new ValidationReportAdmission.Task("cluster", "flow", "task", GENERATION);
+        var expected = new ValidationConfigurationService.Key(confirmation,
+                List.of(new ValidationConfigurationService.SavedPair(List.of("_id"), List.of("order_id"))));
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            store.current = new ValidationTaskStore.Snapshot(task, 1, UUID.randomUUID(), comparison,
+                    ValidationTaskStore.Settings.defaults(method, 0), 1, UUID.randomUUID(), false,
+                    new ValidationTaskStore.Mode(1, null), new ValidationTaskStore.Mode(1, null));
+            var read = service(store, probe, ignored -> {}).read("flow", "task").orElseThrow();
+            assertThat(read.mappings().getFirst().keys()).isEqualTo(expected);
+            assertThat(read.comparisonFingerprint()).isEqualTo(comparison.fingerprint());
+        }
+        assertThat(store.creates + store.updates + probe.calls).isZero();
+    }
+
     @Test void taskReadRetainsAnOriginalPermissionAcrossDefinitionChangesWithoutExecutingMetadata(){
         var store=new Store();var probe=new Probe();var comparison=comparison("a".repeat(64));
         var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);

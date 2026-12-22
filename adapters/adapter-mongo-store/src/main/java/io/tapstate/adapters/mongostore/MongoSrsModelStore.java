@@ -82,18 +82,21 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 requireStructure, lease, batchReclaimRelations, batchReclaimReadiness, batchReclaimReferences);
     }
     @Override public long reclaim(String chainId,WorkloadClaimFence fence) {
+        return reclaimWithToken(chainId, fence).deleted();
+    }
+    @Override public ReclaimResult reclaimWithToken(String chainId, WorkloadClaimFence fence) {
         if(chainId==null || chainId.isBlank())throw new IllegalArgumentException("blank mining chain");
         Objects.requireNonNull(fence,"originalCapture");
         if(fence.key().type()!=WorkloadClaimType.CAPTURE || !scope.clusterId().equals(fence.key().clusterId()))throw claimFenced();
         // An empty retention pass leaves the append proof valid.
         boolean changed = true;
         try {
-            long deleted = transaction(session -> reclaimInSession(session, chainId, fence));
-            changed = deleted > 0;
-            return deleted;
+            var result = transaction(session -> reclaimInSession(session, chainId, fence));
+            changed = result.deleted() > 0;
+            return result;
         } finally { if (changed) lease.drop(); }
     }
-    private long reclaimInSession(ClientSession session, String chainId, WorkloadClaimFence fence) {
+    private ReclaimResult reclaimInSession(ClientSession session, String chainId, WorkloadClaimFence fence) {
             boolean batchRelations = batchReclaimRelations.getAsBoolean();
             boolean batchReferences = batchRelations && batchReclaimReferences.getAsBoolean();
             if (batchRelations && batchReclaimReadiness.getAsBoolean())
@@ -150,7 +153,8 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 }
             }
             if (deleted > 0) lease.drop();
-            return deleted;
+            String observedToken = deleted == 0 ? MongoSrsConsumerStore.reclaimToken(chain, protectedKeys) : null;
+            return new ReclaimResult(deleted, observedToken);
     }
     private long retainedModelBytes(ClientSession session, String chain) {
         long bytes = 0;

@@ -52,11 +52,17 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
     private final Rules rules;
     private final ValidationValues.Limits limits;
     private final boolean bsonEpochDates;
+    private final boolean declaredStructure;
 
     PdkValidationRows(TapTable table, PdkValidationCodecs codecs, Rules rules, ValidationValues.Limits limits) {
         this(table,codecs,rules,limits,false);
     }
     PdkValidationRows(TapTable table, PdkValidationCodecs codecs, Rules rules, ValidationValues.Limits limits,boolean bsonEpochDates) {
+        this(table, codecs, rules, limits, bsonEpochDates, PdkValidationReads.ModelScope.LEGACY);
+    }
+    PdkValidationRows(TapTable table, PdkValidationCodecs codecs, Rules rules, ValidationValues.Limits limits,
+            boolean bsonEpochDates, PdkValidationReads.ModelScope scope) {
+        this.declaredStructure = scope == PdkValidationReads.ModelScope.SAVED_STRUCTURAL;
         this.codecs = Objects.requireNonNull(codecs, "codecs");
         this.rules = Objects.requireNonNull(rules, "rules");
         this.limits = Objects.requireNonNull(limits, "limits");
@@ -94,9 +100,21 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
         // before conversion. This reference only verifies the selected output; it never replaces it.
         Instant bsonInstant=bsonEpochDates&&rawValue&&raw!=null&&raw.getClass()==java.util.Date.class
                 ?((java.util.Date)raw).toInstant():null;
+        if (rawValue && fieldModel == null && path.size() > 1 && PdkBsonDecimal.isNative(raw)) {
+            fieldModel = nestedNumber(path);
+        }
         var selected = rawValue ? codecs.select(field, raw, fieldModel == null ? null : fieldModel.type())
                 : new PdkValidationCodecs.Selected(raw, PdkValidationCodecs.Origin.ALREADY_CONVERTED, codecs.binding());
         Rule rule = Objects.requireNonNull(rules.at(List.copyOf(path)), "admitted field rule");
+        // A bare float cannot prove the original value of a declared fixed-point column.
+        // Sampled fields and codec-selected interpretations have separate contracts.
+        if (declaredStructure && path.size() == 1 && rule.shape() == Shape.AUTO
+                && selected.origin() == PdkValidationCodecs.Origin.BUILTIN
+                && (raw instanceof Float || raw instanceof Double)
+                && fieldModel != null && fieldModel.type() instanceof TapNumber number
+                && Boolean.TRUE.equals(number.getFixed())) {
+            throw codecs.unavailable(field);
+        }
         boolean bsonDate=bsonInstant!=null;
         if(bsonDate){
             // This document protocol's DateCodec supplies epoch milliseconds. The selected codec
@@ -173,6 +191,21 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
         return decoded instanceof Instant instant&&instant.equals(expected);
     }
 
+    // The discovered model names array members by field path without observation indices.
+    // Never alias a literal dotted field to a descendant or infer a type from the leaf name.
+    private Model nestedNumber(List<Object> path) {
+        var name = new StringBuilder();
+        for (var segment : path) {
+            if (segment instanceof String field) {
+                if (field.isEmpty() || field.indexOf('.') >= 0) return null;
+                if (!name.isEmpty()) name.append('.');
+                name.append(field);
+            }
+        }
+        var declared = model.get(name.toString());
+        return declared != null && declared.type() instanceof TapNumber ? declared : null;
+    }
+
     private Payload payload(PdkValidationCodecs.Selected selected, String nativeType, String field, Rule rule) {
         Object value = selected.value();
         Class<? extends TapType> wrapper = null;
@@ -188,7 +221,7 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
                 catch (RuntimeException failure) { throw codecs.failed(field, failure); }
                 if (!supportedWrapper(next) || wrapper != null && wrapper != next
                         || rule.shape() != Shape.AUTO && !wrapperMatches(rule.shape(), next)) throw codecs.unavailable(field);
-                try { value = converted.getValue(); }
+                try { value = PdkValidationCodecs.payloadValue(converted); }
                 catch (RuntimeException failure) { throw codecs.failed(field, failure); }
                 wrapper = next;
                 rawChildren = false;

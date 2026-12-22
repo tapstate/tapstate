@@ -159,6 +159,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private final Set<String> completedObjectLookups = new LinkedHashSet<>();
     private Iterator<Object> snapshotWaiters;
     private boolean flushingSnapshotBatch;
+    private boolean referenceReleasePending;
     private final Map<Object, Map<String, ChainPosition>> waitingPositions = new LinkedHashMap<>();
     // Bounded key observations, never root values. Only this processor creates state under its keys,
     // and the first touch consumes a remembered absence. Eviction and restart read durable state again.
@@ -3005,14 +3006,18 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 || !incomplete.isEmpty() && assembly.waitsForObjectSnapshot(slots, resolved, incomplete)) {
             waitingPositions.put(key, assembly.lowestUnsentByChain());
         } else {
-            waitingPositions.remove(key);
+            releaseReferenceHold(key);
         }
     }
 
     private void stopWaitingForReference(Object key) {
         waiting.remove(key);
         waitingTimestamps.remove(key);
-        waitingPositions.remove(key);
+        releaseReferenceHold(key);
+    }
+
+    private void releaseReferenceHold(Object key) {
+        if (waitingPositions.remove(key) != null && bounds != null) referenceReleasePending = true;
     }
 
     private boolean sendFolded(boolean onlyWhatHasRunOut) {
@@ -3335,7 +3340,14 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             outgoing.poll();
         }
         if (rendered > 0) store.rendered(rendered);
-        return outgoing.isEmpty();
+        if (!outgoing.isEmpty()) return false;
+        // A reference wake can clear the last hold without another root watermark.
+        // Retry a refused bound only after all preceding documents have left.
+        if (referenceReleasePending) {
+            if (!bounds.release(this::offerBound)) return false;
+            referenceReleasePending = false;
+        }
+        return true;
     }
 
     /** One document being worked on during a drain, before it is stored and emitted. */

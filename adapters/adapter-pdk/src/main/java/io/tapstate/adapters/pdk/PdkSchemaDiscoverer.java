@@ -81,6 +81,23 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
         return discover(config,true);
     }
 
+    @Override public Observation discoverWithArtifact(ConnectionConfig config) {
+        var artifact = provisioner.resolve(config.connectorId());
+        var versions = new java.util.HashMap<String,String>();
+        var model = discover(PdkConnector.open(config.connectorId(), artifact, config.settings()), true, tables -> {
+            if (artifact.contentHash() == null || tables.size() > 8192) return;
+            for (var table : tables) {
+                try {
+                    versions.put(table.getId(), PdkValidationModelVersion.structuralScopeVersion(table, artifact));
+                } catch (TapstateException unavailable) {
+                    // A model outside the validation profile is still usable for authoring.
+                    if (!(unavailable.code() instanceof io.tapstate.core.validation.ValidationError)) throw unavailable;
+                }
+            }
+        });
+        return new Observation(model, artifact.contentHash(), versions);
+    }
+
     /** Explicit recovery preflight reads structure without starting potentially expensive row counts. */
     public SourceModel discoverStructure(ConnectionConfig config) { return discover(config,false); }
 
@@ -96,8 +113,13 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     }
 
     private SourceModel discover(PdkConnector connector, boolean countRows) {
+        return discover(connector, countRows, ignored -> {});
+    }
+
+    private SourceModel discover(PdkConnector connector, boolean countRows, java.util.function.Consumer<List<TapTable>> observe) {
         try {
             List<TapTable> tables = drive(connector);
+            observe.accept(tables);
             return toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
                     PdkIdentityIndexes.isMysql(connector.connectorId(), connector.connector().getClass().getName()));
         } finally {

@@ -130,6 +130,18 @@ class PdkValidationCodecsTest {
         assertThat(selector.select("ratio", 1.25d, new TapNumber().fixed(false)).value()).isEqualTo(1.25d);
     }
 
+    @Test void exactCustomNumbersAreNotMistakenForPlainBsonNarrowing() {
+        var registry = new Registry();
+        var original = new Decimal128(new BigDecimal("9007199254740993"));
+        var selected = new BigDecimal("9007199254740992");
+        assertThat(original.doubleValue()).isEqualTo(selected.doubleValue());
+        registry.registerToTapValue(Decimal128.class, (value, type) -> TapNumberValue.ofNumber(selected));
+        var selector = new PdkValidationCodecs("document", "binding-v1", registry, true);
+        var result = selector.select("amount", original, new TapNumber().fixed(true));
+        assertThat(selector.exactNumber("amount", result)).isEqualTo(selected);
+        assertThat(registry.defaultCalls).hasValue(0);
+    }
+
     @Test void bsonDecimalRestoresOnlyTheKnownPlainNarrowing() {
         var registry = new Registry();
         registry.registerToTapValue(Decimal128.class, (value, model) -> new TapNumberValue(((Decimal128) value).doubleValue()));

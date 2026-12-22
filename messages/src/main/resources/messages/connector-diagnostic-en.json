@@ -172,5 +172,9 @@
   "TS0060043": {
     "message": "Connector '{connector}' requires local artifact {hash}, which is missing or unreadable.",
     "solution": "Restore the original connector JAR under that hash, then retry from the retained position."
+  },
+  "TS0060044": {
+    "message": "Cannot append Union rows to '{table}'. The unique key on {fields} can reject rows from different inputs.",
+    "solution": "Choose a destination that allows repeated values across inputs. Existing indexes are unchanged."
   }
 }

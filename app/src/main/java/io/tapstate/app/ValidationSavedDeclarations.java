@@ -16,6 +16,19 @@ import java.util.*;
  */
 final class ValidationSavedDeclarations {
     private static final long MAX_DECLARATION_BYTES = 8L * 1024 * 1024;
+    final Map<String,io.tapstate.core.dsl.aggregate.AggregateStepSpec> aggregates = new HashMap<>();
+    final Map<String, Map<List<String>, io.tapstate.runtime.engine.validation.ValidationNestTree.Contribution>>
+            nestContributions = new HashMap<>();
+    final Map<String, Map<List<String>, ValidationLinearRules>> unionFilters = new HashMap<>();
+    final Map<String, io.tapstate.adapters.pdk.PdkValidationCounts.Range> countRanges = new HashMap<>();
+
+    ValidationLinearRules unionFilter(String mapping, ValidationTaskSpec.Table table) {
+        return unionFilters.getOrDefault(mapping, Map.of()).get(List.of(table.sourceId(), table.table()));
+    }
+
+    private final Map<String,io.tapstate.core.sql.JoinPlan> joins = new HashMap<>();
+    void bindJoins(Map<String,io.tapstate.core.sql.JoinPlan> plans) { joins.putAll(plans); }
+    io.tapstate.core.sql.JoinPlan join(String mapping) { return joins.get(mapping); }
     private final ValidationTaskStore.Inputs original;
     private final ReadOnlyArtifactSnapshot artifacts;
     private final Map<String, ValidationDeclarations.Inspection> mappings;
@@ -53,6 +66,8 @@ final class ValidationSavedDeclarations {
                 var target = ViewTargetResolver.resolve(inspection.view(), actualDefaultSource); required.add(target.sourceId());
                 if (!mapping.target().sourceId().equals(target.sourceId()) || !mapping.target().table().equals(target.collection())) throw invalid("configuration.targetScope");
             }
+            if (saved.comparison().hasOperatorBindings())
+                inspection = inspection.independentTable(mapping.source().sourceId(), mapping.source().table());
             mappings.put(mapping.mappingId(), inspection);
         }
         if (!required.equals(saved.comparison().dependencyHashes().keySet())) throw invalid("configuration.dependencyClosure");

@@ -75,6 +75,31 @@ class ValidationFullScanTest {
         assertThat(diagnosed).containsExactly("mapping");
         assertThat(scan.complete()).isTrue();
     }
+    @Test void operatorReaderFailureClosesBothSidesAndFailsTheRun() {
+        var f = new Fixture();
+        var original = f.spec.task().mappings().getFirst();
+        var hash = "a".repeat(64);
+        var side = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,original.keys().source(),hash,hash);
+        var component = new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD,null,side.physicalKey().getFirst());
+        var plan = new ValidationOperatorBinding(side,side,List.of(component),List.of(),
+                List.of(new ValidationOperatorBinding.Rule("filter","filter","v1",hash)));
+        var selected = new ValidationTaskSpec.Mapping("mapping",original.outputKind(),"out",original.source(),original.target(),null,plan);
+        var task = new ValidationTaskSpec("flow",f.spec.task().dependencyHashes(),1,"rules",List.of(selected));
+        var spec = new ValidationRunSpec(task,ValidationMode.FULL,ValidationMethod.FULL_COLUMN);
+        var run = new ValidationRunIdentity(f.identity.owner(),"task","run",ValidationMode.FULL,spec.fingerprint(),1,"rules");
+        var left = new Rows(2);
+        var right = new Rows(2);
+        var failure = new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION,Map.of("table","orders"),null);
+        var mapping = new ValidationFullScan.Mapping("mapping", guard -> merge(left,right),
+                (observation,guard) -> { throw new ValidationPairException(ValidationTableFailure.Side.SOURCE,failure); });
+        var finished = new AtomicBoolean();
+        var scan = new ValidationFullScan(run,spec,List.of(mapping),()->{},value->fail("partial root"),
+                (id,failed)->fail("operator failure isolated"),()->finished.set(true));
+        assertThatThrownBy(scan::run).isSameAs(failure);
+        assertThat(left.closed && right.closed && finished.get()).isTrue();
+        assertThat(scan.complete()).isFalse();
+    }
+
     static ValidationRootCheck result(ValidationObservation observation) {
         var b=builder(observation,ValidationMethod.FULL_COLUMN,ValidationCheckEvent.Participation.SHOULD_EXIST,TargetPresence.PRESENT,RESULT);
         var boundary=new ValidationCheckEvent.ReadBoundary("source","test-read-v1",Instant.EPOCH,Instant.EPOCH);

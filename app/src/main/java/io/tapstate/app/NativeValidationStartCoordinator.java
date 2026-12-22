@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.cluster.Member;
 import com.hazelcast.core.*;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.app.ValidationOwnerRouter.ManualStart;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.probe.ValidationOperation;
@@ -26,7 +27,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     }
     private record Known(ValidationReportAdmission.Start start,boolean closed,Status passive) {}
     private record Fence(UUID generation,long nextSequence,boolean closed) implements Serializable {}
-    private record Lookup(Known known, boolean eligible, Status refusal, Fence fence, boolean count) {}
+    private record Lookup(Known known, boolean eligible, Status refusal, Fence fence, ManualStart manualStart) {}
     private final HazelcastInstance member;
     private final MongoConfigurationDomain configuration;
     private final ValidationOwnerRouter router;
@@ -90,12 +91,36 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     Response stop(ValidationOperation original){return response(original,Verb.STOP,null);}
 
     private Response response(ValidationOperation original,Verb verb,java.time.Instant latest){
-        var scope=new ResponseScope();
+        var scope = verb == Verb.READ ? progressScope(original) : new ResponseScope();
         try{return new RetainedResponse(scope,route(original,verb,scope,latest));}
         catch(RuntimeException|Error failed){scope.close();throw failed;}
     }
+    private ResponseScope progressScope(ValidationOperation original) {
+        long start = System.nanoTime();
+        try {
+            return new ResponseScope();
+        } catch (TapstateException busy) {
+            if (busy.code() != ValidationError.VALUE_LIMIT_EXCEEDED || !"validation.metadataFrames".equals(busy.args().get("limit"))
+                    || !context.equals(original.context())) throw busy;
+            synchronized (entries) {
+                var entry = entries.get(Key.of(original));
+                if (entry == null || entry.latest != null || !entry.original.equals(original) || entry.stop
+                        || !entry.inFlight || !entry.reservationAttempted || entry.owner != null) throw busy;
+            }
+            long deadline = start + Math.min(ioTimeoutNanos, TimeUnit.MILLISECONDS.toNanos(500));
+            var frame = resources.progressAfterProbe(request(original), deadline, busy);
+            return new ResponseScope(frame, ioTimeoutNanos - (System.nanoTime() - start));
+        }
+    }
     private final class ResponseScope implements AutoCloseable {
-        private final ValidationMemberResources.Metadata frame=resources.admitMetadata();
+        private boolean skippedLate;
+        private final ValidationMemberResources.Metadata frame;
+        private final long lookupTimeout;
+        ResponseScope() { this(resources.admitMetadata(), ioTimeoutNanos); }
+        ResponseScope(ValidationMemberResources.Metadata frame, long lookupTimeout) {
+            this.frame = frame;
+            this.lookupTimeout = lookupTimeout;
+        }
         private final Set<ValidationMemberResources.Control> controls=new HashSet<>(),continuations=new HashSet<>();private boolean retiring,returned;
         synchronized void require(){frame.requireRetained(resources);if(retiring)throw invalid("entry.responseClosed");}
         ValidationMemberResources.Control control(){return control(false);}
@@ -117,6 +142,10 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
             original.forEach(ValidationMemberResources.Control::close);release();
         }
     }
+    static boolean skippedLate(Response response) {
+        return response instanceof RetainedResponse retained && retained.value().outcome() == Outcome.REJECTED
+                && retained.scope.skippedLate;
+    }
     private static final class RetainedResponse extends Response {
         private final NativeValidationStartCoordinator.ResponseScope scope;private Status value;
         RetainedResponse(NativeValidationStartCoordinator.ResponseScope scope,Status value){this.scope=scope;this.value=value;}
@@ -127,7 +156,8 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         require();Objects.requireNonNull(original);
         if(!context.cluster().equals(original.context().cluster()))return status(original,Outcome.REJECTED,null);
         // CONFIG is consulted before either a fresh entry or an original command. Missing facts grant nothing.
-        var checked=paid(scope,()->lookup(original));
+        if (scope.lookupTimeout <= 0) throw cancelled(new TimeoutException());
+        var checked=paid(scope.control(),()->lookup(original),scope.lookupTimeout);
         if(checked.known()==null&&verb==Verb.START&&!checked.eligible())return checked.refusal();
         var target=member.getCluster().getMembers().stream().filter(value->matches(original.context(),value)).findFirst().orElse(null);
         if(target==null)return checked.known()!=null?checked.known().passive():status(original,verb==Verb.START?Outcome.REJECTED:Outcome.UNKNOWN,null);
@@ -295,7 +325,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 if(entry.inFlight||entry.reservationAttempted&&entry.owner==null)return entry.observed;
                 entry.inFlight=true;entry.body=body;
             }
-            advance(entry,Verb.START);
+            advance(entry,Verb.START,scope);
             synchronized(entries){return entry.observed;}
         });}catch(TapstateException refused){return scheduledRefusal(original,Outcome.UNKNOWN,refused.code().code());}
     }
@@ -356,10 +386,12 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         catch(RuntimeException|Error defect){publish(entry,status(entry.original,Outcome.UNKNOWN,null));throw defect;}
         finally{synchronized(entries){if(entry.body==body){entry.inFlight=false;entry.body=null;}}}
     }
-    private void advance(Entry entry,Verb verb){
+    private void advance(Entry entry,Verb verb){advance(entry,verb,null);}
+    private void advance(Entry entry,Verb verb,ResponseScope scheduled){
         try{
             require();entry.body.require();
             if(expired(entry)){
+                if (scheduled != null && entry.owner == null) scheduled.skippedLate = true;
                 publish(entry,entry.owner==null?status(entry.original,Outcome.REJECTED,ValidationError.EXECUTION_CANCELLED.code()):
                         project(entry.original,router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,request(entry.original),entry.owner),entry.receiver)));
                 return;
@@ -382,7 +414,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 if(verb!=Verb.START)return;
                 if(!checked.eligible()){publish(entry,checked.refusal());return;}
                 synchronized(entries){if(closed||entry.reservationAttempted)return;entry.reservationAttempted=true;}
-                var attempt=router.reserveAttempt(request(entry.original), entry.latest == null && checked.count());var reply=attempt.reply();
+                var attempt=router.reserveAttempt(request(entry.original), entry.latest == null ? checked.manualStart() : ManualStart.NONE);var reply=attempt.reply();
                 synchronized(entries){
                     if(attempt.dispatched())entry.receiver=attempt.receiver();
                     // These router outcomes positively exclude a retained original allocation.
@@ -396,10 +428,16 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                         reply.claimGeneration(),reply.executionGeneration(),reply.topologyRevision());}
             }
             require();entry.body.require();
-            if(expired(entry)){router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,request(entry.original),entry.owner),entry.receiver);publish(entry,status(entry.original,Outcome.REJECTED,ValidationError.EXECUTION_CANCELLED.code()));return;}
+            if (expired(entry)) {
+                router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,
+                        request(entry.original), entry.owner), entry.receiver);
+                if (scheduled != null) scheduled.skippedLate = true;
+                publish(entry, status(entry.original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code()));
+                return;
+            }
             boolean stop;synchronized(entries){if(closed)return;stop=entry.stop;}
             var command=ValidationOwnerRouter.Command.of(stop?ValidationOwnerRouter.Action.STOP:verb==Verb.READ?ValidationOwnerRouter.Action.STATUS:ValidationOwnerRouter.Action.ACTIVATE,request(entry.original),entry.owner);
-            if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minusSeconds(5));
+            if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minus(NativeValidationScheduler.LATENESS));
             publish(entry,project(entry.original,router.command(command,entry.receiver)));
         }catch(TapstateException refused){publish(entry,status(entry.original,Outcome.UNKNOWN,refused.code().code()));}
         catch(RuntimeException|Error defect){publish(entry,status(entry.original,Outcome.UNKNOWN,null));throw defect;}
@@ -441,29 +479,38 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 var start=permission.start();var terminal=configuration.validationReports(this::require).find(reference(start)).orElse(null);
                 if(permission.phase()==ValidationTaskStore.Phase.BORN&&terminal==null)throw invalid("entry.bornReportMissing");
                 var passive=passive(operation,start,permission.phase()==ValidationTaskStore.Phase.CLOSED,terminal);
-                return new Lookup(new Known(start,permission.phase()==ValidationTaskStore.Phase.CLOSED,passive),false,null,fence(saved),false);
+                return new Lookup(new Known(start,permission.phase()==ValidationTaskStore.Phase.CLOSED,passive),false,null,fence(saved),ManualStart.NONE);
             }
         }
         // Historical original reports can survive a later definition or task lifetime; they still grant no replacement start.
         var retained=configuration.validationReports(this::require).find(new ValidationReports.Reference(operation.pipeline(),operation.task(),ValidationMode.FULL,
                 runId(operation),operation.taskGeneration(),operation.sequence())).orElse(null);
-        if(retained!=null&&matches(operation,retained.admission()))return new Lookup(new Known(retained.admission(),retained.closed(),passive(operation,retained.admission(),retained.closed(),retained)),false,null,fence(saved),false);
+        if(retained!=null&&matches(operation,retained.admission()))return new Lookup(new Known(retained.admission(),retained.closed(),passive(operation,retained.admission(),retained.closed(),retained)),false,null,fence(saved),ManualStart.NONE);
         boolean valid=saved!=null&&!saved.closed()&&saved.task().generation().equals(operation.taskGeneration())&&saved.revision()==operation.revision()
                 &&saved.full().nextStartSequence()==operation.sequence()
                 &&(saved.full().permission()==null||saved.full().permission().phase()==ValidationTaskStore.Phase.CLOSED
                 ||observePermissionOwner(saved)==OwnerLease.NOT_LIVE);
-        boolean count = valid && saved.settings().full().method() == io.tapstate.core.validation.ValidationMethod.COUNT;
-        return new Lookup(null, valid, status(operation, Outcome.REJECTED, null), fence(saved), count);
+        if(valid&&saved.comparison().hasOperatorBindings()&&!configuration.operatorValidationWritesEnabled())
+            return new Lookup(null,false,status(operation,Outcome.REJECTED,ValidationError.FULL_WRITE_DISABLED.code()),fence(saved),ManualStart.NONE);
+        var start = !valid ? ManualStart.NONE : switch (saved.settings().full().method()) {
+            case COUNT -> ManualStart.COUNT;
+            case FULL_COLUMN -> saved.comparison().hasOperatorBindings() ? ManualStart.OPERATOR_FULL : ManualStart.DIRECT_FULL;
+            default -> ManualStart.NONE;
+        };
+        return new Lookup(null, valid, status(operation, Outcome.REJECTED, null), fence(saved), start);
     }
     private static Fence fence(ValidationTaskStore.Snapshot saved){return saved==null?null:new Fence(saved.task().generation(),saved.full().nextStartSequence(),saved.closed());}
     private <T>T paid(ResponseScope scope,java.util.concurrent.Callable<T> command){return paid(scope.control(),command);}
     private <T>T paid(ValidationMemberResources.Control control,java.util.concurrent.Callable<T> command){
+        return paid(control, command, ioTimeoutNanos);
+    }
+    private <T>T paid(ValidationMemberResources.Control control,java.util.concurrent.Callable<T> command,long timeoutNanos){
         var value=new CompletableFuture<T>();var answer=new CompletableFuture<T>();
         control.released().whenComplete((ignored,failed)->{if(failed!=null)answer.completeExceptionally(failed);
             else value.whenComplete((result,problem)->{if(problem==null)answer.complete(result);else answer.completeExceptionally(problem);});});
         try{
             control.execute(()->{try{value.complete(command.call());}catch(Throwable failed){value.completeExceptionally(failed);if(failed instanceof Error fatal)throw fatal;}});
-            return answer.get(ioTimeoutNanos,TimeUnit.NANOSECONDS);
+            return answer.get(timeoutNanos,TimeUnit.NANOSECONDS);
         }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw cancelled(interrupted);}
         catch(TimeoutException timeout){throw cancelled(timeout);}
         catch(ExecutionException failed){var cause=failed.getCause();if(cause instanceof Error fatal)throw fatal;if(cause instanceof RuntimeException runtime)throw runtime;throw new IllegalStateException("validation control failed",cause);}
@@ -556,14 +603,15 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     private static Status passive(ValidationOperation operation,ValidationReportAdmission.Start start,boolean closed,ValidationReports.Snapshot retained){
         return new Status(operation,start.run().runId(),Outcome.ACCEPTED,retained==null||retained.terminal()==null?null:retained.terminal().name(),retained!=null,
                 false,retained==null||retained.terminal()==null,retained!=null&&retained.terminal()!=null,Drain.UNKNOWN,
-                retained==null||retained.failure()==null?null:retained.failure().code(),List.of());
+                retained==null||retained.failure()==null?null:retained.failure().code(),List.of(),
+                retained==null||retained.stopReason()==null?null:retained.stopReason().name());
     }
     private static Status project(ValidationOperation operation,ValidationOwnerRouter.CommandReply reply){
         if(reply.outcome()!=ValidationOwnerRouter.Outcome.ACCEPTED)return status(operation,outcome(reply.outcome()),reply.reasonCode());
         return new Status(operation,reply.original().request().run(),Outcome.ACCEPTED,reply.state(),reply.admitted(),reply.waiting(),reply.unknown(),reply.retired(),
-                reply.drained()?Drain.DRAINED:Drain.NOT_DRAINED,reply.reasonCode(),reply.tables().stream().map(table->new Table(table.mappingId(),table.phase().name())).toList());
+                reply.drained()?Drain.DRAINED:Drain.NOT_DRAINED,reply.reasonCode(),reply.tables().stream().map(table->new Table(table.mappingId(),table.phase().name())).toList(),reply.stopReason());
     }
-    private static Status compact(Status value){return new Status(value.original(),value.run(),value.outcome(),value.state(),value.admitted(),value.waiting(),value.controlUnknown(),value.retired(),value.drain(),value.reason(),List.of());}
+    private static Status compact(Status value){return new Status(value.original(),value.run(),value.outcome(),value.state(),value.admitted(),value.waiting(),value.controlUnknown(),value.retired(),value.drain(),value.reason(),List.of(),value.stopReason());}
     private static Status status(ValidationOperation original,Outcome outcome,String reason){return new Status(original,runId(original),outcome,null,false,false,true,false,Drain.UNKNOWN,reason,List.of());}
     private static Outcome outcome(ValidationOwnerRouter.Outcome outcome){return switch(outcome){case ACCEPTED->Outcome.ACCEPTED;case CAPACITY->Outcome.CAPACITY;case BUSY->Outcome.BUSY;case REJECTED,REDIRECT->Outcome.REJECTED;case UNKNOWN->Outcome.UNKNOWN;};}
     private static boolean matches(Context context,Member member){return !member.isLiteMember()&&context.member().equals(member.getUuid())

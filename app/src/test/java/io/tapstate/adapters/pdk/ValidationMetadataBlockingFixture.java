@@ -24,6 +24,12 @@ public final class ValidationMetadataBlockingFixture {
             import java.util.function.Consumer;
             public class BlockingMetadata implements TapConnector {
                 public void registerCapabilities(ConnectorFunctions f,TapCodecsRegistry codecs){
+                    f.supportGetTableNamesFunction((c, size, sink) -> {
+                        Map<String,CountDownLatch> gates=(Map)System.getProperties().get(c.getConnectionConfig().getString("gateKey"));
+                        gates.get("enumerating").countDown();
+                        while (gates.get("release").getCount()!=0) try { gates.get("release").await(); } catch (InterruptedException ignored) {}
+                        sink.accept(List.of("orders"));
+                    });
                     f.supportQueryByAdvanceFilter((c,q,t,s)->{throw new AssertionError("metadata cannot query business rows");});
                 }
                 public void init(TapConnectionContext c){}

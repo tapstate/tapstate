@@ -1330,6 +1330,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.NativeValidationOperatorIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB: Saved full checks coordinate planning, native ordered reads, independent operator evaluation and durable report queries on one isolated MongoDB fixture."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.NativeValidationOwnerReservationsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aFatalStartupFailureSurvivesACompanionCleanupFailureAndReleasesThePipelineLock, concurrentRootProducingReservationsCannotHoldEachOthersQuotaFrames"
@@ -4074,6 +4080,12 @@
       "class": "io.tapstate.e2e.StatusDoesNotCallAnOrdinaryFrontierPauseStalledIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. millisecondScalePausesRemainAnUndiagnosedRunningPipeline"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SteadyStateRunningPipelineMongoBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended steady-state MongoDB command budget contract for batched multi-pipeline CONFIG actuation and gated shared-SRS retention. steadyStateSharedSrsPipelinesBatchConfigActuationAndSkipIdleModelReclaim"
     },
     {
       "module": "e2e",

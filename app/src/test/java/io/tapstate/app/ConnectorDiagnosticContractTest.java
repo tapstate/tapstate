@@ -12,7 +12,7 @@ class ConnectorDiagnosticContractTest {
     @Test void remainingDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = new ArrayList<TapstateErrorCode>();
         codes.addAll(List.of(ConnectorError.values()));
-        assertThat(codes).hasSize(43);
+        assertThat(codes).hasSize(44);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "connector." + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');
@@ -20,7 +20,10 @@ class ConnectorDiagnosticContractTest {
             code.placeholders().forEach(name -> params.put(name, "value-" + name));
             assertThat(code.severity()).isEqualTo(Severity.ERROR);
             assertThat(code.code()).matches("TS006(?!0000)[0-9]{4}");
-            if (code == ConnectorError.DISCOVERY_AUTHENTICATION_REJECTED) assertThat(code.code()).isEqualTo("TS0060042");
+            if (code == ConnectorError.UNION_APPEND_CONFLICT) {
+                assertThat(code.code()).isEqualTo("TS0060044");
+                assertThat(code.placeholders()).containsExactlyInAnyOrder("table", "fields");
+            } else if (code == ConnectorError.DISCOVERY_AUTHENTICATION_REJECTED) assertThat(code.code()).isEqualTo("TS0060042");
             else if (code == ConnectorError.DISCOVERY_CONNECTION_TIMEOUT) assertThat(code.code()).isEqualTo("TS0060041");
             else if (code == ConnectorError.DISCOVER_FAILED) {
                 assertThat(catalog.render(legacy, params).message()).contains("value-detail");

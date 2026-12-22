@@ -14,6 +14,16 @@ import static org.assertj.core.api.Assertions.*;
 class PdkValidationJsonTest {
     private static final ValidationValues.Limits LIMITS = new ValidationValues.Limits(8192, 100, 12);
 
+    @Test void expansionPreservesNullOrderAndExactNumbersWithinTheAdmittedWindow() {
+        var values = PdkValidationJson.expansion(" [null,1,9007199254740993,18446744073709551615,1.2300]", "items", LIMITS);
+        assertThat(values).isEqualTo(java.util.Arrays.asList(null, 1L, 9007199254740993L,
+                new BigInteger("18446744073709551615"), new BigDecimal("1.2300")));
+        assertThatThrownBy(() -> PdkValidationJson.expansion("[{\"k\":1,\"k\":2}]", "items", LIMITS))
+                .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(ValidationError.CODEC_FAILED));
+        assertThatThrownBy(() -> PdkValidationJson.expansion("[1,2,3]", "items", new ValidationValues.Limits(64, 10, 5)))
+                .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+    }
+
     @Test void largeIntegersDecimalsAndExponentValuesRetainTheirExactValues() {
         var parsed = (List<?>) parse("[9007199254740992,9007199254740993,18446744073709551615,1.2300,1.25e-7]");
         assertThat(parsed.get(0)).isEqualTo(new BigInteger("9007199254740992"));

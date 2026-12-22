@@ -131,6 +131,45 @@ class LocalConnectorArtifactsTest {
     }
 
     @Test
+    void repeatedResolutionVerifiesCurrentBytesEvenWhenThePathAndModificationTimeAreUnchanged() throws IOException {
+        var inspector = org.mockito.Mockito.spy(new ConnectorIntrospector());
+        var cache = new Cache();
+        var installer = new LocalConnectorArtifacts(work.resolve("plugins"), inspector, cache,
+                cache.specs, cache, "node", (hash, output) -> false, () -> List.of("orders"), "2.0.11-SNAPSHOT");
+        var file = artifact("2.9.3");
+        byte[] bytes = Files.readAllBytes(file);
+        var hash = ContentHash.of(bytes);
+        installer.registerBundle(file, "orders", hash, bytes.length);
+        org.mockito.Mockito.clearInvocations(inspector);
+        var selected = installer.resolve("orders");
+        var retained = installer.resolve("orders", hash);
+        assertThat(retained.spec()).isEqualTo(selected.spec());
+        assertThat(retained.className()).isEqualTo(selected.className());
+        org.mockito.Mockito.verify(inspector).introspect(List.of(file));
+        var modified = Files.getLastModifiedTime(file);
+        bytes[0] ^= 1;
+        Files.write(file, bytes);
+        Files.setLastModifiedTime(file, modified);
+        for (ThrowingCallable resolve : List.<ThrowingCallable>of(
+                () -> installer.resolve("orders"), () -> installer.resolve("orders", hash))) {
+            assertThatThrownBy(resolve).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ConnectorError.LOAD_FAILED));
+        }
+        bytes[0] ^= 1;
+        Files.write(file, bytes);
+        assertThat(installer.resolve("orders", hash).contentHash()).isEqualTo(hash);
+
+        var newer = artifact("2.9.12");
+        var next = ContentHash.of(Files.readAllBytes(newer));
+        installer.registerBundle(newer, "orders", next, Files.size(newer));
+        org.mockito.Mockito.clearInvocations(inspector);
+        assertThat(installer.resolve("orders").contentHash()).isEqualTo(next);
+        org.mockito.Mockito.verify(inspector).introspect(List.of(newer));
+        assertThat(installer.resolve("orders", hash).contentHash()).isEqualTo(hash);
+        org.mockito.Mockito.verify(inspector).introspect(List.of(file));
+    }
+
+    @Test
     void distinctVersionsRemainAvailableByHashAfterAnOfflineCacheRebuild() throws IOException {
         var cache = new Cache();
         var installer = installer(cache, (hash, output) -> { throw new AssertionError("Unexpected GridFS"); });

@@ -13,7 +13,7 @@ public final class ValidationExecutionService {
     public record Input(Context context,String pipeline,String task,String taskGeneration,String revision,String sequence,String command) {}
     public record Table(String mapping,String phase) {}
     public record View(Input original,String run,String outcome,String state,boolean admitted,boolean waiting,boolean controlUnknown,
-            boolean retired,String drain,String reason,List<Table> tables,String premise,String conclusionScope) {}
+            boolean retired,String drain,String reason,List<Table> tables,String premise,String conclusionScope,String stopReason) {}
     public static final class Response implements AutoCloseable {
         private final ValidationOperation.Response owner;private View view;
         private Response(ValidationOperation.Response owner){
@@ -21,7 +21,7 @@ public final class ValidationExecutionService {
             view=new View(new Input(Context.from(original.context()),original.pipeline(),original.task(),original.taskGeneration().toString(),Long.toString(original.revision()),
                     Long.toString(original.sequence()),original.command().toString()),value.run(),value.outcome().name(),value.state(),value.admitted(),value.waiting(),value.controlUnknown(),
                     value.retired(),value.drain().name(),value.reason(),value.tables().stream().map(table->new Table(table.mapping(),table.phase())).toList(),
-                    "INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE","READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT");
+                    "INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE","READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT",value.stopReason());
         }
         public View view(){owner.value();return view;}
         @Override public void close(){view=null;owner.close();}

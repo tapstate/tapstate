@@ -313,6 +313,7 @@ class AQuietNestTableResumesAfterRestartIT {
             String chain;
             String consumer;
             long checkpoint;
+            long rebuilt;
             try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -380,7 +381,15 @@ class AQuietNestTableResumesAfterRestartIT {
                         () -> mongo.documents(target, VIEW).toString());
                 assertThat(replicas.find(identity).first()).containsEntry("generation", held.get("generation"))
                         .containsEntry("collection", held.get("collection"));
-                assertThat(states.find(new Document("state.kind", "root").append("_id.placement.scope.stateGeneration", 2L)).first())
+                // Choosing clear for a non-empty target edits the definition after the completed clear.
+                rebuilt = generations.find(generation).first().getLong("stateGeneration");
+                assertThat(rebuilt).isEqualTo(3L);
+                assertThat(progress.countDocuments(new Document("_id.scope.stateGeneration", 2L))).isZero();
+                Await.until("the rebuilt root and target to settle together", WAIT,
+                        () -> progress.countDocuments(new Document("_id.scope.stateGeneration", rebuilt)
+                                .append("registered", 1L).append("settled", 1L)) == 1,
+                        () -> control.failure(PIPELINE).toString());
+                assertThat(states.find(new Document("state.kind", "root").append("_id.placement.scope.stateGeneration", rebuilt)).first())
                         .containsEntry("formatVersion", 3);
                 mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "three"));
                 awaitVersion(control, mongo, target, "three");
@@ -399,8 +408,8 @@ class AQuietNestTableResumesAfterRestartIT {
                 Await.until("the cold consumer to advance", WAIT, () -> documents.consumerReadSeq(chain, consumer, QUIET) > checkpoint,
                         () -> control.failure(PIPELINE).toString());
                 assertThat(onlyRoot(mongo, target)).containsEntry("note", "rebuilt").containsEntry("id", 101L);
-                assertThat(generations.find(generation).first()).containsEntry("stateGeneration", 2L);
-                assertThat(progress.find(new Document("_id.scope.stateGeneration", 2L)).first())
+                assertThat(generations.find(generation).first()).containsEntry("stateGeneration", rebuilt);
+                assertThat(progress.find(new Document("_id.scope.stateGeneration", rebuilt)).first())
                         .containsEntry("registered", 1L).containsEntry("settled", 1L);
             }
         }

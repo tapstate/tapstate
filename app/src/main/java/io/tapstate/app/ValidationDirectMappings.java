@@ -68,9 +68,21 @@ final class ValidationDirectMappings {
         var resources=new java.util.HashMap<String,SourceResource>();
         for (var mapping : mappings) {
             var selected = Objects.requireNonNull(inspections.apply(mapping));
+            if (mapping.outputKind() == ValidationTaskSpec.OutputKind.VIEW && mapping.operator()!=null) {
+                var source=StoredArtifacts.requireSource(artifacts,mapping.source().sourceId());
+                var target=StoredArtifacts.requireSource(artifacts,mapping.target().sourceId());
+                var destination=ViewTargetResolver.resolve(selected.view(),artifacts.managedDefaultSourceId().orElseThrow(()->invalid("viewStore")));
+                if(!target.id().equals(destination.sourceId()) || !mapping.target().table().equals(destination.collection())
+                        || !mapping.target().nodeId().equals(mapping.outputId()) || !mapping.source().nodeId().equals(source.id()))throw invalid("viewBinding");
+                var declared=new Declared(mapping,source,target,null,selected.routes().stream().filter(route->route.source().equals(source.id())).toList());
+                if(!declared.selectsSourceTable(mapping.source().table()))throw invalid("sourceTableScope");
+                requireUniqueTarget(targets,mapping,target);
+                declarations.add(declared);
+                continue;
+            }
             if (mapping.outputKind() != ValidationTaskSpec.OutputKind.SYNC || selected.sync() == null
                     || selected.view() != null) throw unsupported(mapping.outputId(), "from", "direct.source-to-destination-required");
-            if (!selected.steps().isEmpty()) {
+            if (!selected.steps().isEmpty() && mapping.operator() == null) {
                 var step = selected.steps().values().stream().sorted(java.util.Comparator.comparing(value -> value.id())).findFirst().orElseThrow();
                 throw unsupported(step.id(), "type", "direct.transform-" + step.body().type());
             }
@@ -84,7 +96,7 @@ final class ValidationDirectMappings {
             var target = resources.computeIfAbsent(mapping.target().sourceId(),id->StoredArtifacts.requireSource(artifacts,id));
             if (!mapping.source().nodeId().equals(source.id()) || !mapping.target().nodeId().equals(mapping.outputId()))
                 throw invalid("nodeBinding");
-            if (!TableRename.apply(mapping.source().table(), selected.sync().rename()).equals(mapping.target().table()))
+            if (!ValidationSelectedDeclarations.syncTable(selected, mapping.source().table()).equals(mapping.target().table()))
                 throw invalid("targetTableScope");
             // Inspection has already resolved aliases to the physical sources reached by this output.
             var declaration = new Declared(mapping, source, target, selected.sync(),
@@ -106,19 +118,24 @@ final class ValidationDirectMappings {
                     continue;
                 }
                 if (route.source().equals(source.id()) && route.table().equals(mapping.source().table())) continue;
+                if (mapping.operator()!=null && mapping.operator().branches().stream().anyMatch(branch->
+                        branch.table().sourceId().equals(route.source()) && branch.table().table().equals(route.table()))) continue;
                 if (TableRename.apply(route.table(), selected.sync().rename()).equals(mapping.target().table()))
                     throw unsupported(mapping.outputId(), "table", "direct.target-fan-in");
             }
-            var targetTable=mapping.target();
-            var database=targetTable.database()!=null?targetTable.database():target.config().get("database");
-            var schema=targetTable.schema()!=null?targetTable.schema():target.config().get("schema");
-            if(!targets.add(java.util.Arrays.asList(target.id(),database,schema,targetTable.table())))
-                throw unsupported(mapping.outputId(),"table","direct.target-fan-in");
+            requireUniqueTarget(targets,mapping,target);
             declarations.add(declaration);
         }
         return List.copyOf(declarations);
     }
 
+    private static void requireUniqueTarget(java.util.Set<List<Object>> targets,ValidationTaskSpec.Mapping mapping,SourceResource target){
+        var table=mapping.target();
+        var database=table.database()!=null?table.database():target.config().get("database");
+        var schema=table.schema()!=null?table.schema():target.config().get("schema");
+        if(!targets.add(java.util.Arrays.asList(target.id(),database,schema,table.table())))
+            throw unsupported(mapping.outputId(),"table","direct.target-fan-in");
+    }
     static void requireSourceTable(Declared declaration,SourceTable actual) {
         requireSourceTable(declaration, actual.name());
     }

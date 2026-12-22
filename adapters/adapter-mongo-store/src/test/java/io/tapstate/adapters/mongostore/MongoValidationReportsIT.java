@@ -18,6 +18,187 @@ class MongoValidationReportsIT {
     @Container static final MongoDBContainer CACHE=MongoValidationTaskStoreIT.CACHE;
     private record Run(MongoValidationTaskStoreIT.Reserved reservation,ValidationControlStore.Run run){}
 
+    @Test void limitSurvivesAReplacementGenerationBeforeTheOriginalReportIsMirrored() throws Exception {
+        try(var f=new MongoValidationTaskStoreIT.Fixture(); var permit=f.configuration.permitOperatorValidation(f.cache)){
+            var create=f.create("flow");f.tasks.create(create);var first=open(f,create.task(),"limited");
+            var access=first.reservation().access();
+            assertThat(access.control().latchProblemLimit(first.run())).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            retire(first,ValidationRunState.STOPPED);
+            var next=open(f,create.task(),"later");
+            assertThat(next.reservation().access().control().snapshot(next.run().identity().owner()).problemLimit()).isFalse();
+            var known=next.reservation().access().control().read(next.run().identity().owner(),first.run()).orElseThrow();
+            var mirror=new ValidationReports.TerminalMirror(known,Instant.EPOCH,null,null);
+            assertThat(access.reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(access.reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var stored=SystemCollections.VALIDATION_REPORTS.on(f.configDb).find(
+                    new Document("_id",MongoValidationAdmissionStore.reportId(first.run().identity()))).first();
+            assertThat(stored.get("terminalMetadata",Document.class).get("stopReason")).isEqualTo("PROBLEM_LIMIT");
+        }
+    }
+    @Test void directStopsOnlyPublishAConfirmedLimitOnAnIsolatedFirstMirror() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            for (boolean isolated : List.of(false, true)) {
+                var original = open(f, create.task(), isolated ? "isolated" : "ordinary");
+                var access = original.reservation().access();
+                var ref = reference(original.reservation().start());
+                var check = rowCheck(original.run().identity(), 7, 1, Map.of("amount", 9L));
+                assertThat(access.results().publish(new ValidationResultStore.RootWrite(original.run().report(), check)))
+                        .isEqualTo(ValidationResultStore.Publication.APPLIED);
+                ValidationControlStore.Status known;
+                try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
+                    assertThat(access.control().latchProblemLimit(original.run())).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                    known = retire(original, ValidationRunState.STOPPED);
+                }
+                assertThat(known.stopReason()).isEqualTo(ValidationControlStore.StopReason.PROBLEM_LIMIT);
+                var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null);
+                var reports = access.reports();
+                try (var permit = isolated ? f.configuration.permitOperatorValidation(f.cache) : null) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                }
+                assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                }
+                var legacy = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt());
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(legacy, Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                var snapshot = reports.find(ref).orElseThrow();
+                assertThat(snapshot.stopReason()).isEqualTo(isolated ? known.stopReason() : null);
+                assertThat(snapshot.rootCount()).isOne();
+                var root = reports.roots(ref, new ValidationReports.Paging(0, 1)).items().getFirst();
+                assertThat(reports.publishedRoot(ref, root.id()).isPresent()).isEqualTo(isolated);
+                if (isolated) {
+                    var wrong = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt(),
+                            ValidationControlStore.StopReason.MANUAL);
+                    assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(wrong, Instant.EPOCH, null, null)))
+                            .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                                    error -> assertThat(error.args()).containsEntry("field", "report.conflictingStopReason"));
+                }
+            }
+        }
+    }
+
+    @Test void aLegacyMirrorRetainsTheConfirmedManualStopOnlyForTheSameTerminal() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var original = open(f, create.task(), "manual");
+            var access = original.reservation().access();
+            var reports = access.reports();
+            ValidationControlStore.Status known;
+            try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
+                assertThat(access.control().transition(new ValidationControlStore.Transition(original.run(),
+                        ValidationRunState.RUNNING, ValidationRunState.STOPPING, true))).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                known = retire(original, ValidationRunState.STOPPED);
+                assertThat(known.stopReason()).isEqualTo(ValidationControlStore.StopReason.MANUAL);
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+            }
+            var ref = reference(original.reservation().start());
+            var legacy = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt());
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(legacy, Instant.EPOCH.plusSeconds(1), null, null)))
+                    .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var changed = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt().plusSeconds(1));
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(changed, Instant.EPOCH, null, null)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.args()).containsEntry("field", "report.conflictingTerminalTime"));
+            var snapshot = reports.find(ref).orElseThrow();
+            assertThat(snapshot.stopReason()).isEqualTo(ValidationControlStore.StopReason.MANUAL);
+            assertThat(snapshot.observationsVisible()).isFalse();
+        }
+    }
+
+    @Test void generatedRootIdEvidenceUsesTheOriginalMappingOrderAndNeverGuessesForOldReports() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var original = open(f, create.task(), "original");
+            var known = retire(original, ValidationRunState.COMPLETED);
+            var reports = original.reservation().access().reports();
+            var ref = reference(original.reservation().start());
+            var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null);
+            assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEmpty();
+            var rows = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var id = new Document("_id", MongoValidationAdmissionStore.reportId(original.run().identity()));
+            String path = "terminalMetadata.generatedRootIdsV1";
+            rows.updateOne(id, new Document("$set", new Document(path, new org.bson.types.Binary(new byte[] {1}))));
+            assertThat(reports.find(ref).orElseThrow().generatedRootIds())
+                    .containsExactly(create.comparison().mappings().getFirst().mappingId());
+            rows.updateOne(id, new Document("$set", new Document(path, new org.bson.types.Binary(new byte[] {2}))));
+            assertThatThrownBy(() -> reports.find(ref)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
+    @Test void onlyAnIsolatedFirstMirrorCanWriteGeneratedIdEvidenceAndRecoveryKeepsIt() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var mappings = Set.of(create.comparison().mappings().getFirst().mappingId());
+            for (boolean allowed : List.of(false, true)) {
+                var original = open(f, create.task(), allowed ? "isolated" : "ordinary");
+                var known = retire(original, ValidationRunState.COMPLETED);
+                var reports = original.reservation().access().reports();
+                var ref = reference(original.reservation().start());
+                var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null, mappings);
+                try (var permission = allowed ? f.configuration.permitOperatorValidation(f.cache) : null) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                }
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                try (var permission = f.configuration.permitOperatorValidation(f.cache)) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                }
+                assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEqualTo(allowed ? mappings : Set.of());
+            }
+        }
+    }
+
+    @Test void theOriginalReaderCanSupplyGeneratedIdEvidenceAfterHistoryMirrorsTheStatus() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var mappings = Set.of(create.comparison().mappings().getFirst().mappingId());
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(1));
+            for (boolean isolated : List.of(false, true)) {
+                var original = open(f, create.task(), isolated ? "isolated" : "ordinary");
+                var known = retire(original, ValidationRunState.COMPLETED);
+                var reports = original.reservation().access().reports();
+                var ref = reference(original.reservation().start());
+                var history = new ValidationReports.TerminalMirror(known, Instant.EPOCH.plusSeconds(2), null, null);
+                var reader = new ValidationReports.TerminalMirror(known, Instant.EPOCH.plusSeconds(3), window, null, mappings);
+                try (var permission = isolated ? f.configuration.permitOperatorValidation(f.cache) : null) {
+                    assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                    assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEmpty();
+                    if (isolated) {
+                        var unknown = new ValidationReports.TerminalMirror(known, reader.knownAt(), window, null, Set.of("other"));
+                        assertThatThrownBy(() -> reports.mirror(unknown)).isInstanceOfSatisfying(
+                                io.tapstate.core.common.TapstateException.class,
+                                failure -> assertThat(failure.args()).containsEntry("field", "report.generatedRootIds"));
+                        assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEmpty();
+                    }
+                    assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                    assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                    assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                    var snapshot = reports.find(ref).orElseThrow();
+                    assertThat(snapshot.terminalKnownAt()).isEqualTo(history.knownAt());
+                    assertThat(snapshot.window()).isEqualTo(window);
+                    assertThat(snapshot.generatedRootIds()).isEqualTo(isolated ? mappings : Set.of());
+                }
+            }
+        }
+    }
+
     @Test void typedReportQueriesKeepExactEpochsValuesAndKnownTerminalDiagnostics(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create(rowComparison(f));
@@ -52,6 +233,105 @@ class MongoValidationReportsIT {
             SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id",MongoValidationAdmissionStore.reportId(start.run())));
             assertThat(reports.find(reference)).isEmpty();assertThat(reports.root(reference,page.items().getFirst().id())).isEmpty();
             assertThat(original.reservation().access().reports().mirror(mirror)).isEqualTo(ValidationReports.Mirror.CLOSED_OR_EXPIRED);
+        }
+    }
+
+    @Test void mixedHistoryReadsOperatorEvidenceAndRefusesNewOperatorAdmission() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var oldComparison = rowComparison(f);
+            var proposal = f.create(oldComparison);
+            var settings = ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000);
+            var create = new ValidationTaskStore.Create(proposal.task(), oldComparison, settings, proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var old = open(f, create.task(), "old");
+            retire(old, ValidationRunState.COMPLETED);
+            var historical = open(f, create.task(), "operator");
+            var access = historical.reservation().access();
+            var original = historical.reservation().start();
+            var oldRoot = rowCheck(original.run(), 7, 1, null);
+            assertThat(access.results().publish(new ValidationResultStore.RootWrite(original.report(), oldRoot)))
+                    .isEqualTo(ValidationResultStore.Publication.APPLIED);
+            // Install the retained rows a different writer would have produced.
+            var comparison = MongoValidationOperatorEvidenceTest.comparison(oldComparison, ValidationOperatorBinding.Origin.DECLARATION);
+            var spec = new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+            var identity = new ValidationRunIdentity(original.run().owner(), original.task().taskId(), original.run().runId(),
+                    ValidationMode.FULL, spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
+            var start = new ValidationReportAdmission.Start(original.task(), original.configurationRevision(), original.sequence(), original.commandId(), identity);
+            var run = new ValidationControlStore.Run(identity, historical.run().countingGeneration(), start, spec);
+            var admission = MongoValidationAdmissionStore.identity(start);
+
+            var task = f.document(create.task());
+            var modes = task.get("modes", Document.class);
+            modes.get("full", Document.class).get("permission", Document.class).put("identity", admission);
+            var due = Instant.EPOCH.plusSeconds(3600);
+            var schedule = new ValidationSchedule.Interval(60, ValidationSchedule.Unit.MINUTES, Instant.EPOCH, "UTC");
+            var scheduledSettings = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(
+                    ValidationMethod.FULL_COLUMN, 1, schedule, true, 10), settings.incremental());
+            task.put("definition", MongoValidationTaskCodec.definition(comparison, scheduledSettings));
+            f.collection().replaceOne(new Document("_id", task.get("_id")), task);
+
+            var runs = SystemCollections.VALIDATION_RUNS.on(f.cacheDb);
+            runs.updateOne(new Document("_id.runId", identity.runId()), new Document("$set", new Document("admission", admission)
+                    .append("identity", MongoValidationControlStore.identity(run)).append("specSnapshot", MongoValidationTaskCodec.run(spec))));
+            var reference = reference(start);
+            var reports = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var reportId = MongoValidationAdmissionStore.reportId(identity);
+            var differences = SystemCollections.VALIDATION_DIFFERENCES.on(f.configDb);
+            var root = differences.find(new Document("_id.report", reportId)).first();
+            var payload = root.get("payload", Document.class);
+            var finding = new Document(payload.getList("findings", Document.class).getFirst());
+            finding.remove("count");
+            var source = new Document("state", "NO_PHYSICAL_ROW").append("logicalType", null).append("value", null);
+            var target = new Document("state", "VALUE").append("logicalType", "integer")
+                    .append("value", new Document("kind", "LONG").append("value", 9007199254740993L));
+            payload.append("evidenceVersion", 2).append("noSourceRow", true).append("sourceExhausted", true)
+                    .append("operands", List.of(new Document("finding", finding).append("ruleStepId", "transform")
+                            .append("source", source).append("target", target))).append("unboundMembers", List.of());
+            root.put("bytes", (long) MongoValidationTaskCodec.bsonBytes(root));
+            differences.replaceOne(new Document("_id", root.get("_id")), root);
+            reports.updateOne(new Document("_id", reportId), new Document("$set", new Document("admission", admission)
+                    .append("specSnapshot", MongoValidationTaskCodec.run(spec)).append("resultBytes", root.getLong("bytes"))));
+
+            assertThat(f.read(create.task()).comparison()).isEqualTo(comparison);
+            var denied = new ValidationResultStore.RootWrite(start.report(), rowCheck(identity, 8, 1, null));
+            assertThatThrownBy(() -> access.results().publish(denied))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+            assertThat(differences.countDocuments(new Document("_id.report", reportId))).isOne();
+            var status = retire(new Run(historical.reservation(), run), ValidationRunState.COMPLETED);
+            assertThat(status.state()).isEqualTo(ValidationRunState.COMPLETED);
+            assertThat(access.reports().mirror(new ValidationReports.TerminalMirror(status, due, null, null)))
+                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            var read = f.configuration.validationReports(() -> {});
+            assertThat(read.find(reference(old.reservation().start())).orElseThrow().specification().task()).isEqualTo(oldComparison);
+            assertThat(read.find(reference).orElseThrow().specification()).isEqualTo(spec);
+            var page = read.roots(reference, new ValidationReports.Paging(0, 10));
+            assertThat(page.items()).singleElement().satisfies(item -> {
+                assertThat(item.summary()).containsEntry("evidenceVersion", 2);
+                assertThat(read.root(reference, item.id()).orElseThrow().observation().toString())
+                        .contains("NO_PHYSICAL_ROW", "9007199254740993");
+            });
+
+            var closedTask = f.document(create.task());
+            var next = new ValidationRunIdentity(identity.owner(), identity.taskId(), "refused", ValidationMode.FULL,
+                    spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
+            var scheduled = ValidationScheduleIdentity.command("cluster", create.task().pipelineId(), create.task().taskId(),
+                    create.task().generation(), start.configurationRevision(), due);
+            var nextStart = new ValidationReportAdmission.Start(create.task(), start.configurationRevision(),
+                    start.sequence() + 1, scheduled.toString(), next);
+            assertThat(access.admissions().reserveAndOpen(new ValidationReportAdmission.Open(nextStart, spec)))
+                    .contains(ValidationReportAdmission.Reservation.STALE);
+            assertThat(access.admissions().reserveScheduled(nextStart, due, MongoValidationTaskStoreIT.intervalCalculator()))
+                    .isEqualTo(ValidationReportAdmission.Reservation.STALE);
+            assertThat(f.document(create.task())).isEqualTo(closedTask);
+            assertThat(reports.countDocuments()).isEqualTo(2);
+            assertThat(runs.countDocuments(new Document("_id.runId", next.runId()))).isZero();
+            var off = new ValidationTaskStore.DisableSchedule(create.task(), start.configurationRevision(), UUID.randomUUID());
+            assertThat(f.tasks.disableSchedule(off)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            assertThat(f.tasks.disableSchedule(off)).isEqualTo(ValidationTaskStore.Write.DUPLICATE);
+            assertThat(f.read(create.task()).settings().full().scheduleEnabled()).isFalse();
+            assertThat(f.document(create.task()).get("definition", Document.class).get("comparison"))
+                    .isEqualTo(closedTask.get("definition", Document.class).get("comparison"));
         }
     }
 

@@ -387,6 +387,63 @@ final class TargetModelResolver {
         return fields;
     }
 
+    /** Keep both logical streams, but freeze one model for each shared Union destination. */
+    static Map<String, TargetTable> syncTargets(PipelineResource pipeline, Map<String, TargetTable> targets,
+            Iterable<String> streams, SyncElement sync, Map<String, String> owners) {
+        var resolved = syncTargets(targets, streams, sync, owners);
+        if (!io.tapstate.core.dsl.RenameRules.servesUnion(pipeline) || resolved.size() < 2) return resolved;
+        var shared = new LinkedHashMap<String, TargetTable>();
+        boolean append = sync.writeMode() == io.tapstate.core.model.WriteMode.APPEND;
+        for (var target : resolved.values()) {
+            shared.merge(target.name(), target, (left, right) -> unionTable(left, right, append));
+        }
+        var result = new LinkedHashMap<String, TargetTable>();
+        resolved.forEach((stream, table) -> {
+            var model = shared.get(table.name());
+            // The connector decides whether a preserved source id is needed for this physical target.
+            result.put(stream, Objects.equals(model.unwindIdentity(), table.unwindIdentity()) ? model
+                    : new TargetTable(model.name(), model.fields(), model.indexes(), table.unwindIdentity(),
+                            model.matchFields(), model.matchOriginHash(), model.uniqueMatchKey(), model.createMatchIndex()));
+        });
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static TargetTable unionTable(TargetTable left, TargetTable right, boolean append) {
+        if (left.fields().size() != right.fields().size()
+                || (left.unwindIdentity() == null) != (right.unwindIdentity() == null)
+                || left.unwindIdentity() != null && !left.unwindIdentity().parentKey().equals(right.unwindIdentity().parentKey())
+                || left.uniqueMatchKey() != right.uniqueMatchKey() || left.createMatchIndex() != right.createMatchIndex()
+                || !Objects.equals(left.matchFields(), right.matchFields())
+                || !Objects.equals(left.matchOriginHash(), right.matchOriginHash())
+                || !append && !left.writeKey().equals(right.writeKey())) throw incompatibleUnion(left);
+        // Retain the first branch's order. Each field must have exactly one counterpart.
+        var remaining = new LinkedHashMap<String, TargetField>();
+        for (var field : right.fields()) {
+            if (remaining.put(field.name(), field) != null) throw incompatibleUnion(left);
+        }
+        var fields = new ArrayList<TargetField>();
+        for (var a : left.fields()) {
+            var b = remaining.remove(a.name());
+            if (b == null) throw incompatibleUnion(left);
+            boolean sameType = Objects.equals(a.type(), b.type());
+            if (a.inferredType() != b.inferredType()
+                    || !sameType && (a.inferredType() == null || a.inferredType() == io.tapstate.core.common.TapstateType.UNKNOWN)
+                    || !Objects.equals(a.numericType(), b.numericType()) || !Objects.equals(a.stringType(), b.stringType()))
+                throw incompatibleUnion(left);
+            fields.add(new TargetField(a.name(), sameType ? a.type() : null, !append && a.primaryKey(),
+                    a.inferredType(), a.numericType(), a.stringType()));
+        }
+        var indexes = left.indexes().stream().filter(index -> !append || !index.unique())
+                .filter(right.indexes()::contains).toList();
+        return new TargetTable(left.name(), fields, indexes, left.unwindIdentity(), left.matchFields(), left.matchOriginHash(),
+                left.uniqueMatchKey(), left.createMatchIndex());
+    }
+
+    private static TapstateException incompatibleUnion(TargetTable target) {
+        return new TapstateException(io.tapstate.core.dsl.DslError.COMPOSITION,
+                Map.of("path", "serve.sync", "detail", "Union branches have incompatible models for target " + target.name()), null);
+    }
+
     /** Apply the selection to each stream after resolving its physical table name. */
     static Map<String, TargetTable> syncTargets(
             Map<String, TargetTable> targets, Iterable<String> streams, SyncElement sync,

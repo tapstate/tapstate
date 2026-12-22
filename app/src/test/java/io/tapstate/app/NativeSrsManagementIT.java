@@ -458,8 +458,11 @@ class NativeSrsManagementIT {
                     .doesNotContainKeys("update:srs_replica_settings", "update:srs_replica_control");
             if (override) {
                 assertThat(capture).isNotEqualTo(defaultCapture);
-                assertThat(fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + defaultCapture))
-                        .containsEntry("state", "EXCLUDED");
+                // The override can be ready before the independent Source log has published its binding.
+                var defaultReplica = await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
+                        .until(() -> fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + defaultCapture),
+                                java.util.Objects::nonNull);
+                assertThat(defaultReplica).containsEntry("state", "EXCLUDED");
             } else {
                 assertThat(capture).isEqualTo(defaultCapture);
                 assertThatThrownBy(() -> fixture.updateReplica(TABLE, capture,
@@ -587,7 +590,7 @@ class NativeSrsManagementIT {
     @Test
     @Timeout(180)
     void aColdDirectResumeReopensTheOriginalAcknowledgedPosition() throws Exception {
-        var position = new java.util.concurrent.atomic.AtomicReference<Document>();
+        var position = new AtomicReference<Document>();
         withApp("srs_cold_direct", Set.of(TABLE), false, Set.of(), fixture -> {
             fixture.applyPipeline(false);
             fixture.command("start");
@@ -608,9 +611,26 @@ class NativeSrsManagementIT {
             var source = fixture.source(TABLE);
             source.deleteOne(new Document("_id", 1L));
             source.insertOne(row(3, "while-paused"));
+        }, cache -> {
+            // Pause suspends the job, but empty capture batches can still settle until shutdown.
+            var paused = position.get();
+            var closed = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache)
+                    .find(new Document("_id", paused.get("_id"))).first();
+            assertThat(closed).isNotNull();
+            var before = paused.get("cursor", Document.class);
+            var after = closed.get("cursor", Document.class);
+            var ack = after.get("sinkAcked", Document.class);
+            var pausedAck = before.get("sinkAcked", Document.class);
+            assertThat(ack.getLong("epoch")).isEqualTo(pausedAck.getLong("epoch"));
+            assertThat(ack.getLong("sequence")).isGreaterThanOrEqualTo(pausedAck.getLong("sequence"));
+            if (ack.getLong("sequence").equals(pausedAck.getLong("sequence"))) assertThat(ack).isEqualTo(pausedAck);
+            assertThat(after).isEqualTo(new Document(before).append("sinkAcked", ack));
+            position.set(closed);
         }, fixture -> {
             var previous = position.get();
-            assertThat(fixture.directChannel().get("cursor")).isEqualTo(previous.get("cursor"));
+            var reopened = fixture.directChannel();
+            assertThat(reopened.get("_id")).isEqualTo(previous.get("_id"));
+            assertThat(reopened.get("cursor")).isEqualTo(previous.get("cursor"));
             fixture.command("resume");
             var target = fixture.target().getCollection(TABLE);
             var source = fixture.source(TABLE);
@@ -621,6 +641,8 @@ class NativeSrsManagementIT {
                 assertThat(current.get("_id")).isEqualTo(previous.get("_id"));
                 assertThat(current.get("current", Document.class).getLong("epoch"))
                         .isGreaterThan(previous.get("current", Document.class).getLong("epoch"));
+                assertThat(current.get("current", Document.class).getString("anchor")).isNotNull()
+                        .isEqualTo(previous.getEmbedded(List.of("cursor", "sinkAcked", "token"), String.class));
                 assertThat(current.get("cursor", Document.class).get("sinkAcked"))
                         .isNotNull().isNotEqualTo(previous.get("cursor", Document.class).get("sinkAcked"));
             });
@@ -742,11 +764,11 @@ class NativeSrsManagementIT {
 
     private void withApp(String label, Set<String> tables, boolean preImage, Set<String> initialReplicas,
             Verification verification) throws Exception {
-        withApp(label, tables, preImage, initialReplicas, verification, null);
+        withApp(label, tables, preImage, initialReplicas, verification, cache -> {}, null);
     }
 
     private void withApp(String label, Set<String> tables, boolean preImage, Set<String> initialReplicas,
-            Verification verification, Verification afterRestart) throws Exception {
+            Verification verification, java.util.function.Consumer<MongoDatabase> afterClose, Verification afterRestart) throws Exception {
         var binding = NativeAppStorage.createOnPremWithAdmin(MONGO, label, "admin", "fixture-srs-password");
         String publishedJar = System.getProperty("tapstate.pdk.it.mongodb-jar");
         Path original = publishedJar == null ? CloudConnectorTestInputs.seedDirectory().resolve("mongodb-connector.jar")
@@ -781,6 +803,7 @@ class NativeSrsManagementIT {
                 }
             }
 
+            afterClose.accept(mongo.getDatabase(binding.cacheDatabase()));
             if (!initialReplicas.isEmpty()) {
                 // Persist both intents before the first replica coordinator is able to place either table.
                 var connection = new MongoConnectionSettings(binding.configurationUri(), null, Duration.ofSeconds(5));

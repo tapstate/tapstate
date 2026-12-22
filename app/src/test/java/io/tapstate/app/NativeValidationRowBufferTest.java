@@ -4,6 +4,11 @@ import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.validation.ValidationError;
+import io.tapstate.core.validation.ValidationKey;
+import io.tapstate.core.validation.ValidationKeyBinding;
+import io.tapstate.core.validation.ValidationOperatorBinding;
+import io.tapstate.core.validation.ValidationTaskSpec;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -11,6 +16,24 @@ import static org.assertj.core.api.Assertions.*;
 
 class NativeValidationRowBufferTest {
     private static final ConnectorRef POSTGRES=new ConnectorRef(List.of(),"io.tapdata.connector.postgres.PostgresConnector",null,null);
+    @Test void twoNestedLookupsFitAlongsideTheirParentAndDocumentReader() {
+        var document = new ConnectorRef(List.of(), "io.tapdata.mongodb.MongodbConnector", null, null);
+        var key = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER, Set.of("exact-number")));
+        var child = new ValidationTaskSpec.Table("child", "source", "db", null, "lines", "model", "codec");
+        var hash = "a".repeat(64);
+        var line = new ValidationOperatorBinding.Relation("line", null, List.of("lines"),
+                ValidationOperatorBinding.Shape.ARRAY, child, key, key, key, key, hash, hash);
+        var part = new ValidationOperatorBinding.Relation("part", "line", List.of("lines", "parts"),
+                ValidationOperatorBinding.Shape.ARRAY, child, key, key, key, key, hash, hash);
+        var refs = Map.of("source", POSTGRES);
+        long nested = NativeValidationPdkRows.relationReadBytes(List.of(line, part), refs);
+        assertThat(nested).isEqualTo(2 * NativeValidationPdkRows.relationReadBytes(List.of(line), refs));
+        assertThat(nested).isGreaterThan(3 * NativeValidationPdkRows.POSTGRES_RESULT_BYTES);
+        long paired = NativeValidationPdkRows.rowReadBytes(POSTGRES, 2) + NativeValidationPdkRows.rowReadBytes(document, 4);
+        long schedulerAndTwoControlBodies = (8L + 2 * 4) * 1024 * 1024;
+        assertThat(schedulerAndTwoControlBodies + paired + nested + 32L * 1024 * 1024).isLessThanOrEqualTo(256L * 1024 * 1024);
+    }
+
     @Test void theIndependentReadCapsRawBytesWithoutChangingSavedConnectionOrSecurityOptions(){
         var settings=Map.<String,Object>of("host","localhost","extParams","?sslmode=verify-full&maxResultBuffer=999999999&binaryTransfer=false");
         var source=new SourceResource("input",null,"postgres",settings,null,null,null,null);

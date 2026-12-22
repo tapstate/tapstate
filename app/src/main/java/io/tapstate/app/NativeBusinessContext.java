@@ -985,7 +985,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean NativeValidationMetadata nativeValidationMetadata(NativeBusinessContext owner,ValidationMemberResources.Member resources,
                 ConnectorProvisioner provisioner,Clock clock){
-            return new NativeValidationMetadata(owner.configuration,resources,provisioner,clock);
+            return new NativeValidationMetadata(owner.configuration,resources,provisioner,clock,owner.port::schemas);
         }
         @Bean @Lazy io.tapstate.control.core.ValidationConfigurationService validationConfigurationService(NativeBusinessContext owner,
                 io.tapstate.runtime.probe.ValidationEvaluationProbe evaluations,io.tapstate.control.core.AuditGate audit,Clock clock,
@@ -1027,11 +1027,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         @Bean(destroyMethod = "close") NativeValidationOwnerReservations nativeValidationOwnerReservations(
                 NativeBusinessContext owner, HazelcastInstance member, NodeSessionLease node, ClusterMembershipGate membership,
                 ValidationMemberResources.Member resources, ValidationMemberResources process, ValidationOwnerTimers timers, ClusterProperties cluster,
-                Engine engine,ValidationPipelineInitials initials,NativeValidationAlertFacts alerts) {
+                Engine engine,ValidationPipelineInitials initials,NativeValidationMetadata metadata, NativeValidationAlertFacts alerts) {
             return new NativeValidationOwnerReservations(member, owner.configuration, owner.original.cache(), owner.original.preparation().businessScope(),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), membership, resources, process, timers,
                     owner.memberStorage::requireNode, cluster.getWorkloadClaimTtl(), cluster.getWorkloadClaimRenewInterval(),
-                    new NativeValidationStartup(engine,initials,owner.configuration,owner.original.cache(),owner.original.preparation().businessScope(),owner.memberStorage::requireNode),alerts);
+                    new NativeValidationStartup(engine,initials,owner.configuration,owner.original.cache(),owner.original.preparation().businessScope(),owner.memberStorage::requireNode,metadata),alerts);
         }
         @Bean(destroyMethod = "close") ValidationOwnerRouter validationOwnerRouter(HazelcastInstance member, NodeSessionLease node,
                 ClusterMembershipGate membership, NativeValidationOwnerReservations owners, NativeBusinessContext owner,

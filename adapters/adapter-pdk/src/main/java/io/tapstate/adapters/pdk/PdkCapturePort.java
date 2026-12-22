@@ -2260,7 +2260,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
      * <p>Both readings are views of the one map, so what the walk yields cannot drift from what the
      * lookup answers.
      */
-    private static KVReadOnlyMap<TapTable> tableMap(Map<String, TapTable> tables) {
+    static KVReadOnlyMap<TapTable> tableMap(Map<String, TapTable> tables) {
         return new KVReadOnlyMap<>() {
             @Override
             public TapTable get(String name) {

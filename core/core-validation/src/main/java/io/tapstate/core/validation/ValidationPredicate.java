@@ -13,7 +13,7 @@ import java.util.Set;
 
 /** A bounded independent current-row predicate. It contains no expression-runtime or event-envelope API. */
 public final class ValidationPredicate {
-    public sealed interface Expr permits Constant, FloatingLiteral, Field, Present, Compare, And, Or, Not, ArraySize, Exists {}
+    public sealed interface Expr permits Constant, FloatingLiteral, Field, Present, Compare, And, Or, Not, ArraySize, ArrayElement, Exists {}
     /** Only immutable scalar constants are admitted by compile. */
     public record Constant(Object value) implements Expr {}
     /** A direct CEL floating literal retains its binary value and exact decimal when representable. */
@@ -28,6 +28,13 @@ public final class ValidationPredicate {
         public Present { if (binding < -1) throw ValidationError.invalid("predicate.binding"); path = ValidationPredicate.path(path, false); }
     }
     public record ArraySize(Expr array) implements Expr { public ArraySize { Objects.requireNonNull(array); } }
+    /** A fixed position in a complete ordered source array. */
+    public record ArrayElement(String field, int index) implements Expr {
+        public ArrayElement {
+            ValidationError.identifier(field, "predicate.field");
+            if (index < 0) throw ValidationError.invalid("predicate.index");
+        }
+    }
     /** The array is a complete current fact, not a sampled or predicate-filtered member set. */
     public record Exists(int binding, Expr array, Expr predicate) implements Expr {
         public Exists {
@@ -113,6 +120,7 @@ public final class ValidationPredicate {
                         literal.decimal() == null ? literal.binary() : literal.decimal());
                 case Field field -> { requireScope(field.binding(), frame.scope()); metadata += pathBytes(field.path()); }
                 case Present present -> { requireScope(present.binding(), frame.scope()); metadata += pathBytes(present.path()); }
+                case ArrayElement element -> metadata += 48L + 2L * element.field().length();
                 case ArraySize size -> pending.push(new Frame(size.array(), frame.depth() + 1, frame.scope()));
                 case Exists exists -> {
                     if (inScope(exists.binding(), frame.scope())) throw ValidationError.invalid("predicate.bindingShadow");
@@ -132,6 +140,7 @@ public final class ValidationPredicate {
     }
 
     public String node() { return node; }
+    public Expr expression() { return root; }
     public long retainedBytes() { return retainedBytes; }
 
     /** Resource/protocol/authorization errors are thrown, never represented as absorbable data problems. */
@@ -191,6 +200,18 @@ public final class ValidationPredicate {
             case FloatingLiteral literal -> value(literal.binary());
             case Field field -> field(row, bindings, field.binding(), field.path(), false, budget);
             case Present present -> field(row, bindings, present.binding(), present.path(), true, budget);
+            case ArrayElement element -> {
+                var parent = field(row, bindings, -1, List.of(element.field()), false, budget);
+                var array = array(parent, budget);
+                if (array.problem() != null) yield array;
+                budget.spend(1);
+                var path = List.<Object>of(element.field(), element.index());
+                var unavailable = budget.unavailable(path);
+                if (unavailable != null) yield problem(unavailable);
+                var members = (List<?>) array.value();
+                if (element.index() >= members.size()) yield problem(ProblemKind.MISSING_FIELD, path);
+                yield new Value(members.get(element.index()), path, null);
+            }
             case ArraySize size -> {
                 var array = array(evaluate(size.array(), row, budget, bindings), budget);
                 yield array.problem() == null ? value((long)((List<?>)array.value()).size()) : array;

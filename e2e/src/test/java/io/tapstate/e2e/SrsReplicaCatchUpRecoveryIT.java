@@ -119,6 +119,14 @@ class SrsReplicaCatchUpRecoveryIT {
                 return f.documents.consumerReadSeq(chain, consumer, "customers") == 0
                         && orders.countDocuments(new Document("customer.name", "changed")) == 1;
             }, () -> control.failure("nest_orders") + " " + orders.find().first());
+            AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "UPDATE orders SET customer_id=8 WHERE id=101");
+            // A read cursor can reach zero while the writers are still at the snapshot boundary.
+            Await.until("the reassigned order and its durable ACK without another event", WAIT, () -> {
+                assertThat(control.failure("nest_orders")).isEmpty();
+                return orders.countDocuments(new Document("id", 101).append("customer.name", "removed")) == 1
+                        && f.documents.consumerOffset(chain, consumer).getList("ringDoneThrough", Document.class).stream()
+                                .anyMatch(at -> "orders".equals(at.getString("table")) && at.getLong("sequence") == 0L);
+            }, () -> orders.find().first() + " ACK " + f.documents.consumerOffset(chain, consumer).get("ringDoneThrough"));
             assertThat(orders.countDocuments()).isOne();
         }
     }
