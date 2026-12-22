@@ -5,11 +5,13 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.IndexOptions;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadOwner;
@@ -305,6 +307,47 @@ class MongoCacheBusinessPreparationIT {
                 assertThat(changed.loadAuthScope(f.preparation.authScope())).isEqualTo(f.preparation.authScope());
             }
             assertThat(f.root()).isEqualTo(root);
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"page-index", "extra-ttl", "wrong-key", "zero-ttl", "missing-root"})
+    void retainedHistoryMismatchCannotHideStructuralDamage(String damage) {
+        withCache(StorageBinding.Mode.OP, Duration.ofDays(15), f -> {
+            f.domain.prepareInitialBusiness(f.preparation, ACTIVE);
+            java.util.function.Function<String, MongoCacheClusterRecoveryPreparation.Page> empty =
+                    cursor -> new MongoCacheClusterRecoveryPreparation.Page(0, List.of(), false);
+            f.domain.prepareClusterRecoveryStorage(f.preparation, ACTIVE, false, empty);
+            f.domain.prepareClusterRecoveryStorage(f.preparation, ACTIVE, true, empty);
+            try (var changed = connect(f.endpoint, Duration.ofDays(7))) {
+                boolean published = changed.prepareLegacyClusterRecoveryInputs(f.preparation, null, ACTIVE);
+                assertThat(published).isTrue();
+                assertThatThrownBy(() -> changed.prepareClusterRecoveryStorage(f.preparation, ACTIVE, false, empty))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(StoreError.HISTORY_RETENTION_MISMATCH));
+                Runnable reopen = () -> changed.prepareClusterRecoveryStorage(f.preparation, ACTIVE, published, empty);
+                reopen.run();
+                var table = SystemCollections.CACHE_PIPELINE_RATE_HISTORY;
+                var history = table.on(f.database);
+                var ttlName = table.indexes().getFirst().indexName();
+                switch (damage) {
+                    case "page-index" -> history.dropIndex(table.indexes().get(1).indexName());
+                    case "extra-ttl" -> history.createIndex(new Document("other", 1), new IndexOptions().expireAfter(1L, TimeUnit.DAYS));
+                    case "wrong-key" -> {
+                        history.dropIndex(ttlName);
+                        history.createIndex(new Document("other", 1), new IndexOptions().name(ttlName).expireAfter(15L, TimeUnit.DAYS));
+                    }
+                    case "zero-ttl" -> f.database.runCommand(new Document("collMod", table.collectionName())
+                            .append("index", new Document("name", ttlName).append("expireAfterSeconds", 0)));
+                    case "missing-root" -> SystemCollections.CACHE_CLUSTER_NODE_REGISTRY.on(f.database).deleteOne(new Document());
+                    default -> throw new AssertionError(damage);
+                }
+                var before = history.listIndexes().into(new ArrayList<>());
+                assertThatThrownBy(reopen::run).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(damage.equals("zero-ttl")
+                                ? StoreError.HISTORY_RETENTION_MISMATCH : IoError.DOCUMENT_UNREADABLE));
+                assertThat(history.listIndexes().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
+            }
         });
     }
 

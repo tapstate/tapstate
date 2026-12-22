@@ -21,10 +21,13 @@ import java.util.Map;
 /** Control requests pin the stopped generation. Only an executing Pipeline can consume the signature. */
 record NativeJoinTargetApplications(AuditGate audit, StoreBackedDerivedSchemas.Commands commands,
         ArtifactStore artifacts, String publicKey) implements JoinTargetApplications {
+    private enum Exchange { EXPORT, SUBMIT, RETIRE }
+
     @Override public String request(String caller, String pipeline, Request request) {
         return audit.dispatch(ControlOperations.PIPELINE_REQUEST_JOIN_TARGET, new AuditContext(caller, pipeline), () -> {
             requireText(pipeline, request.allocation());
-            return exchange(pipeline, request.step(), request.node(), request.destination(), request.principal(), Boolean.TRUE.equals(request.retire()),
+            return exchange(pipeline, request.step(), request.node(), request.destination(), request.principal(),
+                    Boolean.TRUE.equals(request.retire()) ? Exchange.RETIRE : Exchange.EXPORT,
                     (store, contract) -> new String(store.prepare(contract, request.allocation(), request.expiresAt()),
                             StandardCharsets.UTF_8));
         });
@@ -40,29 +43,43 @@ record NativeJoinTargetApplications(AuditGate audit, StoreBackedDerivedSchemas.C
                 throw refused(pipeline);
             }
             return exchange(pipeline, submission.step(), submission.node(), submission.destination(),
-                    submission.principal(), Boolean.TRUE.equals(submission.retire()), (store, contract) -> {
+                    submission.principal(), Boolean.TRUE.equals(submission.retire()) ? Exchange.RETIRE : Exchange.SUBMIT, (store, contract) -> {
                         store.submit(contract, signature);
                         return null;
                     });
         });
     }
 
-    private <T> T exchange(String pipeline, String step, String node, String destination, String principal, boolean retire,
+    private <T> T exchange(String pipeline, String step, String node, String destination, String principal, Exchange kind,
             BiFunction<MongoJoinResultStore, String, T> operation) {
         requireText(pipeline, step, node, destination, principal);
         var authority = new JoinTargetAllocation(verificationKey(publicKey, pipeline), principal);
         try (var command = commands.bind(pipeline)) {
             var port = (ThreeLayerStorePort) command.ports();
             // Retirement must remain possible after a target rename or a source disappears.
-            if (retire) return operation.apply(port.requestJoinTarget(step, destination, authority),
+            if (kind == Exchange.RETIRE) return operation.apply(port.requestJoinTarget(step, destination, authority),
                     MongoJoinResultStore.retirementContract(node));
             var revision = port.observationRevision();
-            var inventory = artifacts.runtimeStartInventory(pipeline).orElseThrow(() -> refused(pipeline));
-            var snapshot = new ReadOnlyArtifactSnapshot(inventory.resources(), inventory.managedDefaultSourceId());
-            var target = StoreBackedDagSource.joinApplicationTarget(port, snapshot, pipeline, step, node);
-            if (port.observationRevision() != revision) throw ThreeLayerStorePort.refused();
-            return operation.apply(port.requestJoinTarget(step, destination, authority), target.contract());
+            var snapshot = snapshot(pipeline);
+            var contract = StoreBackedDagSource.joinApplicationTarget(port, snapshot, pipeline, step, node).contract();
+            long current = port.observationRevision();
+            if (current != revision) {
+                // Preparing a saved Source log can advance CONFIG before the first START.
+                // Recheck the inputs once under the original command, before any application write.
+                if (kind != Exchange.EXPORT) throw ThreeLayerStorePort.refused();
+                port.requireInitialJoinExport(pipeline);
+                var fresh = snapshot(pipeline);
+                if (!snapshot.sameInventory(fresh)
+                        || !contract.equals(StoreBackedDagSource.joinApplicationTarget(port, fresh, pipeline, step, node).contract())
+                        || port.observationRevision() != current) throw ThreeLayerStorePort.refused();
+            }
+            return operation.apply(port.requestJoinTarget(step, destination, authority), contract);
         }
+    }
+
+    private ReadOnlyArtifactSnapshot snapshot(String pipeline) {
+        var inventory = artifacts.runtimeStartInventory(pipeline).orElseThrow(() -> refused(pipeline));
+        return new ReadOnlyArtifactSnapshot(inventory.resources(), inventory.managedDefaultSourceId());
     }
 
     static PublicKey verificationKey(String encoded, String pipeline) {
