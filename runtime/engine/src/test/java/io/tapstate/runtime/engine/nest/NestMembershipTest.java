@@ -33,7 +33,7 @@ class NestMembershipTest {
     private final Cold<NestMember> rows = new Cold<>();
     private final Cold<Set<Object>> links = new Cold<>();
 
-    private static final class Cold<S> implements NestStore<S> {
+    private static class Cold<S> implements NestStore<S> {
         final Map<String, byte[]> data = new LinkedHashMap<>();
         boolean interruptAfterRemove;
         @Override public void save(Object key, S state) { data.put(NestStateKeys.nameOf(key), NestStateEncoding.encode(state)); }
@@ -46,6 +46,35 @@ class NestMembershipTest {
             if (interruptAfterRemove) throw new IllegalStateException("interrupted after withdrawal");
         }
         @Override public long count() { return data.size(); }
+    }
+
+    private static final class Observed<S> extends Cold<S> {
+        final Set<String> touched = new java.util.HashSet<>();
+        int reads;
+        long bytes;
+        int writes;
+
+        @Override public S load(Object key) {
+            var name = NestStateKeys.nameOf(key);
+            touched.add(name);
+            reads++;
+            if (data.containsKey(name)) bytes += data.get(name).length;
+            return super.load(key);
+        }
+
+        @Override public void save(Object key, S state) {
+            super.save(key, state);
+            writes++;
+            var name = NestStateKeys.nameOf(key);
+            touched.add(name);
+            bytes += data.get(name).length;
+        }
+
+        void reset() {
+            touched.clear();
+            reads = writes = 0;
+            bytes = 0;
+        }
     }
 
     private static final NestTopology TREE = NestTopology.compile("p", "doc",
@@ -379,6 +408,66 @@ class NestMembershipTest {
         assertThat(reopened.covered()).isEqualTo(second);
         reopened.documentSent();
         assertThat(reopened.lowestUnsentByChain()).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 100})
+    void unrelatedRootsDoNotExpandTheReadSetOfASharedChange(int fanout) {
+        var observedRows = new Observed<NestMember>();
+        var observedLinks = new Observed<Set<Object>>();
+        var settings = NestSettings.defaults();
+        var step = new NestMembership(TREE, observedRows, observedLinks, settings, lookup -> new HeapNestStore<>());
+        feed(step, read("payments", payment(11, 10, 7)));
+        feed(step, read("patients", row("id", 1, "number", 7)));
+        var expected = new ArrayList<List<Object>>();
+        for (int i = 1; i <= fanout; i++) {
+            feed(step, read("cases", row("hospital", i, "case", 1, "patient", 1)));
+            expected.add(List.of(i, 1));
+        }
+        assertThat(observedRows.count()).isEqualTo(fanout + 2L);
+        Set<String> rowKeys = Set.of();
+        Set<String> linkKeys = Set.of();
+        for (int change = 0; change < 3; change++) {
+            if (change == 1) {
+                for (int i = 1; i <= 1000; i++) {
+                    feed(step, read("cases", row("hospital", i, "case", 2, "patient", i + 1)));
+                }
+            }
+            if (change == 2) {
+                step = new NestMembership(TREE, observedRows, observedLinks, settings, lookup -> new HeapNestStore<>());
+            }
+            observedRows.reset();
+            observedLinks.reset();
+            var event = Envelope.update(1, "payments", payment(11, 10 + change, 7),
+                    payment(11, 11 + change, 7), null).withOrder(at(101 + change));
+            long start = System.nanoTime();
+            var cursor = step.apply("payments", event);
+            var first = cursor.next();
+            int firstKeys = observedRows.touched.size();
+            // A blocked consumer may cause one key of lookahead, never a whole second tree.
+            assertThat(firstKeys).isLessThanOrEqualTo(4);
+            var actual = new ArrayList<List<Object>>();
+            for (var update = first; ; update = cursor.next()) {
+                actual.add(update.key());
+                assertThat(update.elements()).extracting(NestElement::fields).containsOnlyOnce(event.after());
+                assertThat(update.last()).isEqualTo(actual.size() == fanout);
+                if (!cursor.hasNext()) break;
+            }
+            long elapsed = System.nanoTime() - start;
+            assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+            if (change == 0) {
+                rowKeys = Set.copyOf(observedRows.touched);
+                linkKeys = Set.copyOf(observedLinks.touched);
+            } else {
+                assertThat(observedRows.touched).isEqualTo(rowKeys);
+                assertThat(observedLinks.touched).isEqualTo(linkKeys);
+            }
+            System.out.printf("Nest membership fanout=%d change=%d firstKeys=%d rowKeys=%d linkKeys=%d "
+                            + "reads=%d writes=%d encodedBytes=%d ns=%d%n",
+                    fanout, change, firstKeys, rowKeys.size(), linkKeys.size(),
+                    observedRows.reads + observedLinks.reads, observedRows.writes + observedLinks.writes,
+                    observedRows.bytes + observedLinks.bytes, elapsed);
+        }
     }
 
     @Test void earlyChildrenReattachAfterColdParentMovesAndRepeatedRegistration() {
