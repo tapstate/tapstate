@@ -1797,16 +1797,26 @@ public final class RootAssembly implements Serializable {
             occupied.putIfAbsent(slot.path(), slot.diagnosticPath());
         }
         if (slot.isReference()) {
-            renderReferenceSlot(document, parentFields, slot, context.resolved());
+            renderReferenceSlot(document, parentFields, slot, context, occupied);
             return;
         }
         renderGatheredSlot(document, parentFields, held.get(slot.stateField()), slot, context, occupied);
     }
 
-    private static void renderReferenceSlot(Map<String, Object> document, Map<String, Object> parentFields,
-            EmbedSlot slot, Map<String, Map<Object, Map<String, Object>>> resolved) {
-        Map<String, Object> row = pointedAt(parentFields, slot, resolved);
+    private void renderReferenceSlot(Map<String, Object> document, Map<String, Object> parentFields,
+            EmbedSlot slot, RenderContext context, Map<String, String> occupied) {
+        Map<String, Object> row = pointedAt(parentFields, slot, context.resolved());
         boolean live = row != null;
+        if (!slot.rollups().isEmpty()) {
+            List<RollupElement> elements = List.of();
+            if (live) {
+                @SuppressWarnings("unchecked")
+                var plain = (Map<String, Object>) ConvertedValue.unwrap(row);
+                elements = List.of(new RollupElement(NestKeys.valuesOf(parentFields, slot.referenceFields()),
+                        row, plain, Set.of()));
+            }
+            writeRollups(document, slot, elements, context.root(), context.level(), occupied);
+        }
         switch (slot.as()) {
             case ARRAY -> {
                 List<Map<String, Object>> pointedAt = new ArrayList<>();
@@ -1821,7 +1831,7 @@ public final class RootAssembly implements Serializable {
                 }
             }
             case FLAT -> throw new IllegalStateException("flat slots are rendered in the flat pass");
-            case ROLLUP -> throw new IllegalStateException("a rollup level is never a reference");
+            case ROLLUP -> { /* Only the aggregate fields are visible. */ }
         }
     }
 

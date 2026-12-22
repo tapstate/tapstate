@@ -200,7 +200,7 @@ YAML
     # One pipeline over both sources. `from:` names each side under a short alias; the root is the order,
     # and each shipment is placed into an array on the order it belongs to.
     #
-    # Three settings here are load-bearing and none is decoration. `arrayKey` is how an element inside
+    # Three settings here are load-bearing and none is decoration. The child `key` identifies an element inside
     # the array is identified, so a shipment that is later updated or deleted moves the element it
     # belongs to rather than appending a second one. `primary_key` is how the materialized document is
     # addressed, and the run refuses without it. And `read_mode: snapshot_and_cdc` is what makes both
@@ -220,7 +220,7 @@ transforms:
       from: order
       key: [ id ]
       embed:
-        - { from: shipment, on: { order_id: id }, as: array, path: shipments, arrayKey: [ id ] }
+        - { from: shipment, on: { order_id: id }, as: array, path: shipments, key: [ id ] }
 view:
   id: order_state
   from: assemble

@@ -72,7 +72,8 @@
           }
         },
         "arrayKey": {
-          "description": "Fields that tell one element apart from the others in the same array, which may be unique only within that array. Absent means the row identity above is used.",
+          "description": "Deprecated. Use key for new arrays and rollups. Existing definitions may identify elements locally within each parent using these fields, independently of the row key.",
+          "deprecated": true,
           "type": "array",
           "items": {
             "type": "string"

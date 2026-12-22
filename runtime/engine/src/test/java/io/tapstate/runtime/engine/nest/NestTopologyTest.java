@@ -36,6 +36,35 @@ class NestTopologyTest {
     private static final String PIPELINE = "orders_to_docs";
     private static final String NODE = "assemble";
 
+    @Test
+    void accountBranchesKeepTheirOwnPredicatesAndRowIdentities() {
+        var transactions = NestTreeFixtures.keyed(
+                embed("tx", "account_id", "account_id", EmbedAs.ARRAY, "transactions", null), List.of("reference_id"));
+        var cards = NestTreeFixtures.keyed(compositeEmbed("cards", "cards", null,
+                "key", "account_key", "area", "billing_area"), List.of("card_id"));
+        var accounts = NestTreeFixtures.keyed(embed("accounts", "owner", "customer_id", EmbedAs.ARRAY,
+                "accounts", null, transactions, cards), List.of("account_id"));
+        var tree = NestTopology.compile(PIPELINE, NODE, nest("customers", List.of("customer_id"), accounts),
+                alias -> new NestTable(alias, List.of("id")));
+        var branches = tree.snapshotBranches();
+        assertThat(branches).hasSize(3);
+        assertThat(branches.get(1).parentFields()).containsExactly("account_id");
+        assertThat(branches.get(1).relation().rowKey()).containsExactly("reference_id");
+        assertThat(branches.get(2).edge().keyFields()).containsExactly("area", "key");
+        assertThat(branches.get(2).parentFields()).containsExactly("billing_area", "account_key");
+        assertThat(branches.get(2).relation().rowKey()).containsExactly("card_id");
+        assertThat(branches.get(2).relation().as()).isEqualTo(EmbedAs.ARRAY);
+        assertThat(tree.canReplaceChildScans()).isFalse();
+        // A single-parent route would silently associate cards with the wrong account.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestDag.attach(new com.hazelcast.jet.core.DAG(),
+                tree, NODE, "customers", "out", alias -> List.of(), null, v -> 0, null, null))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, e -> {
+                    assertThat(e.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION);
+                    assertThat(e.args()).containsEntry("path", "accounts.cards");
+                });
+        assertThat(compiled().canReplaceChildScans()).isTrue();
+    }
+
     private static TransformBody.Nest branchingTree() {
         return nest("customer", List.of("customer_id"),
                 embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"),

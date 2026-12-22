@@ -12,6 +12,7 @@ import io.tapstate.core.dsl.aggregate.RollupError;
 import io.tapstate.core.dsl.aggregate.RollupScope;
 import io.tapstate.core.dsl.aggregate.RollupSpec;
 import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.TransformBody;
@@ -198,16 +199,23 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
 
     /** One lookup per compiled path, in parent-before-child order. An ordinal is local to the read plan. */
     public record Branch(int ordinal, NestInbound edge, List<String> parentFields, List<String> identity,
-            NestLookup lookup) implements Serializable {
+            NestLookup lookup, NestStream.Relation relation) implements Serializable {
         public boolean matches(List<Map<String, Object>> keys, Map<String, Object> row) {
             var values = NestKeys.valuesOf(row, edge.keyFields());
-            return keys.stream().anyMatch(key -> values.equals(NestKeys.valuesOf(key, edge.keyFields())));
+            return !values.contains(null)
+                    && keys.stream().anyMatch(key -> values.equals(NestKeys.valuesOf(key, edge.keyFields())));
         }
 
         public List<String> parentPath() {
             return lookup == null ? List.copyOf(edge.pathId().subList(0, edge.pathId().size() - 1))
                     : lookup.referrerPathId();
         }
+    }
+
+    /** A bounded snapshot or selected-row lookup alone cannot rediscover all members on CDC resume. */
+    public boolean canReplaceChildScans() {
+        return foldingAllowed && !isPassthrough()
+                && streams.stream().noneMatch(s -> !s.isRoot() && s.relation().requiresMembership());
     }
 
     public List<Branch> snapshotBranches() {
@@ -222,9 +230,12 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             int ordinal = branches.size() + 1;
             var fields = reference != null ? reference.partitionKey()
                     : resolver != null ? resolver.parentKeyFields() : parent.inboundFor(path).keyFields();
+            var relation = stream.relation();
             var edge = new NestInbound(ordinal, stream.alias(), path, fields, stream.arrayKey());
-            branches.add(new Branch(ordinal, edge, reference == null ? parent.partitionKey() : reference.referenceFields(),
-                    resolver == null ? List.of() : resolver.partitionKey(), reference));
+            branches.add(new Branch(ordinal, edge, relation.requiresMembership()
+                    ? List.copyOf(relation.on().values())
+                    : reference == null ? parent.partitionKey() : reference.referenceFields(),
+                    resolver == null ? List.of() : resolver.partitionKey(), reference, relation));
         }
         branches.sort(java.util.Comparator.comparingInt(branch -> branch.parentPath().size()));
         return List.copyOf(branches);
@@ -276,7 +287,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         Map<List<String>, List<String>> identities = new LinkedHashMap<>();
         identities.put(List.of(), rootIdentity);
         for (Node node : all) {
-            identities.put(node.pathId(), node.identity());
+            identities.put(node.pathId(), node.partitionKey());
         }
         List<NestVertex> vertices = new ArrayList<>();
         for (Node node : all) {
@@ -291,7 +302,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                         Boolean.TRUE.equals(root.trackKeyChanges()), tables)));
 
         List<NestStream> streams = new ArrayList<>();
-        streams.add(new NestStream(root.from(), List.of(), 0, assemblerName, null));
+        streams.add(new NestStream(root.from(), List.of(), 0, assemblerName, null, null));
         List<NestLookup> lookups = new ArrayList<>();
         AssemblyContext context = new AssemblyContext(pipelineId, nodeId, vertices, identities, tables);
         for (Node node : all) {
@@ -330,7 +341,8 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                     node.parentPathId(), touchOrdinal(pointing, pathId),
                     node.embed().hasAlternatives(), rowIdentity);
             lookups.add(lookup);
-            streams.add(new NestStream(node.embed().from(), pathId, 0, lookup.name(), null));
+            streams.add(new NestStream(node.embed().from(), pathId, 0, lookup.name(), node.arrayKey(),
+                    node.relation(node.embed().hasAlternatives() ? alternatives.get(i) : node.embed().on())));
         }
     }
 
@@ -341,7 +353,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                 ? vertexName(nodeId, node.parentPathId())
                 : vertexName(nodeId, node.pathId());
         return new NestStream(node.embed().from(), node.pathId(), leaf ? depth - 1 : depth,
-                entry, node.arrayKey());
+                entry, node.arrayKey(), node.relation(node.embed().on()));
     }
 
     /**
@@ -417,9 +429,9 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
     private static NestVertex vertexOf(String pipelineId, String nodeId, Node node, List<String> parentIdentity,
             Function<String, NestTable> tables) {
         return new NestVertex(node.pathId(), vertexName(nodeId, node.pathId()),
-                mapName(pipelineId, nodeId, node.pathId()), node.identity(),
+                mapName(pipelineId, nodeId, node.pathId()), node.partitionKey(),
                 joinFields(node, parentIdentity),
-                edgesOf(node.embed().from(), node.pathId(), node.arrayKey(), node.identity(), node.children(),
+                edgesOf(node.embed().from(), node.pathId(), node.arrayKey(), node.partitionKey(), node.children(),
                         Boolean.TRUE.equals(node.embed().trackKeyChanges()), tables));
     }
 
@@ -498,6 +510,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
      * parent is partitioned by, so a composite key reads off positionally on every edge alike.
      */
     private static List<String> joinFields(Node node, List<String> identity) {
+        if (node.requiresMembership()) return List.copyOf(NestJoinSplit.orderedPairs(node.embed().on()).keySet());
         Map<String, String> keyPairs = node.split().keyPairs();
         List<String> fields = new ArrayList<>(identity.size());
         for (String parentField : identity) {
@@ -524,10 +537,6 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             if (fields.isEmpty()) {
                 continue;
             }
-            if (node.referenced()) {
-                throw new TapstateException(RollupError.ON_REFERENCE_EMBED,
-                        Map.of("embedPath", render(node.pathId())), null);
-            }
             RollupScope scope = scopeOf(node, tables);
             List<RollupSpec> specs = new ArrayList<>();
             fields.forEach((name, field) -> specs.add(RollupCompiler.compile(name, field, scope)));
@@ -540,8 +549,9 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         NestTable table = tables.apply(node.embed().from());
         var element = new RollupScope.Element(table == null ? Map.of() : table.types());
         for (Node child : node.children()) {
-            var childTable = tables.apply(child.embed().from());
-            element.addChild(child.embed(), childTable == null ? Map.of() : childTable.types(), child.referenced());
+            if (child.embed().path() != null || child.embed().as() == EmbedAs.FLAT) {
+                element.addChild(child.embed(), scopeOf(child, tables), child.split().isReference());
+            }
             for (RollupSpec spec : child.rollups()) element.addResult(spec.field(), spec.resultType());
         }
         return element.build();
@@ -689,7 +699,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             this.children = children;
             this.identity = analyzed.identity();
             this.arrayKey = analyzed.arrayKey();
-            this.referenced = analyzed.referenced();
+            this.referenced = analyzed.referenced() && children.isEmpty();
             this.split = analyzed.split();
         }
 
@@ -731,8 +741,22 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             return children;
         }
 
-        private List<String> identity() {
-            return identity;
+        private boolean requiresMembership() {
+            return split.direction() == NestJoinSplit.Direction.MATCHED || (split.isReference() && !referenced);
+        }
+
+        private NestStream.Relation relation(Map<String, String> on) {
+            return new NestStream.Relation(parentAlias, embed.hasAlternatives() ? on : NestJoinSplit.orderedPairs(on),
+                    embed.as(), identity, Boolean.TRUE.equals(embed.trackKeyChanges()),
+                    Boolean.TRUE.equals(embed.ignoreUpdates()), referenced, requiresMembership());
+        }
+
+        private List<String> partitionKey() {
+            if (!identity.isEmpty() || children.isEmpty()) return identity;
+            // A legacy element key is scoped by its incoming relation, never a global row identity.
+            var scoped = new LinkedHashSet<>(split.childKeyFields());
+            scoped.addAll(arrayKey);
+            return List.copyOf(scoped);
         }
 
         private List<String> arrayKey() {

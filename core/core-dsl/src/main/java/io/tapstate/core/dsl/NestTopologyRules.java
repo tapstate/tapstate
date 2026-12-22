@@ -29,7 +29,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
@@ -123,7 +122,7 @@ public final class NestTopologyRules {
     }
 
     /**
-     * Runs all pure structural and key-coverage checks on {@code nest} and returns the resolved
+     * Runs structural checks and selects physical key optimizations on {@code nest} and returns the resolved
      * splits, directions, identities, and array keys.
      */
     public static Analysis analyze(
@@ -337,10 +336,6 @@ public final class NestTopologyRules {
         boolean isKeyless() {
             return status == Status.KEYLESS;
         }
-
-        boolean isUndiscovered() {
-            return status == Status.UNDISCOVERED;
-        }
     }
 
     private static final class TreeNode {
@@ -350,7 +345,6 @@ public final class NestTopologyRules {
         private final String parentAlias;
         private final List<String> parentKey;
         private final List<TreeNode> children;
-        private boolean directionKnown;
         private boolean referenced;
         private NestJoinSplit.SplitResult split;
         private List<String> identity = List.of();
@@ -397,16 +391,14 @@ public final class NestTopologyRules {
 
             checkAllPaths(top, all);
             for (TreeNode node : all) {
-                resolveDirectionAndSplit(node);
+                checkRelationShape(node.embed, renderPath(node.pathId));
+                resolveRelation(node);
             }
             checkFlatFieldConflicts(root.from(), List.of(), top);
             checkRollupFieldConflicts(root.from(), List.of(), top);
             checkRollupOnReference(all);
 
-            List<String> rootIdentity = resolveRootIdentity(rootKey, top);
-            resolveNonLeafIdentities(all);
-            resolveArrayKeys(all);
-            checkReferencedLevelsAreLeaves(all);
+            checkAlternativeLevelsAreLeaves(all);
             checkAppendMode(root, all);
 
             Map<List<String>, AnalyzedNode> analyzed = new LinkedHashMap<>();
@@ -414,7 +406,7 @@ public final class NestTopologyRules {
                 analyzed.put(node.pathId, new AnalyzedNode(
                         node.pathId, node.split, node.referenced, node.identity, node.arrayKey));
             }
-            return new Analysis(rootKey, rootIdentity, analyzed);
+            return new Analysis(rootKey, rootKey, analyzed);
         }
 
         private static List<Embed> childrenOf(List<Embed> embeds) {
@@ -504,59 +496,45 @@ public final class NestTopologyRules {
             }
         }
 
-        private void resolveDirectionAndSplit(TreeNode node) {
-            if (node.embed.hasAlternatives()) {
-                checkAlternativesPointAtTheChild(node);
-                node.directionKnown = true;
-                node.referenced = true;
-                node.split = new NestJoinSplit.SplitResult(
-                        NestJoinSplit.Direction.REFERENCE, node.embed.on(), List.of());
-                return;
+        private void checkRelationShape(Embed embed, String path) {
+            if (embed.as() == EmbedAs.ROLLUP && embed.rollupFields().isEmpty()) {
+                throw new DslException(DslError.ROLLUP_LEVEL_WITHOUT_FIELDS, path, 0, 0, null, Map.of());
             }
-            KeyResolution parentRes = resolveKey(
-                    node.parentAlias, node.parentKey, renderPath(node.parentPathId));
-            if (parentRes.isUndiscovered()) {
-                return;
+            if ((embed.as() == EmbedAs.OBJECT || embed.as() == EmbedAs.FLAT) && !embed.rollupFields().isEmpty()) {
+                throw new DslException(DslError.ROLLUP_ON_SINGLE_ROW_EMBED, path, 0, 0, null,
+                        Map.of("as", embed.as().yaml()));
             }
-            if (parentRes.isKeyless()) {
-                node.directionKnown = true;
-                node.referenced = false;
-                node.split = NestJoinSplit.split(node.embed.on(), null, null).orElseThrow();
-                return;
+            if (embed.on().isEmpty() || embed.on().entrySet().stream()
+                    .anyMatch(pair -> pair.getKey().isBlank() || pair.getValue().isBlank())) {
+                throw new DslException(DslError.ILLEGAL_VALUE, path + ".on", 0, 0, null,
+                        Map.of("value", "invalid mapping", "expected", "non-empty child and parent fields"));
             }
-            resolveAgainstParentKey(node, parentRes.key());
         }
 
-        private void resolveAgainstParentKey(TreeNode node, List<String> parentKey) {
-            if (NestJoinSplit.matchesParentKeyExactly(node.embed.on(), parentKey)) {
-                node.split = NestJoinSplit.split(node.embed.on(), parentKey, null).orElseThrow();
-                node.referenced = false;
-                node.directionKnown = true;
-                return;
+        private void resolveRelation(TreeNode node) {
+            var embed = node.embed;
+            var parent = resolveKey(node.parentAlias, node.parentKey, renderPath(node.parentPathId));
+            // Older leaves with an explicit local key never had to choose between unique indexes.
+            boolean localOnly = node.children.isEmpty() && embed.arrayKey() != null && !embed.arrayKey().isEmpty()
+                    && (embed.hasAlternatives() || parent.key() == null
+                            || NestJoinSplit.matchesParentKeyExactly(embed.on(), parent.key()));
+            var child = resolveKey(embed.from(), embed.key(), renderPath(node.pathId), localOnly);
+            node.identity = child.key() == null ? List.of() : child.key();
+            node.arrayKey = embed.arrayKey() == null || embed.arrayKey().isEmpty()
+                    ? child.key() : embed.arrayKey();
+            if (embed.hasAlternatives()) {
+                checkAlternativesPointAtTheChild(node, parent.key());
+                node.split = new NestJoinSplit.SplitResult(NestJoinSplit.Direction.REFERENCE, embed.on(), List.of());
+            } else {
+                node.split = NestJoinSplit.ordinary(embed.on(), parent.key(), child.key());
             }
-            KeyResolution childRes = resolveKey(
-                    node.embed.from(), node.embed.key(), renderPath(node.pathId));
-            if (childRes.isUndiscovered()) {
-                return;
+            node.referenced = node.split.isReference();
+            if (node.arrayKey == null && child.isKeyless() && (strictUndiscovered || !embed.hasAlternatives())) {
+                throw arrayKeyUnresolvable(node);
             }
-            Optional<NestJoinSplit.SplitResult> split =
-                    NestJoinSplit.split(node.embed.on(), parentKey, childRes.key());
-            if (split.isEmpty()) {
-                Set<String> parentSide = new LinkedHashSet<>(node.embed.on().values());
-                throw error(NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY,
-                        Map.of(ARG_EMBED_PATH, renderPath(node.pathId),
-                                ARG_FIELDS, String.join(", ", parentSide),
-                                "parentKey", String.join(", ", parentKey)));
-            }
-            node.split = split.get();
-            node.referenced = split.get().isReference();
-            node.directionKnown = true;
         }
 
-        private void checkAlternativesPointAtTheChild(TreeNode node) {
-            KeyResolution parentRes = resolveKey(
-                    node.parentAlias, node.parentKey, renderPath(node.parentPathId));
-            List<String> parentKey = parentRes.key();
+        private void checkAlternativesPointAtTheChild(TreeNode node, List<String> parentKey) {
             if (parentKey == null) {
                 return;
             }
@@ -671,109 +649,16 @@ public final class NestTopologyRules {
             for (TreeNode node : all) {
                 boolean hasRollup = node.embed.as() == EmbedAs.ROLLUP
                         || !node.embed.rollupFields().isEmpty();
-                if (node.directionKnown && node.referenced && hasRollup) {
+                if (node.embed.hasAlternatives() && hasRollup) {
                     throw error(NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
                             Map.of(ARG_EMBED_PATH, renderPath(node.pathId)));
                 }
             }
         }
 
-        private List<String> resolveRootIdentity(List<String> rootKey, List<TreeNode> top) {
-            List<TreeNode> claiming = claimants(top);
-            if (rootKey == null && claiming.isEmpty()) {
-                return List.of();
-            }
-            return identityOf(ROOT_NAMESPACE, rootKey, claiming);
-        }
-
-        private void resolveNonLeafIdentities(List<TreeNode> all) {
+        private void checkAlternativeLevelsAreLeaves(List<TreeNode> all) {
             for (TreeNode node : all) {
-                if (node.children.isEmpty()) {
-                    continue;
-                }
-                List<TreeNode> claiming = claimants(node.children);
-                if (!claiming.isEmpty()) {
-                    node.identity = identityOf(renderPath(node.pathId), null, claiming);
-                } else {
-                    resolveUnclaimedParentIdentity(node);
-                }
-            }
-        }
-
-        private void resolveUnclaimedParentIdentity(TreeNode node) {
-            KeyResolution keyRes = resolveKey(
-                    node.embed.from(), node.embed.key(), renderPath(node.pathId));
-            if (keyRes.key() != null) {
-                node.identity = keyRes.key();
-            } else if (keyRes.isKeyless() && (strictUndiscovered || !node.referenced)) {
-                throw arrayKeyUnresolvable(node);
-            }
-        }
-
-        private void resolveArrayKeys(List<TreeNode> all) {
-            for (TreeNode node : all) {
-                resolveArrayKey(node);
-            }
-        }
-
-        private void resolveArrayKey(TreeNode node) {
-            List<String> declared = node.embed.arrayKey();
-            if (declared != null && !declared.isEmpty()) {
-                node.arrayKey = declared;
-                return;
-            }
-            if (!requiresRowKeyCheck(node)) {
-                return;
-            }
-            KeyResolution keyRes = resolveKey(
-                    node.embed.from(), node.embed.key(), renderPath(node.pathId));
-            if (keyRes.key() != null) {
-                node.arrayKey = keyRes.key();
-            } else if (keyRes.isKeyless()) {
-                throw arrayKeyUnresolvable(node);
-            }
-        }
-
-        private boolean requiresRowKeyCheck(TreeNode node) {
-            return strictUndiscovered || !(node.directionKnown && node.referenced);
-        }
-
-        private List<TreeNode> claimants(List<TreeNode> children) {
-            List<TreeNode> claiming = new ArrayList<>();
-            for (TreeNode child : children) {
-                if (child.directionKnown && !child.referenced) {
-                    claiming.add(child);
-                }
-            }
-            return claiming;
-        }
-
-        private List<String> identityOf(String owner, List<String> rootKey, List<TreeNode> children) {
-            List<List<String>> claims = new ArrayList<>();
-            if (rootKey != null) {
-                claims.add(rootKey);
-            }
-            for (TreeNode child : children) {
-                claims.add(List.copyOf(new LinkedHashSet<>(child.split.parentKeyFields())));
-            }
-            List<String> chosen = claims.getFirst();
-            Set<String> expected = new LinkedHashSet<>(chosen);
-            Set<String> named = new TreeSet<>();
-            boolean agreed = true;
-            for (List<String> claim : claims) {
-                named.addAll(claim);
-                agreed &= new LinkedHashSet<>(claim).equals(expected);
-            }
-            if (!agreed) {
-                throw error(NestErrorDefinitions.SIBLING_EMBEDS_TARGET_DIFFERENT_PARENT_KEYS,
-                        Map.of(ARG_EMBED_PATH, owner, ARG_FIELDS, String.join(", ", named)));
-            }
-            return chosen;
-        }
-
-        private void checkReferencedLevelsAreLeaves(List<TreeNode> all) {
-            for (TreeNode node : all) {
-                if (!node.directionKnown || !node.referenced || node.children.isEmpty()) {
+                if (!node.embed.hasAlternatives() || node.children.isEmpty()) {
                     continue;
                 }
                 List<String> beneath = new ArrayList<>(node.children.size());
@@ -804,12 +689,16 @@ public final class NestTopologyRules {
         }
 
         private KeyResolution resolveKey(String alias, List<String> declared, String owner) {
+            return resolveKey(alias, declared, owner, false);
+        }
+
+        private KeyResolution resolveKey(String alias, List<String> declared, String owner, boolean localOnly) {
             if (declared != null && !declared.isEmpty()) {
                 return KeyResolution.resolved(declared);
             }
             NestTableMeta table = tables.apply(alias);
             if (table == null) {
-                if (strictUndiscovered) {
+                if (strictUndiscovered && !localOnly) {
                     throw new IllegalStateException("nest alias '" + alias + "' resolves to no table");
                 }
                 return KeyResolution.undiscovered();
@@ -821,7 +710,7 @@ public final class NestTopologyRules {
             if (unique.size() == 1) {
                 return KeyResolution.resolved(unique.getFirst());
             }
-            if (unique.size() > 1) {
+            if (unique.size() > 1 && !localOnly) {
                 throw ambiguousKey(owner, tableNameOf(alias, table), unique);
             }
             return KeyResolution.keyless();

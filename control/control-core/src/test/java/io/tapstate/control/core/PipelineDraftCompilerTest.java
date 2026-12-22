@@ -1428,8 +1428,11 @@ class PipelineDraftCompilerTest {
         PipelineDraft.Related arrayWithoutKey = new PipelineDraft.Related("child", "orders", "crm", "child_table",
                 new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("parent_id", "id")),
                         PipelineDraft.Shape.ARRAY, "child", List.of(), List.of()), List.of());
-        assertCompileFails(withWizard(template, root, List.of(arrayWithoutKey), List.of(), template.wizard().output()),
-                "array relation requires an array key");
+        var inferred = compiler.compile(withWizard(template, root, List.of(arrayWithoutKey), List.of(),
+                template.wizard().output()));
+        var tree = (TransformBody.Nest) ((Step.Inline) inferred.transforms().getFirst()).body();
+        assertThat(tree.root().embed().getFirst().key()).isNull();
+        assertThat(tree.root().embed().getFirst().arrayKey()).isNull();
 
         PipelineDraft.Related flatWithoutPath = related("child", "orders", PipelineDraft.Shape.FLAT,
                 "", List.of("id"), List.of(new PipelineDraft.FieldPair("parent_id", "id")));
@@ -1861,13 +1864,10 @@ class PipelineDraftCompilerTest {
                         List.of(new PipelineDraft.FieldPair("Host", "Host")),
                         PipelineDraft.Shape.ARRAY, "password_history", List.of(), List.of()),
                 List.of());
-        assertThatThrownBy(() -> compiler.compile(withWizard(
-                template, userRoot, List.of(dbRel, emptyPrimaryKey), List.of(), output)))
-                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
-                    assertThat(failure.path()).isEqualTo("relations[1].primaryKey");
-                    assertThat(failure.reasonId()).isEqualTo("missing-array-key");
-                    assertThat(failure.safeReason()).contains("primaryKey");
-                });
+        var inferred = compiler.compile(withWizard(template, userRoot, List.of(dbRel, emptyPrimaryKey), List.of(), output));
+        var inferredNest = (TransformBody.Nest) ((Step.Inline) inferred.transforms().getLast()).body();
+        assertThat(inferredNest.root().embed().get(1).key()).isNull();
+        assertThat(inferredNest.root().embed().get(1).arrayKey()).isNull();
 
         PipelineDraft.Related duplicateId = new PipelineDraft.Related("rel-db", "root", "mysql", "password_history",
                 siblingPasswordHistory.relation(), List.of());

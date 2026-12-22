@@ -396,6 +396,9 @@ final class SchemaGenerator {
         if (desc != null) {
             entries.add(new Json.Entry("description", new Json.Str(desc)));
         }
+        if (component.getAccessor().isAnnotationPresent(Deprecated.class)) {
+            entries.add(new Json.Entry("deprecated", new Json.Bool(true)));
+        }
         entries.addAll(type.entries());
         if (doc != null && doc.min() != Long.MIN_VALUE) {
             entries.add(new Json.Entry("minimum", new Json.Num(Long.toString(doc.min()))));

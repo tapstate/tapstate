@@ -8,6 +8,8 @@ import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.LevelBounds;
@@ -93,6 +95,14 @@ public final class NestDag {
             return passthrough;
         }
 
+        // The single-parent processors cannot route an association tuple as a document identity.
+        for (var stream : topology.streams()) {
+            if (!stream.isRoot() && stream.relation().requiresMembership()) {
+                throw new TapstateException(DslError.COMPOSITION, Map.of("path", NestTopology.render(stream.pathId()),
+                        "detail", "This Nest relation needs multi-parent membership processing, "
+                                + "which this execution engine does not support yet."), null);
+            }
+        }
         var replicas = replicaLookups(topology, binding);
         int lanes = replicas.snapshotWidth(topology.assembler().name());
         Vertex preparation = lanes == 0 ? null : snapshotStage(dag, topology, rootAlias, upstream,

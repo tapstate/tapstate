@@ -1,7 +1,10 @@
 package io.tapstate.runtime.engine.nest;
 
+import io.tapstate.core.model.EmbedAs;
+
 import java.io.Serializable;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -22,7 +25,17 @@ public record NestStream(
         List<String> pathId,
         int hops,
         String entryVertex,
-        List<String> arrayKey) implements Serializable {
+        List<String> arrayKey,
+        Relation relation) implements Serializable {
+
+    /** The logical relation is independent of the routing shortcut and the local element key. */
+    public record Relation(String parentAlias, Map<String, String> on, EmbedAs as, List<String> rowKey,
+            boolean trackKeyChanges, boolean ignoreUpdates, boolean lookup, boolean requiresMembership) implements Serializable {
+        public Relation {
+            on = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(on));
+            rowKey = List.copyOf(rowKey);
+        }
+    }
 
     public NestStream {
         Objects.requireNonNull(alias, "alias");

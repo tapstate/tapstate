@@ -63,8 +63,8 @@ class DemoCmdTest {
         assertThat(pipeline)
                 .contains("source: [ orders_db, fulfillment_db ]")
                 .contains("type: nest")
-                .contains("path: shipments")
-                .contains("arrayKey")
+                .contains("path: shipments, key: [ id ]")
+                .doesNotContain("arrayKey")
                 .contains("primary_key: id")
                 .doesNotContain("serve:");
     }

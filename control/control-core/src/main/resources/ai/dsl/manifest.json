@@ -4,7 +4,9 @@
   "files": {
     "pipeline-semantics.txt": {
       "source": "skills/dsl-authoring/references/pipeline-semantics.md",
-      "sha256": "f442df8e1892d34ece31b1f7f020a648b276b140bfc014abda8cb23b6c473be1"
+      "sha256": "c60e07ddb6eb16e955dd0885ae4805d0d12d9a8afadd9f4d305a6c1817f14903",
+      "upstreamSha256": "f442df8e1892d34ece31b1f7f020a648b276b140bfc014abda8cb23b6c473be1",
+      "adaptation": "Nest relation matching and legacy arrayKey deprecation"
     },
     "runtime-support.txt": {
       "source": "skills/dsl-authoring/references/runtime-support.md",
@@ -12,7 +14,9 @@
     },
     "tapstate-v1.schema.json": {
       "source": "skills/dsl-authoring/references/tapstate-v1.schema.json",
-      "sha256": "50d44d57c4bc7b462b8abb7e6f13e06b005fded7013b85d957db972236011321"
+      "sha256": "9353d8e942abca9e16fd886ca42cc996b1cbfc2e2e6927359d8aa3bb8b19f314",
+      "upstreamSha256": "50d44d57c4bc7b462b8abb7e6f13e06b005fded7013b85d957db972236011321",
+      "adaptation": "Nest relation matching and legacy arrayKey deprecation"
     },
     "LICENSE.txt": {
       "source": "LICENSE",

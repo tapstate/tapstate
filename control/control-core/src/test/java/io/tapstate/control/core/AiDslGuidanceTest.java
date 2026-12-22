@@ -22,7 +22,10 @@ class AiDslGuidanceTest {
         }
         Map<?, ?> schema = (Map<?, ?>) JsonReader.parse(
                 new String(resource("tapstate-v1.schema.json"), StandardCharsets.UTF_8));
-        assertThat(schema).isNotEmpty();
+        var embed = (Map<?, ?>) ((Map<?, ?>) schema.get("$defs")).get("Embed");
+        var fields = (Map<?, ?>) embed.get("properties");
+        assertThat(((Map<?, ?>) fields.get("arrayKey")).get("deprecated")).isEqualTo(true);
+        assertThat(((Map<?, ?>) fields.get("key")).get("deprecated")).isNull();
     }
 
     @Test void includesDslSemanticsWithoutHistoricalRuntimeClaims() {
@@ -31,7 +34,7 @@ class AiDslGuidanceTest {
                 "match_fields", "match_fields_by_table", "create_match_index",
                 "the old key followed by an upsert of the new key", "plain upserts keyed",
                 "identifies each child row by `key`",
-                "Leave it absent on new arrays",
+                "effective child key for new arrays and rollups", "`arrayKey` is deprecated",
                 "omitting destinationMatchFields or destinationMatchFieldsByTable preserves",
                 "destinationMatchFields: []", "destinationMatchFieldsByTable: {}")
                 .doesNotContain("a03aa7265be765b9a48dd2464e2e987f24ada60e");

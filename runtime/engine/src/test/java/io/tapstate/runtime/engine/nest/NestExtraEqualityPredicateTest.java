@@ -425,7 +425,7 @@ class NestExtraEqualityPredicateTest {
     }
 
     @Test
-    void topologyPreservesOnDeclarationOrderForCompositeLookupsAndResolverIdentities() {
+    void topologyPairsCompositeLookupsByChildFieldAndKeepsTheDeclaredResolverIdentity() {
         Map<String, NestTable> tables = Map.of(
                 "root", new NestTable("roots", List.of("id"), List.of(), List.of("id", "fk_id", "fk_tenant", "flag")),
                 "mid", new NestTable("mids", List.of("tenant", "mid_id"), List.of(),
@@ -456,7 +456,7 @@ class NestExtraEqualityPredicateTest {
         assertThat(lookup.referenceFields()).containsExactly("fk_id", "fk_tenant");
 
         NestVertex midVertex = topology.vertexAt(List.of("Mids"));
-        assertThat(midVertex.partitionKey()).containsExactly("mid_id", "tenant");
+        assertThat(midVertex.partitionKey()).containsExactly("tenant", "mid_id");
     }
 
     private static EmbedSlot slotByPath(List<EmbedSlot> slots, String path) {

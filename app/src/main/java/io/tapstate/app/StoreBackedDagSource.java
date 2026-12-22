@@ -454,7 +454,7 @@ final class StoreBackedDagSource implements DagSource {
         var children = new ArrayList<OperatorCoordinatePlan.SnapshotChild>();
         for (var step : pipeline.transforms()) {
             var nest = coordinates.nests().get(step.id());
-            if (nest == null || !nest.topology().foldingAllowed() || nest.topology().isPassthrough()) continue;
+            if (nest == null || !nest.topology().canReplaceChildScans()) continue;
             var aliases = (FromClause.Aliases) step.from();
             var owner = nest.topology().assembler();
             var root = directNestSource(aliases, owner.inbound().getFirst().alias(), producers, vertices);
@@ -4217,7 +4217,7 @@ final class StoreBackedDagSource implements DagSource {
             var rootSource = directNestSource(from, root.from(), upstream, sources);
             if (rootSource == null) throw invalidNestSnapshot();
             var branches = topology.snapshotBranches();
-            if (children.size() != branches.size()) throw invalidNestSnapshot();
+            if (!topology.canReplaceChildScans() || children.size() != branches.size()) throw invalidNestSnapshot();
             for (var child : children) {
                 var edge = branches.stream().filter(b -> b.ordinal() == child.inboundOrdinal())
                         .findFirst().orElseThrow(StoreBackedDagSource::invalidNestSnapshot).edge();

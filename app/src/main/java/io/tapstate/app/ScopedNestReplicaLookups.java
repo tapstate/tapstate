@@ -178,7 +178,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         long read(List<Envelope> parents, List<Envelope> matches, long budget, boolean singleRoot) {
             var fields = branch.edge().keyFields();
             var predicates = parents.stream().map(this::predicate)
-                    .filter(p -> branch.lookup() == null || !branch.lookup().alternative() || !p.containsValue(null))
+                    .filter(p -> !p.containsValue(null))
                     .distinct().toList();
             var first = parents.getFirst();
             var position = new ChainPosition(SourceOrder.snapshotRow(child.epoch()), null);

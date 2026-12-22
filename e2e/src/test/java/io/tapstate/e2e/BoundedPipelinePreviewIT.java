@@ -563,39 +563,42 @@ class BoundedPipelinePreviewIT {
 
             Path unreachable = directory.resolve("missing-source");
             Path target = source.resolve("preview-target");
+            // The file connector discovers the first column as the key. Resolve that key during
+            // preview so this exercises the streamed diagnostic before any sample can be read.
+            String alternatives = "on: { case_no: case_no }, orOn: [{ case_no: case_no, hospital_code: hospital_code }]";
             Map<String, Object> expectedParams = Map.of(
                     "embedPath", "items",
-                    "fields", "case_no",
-                    "parentKey", "hospital_code, case_no");
+                    "fields", "case_no, hospital_code",
+                    "parentKey", "hospital_code");
 
             List<Map<String, Object>> englishEvents = previewCompositeNest(
-                    control, unreachable, target, "case_no: case_no", "en");
+                    control, unreachable, target, alternatives, "en");
             assertThat(englishEvents).extracting(event -> event.get("kind"))
                     .as("invalid nest topology events: %s", englishEvents)
                     .containsExactly("run.accepted", "compile.completed", "run.failed");
             Map<String, Object> english = payload(englishEvents, "run.failed");
             assertThat(english)
-                    .containsEntry("code", "TS0490002")
+                    .containsEntry("code", "TS0490028")
                     .containsEntry("params", expectedParams);
             assertThat((String) english.get("reason"))
-                    .contains("items", "case_no", "hospital_code, case_no")
+                    .contains("items", "case_no, hospital_code", "(hospital_code)")
                     .doesNotContain("the preview could not be completed safely");
             assertThat((String) english.get("solution"))
-                    .contains("Join on the parent's key.");
+                    .contains("Use orOn only where the parent points at one shared row");
 
             Map<String, Object> simplified = payload(
-                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-CN"), "run.failed");
+                    previewCompositeNest(control, unreachable, target, alternatives, "zh-CN"), "run.failed");
             Map<String, Object> traditional = payload(
-                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-TW"), "run.failed");
-            assertThat(simplified).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
-            assertThat(traditional).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
-            assertThat((String) simplified.get("reason")).contains("\u7236\u952e\u4e3a hospital_code, case_no");
-            assertThat((String) simplified.get("solution")).contains("\u4f7f\u7528\u7236\u952e\u5173\u8054");
-            assertThat((String) traditional.get("reason")).contains("\u7236\u9375\u70ba hospital_code, case_no");
-            assertThat((String) traditional.get("solution")).contains("\u4f7f\u7528\u7236\u9375\u95dc\u806f");
+                    previewCompositeNest(control, unreachable, target, alternatives, "zh-TW"), "run.failed");
+            assertThat(simplified).containsEntry("code", "TS0490028").containsEntry("params", expectedParams);
+            assertThat(traditional).containsEntry("code", "TS0490028").containsEntry("params", expectedParams);
+            assertThat((String) simplified.get("reason")).contains("\u7236\u7ea7\u952e hospital_code");
+            assertThat((String) simplified.get("solution")).contains("\u624d\u4f7f\u7528 orOn");
+            assertThat((String) traditional.get("reason")).contains("\u7236\u5c64\u7d22\u5f15\u9375 hospital_code");
+            assertThat((String) traditional.get("solution")).contains("\u624d\u4f7f\u7528 orOn");
 
             List<Map<String, Object>> repaired = previewCompositeNest(
-                    control, source, target, "hospital_code: hospital_code, case_no: case_no", "en");
+                    control, source, target, "on: { hospital_code: hospital_code, case_no: case_no }", "en");
             assertThat(repaired).extracting(event -> event.get("kind"))
                     .as("repaired nest preview events: %s", repaired)
                     .startsWith("run.accepted", "compile.completed", "sample.completed")
@@ -607,7 +610,7 @@ class BoundedPipelinePreviewIT {
     }
 
     private static List<Map<String, Object>> previewCompositeNest(
-            ControlPlane control, Path source, Path target, String joinOn, String language) {
+            ControlPlane control, Path source, Path target, String relation, String language) {
         String sourceDraft = """
                 version: tapstate/v1
                 kind: source
@@ -623,22 +626,22 @@ class BoundedPipelinePreviewIT {
                 id: preview_pipeline
                 source: preview_source
                 transforms:
+                  - id: case_fields
+                    type: map
+                    from: cases
+                    fields: { name: $patient_name }
                   - id: case_tree
                     type: nest
-                    from: { c: cases, i: items }
+                    from: { c: case_fields, i: items }
                     root:
                       from: c
-                      key: [ hospital_code, case_no ]
                       embed:
-                        - from: i
-                          on: { %s }
-                          as: array
-                          path: items
+                        - { from: i, %s, as: array, path: items }
                 serve:
                   from: case_tree
                   sync:
                     - { id: preview_sync, source: preview_target }
-                """.formatted(joinOn);
+                """.formatted(relation);
         return control.preview(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
                 List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
                         new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),

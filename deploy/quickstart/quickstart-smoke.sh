@@ -268,13 +268,11 @@ if grep -q 'type: nest' "$PIPE" 2>/dev/null && grep -q 'path: shipments' "$PIPE"
 else
   bad "no nest placing shipments under the order: $(cat "$PIPE" 2>/dev/null)"
 fi
-# arrayKey is what identifies an element already in the array. Without it an updated shipment appends a
-# second copy instead of moving the one it belongs to -- which the demo's own CDC walk would show, and
-# which no assertion about the pipeline applying could see.
-if grep -q 'arrayKey' "$PIPE" 2>/dev/null; then
-  ok "array elements are identified, so a changed shipment moves rather than duplicates"
+# Check the shipment key independently of the root and View keys.
+if grep -Fq 'path: shipments, key: [ id ]' "$PIPE" && ! grep -q 'arrayKey' "$PIPE"; then
+  ok "the child row key identifies each shipment"
 else
-  bad "the embed carries no arrayKey: $(grep -n 'embed' -A 2 "$PIPE" 2>/dev/null)"
+  bad "the shipment embed needs its own key: $(grep -n 'embed' -A 2 "$PIPE" 2>/dev/null)"
 fi
 # No serve block, and a view instead. A serve block would write the result into somebody else's system;
 # declaring a view is the instruction to materialize it in the store the deployment already runs. The

@@ -245,6 +245,46 @@ class CdcCompiledInputsTest {
     }
 
     @Test
+    void aSharedSubtreeNeedsTheParentAndChildColumnsAtEachLevel() {
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dimension
+                connector: fixture
+                tables: [categories]
+                """));
+        var inputs = compile("[src, dimension]", """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: { root: src.orders, category: dimension.categories, peers: src.orders }
+                    root:
+                      from: root
+                      embed:
+                        - from: category
+                          on: {category: category}
+                          as: object
+                          path: shared
+                          trackKeyChanges: true
+                          embed:
+                            - from: peers
+                              on: {category: category}
+                              as: array
+                              path: peers
+                              trackKeyChanges: true
+                serve:
+                  from: assembled
+                  sync: [{ source: sink, write_mode: upsert }]
+                """);
+        var guards = inputs.stream().filter(i -> i.requirement().event() == Op.UPDATE
+                && i.requirement().step().equals("assembled")).toList();
+        assertThat(guards).filteredOn(i -> i.table().equals("orders")).extracting(i -> i.requirement().path())
+                .contains("id, category");
+        assertThat(guards).filteredOn(i -> i.table().equals("categories")).extracting(i -> i.requirement().path())
+                .contains("category");
+    }
+
+    @Test
     void aTrackedNestRequiresTheSelectedRootKeyOnTheOriginalSourceTable() {
         stores.artifacts().save(parser.parse("""
                 version: tapstate/v1

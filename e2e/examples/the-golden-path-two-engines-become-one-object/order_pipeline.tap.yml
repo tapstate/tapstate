@@ -11,7 +11,7 @@ transforms:
       from: order
       key: [ id ]
       embed:
-        - { from: shipment, on: { order_id: id }, as: array, path: shipments, arrayKey: [ id ] }
+        - { from: shipment, on: { order_id: id }, as: array, path: shipments, key: [ id ] }
 view:
   id: order_state
   from: assemble

@@ -141,13 +141,11 @@ the identity used to assemble parent state. Select the destination identity on
 the sync element after all transforms. Each `embed`:
 
 - selects a child alias with `from`;
-- maps child fields to parent fields through `on`;
-- chooses `array`, `object`, or `flat` with `as`;
-- writes array/object at `path`; flat must omit both `path` and `arrayKey` and merges one row into the parent;
+- matches every child-to-parent equality in `on` on the direct input rows. Siblings can use different fields and either side can have repeated values;
+- chooses `array`, `object`, `flat` or `rollup` with `as`;
+- writes an array or object at `path`. Flat merges one row into the parent and omits both `path` and `arrayKey`. A rollup omits `path` and declares aggregate fields;
 - identifies each child row by `key` using the preprocessed child field names;
-- uses the effective child key to locate array elements when `arrayKey` is
-  absent. Leave it absent on new arrays. Preserve and recheck an existing
-  explicit `arrayKey` independently, even when editing `key`;
+- uses the effective child key for new arrays and rollups. `arrayKey` is deprecated. Preserve an existing explicit `arrayKey` independently, even when editing `key`;
 - may set `ignoreUpdates` and `trackKeyChanges`;
 - may recursively contain more `embed` entries.
 

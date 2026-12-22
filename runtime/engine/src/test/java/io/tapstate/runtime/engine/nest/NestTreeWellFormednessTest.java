@@ -66,39 +66,31 @@ class NestTreeWellFormednessTest {
     }
 
     @Test
-    void refusesTheSiblingThatPointsAtSomethingWhichIdentifiesNeitherSide() {
-        // policy_no identifies neither a policy - policies are identified by policy_id - nor a document.
-        // Read either way this groups rows on a column that names a set, so there is nothing to embed by.
+    void siblingsCanMatchDifferentColumnsOfTheSameParent() {
         TransformBody.Nest tree = nest("customer", List.of("customer_id"),
                 embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"),
                         embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims", List.of("claim_id")),
                         embed("document", "policy_no", "policy_no", EmbedAs.ARRAY, "docs",
                                 List.of("document_id"))));
 
-        assertThatThrownBy(() -> compile(tree))
-                .describedAs("each embed answers for itself before anything compares it with a sibling,"
-                        + " so the one at fault is named rather than the level they disagree under")
-                .isInstanceOf(TapstateException.class)
-                .hasMessageContaining("TS0490002")
-                .hasMessageContaining("embedPath=policies.docs")
-                .hasMessageContaining("fields=policy_no")
-                .hasMessageContaining("parentKey=policy_id");
+        var topology = compile(tree);
+        assertThat(topology.vertexAt(List.of("policies")).partitionKey()).containsExactly("policy_id");
+        assertThat(topology.snapshotBranches()).extracting(NestTopology.Branch::parentFields)
+                .containsExactly(List.of("customer_id"), List.of("policy_id"), List.of("policy_no"));
     }
 
     @Test
-    void refusesADepthOneEmbedJoiningOnAnythingButTheRootKey() {
-        // cust_ref does not identify a policy and legacy_id does not identify a customer, so neither
-        // reading names one row. The root is asked the same two questions as any other level.
+    void aDepthOneEmbedCanJoinOnANonKeyColumn() {
         TransformBody.Nest tree = nest("customer", List.of("customer_id"),
                 embed("policy", "cust_ref", "legacy_id", EmbedAs.ARRAY, "policies", List.of("policy_no")));
 
-        assertThatThrownBy(() -> compile(tree))
-                .describedAs("the assembler is keyed by the root key and can look up nothing else")
-                .isInstanceOf(TapstateException.class)
-                .hasMessageContaining("TS0490002")
-                .hasMessageContaining("embedPath=policies")
-                .hasMessageContaining("fields=legacy_id")
-                .hasMessageContaining("parentKey=customer_id");
+        var topology = compile(tree);
+        assertThat(topology.assembler().partitionKey()).containsExactly("customer_id");
+        assertThat(topology.snapshotBranches()).singleElement().satisfies(branch -> {
+            assertThat(branch.parentFields()).containsExactly("legacy_id");
+            assertThat(branch.edge().keyFields()).containsExactly("cust_ref");
+            assertThat(branch.edge().elementKey()).containsExactly("policy_no");
+        });
     }
 
     @Test
