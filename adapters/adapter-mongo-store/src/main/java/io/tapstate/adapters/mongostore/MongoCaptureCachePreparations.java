@@ -7,6 +7,8 @@ import java.time.Duration;
 import java.util.*;
 import java.util.function.Function;
 import org.bson.Document;
+import io.tapstate.adapters.mongostore.MongoCaptureCancellation.Pending;
+import static io.tapstate.adapters.mongostore.MongoCapturePreparationFacts.fenced;
 
 /** First canonical CAPTURE history and its optional SRS birth commit together under the original CACHE authority. */
 final class MongoCaptureCachePreparations implements CaptureCachePreparations,SharedSrsCacheRecoveries {
@@ -235,10 +237,24 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_CONSUMERS,
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS, SystemCollections.SRS_EVENTS);
 
+    String matchingTarget(CapturePreparationRequest request) {
+        var pipeline = request.pipeline();
+        if (!scope.equals(new CacheBusinessScope(pipeline.clusterId(), pipeline.bindingVersion(), pipeline.cacheIncarnation())))
+            throw MongoCapturePreparationFacts.fenced();
+        var access = new MongoCachePipelineAccess(client, database, pipeline, request.originalPipeline(), active);
+        return access.retainedStartRead((session, claim) -> {
+            if (!request.originalPipeline().equals(WorkloadClaimFence.from(MongoWorkloadClaimStore.decodeStrict(claim))))
+                throw MongoCapturePreparationFacts.fenced();
+            if (!request.inputs().equals(MongoPipelineSourcePreparations.retained(claim, pipeline)))
+                throw MongoPipelineSourcePreparations.identityUnproven(pipeline);
+            return targetFingerprint;
+        });
+    }
+
     @Override public CaptureCacheState createFirst(FirstCaptureCreation invocation) {
         var original=MongoCaptureStatePreparations.consumeFirst(invocation,targetFingerprint);
         if (original.sourceOwned()) return createFirstForSource(original);
-        var preparation=original.preparation();var request=original.request();String ringRetention=original.retention();requireScope(preparation);
+        var preparation=original.preparation();var request=original.request();requireScope(preparation);
         if(preparation.replacement())throw history(preparation);
         return checkpointTransaction(request.pipeline(), original::requireActive,session -> {
             var pipeline=new MongoCachePipelineAccess(client,database,request.pipeline(),request.originalPipeline(),() -> {active.run();original.requireActive();});
@@ -261,9 +277,17 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             pipeline.updateState(session,state,new Document(),false);
             var retained = captured == null ? MongoPipelineSourcePreparations.retained(session, database, request.pipeline())
                     : MongoPipelineSourcePreparations.retained(captured.claim(), request.pipeline());
-            if (!retained.equals(request.inputs()) && !(MongoPipelineSourcePreparations.retainedStart(state)
-                    && MongoPipelineSourcePreparations.modeChanges(retained, request.inputs()).contains(request.sourceId())))
+            var cleared = original.clearedStart();
+            if (cleared != null) {
+                if (!cleared.matches(retained)) throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+                var row = captured == null ? SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                        .find(session, new Document("_id", MongoWorkloadClaimStore.id(request.originalPipeline().key()))).first()
+                        : captured.claim();
+                MongoCachePipelineRebuilds.requireRebuildCoordinates(session, database, request.pipeline(), cleared.coordinates(), row, state);
+            } else if (!retained.equals(request.inputs()) && !(MongoPipelineSourcePreparations.retainedStart(state)
+                    && MongoPipelineSourcePreparations.modeChanges(retained, request.inputs()).contains(request.sourceId()))) {
                 throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            }
             if (captured == null) identity.admitClaim(session); else identity.admitClaim(session, captured.identity());
             Date now=MongoCachePipelinePreparations.proveNode(session,database,scope,request.originalNode());
             var key=new WorkloadClaimKey(scope.clusterId(),WorkloadClaimType.CAPTURE,preparation.captureId());
@@ -274,8 +298,74 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
                 throw history(preparation);
             }
             requireNoPriorFacts(session, preparation, birth == null || !shared ? Set.copyOf(SHARED_HISTORY) : birth.populated());
-            return insertBirth(session, preparation, request.originalNode(), now, ringRetention);
+            return insertBirth(session, original, now, birth == null || birth.hasReceipts());
         });
+    }
+
+    void checkUnopened(Pending pending) {
+        requireScope(pending.birth());
+        if (!targetFingerprint.equals(pending.target())) throw fenced();
+        recoveryTransaction(session -> {
+            pending.requirePrevious(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS.on(database)
+                    .find(session, new Document("_id", pending.key())).first());
+            unopened(session, pending);
+            return null;
+        });
+        MongoCaptureCancellation.prepare(database, SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS);
+    }
+
+    void removeUnopened(Pending pending) {
+        requireScope(pending.birth());
+        if (!targetFingerprint.equals(pending.target())) throw fenced();
+        recoveryTransaction(session -> {
+            new MongoCacheBusinessIdentity(database, scope).admitMetadataWrite(session);
+            var receipts = SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS.on(database);
+            var receipt = receipts.find(session, new Document("_id", pending.key())).first();
+            if (pending.receipt().equals(receipt)) {
+                if (claimRow(session, pending) != null) throw fenced();
+            } else {
+                pending.requirePrevious(receipt);
+                var original = unopened(session, pending);
+                for (var entry : original.entrySet()) {
+                    if (entry.getKey().on(database).deleteOne(session, new Document("_id", entry.getValue().get("_id")))
+                            .getDeletedCount() != 1) throw fenced();
+                }
+                if (receipt == null) receipts.insertOne(session, pending.receipt());
+                else if (receipts.replaceOne(session, receipt, pending.receipt()).getMatchedCount() != 1) throw fenced();
+            }
+            requireNoPriorFacts(session, pending.birth(), Set.copyOf(SHARED_HISTORY));
+            MongoSrsLogStore.requireEmptyPhysicalNamespace(session, database, pending.birth().chainId());
+            return null;
+        });
+    }
+
+    private Document claimRow(ClientSession session, Pending pending) {
+        return SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(session, new Document("_id", MongoWorkloadClaimStore.id(pending.fence().key()))).first();
+    }
+
+    private Map<SystemCollections, Document> unopened(ClientSession session, Pending pending) {
+        var row = claimRow(session, pending);
+        var birth = pending.birth();
+        if (!pending.fence().equals(captureFence(session, birth, row))) throw fenced();
+        var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)).inStrictSession(session);
+        if (claims.read(pending.fence().key()).orElseThrow(MongoCapturePreparationFacts::fenced).leased()) throw fenced();
+        var root = SystemCollections.SRS_CHAINS.on(database).find(session, new Document("_id", birth.chainId())).first();
+        if (root == null || !pending.rootHash().equals(MongoCaptureCancellation.hash(root))) throw fenced();
+        var records = new MongoSrsConsumerRecords(scope);
+        var members = SystemCollections.SRS_CONSUMERS.on(database).find(session, records.chain(birth.chainId()))
+                .limit(2).into(new ArrayList<>());
+        if (members.size() != 1 || !pending.memberHash().equals(MongoCaptureCancellation.hash(members.getFirst()))) throw fenced();
+        var member = records.membership(members.getFirst());
+        var expected = records.cursor(member, records.initial(member.context().key(), member.tables()), 0);
+        var offset = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database)
+                .find(session, new Document("_id", expected.get("_id"))).first();
+        if (!expected.equals(offset)) throw fenced();
+        MongoSrsLogStore.requireEmptyPhysicalNamespace(session, database, birth.chainId());
+        requireNoPriorFacts(session, birth, Set.of(SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS,
+                SystemCollections.SRS_EVENTS));
+        return Map.of(SystemCollections.CACHE_WORKLOAD_CLAIMS, row, SystemCollections.SRS_CHAINS, root,
+                SystemCollections.SRS_CONSUMERS, members.getFirst(), SystemCollections.CACHE_SRS_CONSUMER_OFFSETS, offset);
     }
 
     @Override public Map<String, DirectChannelProgress> directRouteStarts(PipelineIntentScope pipeline,
@@ -314,7 +404,7 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
         });
     }
 
-    private CaptureCacheState createFirstForSource(FirstCaptureCreation original) {
+    private CaptureCacheState createFirstForSource(MongoCaptureStatePreparations.Creation original) {
         var preparation = original.preparation();
         requireScope(preparation);
         if (preparation.replacement() || preparation.mode() != CapturePreparation.Mode.SHARED_SRS) throw history(preparation);
@@ -327,24 +417,32 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             MongoSrsLogStore.requireEmptyPhysicalNamespace(session, database, preparation.chainId());
             new MongoCacheBusinessIdentity(database, scope).admitClaim(session);
             Date now = MongoCachePipelinePreparations.proveNode(session, database, scope, original.originalNode());
-            return insertBirth(session, preparation, original.originalNode(), now, original.retention());
+            return insertBirth(session, original, now, true);
         });
     }
 
-    private CaptureCacheState insertBirth(ClientSession session, CapturePreparation preparation, WorkloadClaimFence node,
-            Date now, String ringRetention) {
+    private CaptureCacheState insertBirth(ClientSession session, MongoCaptureStatePreparations.Creation original,
+            Date now, boolean checkReceipts) {
+        var preparation = original.preparation();
+        var node = original.originalNode();
+        if (preparation.mode() == CapturePreparation.Mode.SHARED_SRS && (checkReceipts || original.previousReceipt() != null)) {
+            var id = MongoCaptureCancellation.id(scope.bindingVersion(), preparation.captureId());
+            var receipt = SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS.on(database)
+                    .find(session, new Document("_id", id)).first();
+            if (!Objects.equals(receipt, original.previousReceipt())) throw history(preparation);
+        }
         var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.CAPTURE, preparation.captureId());
-        var first = new WorkloadClaimFence(key, node.owner(), 1, 0, node.topologyRevision());
+        var first = new WorkloadClaimFence(key, node.owner(), original.generation() * 2 - 1, 0, node.topologyRevision());
         var row = new Document("_id", MongoWorkloadClaimStore.id(key)).append("clusterId", key.clusterId())
                 .append("resourceType", key.type().name()).append("resourceId", key.resourceId())
                 .append("ownerNodeId", first.owner().nodeId()).append("ownerBootId", first.owner().bootId())
-                .append("claimGeneration", 1L).append("executionGeneration", 0L).append("topologyRevision", first.topologyRevision())
+                .append("claimGeneration", first.claimGeneration()).append("executionGeneration", 0L).append("topologyRevision", first.topologyRevision())
                 .append("leaseUntil", now).append("capturePreparation", MongoCapturePreparationFacts.row(preparation));
         if (preparation.mode() == CapturePreparation.Mode.SHARED_SRS) row.append("fencedChainWrites", 1L);
         SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).insertOne(session, row);
         var claim = captureFence(session, preparation, row);
         if (preparation.mode() != CapturePreparation.Mode.SHARED_SRS) return new CaptureCacheState(preparation, claim, Optional.empty());
-        var root = MongoSrsChainStore.initialRow(scope, preparation.chainId(), ringRetention, first);
+        var root = MongoSrsChainStore.initialRow(scope, preparation.chainId(), original.retention(), first);
         SystemCollections.SRS_CHAINS.on(database).insertOne(session, root);
         return new CaptureCacheState(preparation, claim, Optional.of(chainState(session, preparation, root)));
     }
