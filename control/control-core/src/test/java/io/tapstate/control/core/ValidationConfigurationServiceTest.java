@@ -433,6 +433,41 @@ class ValidationConfigurationServiceTest {
         assertThat(result.revision()).isEqualTo(replaced ? null : "5");
     }
 
+    @Test void sealConflictAcknowledgesOnlyTheDisableCommittedByThisCommand() {
+        var task = new ValidationReportAdmission.Task("cluster", "flow", "task", GENERATION);
+        var comparison = comparison("a".repeat(64));
+        var store = new Store() {
+            private UUID mutation = UUID.randomUUID();
+            private long revision = 4;
+            @Override public Optional<Snapshot> read(String pipeline, String taskId) {
+                var full = new Full(ValidationMethod.COUNT, 1,
+                        new ValidationSchedule.Interval(10, ValidationSchedule.Unit.MINUTES, Instant.EPOCH, "UTC"), revision == 4, 10);
+                return Optional.of(new Snapshot(task, revision, mutation, comparison,
+                        new Settings(full, new Incremental(0, 10)), 1, UUID.randomUUID(), false,
+                        new Mode(1, null), new Mode(1, null)));
+            }
+            @Override public Write disableSchedule(DisableSchedule command) {
+                mutation = command.commandId();
+                revision++;
+                return Write.APPLIED;
+            }
+            @Override public ValidationReportAdmission.Closure closeIfCurrent(Snapshot observed, long expected) {
+                assertThat(expected).isEqualTo(revision);
+                return ValidationReportAdmission.Closure.STALE;
+            }
+        };
+        var service = service(store, new Probe(), ignored -> {}, null, ignored -> ValidationOperation.OwnerLease.UNKNOWN, null, null);
+        var command = new ValidationConfigurationService.Close("flow", "task", GENERATION.toString(), "4", UUID.randomUUID().toString());
+        var result = service.close("alice", command);
+        assertThat(result.outcome()).isEqualTo("CONFLICT");
+        assertThat(result.revision()).isEqualTo("5");
+        assertThat(result.taskGeneration()).isEqualTo(GENERATION.toString());
+        assertThat(service.close("alice", command)).isEqualTo(result);
+        var stale = service.close("alice", new ValidationConfigurationService.Close("flow", "task", GENERATION.toString(), "4", UUID.randomUUID().toString()));
+        assertThat(stale.outcome()).isEqualTo("CONFLICT");
+        assertThat(stale.revision()).isNull();
+    }
+
     @Test void closeHandlesMissingTaskInvalidInputStoreRacesAndUnavailableStopProbe(){
         var comparison=comparison("a".repeat(64));
         var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);

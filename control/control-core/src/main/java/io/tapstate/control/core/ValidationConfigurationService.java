@@ -232,7 +232,7 @@ public final class ValidationConfigurationService {
         if(active!=null&&!isDrainedForClose(original,active)){
             return new Closed("STOPPING",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),false);
         }
-        return finalizeClose(current,effectiveRevision,command);
+        return finalizeClose(current,effectiveRevision,command,effectiveRevision != revision);
     }
     private Closed disableScheduleForClose(ValidationReportAdmission.Task original,long revision,UUID command){
         var disabled=tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(original,revision,command));
@@ -262,13 +262,16 @@ public final class ValidationConfigurationService {
             return !status.controlUnknown()&&status.drain()==io.tapstate.runtime.probe.ValidationOperation.Drain.DRAINED;
         }
     }
-    private Closed finalizeClose(ValidationTaskStore.Snapshot observed,long effectiveRevision,UUID command){
+    private Closed finalizeClose(ValidationTaskStore.Snapshot observed,long effectiveRevision,UUID command,boolean disabledByCommand){
         var original=observed.task();
         var closure=tasks.closeIfCurrent(observed,effectiveRevision);
         return switch(closure){
             case CLOSED -> new Closed("CLOSED",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
             case ALREADY_CLOSED -> new Closed(OUTCOME_ALREADY_CLOSED,original.generation().toString(),Long.toString(effectiveRevision),command.toString(),true);
-            case STALE -> new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
+            // Acknowledge the committed disable without claiming the task is still at that revision.
+            case STALE -> disabledByCommand
+                    ? new Closed(OUTCOME_CONFLICT, original.generation().toString(), Long.toString(effectiveRevision), command.toString(), null)
+                    : new Closed(OUTCOME_CONFLICT, null, null, command.toString(), null);
         };
     }
     private Task projectTask(ValidationTaskStore.Snapshot value){
