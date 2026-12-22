@@ -64,6 +64,32 @@ class NestRelationConflictsIT {
 
     @ParameterizedTest
     @EnumSource(Tiers.class)
+    void changingABusinessKeyCannotOverwriteTheOtherOwner(Tiers tier, @TempDir Path dir) throws Exception {
+        try (var test = setup(tier, dir)) {
+            test.sql("INSERT INTO details VALUES (11,1,1,1,'A','first'),(12,2,2,1,'A','second')");
+            start(test, "business", "as: array\n          path: details");
+            var failure = reject(test, "UPDATE details SET business=1 WHERE physical=12", "TS0490042");
+            assertThat(failure.params()).containsEntry("fields", "business");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void theInitialScanChecksIndependentOwnersBeforeFolding(Tiers tier, @TempDir Path dir) throws Exception {
+        try (var test = setup(tier, dir)) {
+            test.sql("INSERT INTO details VALUES (11,1,1,1,'A','first'),(12,1,2,1,'A','second')");
+            publish(test, "business", "as: array\n          path: details");
+            var failure = awaitFailure(test, "TS0490042");
+            assertThat(failure.params()).containsEntry("fields", "business");
+            // Either root may be rendered before the second owner is known, never both contributions.
+            var visible = test.rows().stream().flatMap(row ->
+                    row.getList("details", org.bson.Document.class, List.of()).stream()).toList();
+            assertThat(visible).hasSizeLessThanOrEqualTo(1);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
     void legacyArrayKeysAreLocalUntilTheSecondLineMovesIn(Tiers tier, @TempDir Path dir) throws Exception {
         local(tier, dir, "as: array\n          path: details");
     }
@@ -104,6 +130,12 @@ class NestRelationConflictsIT {
     }
 
     private void start(NestRelationFixture test, String key, String shape) throws Exception {
+        publish(test, key, shape);
+        test.landed(2);
+        assertThat(test.rows()).hasSize(2);
+    }
+
+    private void publish(NestRelationFixture test, String key, String shape) throws Exception {
         test.publish("conflicts", "roots", """
                 version: tapstate/v1
                 kind: pipeline
@@ -130,8 +162,6 @@ class NestRelationConflictsIT {
                       write_mode: upsert
                       match_fields: [id]
                 """.formatted(key, shape), false);
-        test.landed(2);
-        assertThat(test.rows()).hasSize(2);
     }
 
     private ControlPlane.Failure reject(NestRelationFixture test, String mutation, String code) throws Exception {
@@ -139,12 +169,22 @@ class NestRelationConflictsIT {
         var writes = test.writes();
         var before = test.cut("details");
         test.sql(mutation);
+        var failure = awaitFailure(test, code);
+        var after = test.cut("details");
+        System.out.printf("Conflict %s %s -> %s%n", failure, before, after);
+        assertThat(after.head()).isGreaterThan(before.head());
+        assertThat(after.ack()).isLessThan(after.head());
+        assertThat(after.durable()).isLessThan(after.head());
+        assertThat(test.writes()).isEqualTo(writes);
+        assertThat(test.rows()).containsExactlyInAnyOrderElementsOf(original);
+        return failure;
+    }
+
+    private ControlPlane.Failure awaitFailure(NestRelationFixture test, String code) {
         Await.until("the conflicting row to stop the pipeline",
                 () -> test.control.state("conflicts").filter(PipelineState.FAILED::equals).isPresent(),
                 () -> test.control.state("conflicts") + " " + test.control.failure("conflicts") + " " + test.rows());
         var failure = test.control.failure("conflicts").orElseThrow();
-        var after = test.cut("details");
-        System.out.printf("Conflict %s %s -> %s%n", failure, before, after);
         assertThat(failure.code()).isEqualTo(code);
         var status = test.control.sourceResponse("GET", "/api/pipelines/conflicts/status", null, null, "en");
         assertThat(status.statusCode()).isEqualTo(200);
@@ -159,11 +199,6 @@ class NestRelationConflictsIT {
         assertThat(rendered.getString("message")).doesNotContain("fixture-private", "Exception", "password");
         System.out.printf("Rendered %s %s%n", rendered.getString("message"), rendered.getString("solution"));
         assertThat(failure.toString()).doesNotContain("fixture-private", "Exception", "password");
-        assertThat(after.head()).isGreaterThan(before.head());
-        assertThat(after.ack()).isLessThan(after.head());
-        assertThat(after.durable()).isLessThan(after.head());
-        assertThat(test.writes()).isEqualTo(writes);
-        assertThat(test.rows()).containsExactlyInAnyOrderElementsOf(original);
         return failure;
     }
 }
