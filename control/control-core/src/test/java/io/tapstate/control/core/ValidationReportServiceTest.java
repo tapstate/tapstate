@@ -14,6 +14,12 @@ class ValidationReportServiceTest {
     private static final ValidationReportService.Reference ID=new ValidationReportService.Reference("flow","task",GENERATION.toString(),"1","run");
     private static class Reports implements ValidationReports {
         Snapshot row=snapshot();int writes,reads;boolean expireDuringRoots;
+        @Override public <T> List<T> recentFull(ValidationReportAdmission.Task task, int limit,
+                java.util.function.Function<Snapshot,T> project) {
+            assertThat(limit).isEqualTo(12);
+            reads++;
+            return row == null ? List.of() : List.of(project.apply(row));
+        }
         @Override public Page<Summary> history(String pipeline,String task,ValidationMode mode,Paging page){reads++;return new Page<>(List.of(),0,page);}
         @Override public Optional<Snapshot> find(Reference reference){reads++;return Optional.ofNullable(row);}
         @Override public Page<RootSummary> roots(Reference reference,Paging page){reads++;if(expireDuringRoots)row=null;return new Page<>(List.of(),0,page);}
@@ -108,6 +114,61 @@ class ValidationReportServiceTest {
         assertThatThrownBy(()->service.report(new ValidationReportService.Reference("flow","task",GENERATION.toString(),"01","run"))).isInstanceOf(TapstateException.class);
         assertThat(reports.reads).isZero();assertThat(pool.inUse()).isZero();
     }
+    private static final class Definitions implements ValidationTaskStore {
+        Snapshot value;
+        boolean current = true;
+        Definitions(ValidationReports.Snapshot report, Phase phase) {
+            value = new Snapshot(report.admission().task(), 1, GENERATION, report.specification().task(),
+                    Settings.defaults(ValidationMethod.COUNT, 0), 1, GENERATION, false,
+                    new Mode(2, new Permission(report.admission(), phase)), new Mode(1, null));
+        }
+        public Page list(String pipeline, int offset, int limit) {
+            return new Page(value == null ? List.of() : List.of(value), value == null ? 0 : 1, offset, limit);
+        }
+        public Optional<Snapshot> read(String pipeline, String task) { return Optional.ofNullable(value); }
+        public Optional<Inputs> inputs(ValidationReportAdmission.Task task, long revision) {
+            return current ? Optional.of(new Inputs(value, 1, Map.of("flow","a","source","b","target","c"))) : Optional.empty();
+        }
+        public Write create(Create input) { throw new AssertionError(); }
+        public Write update(Update input) { throw new AssertionError(); }
+        public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task) { throw new AssertionError(); }
+    }
+
+    @Test void healthReadsOnlyOneBoundedPageAndDoesNotTurnCountsIntoProof() {
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var reports = new Reports();
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var result = ViewHealth.read(target, definitions, reports, null);
+        assertThat(result.state()).isEqualTo("OBSERVATIONS");
+        assertThat(result.history()).singleElement().satisfies(run -> {
+            assertThat(run.reference()).isEqualTo(ID);
+            assertThat(run.sourceCount()).isEqualTo("9007199254740993");
+            assertThat(run.targetCount()).isEqualTo("9007199254740992");
+            assertThat(run.retainedObservations()).isNull();
+        });
+        assertThat(reports.reads).isOne();
+        assertThat(reports.writes).isZero();
+        definitions.current = false;
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("DEFINITION_CHANGED");
+        definitions.value = null;
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("NOT_CONFIGURED");
+        assertThat(reports.reads).isEqualTo(2);
+    }
+
+    @Test void missingReportAndUnconfirmedStartDoNotFallbackToCleanResults() {
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var reports = new Reports();
+        var row = reports.row;
+        reports.row = null;
+        for (var phase : ValidationTaskStore.Phase.values()) {
+            var result = ViewHealth.read(target, new Definitions(row, phase), reports, "task");
+            assertThat(result.state()).isEqualTo(phase == ValidationTaskStore.Phase.OPEN
+                    ? "START_UNCONFIRMED" : "REPORT_UNAVAILABLE");
+            assertThat(result.history()).isEmpty();
+            assertThat(result.attempt()).isEqualTo("run");
+        }
+    }
+
     private static ViewCatalogItem catalogView(String store, String collection) {
         return new ViewCatalogItem("flow:opaque", "view",
                 new ViewCatalogItem.Location(store, null, collection), "flow", null, null, null, null);

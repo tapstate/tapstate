@@ -60,6 +60,26 @@ public final class ViewCatalogService {
         }
     }
 
+    public record HealthTarget(ViewCatalogItem view, String element) {}
+
+    /** Resolve the opaque catalog id from stored names. Never fetch collection stats or sample rows. */
+    public Optional<HealthTarget> healthTarget(String pipelineId, String viewId) {
+        var cache = new HashMap<String, Optional<Resource>>();
+        java.util.function.Function<String, Optional<Resource>> lookup = id -> cache.computeIfAbsent(id,
+                key -> artifacts.getResource(key).map(StoredResource::resource));
+        if (!(lookup.apply(pipelineId).orElse(null) instanceof PipelineResource pipeline)) return Optional.empty();
+        var names = outputs.forArtifactPage(lookup).apply(pipeline);
+        var matches = names.outputs().stream()
+                .filter(output -> (pipeline.id() + ":" + output.identity()).equals(viewId)).toList();
+        if (matches.size() != 1) return Optional.empty();
+        var output = matches.getFirst();
+        var store = lookup.apply(output.connection()).orElse(null);
+        var location = new ViewCatalogItem.Location(output.connection(),
+                store instanceof SourceResource source ? database(source) : null, output.table());
+        return Optional.of(new HealthTarget(new ViewCatalogItem(viewId, output.kind(), location,
+                pipeline.id(), null, null, null, null), output.element()));
+    }
+
     public Catalog catalog() {
         var inventory = artifacts.resourceInventory();
         Map<String, Resource> resources = new LinkedHashMap<>();

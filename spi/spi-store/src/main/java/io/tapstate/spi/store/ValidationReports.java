@@ -108,6 +108,12 @@ public interface ValidationReports {
         public Cleanup{if(removed<0||retained<0)throw invalid("report.cleanup");}
     }
     Page<Summary> history(String pipelineId,String taskId,ValidationMode mode,Paging page);
+    /** Stream a single generation, newest admission first. Project before advancing the cursor.
+     * Projections must be pure (the transaction can retry) and must not retain snapshots. Null projections are omitted. */
+    default <T> List<T> recentFull(ValidationReportAdmission.Task task, int limit,
+            java.util.function.Function<Snapshot,T> project) {
+        throw invalid("report.recentFullUnsupported");
+    }
     Optional<Snapshot> find(Reference reference);
     Page<RootSummary> roots(Reference reference,Paging page);
     Optional<RootDetail> root(Reference reference,String rootHash);

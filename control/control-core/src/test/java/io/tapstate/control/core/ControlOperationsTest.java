@@ -59,7 +59,7 @@ class ControlOperationsTest {
                         "pipeline.list",
                         "pipeline.catalog",
                         "pipeline.delete",
-                        "view.list",
+                        "view.list", "view.health",
                         "pipeline.get",
                         "pipeline.layout.get",
                         "pipeline.layout.update",
@@ -268,7 +268,7 @@ class ControlOperationsTest {
                 && !"cluster.context".equals(op.id()) && !"pipeline.delete".equals(op.id())
                 && !"pipeline.request-join-target".equals(op.id()) && !"pipeline.submit-join-receipt".equals(op.id())
                 && !"pipeline.id-availability".equals(op.id())
-                && !"pipeline.run-progress".equals(op.id())
+                && !"pipeline.run-progress".equals(op.id()) && !"view.health".equals(op.id())
                 && !"ai-provider.select".equals(op.id()) && !"source.discover-schema".equals(op.id())
                 && !op.id().startsWith("retry-settings.")
                 && !op.id().startsWith("validation.") && !op.id().startsWith("alert.")
@@ -351,7 +351,7 @@ class ControlOperationsTest {
                         "sample-source.list", "sample-source.install", "source.discover-schema", "state-store.connect", "state-store.connection-uri",
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",
-                        "cluster.context", "view.list",
+                        "cluster.context", "view.list", "view.health",
                         "pipeline-draft.list", "pipeline-draft.get", "pipeline-draft.create",
                         "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
@@ -415,12 +415,12 @@ class ControlOperationsTest {
         }
         assertThat(registry.resolve("validation.evaluate").scope()).isEqualTo(Scope.WRITE);
         assertThat(registry.resolve("validation.evaluate").audited()).isFalse();
-        for (String id : List.of("validation.get", "validation.schedule-preview", "validation.progress", "validation.history",
+        for (String id : List.of("view.health", "validation.get", "validation.schedule-preview", "validation.progress", "validation.history",
                 "validation.report", "validation.roots", "validation.root")) {
             assertThat(registry.resolve(id).scope()).as(id).isEqualTo(Scope.READ);
             assertThat(registry.resolve(id).audited()).as(id).isFalse();
         }
-        for (String id : List.of("validation.evaluate", "validation.save", "validation.get", "validation.schedule-preview",
+        for (String id : List.of("view.health", "validation.evaluate", "validation.save", "validation.get", "validation.schedule-preview",
                 "validation.start", "validation.progress", "validation.stop", "validation.history", "validation.report",
                 "validation.roots", "validation.root", "validation.schedule-disable")) {
             assertThat(registry.resolve(id).exposure()).as(id).containsEntry(Frontend.REST, Maturity.CURRENT)

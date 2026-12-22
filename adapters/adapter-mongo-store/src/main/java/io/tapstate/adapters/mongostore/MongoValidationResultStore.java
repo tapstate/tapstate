@@ -65,6 +65,30 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return new Page<>(items,reports.countDocuments(session,filter),page);
         });
     }
+    @Override
+    public <T> List<T> recentFull(io.tapstate.spi.store.ValidationReportAdmission.Task task, int limit,
+            java.util.function.Function<Snapshot,T> project) {
+        if (!clusterId.equals(task.clusterId()) || limit < 1 || limit > 12) throw unreadable("report-scope");
+        admission.requirePipeline(task.pipelineId());
+        return admission.transaction(session -> {
+            var filter = new Document("_id.clusterId", clusterId).append("_id.pipelineId", task.pipelineId())
+                    .append("_id.taskId", task.taskId()).append("admission.mode", ValidationMode.FULL.name())
+                    .append("admission.taskGeneration", task.generation().toString());
+            var result = new ArrayList<T>();
+            try (var cursor = reports.withDocumentClass(RawBsonDocument.class).find(session, filter)
+                    .sort(new Document("openVersion", -1)).limit(limit).batchSize(2).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = snapshot(decodeBounded(cursor.next(), reports.getCodecRegistry().get(Document.class),
+                            MAX_REPORT_HEADER_BYTES, "report-bson-size"));
+                    if (!task.equals(row.admission().task())) throw unreadable("report-identity");
+                    var projected = project.apply(row);
+                    if (projected != null) result.add(projected);
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
     @Override public java.util.Optional<Snapshot> find(Reference reference){
         Objects.requireNonNull(reference);admission.requirePipeline(reference.pipelineId());
         return admission.transaction(session->java.util.Optional.ofNullable(referenced(session,reference)).map(this::snapshot));

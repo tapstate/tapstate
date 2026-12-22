@@ -1,0 +1,91 @@
+package io.tapstate.control.core;
+
+import io.tapstate.core.validation.ValidationMethod;
+import io.tapstate.core.validation.ValidationTaskSpec;
+import io.tapstate.spi.store.ValidationReports;
+import io.tapstate.spi.store.ValidationTaskStore;
+import java.util.List;
+import java.util.Objects;
+
+/** One output, one task generation, at most twelve retained full checks. No data-plane accesses. */
+public final class ViewHealth {
+    private ViewHealth() {}
+
+    public record Result(String state, String task, List<String> choices, boolean truncated,
+                         String attempt, List<Run> history) {}
+
+    public record Run(ValidationReportService.Reference reference, String method, String revision,
+                      String terminal, String stopReason, ValidationReportService.Window window,
+                      String scope, String mapping, String sourceCount, String targetCount,
+                      String retainedObservations) {}
+
+    static Result read(ViewCatalogService.HealthTarget target, ValidationTaskStore tasks,
+                       ValidationReports reports, String selected) {
+        var pipeline = target.view().pipelineId();
+        var page = tasks.list(pipeline, 0, 20);
+        var matches = page.items().stream().filter(task -> !task.closed() && covers(target, task.comparison())).toList();
+        var choices = matches.stream().map(task -> task.task().taskId()).toList();
+        boolean truncated = page.total() > page.items().size();
+        var candidate = selected == null ? matches.stream().findFirst()
+                : tasks.read(pipeline, selected).filter(task -> !task.closed() && covers(target, task.comparison()));
+        if (candidate.isEmpty()) {
+            String state = selected != null ? "TASK_UNAVAILABLE" : truncated ? "PARTIAL_INVENTORY"
+                    : page.total() == 0 ? "NOT_CONFIGURED" : "NOT_COVERED";
+            return new Result(state, null, choices, truncated, null, List.of());
+        }
+        var task = candidate.get();
+        var identity = task.task();
+        var id = identity.taskId();
+        if (!identity.pipelineId().equals(pipeline)) throw new IllegalStateException("Unexpected validation scope");
+        // Revalidate the saved dependency closure in CONFIG after reading history. If the
+        // definition or latest command moved, none of these rows can stand for the latest attempt.
+        var history = reports.recentFull(identity, 12, row -> project(target, task, row))
+                .stream().filter(Objects::nonNull).toList();
+        var current = tasks.inputs(identity, task.revision());
+        if (current.isEmpty() || !current.get().task().comparison().equals(task.comparison())
+                || !current.get().task().full().equals(task.full())) {
+            return new Result("DEFINITION_CHANGED", id, choices, truncated, null, history);
+        }
+        var permission = task.full().permission();
+        if (permission == null) {
+            return new Result(task.incremental().permission() == null ? "NOT_RUN" : "INCREMENTAL_ONLY",
+                    id, choices, truncated, null, history);
+        }
+        var start = permission.start();
+        var run = start.run().runId();
+        String state;
+        if (permission.phase() == ValidationTaskStore.Phase.OPEN) state = "START_UNCONFIRMED";
+        else if (history.isEmpty() || !history.getFirst().reference().run().equals(run)
+                || !history.getFirst().reference().sequence().equals(Long.toString(start.sequence()))) {
+            state = "REPORT_UNAVAILABLE";
+        } else if (start.configurationRevision() != task.revision()) state = "DEFINITION_CHANGED";
+        else state = history.getFirst().scope();
+        return new Result(state, id, choices, truncated, run, history);
+    }
+
+    private static boolean covers(ViewCatalogService.HealthTarget target, ValidationTaskSpec spec) {
+        var location = target.view().location();
+        return spec.pipelineId().equals(target.view().pipelineId()) && spec.mappings().stream().anyMatch(mapping ->
+                mapping.outputId().equals(target.element()) && mapping.target().sourceId().equals(location.storeId())
+                && mapping.target().table().equals(location.collection())
+                && (mapping.target().database() == null || mapping.target().database().equals(location.database())));
+    }
+
+    static Run project(ViewCatalogService.HealthTarget target, ValidationTaskStore.Snapshot task,
+                       ValidationReports.Snapshot row) {
+        var spec = row.specification();
+        if (!covers(target, spec.task())) return null;
+        var binding = ViewHealthReportScope.resolve(target.view(), target.element(), task.task(), task.comparison(), row);
+        if (binding.state() == ViewHealthReportScope.State.UNRELATED) return null;
+        var mapping = binding.mappingId();
+        var count = row.counts().stream().filter(c -> c.mappingId().equals(mapping)
+                && c.outputId().equals(target.element())).findFirst().orElse(null);
+        // A retained count is an observation index size, never a confirmed discrepancy count.
+        boolean scoped = mapping != null && spec.method() != ValidationMethod.COUNT && spec.task().mappings().size() == 1;
+        return new Run(ValidationReportService.reference(row.reference()), spec.method().name(),
+                Long.toString(spec.task().mappingRevision()), row.terminal() == null ? null : row.terminal().name(),
+                row.stopReason() == null ? null : row.stopReason().name(), ValidationReportService.window(row.window()),
+                binding.state().name(), mapping, count == null ? null : Long.toString(count.sourceCount()),
+                count == null ? null : Long.toString(count.targetCount()), scoped ? Long.toString(row.rootCount()) : null);
+    }
+}
