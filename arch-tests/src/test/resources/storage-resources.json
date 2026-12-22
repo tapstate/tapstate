@@ -2084,14 +2084,14 @@
     {
       "id": "mongo.cache.srs_replica_rows",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "sr_*"
       ],
-      "responsibility": "Store the complete current rows for one Source, resolved capture binding and qualified table in a fixed short collection.",
+      "responsibility": "Store the complete current rows for one Source, resolved capture binding and qualified table in a fixed short collection. A source-marked zero date or datetime retains its original text in the replica.",
       "writers": [
         "io.tapstate.runtime.srs.SrsReplicaJob"
       ],
@@ -2102,6 +2102,8 @@
       "consistency": "srs-replica-rows",
       "growth": "One collection per replica named with sr_ and 26 lowercase Base32 characters. Capacity scales with complete rows, row identities and indexes for declared lookups. Rebuild reuses the same collection.",
       "evidence": [
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/NestRollupFieldsCdcIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
       ]
