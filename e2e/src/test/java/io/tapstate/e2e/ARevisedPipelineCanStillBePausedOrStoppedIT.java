@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.core.lifecycle.LifecycleError;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.IoError;
@@ -82,6 +83,19 @@ class ARevisedPipelineCanStillBePausedOrStoppedIT {
             String editedHash = control.contentHash(PIPELINE);
             assertThat(editedHash).isNotEqualTo(originalHash);
             assertThat(configuration.intents().load(PIPELINE)).contains(started);
+
+            if (initialState == PipelineState.FAILED && verb == LifecycleVerb.PAUSE) {
+                var response = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE + ":" + verb.id(),
+                        null, null, 409);
+                var refusal = ControlPlane.interpretRefusal(response.statusCode(), response.body(), "pausing " + PIPELINE);
+                assertThat(refusal.code()).isEqualTo(LifecycleError.ILLEGAL_TRANSITION.code());
+                assertThat(refusal.params()).containsEntry("from", initialState.name()).containsEntry("verb", verb.id());
+                assertThat(configuration.intents().load(PIPELINE)).contains(started);
+                assertThat(control.contentHash(PIPELINE)).isEqualTo(editedHash);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
+                assertThat(control.failureCode(PIPELINE)).contains("TS0450001");
+                return;
+            }
 
             try {
                 request(control, verb, purgeState);

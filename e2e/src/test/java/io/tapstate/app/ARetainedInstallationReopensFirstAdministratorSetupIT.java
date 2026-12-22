@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.web.client.RestClient;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -35,23 +36,42 @@ class ARetainedInstallationReopensFirstAdministratorSetupIT {
             mongo.start();
             var files = retainCompletedInstallation(mongo);
 
-            try (var context = new SpringApplicationBuilder(Bootstrap.class).run(
-                    "--spring.config.location=optional:classpath:/application.properties",
-                    "--tapstate.installation.require-credential=true",
-                    "--tapstate.installation.directory=" + files.directory(),
-                    "--tapstate.control.auth.jwt-secret=retained-installation-e2e-signing-key",
-                    "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
-                    "--tapstate.connectors.seed-dir=" + work.resolve("seeds"),
-                    "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
-                    "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR")) {
-                var port = ((WebServerApplicationContext) context).getWebServer().getPort();
-                var client = RestClient.create("http://127.0.0.1:" + port);
-                awaitFirstAdministratorEntry(client);
+            try (var context = start(files)) {
+                awaitFirstAdministratorEntry(context);
                 try (var database = MongoClients.create(mongo.getReplicaSetUrl("metadata"))) {
                     assertThat(database.getDatabase("metadata").getCollection("users").countDocuments()).isZero();
                 }
             }
         }
+    }
+
+    @Test
+    void aChangedHistoryRetentionStillAllowsFirstAdministratorSetupOnAnAlreadyPublishedCache() {
+        try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))) {
+            ContainerLabels.configure(mongo);
+            mongo.start();
+            var files = retainCompletedInstallation(mongo);
+            try (var first = start(files)) {
+                awaitFirstAdministratorEntry(first);
+            }
+            try (var reopened = start(files, "tapstate.metrics.history.retention=7d")) {
+                assertThat(reopened.getBean(MetricsHistoryProperties.class).getRetention()).isEqualTo(Duration.ofDays(7));
+                assertThat(reopened.getBean(StorageRoot.class).phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);
+                awaitFirstAdministratorEntry(reopened);
+            }
+        }
+    }
+
+    private ConfigurableApplicationContext start(InstallationFiles files, String... properties) {
+        return new SpringApplicationBuilder(Bootstrap.class).properties(properties).run(
+                "--spring.config.location=optional:classpath:/application.properties",
+                "--tapstate.installation.require-credential=true",
+                "--tapstate.installation.directory=" + files.directory(),
+                "--tapstate.control.auth.jwt-secret=retained-installation-e2e-signing-key",
+                "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
+                "--tapstate.connectors.seed-dir=" + work.resolve("seeds"),
+                "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
+                "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR");
     }
 
     private InstallationFiles retainCompletedInstallation(MongoDBContainer mongo) {
@@ -82,7 +102,9 @@ class ARetainedInstallationReopensFirstAdministratorSetupIT {
                 mongo.getReplicaSetUrl(database), database, null);
     }
 
-    private static void awaitFirstAdministratorEntry(RestClient client) {
+    private static void awaitFirstAdministratorEntry(ConfigurableApplicationContext context) {
+        var port = ((WebServerApplicationContext) context).getWebServer().getPort();
+        var client = RestClient.create("http://127.0.0.1:" + port);
         var entry = new AtomicReference<>();
         Await.until("first-administrator entry for the retained installation", Duration.ofSeconds(30), () -> {
             var response = client.get().uri("/auth/storage-entry").retrieve().body(Map.class);

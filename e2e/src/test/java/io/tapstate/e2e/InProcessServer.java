@@ -6,6 +6,7 @@ import io.tapstate.app.ObservationWorkerFixture;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
@@ -693,6 +694,30 @@ final class InProcessServer implements ServerHandle {
         for (org.springframework.context.ApplicationContext owner = candidate; owner != null; owner = owner.getParent())
             if (owner == context) return true;
         return false;
+    }
+
+    /** Interleave one real write after the first inventory read, leaving any recheck untouched. */
+    AutoCloseable afterStartInventory(String pipeline, Runnable action) throws ReflectiveOperationException {
+        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var tracking = business.getBean(ArtifactStore.class);
+        var delegate = tracking.getClass().getDeclaredField("delegate");
+        delegate.setAccessible(true);
+        var original = delegate.get(tracking);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var observed = java.lang.reflect.Proxy.newProxyInstance(ArtifactStore.class.getClassLoader(),
+                new Class<?>[]{ArtifactStore.class}, (proxy, method, args) -> {
+                    Object result;
+                    try { result = method.invoke(original, args); }
+                    catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                    if (method.getName().equals("runtimeStartInventory") && pipeline.equals(args[0])
+                            && armed.compareAndSet(true, false)) action.run();
+                    return result;
+                });
+        delegate.set(tracking, observed);
+        return () -> {
+            delegate.set(tracking, original);
+            if (armed.get()) throw new AssertionError("No inventory read for " + pipeline);
+        };
     }
 
     AutoCloseable afterExplainObservation(Runnable action) throws ReflectiveOperationException {

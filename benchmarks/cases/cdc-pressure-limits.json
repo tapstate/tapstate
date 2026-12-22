@@ -442,10 +442,11 @@
         "connector_sha256": "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4",
         "connectors": {},
         "database_conditions": {
-          "batch_size": 32,
+          "batch_size": 96,
           "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
+          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
           "string_base_lengths": {
             "dimensions": 83,
             "facts": 80
@@ -459,15 +460,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 944,
-      "recovery_ms": 2045,
+      "lag_events_per_input": 1055,
+      "recovery_ms": 3848,
       "reference": {
-        "code_sha": "797bff758c5bdb35c609fe90cf854c55fddb84d9",
+        "code_sha": "6fc087ecb6dd94dffc00ebaa77fe5b3913bf2c44",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 48275381411
+          "run_id": 49981609203
         },
-        "manifest_sha256": "5294dd99d64a37d92d2d3374dd782aff1cc863441b566a68446caca15539fb9b"
+        "manifest_sha256": "fb8c1aa1b9e5c534cd3bbb744e6aea6f3fe3abd15c21454b2e9caf17c698178b"
       }
     },
     "join.live.hot-update.standard@2/hot/fb08b788f014ea7f7e156b9ff23a4e3e3850fc82a105821ee19551f437a6698e": {

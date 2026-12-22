@@ -587,16 +587,20 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         loadBusinessScope(expected);
     }
 
-    void prepareClusterRecoveryStorage(CachePreparation original, Runnable active,
+    void prepareClusterRecoveryStorage(CachePreparation original, Runnable active, boolean retainedStartup,
             java.util.function.Function<String, MongoCacheClusterRecoveryPreparation.Page> configuration) {
         Runnable guard = () -> { businessActive(); active.run(); };
-        new MongoCacheClusterRecoveryPreparation(client, database, original, rateRetention, guard).prepare(configuration);
+        new MongoCacheClusterRecoveryPreparation(client, database, original, rateRetention, guard).prepare(configuration, retainedStartup);
     }
 
-    void prepareLegacyClusterRecoveryInputs(CachePreparation original, String validationOperation, Runnable active) {
+    /** Only the first observation counts. A concurrent publication still belongs to the upgrade path. */
+    boolean prepareLegacyClusterRecoveryInputs(CachePreparation original, String validationOperation, Runnable active) {
         var schema = clusterRecoverySchema();
-        if (schema == null || schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)
-                || MongoCacheClusterRecoveryPreparation.published(schema)) return;
+        if (MongoCacheClusterRecoveryPreparation.published(schema)) {
+            MongoCacheClusterRecoveryPreparation.requireMarker(schema, original.businessScope(), "READY");
+            return true;
+        }
+        if (schema == null || schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)) return false;
         try {
             if (validationOperation != null) resumeValidationSchema(original, validationOperation);
             verifyStoppedBusiness(original);
@@ -615,6 +619,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             MongoCacheClusterRecoveryPreparation.requireMarker(current, original.businessScope(),
                     MongoCacheClusterRecoveryPreparation.published(current) ? "READY" : "PREPARING");
         }
+        return false;
     }
 
     private Document clusterRecoverySchema() {
