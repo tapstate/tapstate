@@ -2024,7 +2024,8 @@ class ManagedMongoStoreIsolationIT {
                 var sources = new java.util.LinkedHashMap<String,SourceResource>();
                 var table = new SourceTable("orders", List.of(new SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64)), List.of("id"), List.of());
                 for (String id : List.of("shared_source", "direct_source")) {
-                    var source = new SourceResource(id, null, "mongodb", Map.of("uri", uri(user, masterDb)), SourceMode.SNAPSHOT,
+                    var mode = id.equals("shared_source") ? SourceMode.CDC : SourceMode.SNAPSHOT;
+                    var source = new SourceResource(id, null, "mongodb", Map.of("uri", uri(user, masterDb)), mode,
                             List.of(TableRef.literal("orders")), null, null);
                     configuration.artifacts().create(source); sources.put(id, source);
                     cache.schemas(business, () -> {}).save(new DiscoveredSourceModel(id, "mongodb", 1, new SourceModel(List.of(table))));
