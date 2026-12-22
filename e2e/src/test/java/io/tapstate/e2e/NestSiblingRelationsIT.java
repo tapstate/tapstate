@@ -1,0 +1,94 @@
+package io.tapstate.e2e;
+
+import org.bson.Document;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** SQL evaluates each sibling against its own parent column, preserving duplicate contributions. */
+class NestSiblingRelationsIT {
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void siblingsKeepIndependentMembershipsAcrossRestart(Tiers tier, @TempDir Path directory) throws Exception {
+        checkSiblings(tier, directory, false);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void explicitLocalKeysSurvivePublicationAndRestart(Tiers tier, @TempDir Path directory) throws Exception {
+        checkSiblings(tier, directory, true);
+    }
+
+    private void checkSiblings(Tiers tier, Path directory, boolean legacy) throws Exception {
+        try (var test = new NestRelationFixture(tier, directory)) {
+            test.seed();
+            test.sql("INSERT INTO customers VALUES ('U2')");
+            test.sql("INSERT INTO accounts VALUES ('10001','U2',NULL),('001','U2',10002)");
+            test.sql("INSERT INTO transactions VALUES ('T3','10001'),('T4','1'),('T5','001'),('T6',NULL)");
+            test.sql("INSERT INTO cards VALUES ('K3',10003),('K4',10003),('K5',NULL)");
+            test.prepare("customers, accounts, transactions, cards");
+            String definition = NestRelationFixture.example("customer_documents");
+            if (legacy) {
+                for (String field : List.of("account_id", "reference_id", "card_id")) {
+                    definition = definition.replace("key: [" + field + "]", "arrayKey: [" + field + "]");
+                }
+            }
+            var preview = test.publish("customer_documents", "customers", definition, true);
+            String published = test.control.artifact("customer_documents").orElseThrow().canonicalForm();
+            if (legacy) assertThat(published).contains("arrayKey");
+            else assertThat(published).doesNotContain("arrayKey");
+            test.landed(4);
+            check(test, preview);
+            check(test, test.rows());
+            test.change("accounts", "UPDATE accounts SET account_key=10002 WHERE account_id='A001'", "U1");
+            check(test, test.rows());
+            test.change("accounts", "INSERT INTO accounts VALUES ('A003','U2',10001)", "U2");
+            check(test, test.rows());
+            test.restart();
+            assertThat(test.control.artifact("customer_documents").orElseThrow().canonicalForm()).isEqualTo(published);
+            test.change("accounts", "UPDATE accounts SET account_key=10003 WHERE account_id='A001'", "U1");
+            check(test, test.rows());
+            test.change("cards", "UPDATE cards SET account_key=10001 WHERE card_id='K3'", "U1", "U2");
+            check(test, test.rows());
+        }
+    }
+
+    private static void check(NestRelationFixture test, List<?> rows) throws SQLException {
+        assertThat(rows).hasSize(2);
+        for (var customer : test.query("SELECT customer_id FROM customers")) {
+            var id = customer.getString("customer_id");
+            var doc = unique(rows, "customer_id", id);
+            var accounts = test.query("SELECT * FROM accounts WHERE customer_id=?", id);
+            var actual = (List<?>) doc.get("accounts");
+            assertThat(actual).hasSize(accounts.size());
+            for (var account : accounts) {
+                var key = account.getString("account_id");
+                var item = unique(actual, "account_id", key);
+                checkIds(item, "transactions", "reference_id",
+                        test.query("SELECT reference_id FROM transactions WHERE account_id=?", key));
+                checkIds(item, "cards", "card_id",
+                        test.query("SELECT card_id FROM cards WHERE account_key=?", account.get("account_key")));
+            }
+        }
+    }
+
+    static Map<?, ?> unique(List<?> rows, String field, String id) {
+        var matches = rows.stream().map(row -> (Map<?, ?>) row).filter(row -> id.equals(row.get(field))).toList();
+        assertThat(matches).as("%s=%s in %s", field, id, rows).hasSize(1);
+        return matches.getFirst();
+    }
+
+    static void checkIds(Map<?, ?> row, String path, String key, List<Document> expected) {
+        assertThat((List<?>) row.get(path)).as("%s in %s", path, row).isNotNull();
+        var ids = ((List<?>) row.get(path)).stream().map(item -> (String) ((Map<?, ?>) item).get(key)).toList();
+        assertThat(ids).as("%s in %s", path, row)
+                .containsExactlyInAnyOrderElementsOf(expected.stream().map(doc -> doc.getString(key)).toList());
+    }
+}

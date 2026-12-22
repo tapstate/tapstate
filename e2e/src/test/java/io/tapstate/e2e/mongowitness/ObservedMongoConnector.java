@@ -122,6 +122,11 @@ public final class ObservedMongoConnector implements TapConnector {
                     backlog != null || unionLatency != null));
             return;
         }
+        Path roots = witnessPath("mongo-root-writes.txt");
+        if (roots != null) {
+            functions.supportWriteRecord(WriteTableWitness.roots(roots, functions.getWriteRecordFunction()));
+            return;
+        }
         Path permit = witnessPath("mongo-write-permit-path.txt");
         if (permit != null) {
             var write = functions.getWriteRecordFunction();
@@ -203,7 +208,7 @@ public final class ObservedMongoConnector implements TapConnector {
         }
     }
 
-    private static void awaitTailRelease(Path hold) throws IOException, InterruptedException {
+    static void awaitTailRelease(Path hold) throws IOException, InterruptedException {
         if (!Files.exists(hold)) return;
         try (var changes = hold.getFileSystem().newWatchService()) {
             hold.toAbsolutePath().getParent().register(changes, StandardWatchEventKinds.ENTRY_DELETE);

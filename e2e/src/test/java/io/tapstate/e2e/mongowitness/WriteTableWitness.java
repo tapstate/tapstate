@@ -1,5 +1,8 @@
 package io.tapstate.e2e.mongowitness;
 
+import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
 
 import java.nio.file.Files;
@@ -10,6 +13,41 @@ import java.util.TreeSet;
 /** Observes the call boundary without replacing the connector or changing any argument. */
 public final class WriteTableWitness {
     private WriteTableWitness() {}
+
+    /** Record every offered key, including retries that write the same value. */
+    static WriteRecordFunction roots(Path file, WriteRecordFunction delegate) {
+        return (context, events, table, consumer) -> {
+            if (!java.util.Set.of("roots", "cases", "customers").contains(table.getId())) {
+                delegate.writeRecord(context, events, table, consumer);
+                return;
+            }
+            var batch = new StringBuilder();
+            Path hold = file.resolveSibling("hold");
+            boolean blocked = false;
+            for (var event : events) {
+                var row = switch (event) {
+                    case TapInsertRecordEvent insert -> insert.getAfter();
+                    case TapUpdateRecordEvent update -> update.getAfter();
+                    case TapDeleteRecordEvent delete -> delete.getBefore();
+                    default -> throw new AssertionError(event.getClass());
+                };
+                Object key = row.containsKey("hospital_code")
+                        ? row.get("hospital_code") + "/" + row.get("case_no")
+                        : row.getOrDefault("customer_id", row.get("id"));
+                if (key == null) throw new AssertionError("Missing root key on " + table.getId());
+                if (Files.exists(hold) && Files.readString(hold).equals(key.toString())) blocked = true;
+                batch.append(table.getId()).append(":").append(key).append('\n');
+            }
+            synchronized (WriteTableWitness.class) {
+                Files.writeString(file, batch, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
+            if (blocked) {
+                Files.writeString(file.resolveSibling("blocked"), Long.toString(ProcessHandle.current().pid()));
+                ObservedMongoConnector.awaitTailRelease(hold);
+            }
+            delegate.writeRecord(context, events, table, consumer);
+        };
+    }
 
     public static WriteRecordFunction record(Path file, WriteRecordFunction delegate) {
         return (context, events, table, consumer) -> {
