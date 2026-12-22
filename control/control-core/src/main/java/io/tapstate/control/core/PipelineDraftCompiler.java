@@ -2000,8 +2000,14 @@ public final class PipelineDraftCompiler {
         return stepId == null ? node.id() : stepId;
     }
 
-    static String authoringStepNode(PipelineDraft draft, String step) {
+    static String authoringNode(PipelineDraft draft, PipelineResource previous, ValidationDiagnostic diagnostic) {
         if (draft.graph() == null) return null;
+        if (diagnostic.params().get("node") instanceof String binding) {
+            return graphSourceBindings(draft, draft.graph(), previous).entrySet().stream()
+                    .filter(entry -> entry.getValue().binding().equals(binding))
+                    .map(Map.Entry::getKey).findFirst().orElse(null);
+        }
+        Object step = diagnostic.params().get("step");
         return draft.graph().nodes().stream()
                 .filter(node -> isGraphTransform(node) && graphStepId(node).equals(step))
                 .map(PipelineDraft.Node::id).findFirst().orElse(null);

@@ -332,14 +332,15 @@ public final class PipelineDraftService {
     /** Checks the exact saved revision or a transient editor candidate against stored definitions. */
     public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate) {
         PipelineDraft draft = modelCandidate(pipelineId, revision, candidate);
-        PipelineResource definition = compile(pipelineId, draft, requireMatchingExistingPipeline(draft));
+        PipelineResource previous = requireMatchingExistingPipeline(draft);
+        PipelineResource definition = compile(pipelineId, draft, previous);
         if (validation == null) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
         }
-        var checked = validation.checkDraftDefinition(definition);
+        var checked = validation.checkDraftDefinition(definition, previous);
         var findings = checked.findings().stream().map(diagnostic -> new ConfigurationFinding(diagnostic,
-                PipelineDraftCompiler.authoringStepNode(draft, (String) diagnostic.params().get("step")))).toList();
+                PipelineDraftCompiler.authoringNode(draft, previous, diagnostic))).toList();
         return new ConfigurationCheck(checked.dependencyVersions(), findings);
     }
 

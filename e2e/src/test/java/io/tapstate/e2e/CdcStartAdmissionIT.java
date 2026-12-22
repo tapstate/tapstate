@@ -94,6 +94,16 @@ class CdcStartAdmissionIT {
                 assertThat(refusedPublication).containsEntry("code", findings.getFirst().getString("code"))
                         .containsEntry("params", findings.getFirst().get("params"));
 
+                var typed = Map.of("id", flow, "sources", List.of("draft_source"),
+                        "settings", Map.of("readMode", "cdc_only"),
+                        "transforms", List.of(Map.of("id", "expanded", "type", "unwind", "from", List.of(TABLE),
+                                "path", "items", "includeArrayIndex", "ordinal", "elementType", "string")),
+                        "serve", Map.of("from", "expanded", "sync", List.of(
+                                Map.of("id", "sink", "source", "target", "writeMode", "append"))));
+                assertSameConflict(control.sourceRequest("POST", "/api/pipelines", typed, null, 400).body(),
+                        refusedPublication);
+                control.sourceRequest("GET", "/api/pipelines/" + flow, null, null, 404);
+
                 control.sourceRequest("PUT", draftPath, upsert, "\"1\"", 200);
                 control.sourceRequest("POST", draftPath + ":preview",
                         Map.of("revision", 1, "configurationCheck", true, "candidate", upsert), null, 412);
@@ -114,6 +124,24 @@ class CdcStartAdmissionIT {
                 assertThat(control.pipelineDraft(flow).orElseThrow()).containsEntry("publishedDraftRevision", 2L)
                         .containsEntry("publishedArtifactHash", hash);
 
+                assertSameConflict(control.sourceRequest("PUT", "/api/pipelines/" + flow, typed,
+                        "\"" + hash + "\"", 400).body(), refusedPublication);
+                var workspace = Files.createDirectory(directory.resolve("apply"));
+                var yaml = pipeline(flow, "draft_source").replace("source: target, write_mode: upsert",
+                        "id: sink, source: target, write_mode: append");
+                var batch = Map.of("flow.tap.yml", yaml, "target.tap.yml", target(storage),
+                        "source.tap.yml", endpoint("draft_source", "NONE", recording, false) + "srs: { enabled: false }\n");
+                var refusedApply = control.applyExpectingRefusal(batch);
+                assertThat(refusedApply.code()).isEqualTo(refusedPublication.getString("code"));
+                assertThat(refusedApply.params()).isEqualTo(refusedPublication.get("params"));
+                for (var entry : batch.entrySet()) Files.writeString(workspace.resolve(entry.getKey()), entry.getValue());
+                var cli = CliOnce.runWithPassword(storage.password(),
+                        List.of("-Duser.home=" + Files.createDirectory(directory.resolve("home"))),
+                        "-c", server.baseUrl().toString(), "-u", storage.username(), "apply", workspace.toString());
+                assertThat(cli.exitCode()).isEqualTo(1);
+                assertThat(cli.stdout() + cli.stderr()).contains(refusedApply.code(), "expanded", "sink", "upsert")
+                        .doesNotContain(probeSecret(recording));
+
                 var publishedDraft = control.pipelineDraft(flow).orElseThrow();
                 long currentRevision = ((Number) publishedDraft.get("revision")).longValue();
                 control.sourceRequest("PUT", draftPath, append, "\"" + currentRevision + "\"", 200);
@@ -127,6 +155,11 @@ class CdcStartAdmissionIT {
                 System.clearProperty(recording + ".reader");
             }
         }
+    }
+
+    private static void assertSameConflict(String body, Document publication) {
+        assertThat(Document.parse(body)).containsEntry("code", publication.getString("code"))
+                .containsEntry("params", publication.get("params"));
     }
 
     private static Map<String, Object> unwindDraft(String id, String mode) {

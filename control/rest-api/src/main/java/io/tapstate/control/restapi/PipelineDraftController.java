@@ -164,9 +164,19 @@ class PipelineDraftController {
         var rendered = ApiError.render(diagnostic.code(), diagnostic.params(), Map.of(),
                 catalog, ApiExceptionHandler.requestLocale());
         Map<String, Object> subject = new LinkedHashMap<>();
-        subject.put("step", diagnostic.params().get("step"));
-        subject.put("target", diagnostic.params().get("sync"));
-        subject.put("path", diagnostic.params().get("path"));
+        if (diagnostic.params().containsKey("source")) {
+            subject.put("source", diagnostic.params().get("source"));
+            subject.put("node", diagnostic.params().get("node"));
+            subject.put("operator", diagnostic.params().get("operator"));
+        } else if (diagnostic.params().containsKey("policy")) {
+            subject.put("step", diagnostic.params().get("step"));
+            subject.put("target", diagnostic.params().get("target"));
+            subject.put("path", "on_full_load");
+        } else {
+            subject.put("step", diagnostic.params().get("step"));
+            subject.put("target", diagnostic.params().get("sync"));
+            subject.put("path", diagnostic.params().get("path"));
+        }
         if (finding.nodeId() != null) subject.put("nodeId", finding.nodeId());
         var response = rendered.fields();
         response.put("subject", subject);

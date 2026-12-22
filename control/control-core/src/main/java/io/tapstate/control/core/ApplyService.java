@@ -2,6 +2,8 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.AggregateErrorDefinitions;
+import io.tapstate.core.common.CaptureErrorDefinitions;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.StoreErrorDefinitions;
 import io.tapstate.core.common.TapstateErrorCode;
@@ -15,6 +17,7 @@ import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.NestTopologyRules;
 import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.RowExpressionTypeRules;
+import io.tapstate.core.dsl.SharedReplicaInputs;
 import io.tapstate.core.dsl.TargetConnectorRules;
 import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
@@ -525,7 +528,7 @@ public final class ApplyService {
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
         prepared.stream().map(PreparedArtifact::resource).filter(PipelineResource.class::isInstance)
                 .map(PipelineResource.class::cast)
-                .forEach(pipeline -> io.tapstate.core.dsl.SharedReplicaInputs.requireSharedReading(pipeline, candidateById));
+                .forEach(pipeline -> SharedReplicaInputs.requireSharedReading(pipeline, candidateById));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
@@ -917,8 +920,14 @@ public final class ApplyService {
 
     record DraftDefinitionCheck(Map<String, String> dependencyVersions, List<ValidationDiagnostic> findings) {}
 
+    private static final Set<String> DRAFT_CONFIGURATION_CONFLICTS = Set.of(
+            DslError.UNWIND_NEEDS_AN_UPSERT_TARGET.code(),
+            AggregateErrorDefinitions.REBUILD_NEEDS_CLEAR.code(),
+            CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED.code(),
+            CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED.code());
+
     /** Uses the authored dependency slice without deriving schemas or requesting runtime proof. */
-    DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline) {
+    DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline, PipelineResource previous) {
         var dependencies = store.draftPublicationInventory(pipeline)
                 .map(ArtifactStore.ReadableInventory::resources)
                 .orElseGet(() -> readDraftDependencies(pipeline));
@@ -932,12 +941,20 @@ public final class ApplyService {
             if (!resource.id().equals(pipeline.id())) versions.put(resource.id(), storedHash(resource));
         }
         try {
-            Workspace.of(inputs);
+            var workspace = Workspace.of(inputs);
+            Map<String, SourceResource> sources = new LinkedHashMap<>();
+            Map<String, Resource> definitions = new LinkedHashMap<>();
+            for (Resource resource : workspace.resources()) {
+                definitions.put(resource.id(), resource);
+                if (resource instanceof SourceResource source) sources.put(source.id(), source);
+            }
+            var effective = withOwnSrsSwitches(pipeline, sources, previous);
+            SharedReplicaInputs.requireSharedReading(effective, definitions);
             return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
-        } catch (DslException refusal) {
-            if (refusal.code() != DslError.UNWIND_NEEDS_AN_UPSERT_TARGET) throw refusal;
-            return new DraftDefinitionCheck(Map.copyOf(versions),
-                    List.of(new ValidationDiagnostic(refusal.code().code(), refusal.args())));
+        } catch (TapstateException refusal) {
+            String code = refusal.code().code();
+            if (!DRAFT_CONFIGURATION_CONFLICTS.contains(code)) throw refusal;
+            return new DraftDefinitionCheck(Map.copyOf(versions), List.of(new ValidationDiagnostic(code, refusal.args())));
         }
     }
 
