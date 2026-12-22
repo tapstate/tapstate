@@ -52,6 +52,14 @@ public final class HeapNestStores {
             return this;
         }
 
+        @Override public NestStore<NestMember> forMembers(NestVertex root) {
+            return shared("members|" + root.mapName());
+        }
+
+        @Override public NestStore<Set<Object>> forLinks(NestVertex root) {
+            return shared("links|" + root.mapName());
+        }
+
         /** Fresh per ask: a resolver reads and writes only its own keys, so nothing depends on sharing. */
         @Override
         public NestStore<ResolverState> forResolver(NestVertex vertex) {

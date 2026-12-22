@@ -26,7 +26,7 @@ import java.util.Set;
 final class RootMoveDispatcher extends AbstractProcessor implements Staged {
     private StageTimer timer = StageTimer.none(Stage.NEST);
     private static final int CAPACITY = DrainFolding.MAX_KEYS_HELD;
-    private record Row(Envelope event, List<Object> from, List<Object> to) {
+    private record Row(Envelope event, List<Object> from, List<Object> to, Object payload) {
         boolean moves() { return !from.equals(to); }
         boolean conflicts(Set<List<Object>> keys) { return keys.contains(from) || keys.contains(to); }
     }
@@ -78,7 +78,9 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
 
     @Override protected boolean tryProcess(int ordinal, Object item) {
         if (!pump()) return false;
-        if (!(item instanceof Envelope event)) {
+        Object source = item instanceof Tuple2<?, ?> pair && pair.f1() instanceof NestMembership.Update update
+                && update.root() ? pair.f0() : item;
+        if (!(source instanceof Envelope event)) {
             if (!moving.isEmpty() || !waiting.isEmpty()) return false;
             return pass(item);
         }
@@ -87,7 +89,7 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
         if (waiting.size() + moving.size() >= CAPACITY) return false;
         List<Object> to = key(NestKeys.rowOf(event), event.src());
         List<Object> from = mayMove ? key(event.before(), event.src()) : to;
-        waiting.add(new Row(event, from, to));
+        waiting.add(new Row(event, from, to, item));
         pump();
         return true;
     }
@@ -142,11 +144,11 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
             }
             it.remove();
             offering = row;
-            arrival = row.event();
+            arrival = row.payload();
             if (row.moves()) {
                 var ticket = notices.reserve();
                 departure = Tuple2.tuple2(ticket, Tuple2.tuple2(row.from(), row.event()));
-                arrival = Tuple2.tuple2(ticket, row.event());
+                arrival = Tuple2.tuple2(ticket, row.payload());
                 moving.put(row, new Move(ticket, clock.millis()));
                 occupied.add(row.from());
                 occupied.add(row.to());

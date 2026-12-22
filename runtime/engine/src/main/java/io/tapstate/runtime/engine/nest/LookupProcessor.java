@@ -9,6 +9,7 @@ import com.hazelcast.jet.datamodel.Tuple2;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.PayloadBytes;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
 import io.tapstate.runtime.engine.LevelBounds;
@@ -16,6 +17,7 @@ import io.tapstate.runtime.engine.SettledPositions;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -79,9 +81,13 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     private final NestLookup lookup;
     private final NestBinding.ReplicaLookup replica;
     private final NestStore<Map<String, Object>> store;
-    private final NestStore<Set<Object>> references;
+    private final NestReferencePages references;
+    private Iterator<Object> members;
+    private Envelope waking;
+    private boolean firstWake;
+    private NestTouch offering;
     private final long referrersAllowed;
-    private final LevelBounds bounds;
+    private LevelBounds bounds;
     private final Queue<Object> outgoing = new ArrayDeque<>();
     private final Queue<FiledRow> filedRows = new ArrayDeque<>();
     // The highest position per chain among the rows this drain filed that woke nothing, folded as they are
@@ -101,9 +107,22 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         this.replica = replica;
         this.lookup = Objects.requireNonNull(lookup, "lookup");
         this.store = Objects.requireNonNull(store, "store");
-        this.references = Objects.requireNonNull(references, "references");
+        this.references = new NestReferencePages(Objects.requireNonNull(references, "references"));
         this.referrersAllowed = referrersAllowed;
         this.bounds = bounds;
+    }
+
+    static LookupProcessor bound(NestLookup lookup, NestStore<Map<String, Object>> rows,
+            NestStore<Set<Object>> references, long allowed, io.tapstate.runtime.engine.ChainAxes axes,
+            Map<Integer, List<String>> chains, NestBinding.ReplicaLookup replica) {
+        var processor = new LookupProcessor(lookup, rows, references, allowed, null, replica);
+        if (axes != null) processor.bounds = new LevelBounds(chains, axes, processor::lowestHeld);
+        return processor;
+    }
+
+    private SourceOrder lowestHeld(String chain) {
+        var held = waking == null ? null : waking.positions().get(chain);
+        return held == null ? null : held.order();
     }
 
     /** Resolves where this vertex writes down what killed it; see {@link NestFailureRecording}. */
@@ -262,7 +281,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
                 if (!flush()) return;
                 continue;
             }
-            Map<Object, Set<Object>> buckets;
+            Map<List<Object>, NestReferencePages.Range> buckets;
             if (filedRows.isEmpty()) {
                 buckets = fileRows(inbox);
             } else {
@@ -285,7 +304,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         flush();
     }
 
-    private Map<Object, Set<Object>> fileRows(Inbox inbox) {
+    private Map<List<Object>, NestReferencePages.Range> fileRows(Inbox inbox) {
         List<RowArrival> arrivals = nextRows(inbox);
         Map<Object, Map<String, Object>> states = new LinkedHashMap<>();
         for (RowArrival arrival : arrivals) {
@@ -302,7 +321,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         firstFilings.removeAll(store.loadAll(states.keySet()).keySet());
         List<FiledRow> batch = arrivals.stream().map(arrival -> new FiledRow(
                 arrival.event(), arrival.key(), firstFilings.contains(arrival.key()))).toList();
-        Map<Object, Set<Object>> buckets = referencesFor(batch);
+        Map<List<Object>, NestReferencePages.Range> buckets = referencesFor(batch);
         // A partial durable write failure leaves every input queued and publishes no positions.
         store.saveAll(states, firstFilings);
         filedRows.addAll(batch);
@@ -329,10 +348,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
 
     private record RowArrival(Envelope event, List<Object> key) { }
 
-    private Map<Object, Set<Object>> referencesFor(Collection<FiledRow> rows) {
-        Set<Object> keys = new LinkedHashSet<>();
-        for (FiledRow row : rows) if (!matchesNothing(row.key())) keys.addAll(bucketsOf(row.key()));
-        return references.loadAll(keys);
+    private Map<List<Object>, NestReferencePages.Range> referencesFor(Collection<FiledRow> rows) {
+        Set<List<Object>> keys = new LinkedHashSet<>();
+        for (FiledRow row : rows) if (!matchesNothing(row.key())) keys.add(row.key());
+        return references.count(keys);
     }
 
     /** Input envelopes remain in the inbox until their durable writes and ordered wakes have completed. */
@@ -341,8 +360,10 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     /** Drains queued wakes and settlements even when no further row arrives after backpressure. */
     @Override
     public boolean tryProcess() {
-        sayWhatOwesNothing();
-        return flush();
+        return failures.recording(() -> {
+            sayWhatOwesNothing();
+            return flush();
+        });
     }
 
     @Override
@@ -442,78 +463,22 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         wake(key, event, firstFiling);
     }
 
-    /**
-     * Tells every row recorded as pointing at {@code key} that it has changed, addressed by that row's own
-     * identity so the word climbs to its document the way the row itself would.
-     *
-     * <p>Every bucket is asked for in one request rather than one at a time. Which of them hold anything is
-     * not knowable without asking - an empty bucket is never written - so the choice is between one round
-     * trip and as many as there are buckets, and the second turns a generous bucket count into a cost paid
-     * on every single edit.
-     *
-     * <p><b>What one later edit costs downstream is not softened anywhere, deliberately.</b> Each row woken
-     * after its first filing is a document re-drawn and written out whole, so one edit to a row a hundred
-     * thousand documents name is a hundred thousand documents rewritten. <b>The throttle does not help and
-     * must not be assumed to:
-     * its window is opened per document</b>, and the documents woken by one edit are a different document
-     * each - every one of them with no window open and nothing to fold with, so a hundred thousand windows
-     * open and a hundred thousand documents go. The three ways to soften it were each considered and each
-     * gives up something worse - folding across documents means gathering whole documents into one place;
-     * sending only the changed field means every sink downstream has to apply field-level edits; not
-     * propagating at all is the behaviour this whole direction exists to fix. So the only thing bounding
-     * this is the ceiling on how many rows may point at one, which fails the job outright rather than
-     * letting it quietly grind: what is being refused there is the rewrite, not the storage. A first filing
-     * is marked separately only because a document crossing behind its store write can already contain it.
-     *
-     * <p><b>That ceiling is weighed here, and it costs nothing to weigh.</b> Every bucket is in hand
-     * already and every identity in them is about to be walked, so counting them first is a second walk
-     * over what is on the heap rather than a second reach into the state layer - which is what lets the
-     * limit sit on the edit that pays for it rather than on the arrival of each row that registers, where
-     * it would have cost a read of every bucket per row of the pointing stream.
-     */
     private void wake(List<Object> key, Envelope event, boolean firstFiling) {
-        wake(key, event, firstFiling, references.loadAll(bucketsOf(key)));
+        wake(key, event, firstFiling, references.count(List.of(key)));
     }
 
     private void wake(List<Object> key, Envelope event, boolean firstFiling,
-            Map<Object, Set<Object>> prefetched) {
-        List<Set<Object>> buckets = new ArrayList<>();
-        for (Object bucketKey : bucketsOf(key)) {
-            Set<Object> bucket = prefetched.get(bucketKey);
-            if (bucket != null) buckets.add(bucket);
-        }
-        long referrers = 0;
-        for (Set<Object> bucket : buckets) {
-            referrers += bucket.size();
-        }
-        // Before the words are built rather than after, so a row past the limit allocates none of the queue
-        // it was about to throw away. Only that: they would not have gone out either way, since an
-        // exception leaves before the flush that empties this queue - so nothing observes the ordering, and
-        // no case here asserts it.
-        NestLimits.refuseFanout(lookup, key, referrers, referrersAllowed);
-        if (referrers == 0) {
-            // Filed, and owed to nobody: no document names this row, so no record downstream will ever
-            // carry where it sat. Kept until the drain ends, where the drain's are said in one word.
+            Map<List<Object>, NestReferencePages.Range> counts) {
+        var range = counts.get(key);
+        if (range == null || range.count() == 0) {
             SettledPositions.fold(owingNothing, event.positions());
             return;
         }
-        for (Set<Object> bucket : buckets) {
-            for (Object referrer : bucket) {
-                outgoing.add(new NestTouch(
-                        referrer, event.ts(), event.positions(), false, firstFiling));
-            }
-        }
+        NestLimits.refuseFanout(lookup, key, range.count(), referrersAllowed);
+        members = references.members(key, range);
+        waking = event;
+        firstWake = firstFiling;
     }
-
-    /** Every bucket one identity's referrers are spread over, to be asked for in one request. */
-    private static Collection<Object> bucketsOf(List<Object> key) {
-        Collection<Object> buckets = new ArrayList<>(NestLookup.BUCKETS);
-        for (int bucket = 0; bucket < NestLookup.BUCKETS; bucket++) {
-            buckets.add(NestLookup.bucketKey(key, bucket));
-        }
-        return buckets;
-    }
-
 
     /**
      * Records that {@code row} points at what its reference columns name - or, where the row has been
@@ -538,12 +503,12 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             return;
         }
         List<Object> referrer = NestKeys.valuesOf(row, lookup.referrerIdentity(), lookup.mapName());
-        Object bucket = NestLookup.bucketKey(referenced, NestLookup.bucketOf(referrer));
+        var bucket = NestLookup.bucketKey(referenced, NestLookup.bucketOf(referrer));
         if (NestKeys.isDeletion(event)) {
             references.remove(bucket, referrer);
             return;
         }
-        references.add(bucket, referrer);
+        references.addAll(Map.of(bucket, Set.of(referrer)));
         if (filed.contains(referenced)) {
             tellItWhatItMissed(referrer, event);
         }
@@ -700,6 +665,11 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         if (bounds == null || ordinal != ROWS) {
             return true;
         }
+        // An active page owns this input until its last offer succeeds. Observe the
+        // promise now so the quiet tail can release it without a second upstream marker.
+        if (waking != null) {
+            return bounds.advance(ordinal, watermark, outgoing::offer);
+        }
         // Ahead of the flush, so a drain that stopped early on a full outbox still says what it filed
         // before the bound that covers it goes past. Without this the word waits for the next row of a
         // stream that may have gone quiet, which is exactly the stream this is for.
@@ -721,12 +691,25 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
     }
 
     private boolean flush() {
+        // Keep the exact refused item, and freeze all bucket mutations between count and drain.
+        while (waking != null) {
+            if (offering == null) {
+                if (!members.hasNext()) {
+                    members = null;
+                    waking = null;
+                    break;
+                }
+                offering = new NestTouch(members.next(), waking.ts(), waking.positions(), false, firstWake);
+            }
+            if (!tryEmit(offering)) return false;
+            offering = null;
+        }
         while (!outgoing.isEmpty()) {
             if (!tryEmit(outgoing.peek())) {
                 return false;
             }
             outgoing.poll();
         }
-        return true;
+        return bounds == null || bounds.release(this::tryEmit);
     }
 }

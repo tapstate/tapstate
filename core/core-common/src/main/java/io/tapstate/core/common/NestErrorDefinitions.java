@@ -104,6 +104,12 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition ROOT_DELETE_UNPROVEN =
             DEFINITIONS.define(41, Severity.ERROR, Set.of("node"));
 
+    public static final ProductErrorDefinition ROW_KEY_COLLISION =
+            DEFINITIONS.define(42, Severity.ERROR, Set.of("alias", "table", "path", "fields"));
+
+    public static final ProductErrorDefinition ELEMENT_KEY_COLLISION =
+            DEFINITIONS.define(43, Severity.ERROR, Set.of("alias", "table", "path", "fields"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

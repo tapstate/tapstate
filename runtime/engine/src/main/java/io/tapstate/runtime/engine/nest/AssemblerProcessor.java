@@ -818,6 +818,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         return this;
     }
 
+    private Map<List<String>, NestLocalKey> localKeys = Map.of();
+
+    AssemblerProcessor withLocalKeys(Map<List<String>, NestLocalKey> keys) {
+        localKeys = Map.copyOf(keys);
+        return this;
+    }
+
     AssemblerProcessor withReplicaSnapshotRows(NestBinding.ReplicaSnapshotRows snapshotRows) {
         replicaSnapshotRows = snapshotRows;
         retainedChildKeys.clear();
@@ -831,6 +838,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (branch.lookup() != null) continue;
             var fields = new LinkedHashSet<>(snapshotRows.rowKey(branch.ordinal()));
             fields.addAll(branch.identity());
+            fields.addAll(branch.relation().rowKey());
             for (var child : snapshotBranches) {
                 if (child.parentPath().equals(branch.edge().pathId())) fields.addAll(child.parentFields());
             }
@@ -885,6 +893,14 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Map<String, Map<Object, Map<String, Object>>> leafReferences = null;
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
+                if (RootMoveAcks.payload(item) instanceof Tuple2<?, ?> membership
+                        && membership.f1() instanceof NestMembership.Update update) {
+                    if (!touched.isEmpty()) throw new IllegalStateException("membership input must settle one root at a time");
+                    acceptMembership(edge, item, (Envelope) membership.f0(), update);
+                    inbox.remove();
+                    if (!flush()) return;
+                    continue;
+                }
                 if (item instanceof NestSnapshotBatch batch) {
                     if (!touched.isEmpty()) {
                         settle(touched);
@@ -990,6 +1006,23 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             collectWhatIsOwed();
             sendWhatWindowsHaveRunOutOn();
         }
+    }
+
+    private void acceptMembership(NestInbound edge, Object item, Envelope cause, NestMembership.Update update) {
+        var touched = new LinkedHashMap<Object, Touched>();
+        if (item instanceof Tuple2<?, ?> mail && mail.f0() instanceof RootMoveAcks.Ticket ticket) {
+            handleRootHandover(edge, cause, ticket, touched);
+        } else if (update.root()) {
+            handle(edge, cause, touched);
+        } else {
+            handle(edge, new NestTouch(update.key(), cause.ts(), cause.positions(), false, false), touched);
+        }
+        var document = touched.get(update.key());
+        if (document != null && document.assembly.rootPresent()) {
+            document.assembly.replaceMembership(update.elements());
+            document.assembly.absorb(cause.positions());
+        }
+        settle(touched, false, false, update.references());
     }
 
     private Object independentLeafRoot(NestInbound edge, Object item) {
@@ -1485,6 +1518,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             handle(edge, event, wave);
             var document = wave.get(key);
             for (var element : tree.elements()) {
+                document.assembly.checkLocalOwner(localKeys.get(element.ref().pathId()), element, null);
                 document.assembly.take(element);
                 bytes += PayloadBytes.ofRow(element.fields());
             }
@@ -1911,6 +1945,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // The old slot belongs to the old root on a cross-root move. A same-root rekey can move it here.
             var arrival = new NestElement(ref, NestKeys.isDeletion(event) ? null : row, order,
                     event.positions(), departed ? null : from);
+            document.assembly.checkLocalOwner(localKeys.get(edge.pathId()), arrival, event.before());
             boolean changed = edge.tracksKeyChanges()
                     ? document.assembly.takeTrackedLeaf(arrival) : document.assembly.take(arrival);
             if (first && !changed && !arrival.moves() && confirmedReplay(arrival.positions())) {
@@ -2119,6 +2154,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             assembly.detachSubtree(change.movedFrom());
             return;
         }
+        assembly.checkLocalOwner(localKeys.get(change.ref().pathId()), change, null);
         boolean changed = assembly.take(change);
         if (first && !changed && !change.departed() && !change.moves() && confirmedReplay(change.positions())) {
             touched.remove(key);

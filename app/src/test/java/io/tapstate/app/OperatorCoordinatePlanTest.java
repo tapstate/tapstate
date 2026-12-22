@@ -21,6 +21,28 @@ class OperatorCoordinatePlanTest {
             "claim",new NestTable("claims",List.of("claim_id")),
             "country",new NestTable("countries",List.of("country_id")));
 
+    @Test void membershipPlacementsAreScopedToTheOriginalStepAndExecution() {
+        var policies = new Embed("policy", Map.of("region", "area"), EmbedAs.ARRAY, "policies",
+                List.of("policy_id"), null, null, true, null);
+        var body = new TransformBody.Nest(null, null,
+                new NestRoot("customer", List.of("customer_id"), null, null, List.of(policies)));
+        var step = Step.inline("doc", FromClause.aliases(Map.of("customer", FromRef.literal("customers"),
+                "policy", FromRef.literal("policies"))), body, null);
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("customers"), SourceRef.bare("policies")),
+                List.of(step), null, null, null, null);
+        var plan = OperatorCoordinatePlan.compile(SCOPE, pipeline, "cache", TABLES::get, Map.of(), NestSettings.defaults());
+        assertThat(plan.placements()).contains(nest("doc", "cache", List.of(), NestMap.MEMBERS, null),
+                nest("doc", "cache", List.of(), NestMap.LINKS, null));
+        assertThat(plan.blockingVertices()).containsEntry("doc", 2);
+        assertThat(plan.nests().get("doc").topology().canReplaceChildScans()).isFalse();
+        var original = plan.bind(fence(SCOPE, 1)).forStep("p", "doc");
+        var cold = plan.bind(fence(SCOPE, 2)).forStep("p", "doc");
+        for (var role : List.of(NestMap.MEMBERS, NestMap.LINKS)) {
+            assertThat(original.nest(List.of(), role, null).mapName()).isNotEqualTo(cold.nest(List.of(), role, null).mapName());
+            assertThat(original.nest(List.of(), role, null).placement()).isEqualTo(cold.nest(List.of(), role, null).placement());
+        }
+    }
+
     @Test void snapshotQueriesShrinkBeforeRejectingAnExhaustedProcessorBudget() {
         var budget = io.tapstate.core.lifecycle.ParallelismBudget.DEFAULTS;
         assertThat(OperatorCoordinatePlan.snapshotWidth("p", "doc", 3, 16, 1, budget)).isEqualTo(2);

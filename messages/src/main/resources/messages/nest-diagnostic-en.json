@@ -168,5 +168,13 @@
   "TS0490041": {
     "message": "Nest node {node} cannot prove the original target document for this root deletion.",
     "solution": "Keep the saved state and checkpoint. Reconcile the original target document and source position before restarting the pipeline."
+  },
+  "TS0490042": {
+    "message": "Two live rows of {alias} ({table}) at {path} share the row key fields {fields}.",
+    "solution": "Correct key so it identifies one row across the input stream."
+  },
+  "TS0490043": {
+    "message": "Two live rows of {alias} ({table}) at {path} share the element key fields {fields} within one parent.",
+    "solution": "Correct arrayKey so it identifies one element within each parent."
   }
 }

@@ -19,7 +19,7 @@ final class MongoNestStateDocument {
     static final int FORMAT = 4;
     private static final int LEGACY_BSON = 3;
     private static final JsonWriterSettings EXACT = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
-    private static final Set<String> KINDS = Set.of("root", "resolver", "parked", "lookup", "references");
+    private static final Set<String> KINDS = Set.of("root", "resolver", "parked", "lookup", "references", "member", "referenceHead");
 
     private MongoNestStateDocument() {}
 

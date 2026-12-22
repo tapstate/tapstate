@@ -48,7 +48,14 @@ import java.util.function.Function;
  *        decides how the assembler sends rather than what it assembles.
  */
 public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, List<EmbedSlot> slots,
-        List<NestLookup> lookups, boolean foldingAllowed) implements Serializable {
+        List<NestLookup> lookups, boolean foldingAllowed, Map<String, SourceIdentity> sources) implements Serializable {
+    public record SourceIdentity(String table, List<String> fields) implements Serializable {}
+
+    public NestTopology(List<NestVertex> vertices, List<NestStream> streams, List<EmbedSlot> slots,
+            List<NestLookup> lookups, boolean foldingAllowed) {
+        this(vertices, streams, slots, lookups, foldingAllowed, Map.of());
+    }
+
 
     /**
      * How many resolver vertices one nest may compile to. Each takes a thread of its own rather than
@@ -66,6 +73,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
     public NestTopology {
         vertices = List.copyOf(vertices);
         streams = List.copyOf(streams);
+        sources = Map.copyOf(sources);
         slots = List.copyOf(slots);
         lookups = List.copyOf(lookups);
     }
@@ -175,6 +183,10 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         // one namespace here nothing else would take down: no vertex is named for it, so a tree dropped
         // without naming it would leave every row it ever pointed at behind, under a name that is now
         // reachable from nothing.
+        if (requiresMembership()) {
+            namespaces.add(assembler().mapName() + ".members");
+            namespaces.add(assembler().mapName() + ".links");
+        }
         for (NestLookup lookup : lookups) {
             namespaces.add(lookup.mapName());
             // And which rows point at each of them, which grows with the fanout where the rows themselves
@@ -214,8 +226,22 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
 
     /** A bounded snapshot or selected-row lookup alone cannot rediscover all members on CDC resume. */
     public boolean canReplaceChildScans() {
-        return foldingAllowed && !isPassthrough()
-                && streams.stream().noneMatch(s -> !s.isRoot() && s.relation().requiresMembership());
+        return foldingAllowed && !isPassthrough() && !requiresMembership();
+    }
+
+    public boolean requiresMembership() {
+        for (var stream : streams) {
+            if (!stream.isRoot() && stream.relation().requiresMembership()) return true;
+            if (!stream.isRoot() && NestLocalKey.of(this, stream) != null) {
+                var path = stream.pathId();
+                var parent = vertexAt(path.subList(0, path.size() - 1));
+                if (!NestJoinSplit.matchesParentKeyExactly(stream.relation().on(), parent.partitionKey())) return true;
+            }
+            var fields = stream.isRoot() ? assembler().partitionKey() : stream.relation().rowKey();
+            var source = sources.get(stream.alias());
+            if (!fields.isEmpty() && source != null && !fields.containsAll(source.fields())) return true;
+        }
+        return false;
     }
 
     public List<Branch> snapshotBranches() {
@@ -312,8 +338,13 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                 streams.add(gatheredStreamOf(nodeId, node));
             }
         }
+        var sources = new LinkedHashMap<String, SourceIdentity>();
+        for (var stream : streams) {
+            var table = tables.apply(stream.alias());
+            if (table != null) sources.put(stream.alias(), new SourceIdentity(table.name(), table.primaryKey()));
+        }
         return new NestTopology(vertices, streams, slotsOf(pipelineId, nodeId, top), lookups,
-                !WriteMode.APPEND.yaml().equals(root.mode()));
+                !WriteMode.APPEND.yaml().equals(root.mode()), sources);
     }
 
     private static void addReferencedLookups(

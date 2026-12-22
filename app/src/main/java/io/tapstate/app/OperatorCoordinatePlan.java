@@ -80,6 +80,10 @@ final class OperatorCoordinatePlan {
             if (nests.putIfAbsent(step.id(),new NestStep(database,topology,settings)) != null || joinDimensions.containsKey(step.id()))
                 throw new IllegalArgumentException("duplicate compiled operator step");
             long memory = settings.entriesHeldInMemory();
+            if (topology.requiresMembership()) {
+                maps.add(nestMap(scope,database,step.id(),List.of(),NestMap.MEMBERS,null,memory));
+                maps.add(nestMap(scope,database,step.id(),List.of(),NestMap.LINKS,null,memory));
+            }
             for (var vertex : topology.vertices()) {
                 maps.add(nestMap(scope,database,step.id(),vertex.pathId(),NestMap.STATE,null,memory));
                 maps.add(nestMap(scope,database,step.id(),vertex.pathId(),NestMap.PARKING,null,memory));
@@ -166,7 +170,8 @@ final class OperatorCoordinatePlan {
 
     Map<String,Integer> blockingVertices() {
         var counts = new LinkedHashMap<String,Integer>();
-        nests.forEach((step,nest) -> counts.put(step,nest.topology().vertices().size()+nest.topology().lookups().size()));
+        nests.forEach((step,nest) -> counts.put(step, nest.topology().requiresMembership() ? 2
+                : nest.topology().vertices().size()+nest.topology().lookups().size()));
         return Map.copyOf(counts);
     }
     OperatorRunManifest bind(ExecutionFence original) {

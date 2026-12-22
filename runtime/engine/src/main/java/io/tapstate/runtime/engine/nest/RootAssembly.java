@@ -699,6 +699,15 @@ public final class RootAssembly implements Serializable {
         return mutate(change);
     }
 
+    /** Replace the bounded projection without disturbing root history or outstanding positions. */
+    void replaceMembership(List<NestElement> elements) {
+        children.clear();
+        byIdentity.clear();
+        // Only the cause carries input positions. Projected elements are not independent inputs.
+        heldElements.removeIf(element -> element.positions().isEmpty());
+        for (var element : elements) take(element);
+    }
+
     /**
      * Whether this document is holding anything the durable frontier has to stay below — asked far more
      * often than what, and answered without building it.
@@ -866,6 +875,13 @@ public final class RootAssembly implements Serializable {
     private Map<List<Object>, ElementNode> slotFor(ElementRef from) {
         Map<String, Map<List<Object>, ElementNode>> source = containerFor(from);
         return source == null ? null : source.get(from.field());
+    }
+
+    void checkLocalOwner(NestLocalKey guard, NestElement incoming, Map<String, Object> before) {
+        if (guard == null || incoming.deletion()) return;
+        var held = nodeAt(incoming.ref());
+        if (held == null || held.deleted() || held.order().compareTo(incoming.order()) > 0) return;
+        guard.requireSame(held.fields, before, incoming.fields());
     }
 
     private ElementNode nodeAt(ElementRef from) {

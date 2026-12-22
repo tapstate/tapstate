@@ -214,6 +214,35 @@ class MongoCacheOperatorStateStoreIT {
         });
     }
 
+    @Test void membershipAndSplitBucketsReopenAsTypedVersionFourDocuments() {
+        withFixture(f -> {
+            f.domain.nestShapes(SCOPE, f.database.getName(), WorkloadClaimFence.from(f.claim), ACTIVE)
+                    .recordIfAbsent("doc", Set.of("[]"));
+            var member = new OperatorPlacement(SCOPE, f.database.getName(), OperatorPlacement.Resource.NEST_STATE,
+                    "doc", "[]", "members");
+            var links = new OperatorPlacement(SCOPE, f.database.getName(), OperatorPlacement.Resource.NEST_STATE,
+                    "doc", "[]", "links");
+            var order = new Document("epoch", 1L).append("sequence", 41L);
+            var payload = new Document("chain", "payments").append("order", order)
+                    .append("owner", List.of(11)).append("row", new Document("type", "map")
+                            .append("value", List.of(List.of("id", 11), List.of("number", 7))));
+            var state = new Document("kind", "member").append("payloadVersion", 1).append("payload", payload);
+            var page = new Document("kind", "referenceHead").append("payloadVersion", 1)
+                    .append("payload", new Document("members", List.of(List.of(1, "B"))));
+            var format = org.bson.json.JsonWriterSettings.builder().outputMode(org.bson.json.JsonMode.EXTENDED).build();
+            for (var entry : Map.of(member, state, links, page).entrySet()) {
+                var at = entry.getKey();
+                var bytes = entry.getValue().toJson(format).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                f.writer(at).save(at.mapName(), "key", bytes);
+                assertThat(f.writer(at).load(at.mapName(), "key").orElseThrow()).isEqualTo(bytes);
+            }
+            var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
+            assertThat(table.countDocuments(new Document("formatVersion", 4))).isEqualTo(2);
+            f.stop(7);
+            assertThatCode(() -> f.domain.startCheckpoint(SCOPE, ACTIVE, true)).doesNotThrowAnyException();
+        });
+    }
+
     @Test void aRetainedBsonNestCacheBlocksStartupBeforeAnyStateIsChanged() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);

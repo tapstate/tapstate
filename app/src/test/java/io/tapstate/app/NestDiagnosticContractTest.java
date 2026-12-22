@@ -9,13 +9,28 @@ import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 
 class NestDiagnosticContractTest {
+    @Test void conflictRemediesIdentifyTheOffendingIdentitySetting() {
+        var catalog = MessageCatalog.bundled();
+        var params = Map.<String, Object>of("alias", "cards", "table", "bank_cards", "path", "accounts.cards",
+                "fields", "number");
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var global = catalog.render(NestError.ROW_KEY_COLLISION.code(), params, locale);
+            var local = catalog.render(NestError.ELEMENT_KEY_COLLISION.code(), params, locale);
+            assertThat(global.message()).contains("bank_cards", "accounts.cards", "number");
+            assertThat(local.message()).contains("bank_cards", "accounts.cards", "number").isNotEqualTo(global.message());
+            assertThat(global.solution()).contains("key").doesNotContain("arrayKey");
+            assertThat(local.solution()).contains("arrayKey");
+        }
+    }
+
     @Test void remainingDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = new ArrayList<TapstateErrorCode>();
         codes.addAll(List.of(NestError.values()));
-        assertThat(codes).hasSize(33);
+        assertThat(codes).hasSize(35);
         var canonicalOnly = Set.of(NestError.ROOT_HANDOVER_UNCONFIRMED,
                 NestError.UNSUPPORTED_KEY_TYPE, NestError.STATE_VALUE_NOT_SERIALIZABLE,
-                NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED, NestError.ROOT_DELETE_UNPROVEN);
+                NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED, NestError.ROOT_DELETE_UNPROVEN,
+                NestError.ROW_KEY_COLLISION, NestError.ELEMENT_KEY_COLLISION);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "nest." + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');

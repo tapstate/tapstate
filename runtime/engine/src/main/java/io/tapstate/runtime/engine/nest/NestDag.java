@@ -9,7 +9,6 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.LevelBounds;
@@ -96,12 +95,8 @@ public final class NestDag {
         }
 
         // The single-parent processors cannot route an association tuple as a document identity.
-        for (var stream : topology.streams()) {
-            if (!stream.isRoot() && stream.relation().requiresMembership()) {
-                throw new TapstateException(DslError.COMPOSITION, Map.of("path", NestTopology.render(stream.pathId()),
-                        "detail", "This Nest relation needs multi-parent membership processing, "
-                                + "which this execution engine does not support yet."), null);
-            }
+        if (topology.requiresMembership()) {
+            return attachMembership(dag, topology, nodeId, outputStream, upstream, binding, nextOutbound, frontier, width);
         }
         var replicas = replicaLookups(topology, binding);
         int lanes = replicas.snapshotWidth(topology.assembler().name());
@@ -170,6 +165,67 @@ public final class NestDag {
                 edge.setConfig(new com.hazelcast.jet.config.EdgeConfig().setQueueSize(edge.getSourceOrdinal() == 0 ? 2 : 64));
             }
         }
+        return assembler;
+    }
+
+    /** A single writer orders cross-key changes. Document delivery remains partitioned by the full root key. */
+    private static Vertex attachMembership(DAG dag, NestTopology topology, String nodeId, String outputStream,
+            Function<String, List<Vertex>> upstream, NestBinding binding, ToIntFunction<Vertex> nextOutbound,
+            NestFrontier frontier, NodeWidth width) {
+        var root = topology.assembler();
+        var sources = new ArrayList<Vertex>();
+        var inputs = new LinkedHashMap<Integer, String>();
+        var chains = new LinkedHashMap<Integer, List<String>>();
+        var carried = new LinkedHashSet<String>();
+        for (var alias : topology.streams().stream().map(NestStream::alias).distinct().toList()) {
+            var vertices = upstream.apply(alias);
+            if (vertices.isEmpty()) throw new IllegalStateException("missing Nest input " + alias);
+            var producers = frontier == null ? null : chainsByProducer(frontier, alias, vertices.size());
+            for (int i = 0; i < vertices.size(); i++) {
+                int ordinal = sources.size();
+                if (producers != null) {
+                    chains.put(ordinal, producers.get(i));
+                    carried.addAll(producers.get(i));
+                }
+                inputs.put(ordinal, alias);
+                sources.add(vertices.get(i));
+            }
+        }
+        var axes = frontier == null ? null : frontier.axes();
+        var settings = binding.settings();
+        var stores = binding.stores();
+        String name = root.name() + ":membership";
+        var single = NodeWidth.totalOne(width.node(), null).drawingInto(width.drawn());
+        var owner = single.sized(dag.newVertex(name, single.metaSupplier(name, ProcessorSupplier.of(
+                () -> new NestMembershipProcessor(topology, settings, stores, inputs, axes, chains)), axes, chains)));
+        single.buffer(owner, new io.tapstate.runtime.engine.VertexBufferBound(
+                Math.addExact(settings.pendingAllowedIn(root.mapName()), settings.elementsAllowedIn(root.mapName()))
+                        + (long) NestReferencePages.ROWS * (NestReferencePages.READ_WIDTH + topology.streams().size()), 1, true));
+        for (int i = 0; i < sources.size(); i++) gather(dag, sources.get(i), owner, i, nextOutbound);
+        var incoming = Map.of(0, List.copyOf(carried));
+        var processor = new NestVertexSupplier(root, topology, stores, binding.deadLetter(), nodeId,
+                outputStream, axes, incoming, binding.replayFloor(), settings, binding.clock(),
+                NestSendPolicy.everyChange(), topology.lookups(), binding.settleMissingReferencesOnComplete(),
+                lookupSnapshots(topology, binding, frontier), NestBinding.ReplicaLookups.NONE,
+                binding.compiledPlan().map(plan -> plan.steps().get(outputStream)).orElse(null));
+        var assembler = width.sized(dag.newVertex(root.name(), width.metaSupplier(root.name(), processor, axes, incoming)));
+        width.measured();
+        binding.compiledPlan().map(plan -> plan.steps().get(outputStream))
+                .ifPresent(plan -> plan.stages().forEach(stage -> width.measured(stage.node())));
+        width.buffer(assembler, stagingBound(root, topology, settings));
+        if (root.inbound().getFirst().tracksKeyChanges()) {
+            var clock = binding.clock();
+            String dispatcher = root.name() + ":root-owners";
+            var moves = dag.newVertex(dispatcher, single.metaSupplier(dispatcher,
+                    ProcessorSupplier.of(() -> new RootMoveDispatcher(root, settings, clock, axes, incoming)),
+                    axes, incoming));
+            dag.edge(Edge.from(owner).to(moves).distributed().allToOne(dispatcher)
+                    .setConfig(new com.hazelcast.jet.config.EdgeConfig().setQueueSize(2)));
+            owner = moves;
+        }
+        routeOwners(dag, owner, assembler, 0, item -> item instanceof Tuple2<?, ?> pair
+                && pair.f1() instanceof NestMembership.Update update ? update.key() : SETTLED_POSITIONS_LANE, width);
+        dag.getOutboundEdges(owner.getName()).getFirst().setConfig(new com.hazelcast.jet.config.EdgeConfig().setQueueSize(2));
         return assembler;
     }
 
@@ -269,7 +325,8 @@ public final class NestDag {
                         frontier == null ? null : frontier.axes(), chains, replicas),
                 frontier == null ? null : frontier.axes(), chains)));
         width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
-                Math.addExact(binding.settings().referrersAllowedIn(lookup.mapName()), 3), 1, true));
+                Math.max(DrainFolding.MAX_KEYS_HELD, (long) NestReferencePages.READ_WIDTH * NestReferencePages.ROWS)
+                        + LookupProcessor.ROW_BATCH_LIMIT + 3L, 1, true));
         Vertex source = sources.size() == 1
                 ? sources.get(0)
                 : gatheredInto(dag, vertex, lookup.alias(), sources, nextOutbound, frontier);
@@ -397,7 +454,8 @@ public final class NestDag {
             FunctionEx<Object, Object> arrivalKey, NodeWidth width) {
         FunctionEx<Object, Object> key = wrapped -> {
             Object item = RootMoveAcks.payload(wrapped);
-            if (item instanceof Tuple2<?, ?> departure && !(departure.f1() instanceof NestSnapshotProcessor.Tree)) {
+            if (item instanceof Tuple2<?, ?> departure && !(departure.f1() instanceof NestSnapshotProcessor.Tree)
+                    && !(departure.f1() instanceof NestMembership.Update)) {
                 return departure.f0();
             }
             return arrivalKey.apply(item);
@@ -529,7 +587,6 @@ public final class NestDag {
             Map<Integer, List<String>> chainsByOrdinal) {
         NestBinding.NestStores stores = binding.stores();
         NestDeadLetter deadLetter = binding.deadLetter();
-        List<EmbedSlot> slots = topology.slots();
         ChainAxes axes = frontier == null ? null : frontier.axes();
         // The window is named per namespace in the settings, which is where everything a deployment sets
         // about a nest is named. Append roots and a zero window must send every change, including
@@ -538,7 +595,7 @@ public final class NestDag {
         NestSendPolicy sending = topology.foldingAllowed() && windowMillis > 0
                 ? NestSendPolicy.within(windowMillis)
                 : NestSendPolicy.everyChange();
-        return new NestVertexSupplier(spec, slots, stores, deadLetter, nodeId, outputStream,
+        return new NestVertexSupplier(spec, topology, stores, deadLetter, nodeId, outputStream,
                 axes, chainsByOrdinal, binding.replayFloor(), binding.settings(), binding.clock(), sending,
                 topology.lookups(), binding.settleMissingReferencesOnComplete(),
                 lookupSnapshots(topology, binding, frontier), replicaLookups(topology, binding),
@@ -558,7 +615,7 @@ public final class NestDag {
             }
             Map<String, Long> epochs = new LinkedHashMap<>();
             chains.forEach(chain -> epochs.put(chain, binding.snapshotEpochs().get(chain)));
-            int ordinal = lookup.referrerPathId().isEmpty() ? lookup.touchOrdinal()
+            int ordinal = topology.requiresMembership() ? 0 : lookup.referrerPathId().isEmpty() ? lookup.touchOrdinal()
                     : topology.assembler().inboundFor(List.of(lookup.referrerPathId().getFirst())).ordinal();
             snapshots.put(lookup.mapName(), new LookupSnapshot(ordinal, epochs));
         }
@@ -612,9 +669,8 @@ public final class NestDag {
             for (int i = 0; i < count; i++) {
                 // A level's bounds are worked out per instance, so each processor gets its own: sharing
                 // one would combine what different partitions have seen into a single promise.
-                processors.add(new LookupProcessor(lookup, bound.forLookup(lookup),
-                        bound.forReferences(lookup), referrersAllowed, axes == null ? null
-                                : new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING), replica));
+                processors.add(LookupProcessor.bound(lookup, bound.forLookup(lookup),
+                        bound.forReferences(lookup), referrersAllowed, axes, chainsByOrdinal, replica));
             }
             return processors;
         }
@@ -695,6 +751,7 @@ public final class NestDag {
         private final NestVertex spec;
         private transient com.hazelcast.core.HazelcastInstance member;
         private final List<EmbedSlot> slots;
+        private final Map<List<String>, NestLocalKey> localKeys = new LinkedHashMap<>();
         private final NestBinding.NestStores stores;
         private final NestDeadLetter deadLetter;
         private final String nodeId;
@@ -717,7 +774,7 @@ public final class NestDag {
         private transient NestBinding.NestStores bound;
         private transient NestDeadLetter boundDeadLetter;
 
-        private NestVertexSupplier(NestVertex spec, List<EmbedSlot> slots, NestBinding.NestStores stores,
+        private NestVertexSupplier(NestVertex spec, NestTopology topology, NestBinding.NestStores stores,
                 NestDeadLetter deadLetter, String nodeId, String outputStream, ChainAxes axes,
                 Map<Integer, List<String>> chainsByOrdinal, ReplayFloorFactory replayFloor,
                 NestSettings settings, NestClock clock, NestSendPolicy sending, List<NestLookup> lookups,
@@ -732,7 +789,13 @@ public final class NestDag {
             this.settleMissingReferencesOnComplete = settleMissingReferencesOnComplete;
             this.lookupSnapshots = Map.copyOf(lookupSnapshots);
             this.spec = spec;
-            this.slots = slots;
+            this.slots = topology.slots();
+            if (spec.isAssembler() && !topology.requiresMembership()) {
+                for (var stream : topology.streams()) {
+                    var guard = NestLocalKey.of(topology, stream);
+                    if (guard != null) localKeys.put(stream.pathId(), guard);
+                }
+            }
             this.stores = stores;
             this.deadLetter = deadLetter;
             this.nodeId = nodeId;
@@ -777,7 +840,7 @@ public final class NestDag {
                                 bound.forParking(spec), boundDeadLetter, referenced(),
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
                                 .withOutputStages(stages).withReplicaLookups(readers)
-                                .withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member).withLogicalNode(nodeId)
+                                .withLocalKeys(localKeys).withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member).withLogicalNode(nodeId)
                                 .withRootDeleteReceipts(receipts, receiptStore)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
                                 chainsByOrdinal, floor, clock, settings, bound.forParking(spec)).withSnapshotTransport(member));

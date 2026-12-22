@@ -315,7 +315,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                         Map.of("id", input.table()), null);
                 for (var row : batch.rows()) {
                     for (var key : group) {
-                        if (relation.matchesRelation(key, row)) result.put(key, selection(row));
+                        if (!relation.matchesRelation(key, row)) continue;
+                        relation.checkSelection(result.get(key), row, input.rowKey(), input.table());
+                        result.put(key, selection(row));
                     }
                 }
             }

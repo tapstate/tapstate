@@ -111,6 +111,44 @@ class NestDagRunTest {
     }
 
     @Test
+    void twoAccountsReachTheSameCardThroughTheirOwnNonKeyField() throws Exception {
+        var cards = new Embed("card", Map.of("account_key", "account_key"), EmbedAs.ARRAY, "cards",
+                List.of("card_id"), null, null, true, null);
+        var tx = new Embed("tx", Map.of("account_id", "order_id"), EmbedAs.ARRAY, "transactions",
+                List.of("tx_id"), null, null, true, null);
+        var body = new TransformBody.Nest(null, null,
+                new NestRoot("account", List.of("order_id"), null, null, List.of(tx, cards)));
+        Map<String, FromRef> aliases = Map.of("account", FromRef.literal("accounts"), "card", FromRef.literal("cards"),
+                "tx", FromRef.literal("transactions"));
+        Step step = Step.inline("docs", FromClause.aliases(aliases), body, null);
+        var pipeline = new PipelineResource("shared_cards", null,
+                List.of(SourceRef.bare("accounts"), SourceRef.bare("cards"), SourceRef.bare("transactions")),
+                List.of(step), null, new ServeBlock.Inline("serve", FromRef.literal("docs"),
+                List.of(new SyncElement("sync", "dest", null, null, null)), null, null), null, null);
+        var shared = row("card_id", 11, "account_key", 2);
+        var one = row("tx_id", 21, "account_id", 1);
+        var two = row("tx_id", 22, "account_id", 2);
+        var sources = Map.of(
+                "accounts", rowsSource("accounts", List.of(row("order_id", 1, "account_key", 2),
+                        row("order_id", 2, "account_key", 2), row("order_id", 3, "account_key", 1)), false, Duration.ZERO),
+                "cards", rowsSource("cards", List.of(shared), false, Duration.ZERO),
+                "transactions", rowsSource("transactions", List.of(one, two), false, Duration.ZERO));
+        var tables = Map.of("account", new NestTable("accounts", List.of("order_id")),
+                "card", new NestTable("cards", List.of("card_id")), "tx", new NestTable("transactions", List.of("tx_id")));
+        var bindings = new DagBindings(sources::get, s -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                sync -> (SupplierEx<SinkWriter>) CollectingSinkWriter::new,
+                ref -> List.of(((FromRef.Literal) ref).ref()),
+                new NestBinding(tables::get, NestBinding.onMap(), (from, released) -> { }));
+        var job = member.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings));
+        job.getFuture().get(30, java.util.concurrent.TimeUnit.SECONDS);
+        var documents = latestPerRoot();
+        assertThat(documents).hasSize(3);
+        assertThat(documents.get(1)).containsEntry("cards", List.of(shared)).containsEntry("transactions", List.of(one));
+        assertThat(documents.get(2)).containsEntry("cards", List.of(shared)).containsEntry("transactions", List.of(two));
+        assertThat(documents.get(3)).containsEntry("cards", List.of()).containsEntry("transactions", List.of());
+    }
+
+    @Test
     void aRootAndItsChildrenLeaveTheJobAsOneDocumentEach() {
         DAG dag = ordersWithItems(
                 List.of(row("order_id", 1, "code", "A"), row("order_id", 2, "code", "B")),

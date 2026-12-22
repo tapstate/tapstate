@@ -176,7 +176,8 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         for (var parent : parents) byKey.put(NestKeys.stateKeyOf(parent.event().after(), branch.parentFields(),
                 namespace, parent.event().src(), "parent identity"), parent);
         var next = new ArrayList<Parent>();
-        var seen = new HashSet<ElementRef>();
+        var seen = new LinkedHashMap<ElementRef, Map<String, Object>>();
+        var guard = NestLocalKey.of(topology, topology.streamAt(edge.pathId()));
         int output = branch.identity().isEmpty() ? 0 : topology.resolvers().indexOf(topology.vertexAt(edge.pathId())) + 1;
         for (var match : matches) {
             var row = match.after();
@@ -186,7 +187,11 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
             var identity = branch.identity().isEmpty() ? null
                     : NestKeys.stateKeyOf(row, branch.identity(), namespace, match.src(), "resolver identity");
             var element = NestKeys.valuesOf(row, edge.elementKey(), namespace);
-            if (!seen.add(new ElementRef(edge.pathId(), key, element, null))) continue;
+            var prior = seen.putIfAbsent(new ElementRef(edge.pathId(), key, element, null), row);
+            if (prior != null) {
+                if (guard != null) guard.requireSame(prior, null, row);
+                continue;
+            }
             var ref = new ElementRef(edge.pathId(), edge.pathId().size() == 1 ? null : key, element, identity);
             // A late CDC parent needs existing children and their routes. Discovery did not
             // consume another event on the child stream, so only a full load covers that position.
@@ -206,6 +211,9 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         var selected = new LinkedHashMap<List<Object>, Map<String, Object>>();
         for (var match : matches) {
             var key = NestKeys.valuesOf(match.after(), lookup.partitionKey(), lookup.mapName());
+            var source = topology.sources().get(lookup.alias());
+            lookup.checkSelection(selected.get(key), match.after(), rowKey,
+                    source == null ? lookup.alias() : source.table());
             selected.put(key, match.after());
         }
         var referrers = new LinkedHashMap<List<Object>, List<List<Object>>>();

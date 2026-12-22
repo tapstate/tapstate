@@ -292,6 +292,28 @@ final class MapNestStore<S> implements NestStore<S> {
      * travels is the one element being added, so registering a row costs the same whether it is the first
      * to point at that row or the thousandth. One reach, not the read-then-write pair the default is.
      */
+    boolean addToHead(Object key, Set<Object> additions) {
+        countWrite();
+        boolean accepted = map.executeOnKey(key, new AddToHead<>(additions));
+        publishReading();
+        return accepted;
+    }
+
+    private record AddToHead<S>(Set<Object> additions) implements EntryProcessor<Object, S, Boolean> {
+        @Override @SuppressWarnings("unchecked")
+        public Boolean process(Map.Entry<Object, S> entry) {
+            Set<Object> held = (Set<Object>) entry.getValue();
+            if (held instanceof NestReferencePages.Split) return false;
+            var grown = held == null ? new LinkedHashSet<>() : new LinkedHashSet<>(held);
+            if (!grown.addAll(additions)) return true;
+            if (!NestReferencePages.fits(grown)) return false;
+            entry.setValue((S) grown);
+            return true;
+        }
+
+        @Override public EntryProcessor<Object, S, Boolean> getBackupProcessor() { return null; }
+    }
+
     @Override
     public void add(Object key, Object element) {
         countWrite();

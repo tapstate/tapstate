@@ -290,6 +290,14 @@ public record NestBinding(
             return this;
         }
 
+        default NestStore<NestMember> forMembers(NestVertex root) {
+            throw new IllegalStateException("missing Nest row store");
+        }
+
+        default NestStore<Set<Object>> forLinks(NestVertex root) {
+            throw new IllegalStateException("missing Nest membership store");
+        }
+
         /** The store for one resolver's mappings and the children waiting in it. */
         NestStore<ResolverState> forResolver(NestVertex vertex);
 
@@ -427,6 +435,14 @@ public record NestBinding(
         public NestStores bind(HazelcastInstance member, Supplier<NestStateGauge> gauges) {
             return new MapNestStores(Objects.requireNonNull(member, "member"),
                     Objects.requireNonNull(gauges, "gauges"),original,stepId);
+        }
+
+        @Override public NestStore<NestMember> forMembers(NestVertex root) {
+            return metered(mapNamed(root.name(), name(List.of(), NestMap.MEMBERS, null, root.mapName() + ".members")));
+        }
+
+        @Override public NestStore<Set<Object>> forLinks(NestVertex root) {
+            return metered(mapNamed(root.name(), name(List.of(), NestMap.LINKS, null, root.mapName() + ".links")));
         }
 
         @Override

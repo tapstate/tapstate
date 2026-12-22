@@ -1,0 +1,164 @@
+package io.tapstate.runtime.engine.nest;
+
+import com.hazelcast.jet.core.AbstractProcessor;
+import com.hazelcast.jet.core.Processor;
+import com.hazelcast.jet.core.Watermark;
+import com.hazelcast.jet.datamodel.Tuple2;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.PayloadBytes;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.lifecycle.Stage;
+import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.ChainAxes;
+import io.tapstate.runtime.engine.LevelBounds;
+import io.tapstate.runtime.engine.SettledPositions;
+import io.tapstate.spi.store.IoError;
+import java.util.ArrayDeque;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** Serializes registration with withdrawal. Only original input promises close a gap in a chain. */
+final class NestMembershipProcessor extends AbstractProcessor implements Staged {
+    private record Input(String alias, Envelope event) {}
+    private final Map<Integer, String> aliases;
+    private final NestTopology topology;
+    private final NestSettings settings;
+    private final NestBinding.NestStores stores;
+    private final LevelBounds inputs;
+    private final LevelBounds outputs;
+    private final Map<String, TreeMap<SourceOrder, ArrayDeque<Input>>> queued = new LinkedHashMap<>();
+    private final Map<Byte, Watermark> deferred = new LinkedHashMap<>();
+    private long pending;
+    private long bytes;
+    private Envelope active;
+    private Iterator<NestMembership.Update> cursor;
+    private Object offering;
+    private NestMembership membership;
+    private NestFailureRecording failures;
+
+    NestMembershipProcessor(NestTopology topology, NestSettings settings, NestBinding.NestStores stores,
+            Map<Integer, String> aliases, ChainAxes axes, Map<Integer, List<String>> chains) {
+        this.topology = topology;
+        this.settings = settings;
+        this.stores = stores;
+        this.aliases = aliases;
+        inputs = axes == null ? null : new LevelBounds(chains, axes, LevelBounds.HOLDS_NOTHING);
+        outputs = axes == null ? null : new LevelBounds(chains, axes, this::lowestHeld);
+    }
+
+    @Override public Stage stage() { return Stage.NEST; }
+    @Override public boolean isCooperative() { return false; }
+
+    @Override protected void init(Processor.Context context) {
+        var bound = stores.bind(context.hazelcastInstance(), JetNestStateGauge::new);
+        var root = topology.assembler();
+        membership = new NestMembership(topology, bound.forMembers(root), bound.forLinks(root), settings, bound::forLookup);
+        failures = NestFailureRecording.of(context);
+    }
+
+    private SourceOrder lowestHeld(String chain) {
+        var queue = queued.get(chain);
+        SourceOrder first = queue == null || queue.isEmpty() ? null : queue.firstKey();
+        var held = active == null ? null : active.positions().get(chain);
+        if (held == null || held.order() == null) return first;
+        return first == null || held.order().compareTo(first) < 0 ? held.order() : first;
+    }
+
+    @Override protected boolean tryProcess(int ordinal, Object item) {
+        return failures.recording(() -> {
+            if (!pump(false)) return false;
+            if (item instanceof SettledPositions) offering = item;
+            else {
+                var event = (Envelope) item;
+                var input = new Input(aliases.get(ordinal), event);
+                if (inputs == null || NestKeys.orderOf(event).seq() == SourceOrder.SNAPSHOT_SEQ) start(input);
+                else {
+                    var root = topology.assembler();
+                    NestLimits.refuse(root, root.name(), pending + 1, settings.pendingAllowedIn(root.mapName()));
+                    bytes += PayloadBytes.of(event);
+                    if (bytes > 32L * 1024 * 1024)
+                        throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", root.name()), null);
+                    queued.computeIfAbsent(event.src(), ignored -> new TreeMap<>())
+                            .computeIfAbsent(NestKeys.orderOf(event), ignored -> new ArrayDeque<>()).add(input);
+                    pending++;
+                }
+            }
+            pump(false);
+            return true;
+        });
+    }
+
+    private void start(Input input) {
+        active = input.event();
+        cursor = membership.apply(input.alias(), active);
+        if (!cursor.hasNext()) offering = new SettledPositions(active.positions());
+    }
+
+    private boolean pump(boolean complete) {
+        while (true) {
+            if (offering != null) {
+                if (!tryEmit(offering)) return false;
+                offering = null;
+            }
+            if (cursor != null && cursor.hasNext()) {
+                // Keep Envelope on its own wire serializer, outside the serializable membership image.
+                offering = Tuple2.tuple2(active, cursor.next());
+                continue;
+            }
+            cursor = null;
+            active = null;
+            Input next = next(complete);
+            if (next == null) {
+                for (var it = deferred.values().iterator(); it.hasNext();) {
+                    if (!tryEmit(it.next())) return false;
+                    it.remove();
+                }
+                return outputs == null || outputs.release(this::tryEmit);
+            }
+            start(next);
+        }
+    }
+
+    private Input next(boolean complete) {
+        for (var entry : queued.entrySet()) {
+            var queue = entry.getValue();
+            if (queue.isEmpty() || !complete && !inputs.hasPassed(entry.getKey(), queue.firstKey())) continue;
+            var batch = queue.firstEntry().getValue();
+            var input = batch.remove();
+            if (batch.isEmpty()) queue.pollFirstEntry();
+            pending--;
+            bytes -= PayloadBytes.of(input.event());
+            return input;
+        }
+        return null;
+    }
+
+    @Override public boolean tryProcessWatermark(int ordinal, Watermark mark) {
+        if (inputs == null) return true;
+        return failures.recording(() -> {
+            inputs.observe(ordinal, mark.key(), mark.timestamp());
+            outputs.advance(ordinal, mark, watermark -> {
+                deferred.put(watermark.key(), watermark);
+                return true;
+            });
+            pump(false);
+            return true;
+        });
+    }
+
+    @Override public boolean tryProcessWatermark(Watermark mark) {
+        return inputs != null || pump(false) && super.tryProcessWatermark(mark);
+    }
+
+    @Override public boolean tryProcess() {
+        return failures.recording(() -> pump(false));
+    }
+
+    @Override public boolean complete() {
+        return failures.recording(() -> pump(true));
+    }
+}

@@ -55,13 +55,15 @@ class NestTopologyTest {
         assertThat(branches.get(2).relation().rowKey()).containsExactly("card_id");
         assertThat(branches.get(2).relation().as()).isEqualTo(EmbedAs.ARRAY);
         assertThat(tree.canReplaceChildScans()).isFalse();
-        // A single-parent route would silently associate cards with the wrong account.
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestDag.attach(new com.hazelcast.jet.core.DAG(),
-                tree, NODE, "customers", "out", alias -> List.of(), null, v -> 0, null, null))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, e -> {
-                    assertThat(e.code()).isEqualTo(io.tapstate.core.dsl.DslError.COMPOSITION);
-                    assertThat(e.args()).containsEntry("path", "accounts.cards");
-                });
+        var dag = new com.hazelcast.jet.core.DAG();
+        var binding = new NestBinding(alias -> new NestTable(alias, List.of("id")),
+                HeapNestStores.onHeap(), (from, released) -> { });
+        var assembler = NestDag.attach(dag, tree, NODE, "customers", "out", alias ->
+                List.of(dag.newVertex(alias, com.hazelcast.jet.core.processor.Processors.noopP())),
+                binding, v -> 0, null, io.tapstate.runtime.engine.NodeWidth.totalOne(NODE, null));
+        assertThat(dag.getInboundEdges(assembler.getName())).singleElement().satisfies(edge ->
+                assertThat(edge.getSourceName()).isEqualTo(assembler.getName() + ":membership"));
+        assertThat(dag.getInboundEdges(assembler.getName() + ":membership")).hasSize(4);
         assertThat(compiled().canReplaceChildScans()).isTrue();
     }
 
