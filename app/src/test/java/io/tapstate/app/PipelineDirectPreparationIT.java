@@ -249,6 +249,7 @@ class PipelineDirectPreparationIT {
     @ParameterizedTest @ValueSource(booleans={false,true})
     void stoppingTheOriginalLocalCaptureDoesNotNeedTheLostSharedModelBodies(boolean missingControls) {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -1683,6 +1684,7 @@ class PipelineDirectPreparationIT {
     }
     @Test void sharedTableAdditionsRefuseThePreparedSelectionWithoutWrites() {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,"latest",null));
             var source = f.source();
             f.configuration.artifacts().save(new SourceResource(source.id(),source.metadata(),source.connector(),source.config(),
@@ -1702,6 +1704,7 @@ class PipelineDirectPreparationIT {
     }
     @Test void sharedReductionKeepsTheOriginalPreparationWithoutRewritingIt() {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,"latest",null));
             var original = f.inputs(); f.preparer(f.configuration,f.cache).prepare(f.scope,original);
             var source = f.source();
@@ -1714,6 +1717,7 @@ class PipelineDirectPreparationIT {
     }
     @Test void sharedInitialSelectionAndUnchangedReopenRemainSupported() {
         withFixture(f -> {
+            f.enableSharedSource();
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,"latest",null));
             var inputs = f.inputs();
             assertThat(f.preparer(f.configuration,f.cache).prepare(f.scope,inputs).phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
