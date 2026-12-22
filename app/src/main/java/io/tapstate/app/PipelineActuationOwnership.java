@@ -193,7 +193,8 @@ final class PipelineActuationOwnership {
         }
     }
     private final Map<String, Pass> passes = new HashMap<>();
-    private final Map<String, Held> deletionHandoffs = new HashMap<>();
+    // A null value reserves this exact scope for the first worker to start acquiring during the wait.
+    private final Map<PipelineIntentScope, Held> deletionHandoffs = new HashMap<>();
     private final Set<String> waitingControls = java.util.concurrent.ConcurrentHashMap.newKeySet();
     final class Pass implements AutoCloseable {
         private final String pipeline;
@@ -249,7 +250,7 @@ final class PipelineActuationOwnership {
         var state = held.get(pipeline);
         boolean originalWorker = state != null && scope.equals(state.scope)
                 && state.pendingPassThread == Thread.currentThread().threadId();
-        boolean handingOff = originalWorker && deletionHandoffs.get(pipeline) == state;
+        boolean handingOff = originalWorker && deletionHandoffs.get(scope) == state;
         if (originalWorker) state.pendingPassThread = 0;
         if (closing || !accepts(scope) || controls.containsKey(pipeline) || passes.containsKey(pipeline)
                 || advancing(pipeline) || (waitingControls.contains(pipeline) && !handingOff)) {
@@ -280,15 +281,15 @@ final class PipelineActuationOwnership {
         String pipeline = scope.pipelineId();
         var acquisition = acquisitions.get(pipeline);
         var candidate = acquisition == null ? held.get(pipeline) : acquisition.candidate();
-        if (candidate != null && candidate.pendingPassThread != 0 && scope.equals(candidate.scope)
-                && candidate.pendingPassThread != Thread.currentThread().threadId()) {
-            deletionHandoffs.put(pipeline, candidate);
-        }
+        boolean pending = candidate != null && candidate.pendingPassThread != 0 && scope.equals(candidate.scope)
+                && candidate.pendingPassThread != Thread.currentThread().threadId();
+        deletionHandoffs.put(scope, pending ? candidate : null);
     }
 
-    private boolean awaitingStopPass(String pipeline, long started, long budget) {
-        var candidate = deletionHandoffs.get(pipeline);
+    private boolean awaitingStopPass(PipelineIntentScope scope, long started, long budget) {
+        var candidate = deletionHandoffs.get(scope);
         if (candidate == null) return false;
+        String pipeline = scope.pipelineId();
         if (System.nanoTime() - started >= budget) throw ThreeLayerStorePort.refused();
         var acquisition = acquisitions.get(pipeline);
         if (acquisition != null && acquisition.candidate() == candidate) return true;
@@ -315,7 +316,7 @@ final class PipelineActuationOwnership {
                 var result=admittedCall(()->{synchronized(this){
                     if(closing || !accepts(scope) || !membership.businessEligible())throw ThreeLayerStorePort.refused();
                     var pass=passes.get(pipeline);
-                    if (pass != null || (stoppedDelete && awaitingStopPass(pipeline, started, budget))) {
+                    if (pass != null || (stoppedDelete && awaitingStopPass(scope, started, budget))) {
                         if ((pass != null && pass.thread == Thread.currentThread()) || budget-(System.nanoTime()-started)<=0)
                             throw ThreeLayerStorePort.refused();
                         return null;
@@ -330,7 +331,7 @@ final class PipelineActuationOwnership {
         } finally {
             if (reserved && stoppedDelete) {
                 synchronized (this) {
-                    deletionHandoffs.remove(pipeline);
+                    deletionHandoffs.remove(scope);
                     waitingControls.remove(pipeline);
                 }
             } else if (reserved) {
@@ -602,7 +603,11 @@ final class PipelineActuationOwnership {
                 if (scope.equals(state.scope) && state.claim != null) return permit(scope.pipelineId(), state, false);
                 acquisition = reserveAcquisition(scope, state, now);
                 if (acquisition == null) return Permit.denied();
-                if (!initialStart) acquisition.candidate().pendingPassThread = Thread.currentThread().threadId();
+                if (!initialStart) {
+                    acquisition.candidate().pendingPassThread = Thread.currentThread().threadId();
+                    // Bind before store IO, even if the reply arrives between two checks by DELETE.
+                    deletionHandoffs.replace(scope, null, acquisition.candidate());
+                }
             }
             long started = nanoTime.getAsLong();
             var planned = membership.committed();

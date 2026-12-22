@@ -112,6 +112,28 @@ class NativePipelineDeleteBudgetIT {
         } finally { READINGS.clear(); }
     }
 
+    @Test void oneStoppedDeleteWaitsForALateLocalClaimWithinItsCommandBudget() throws Exception {
+        READINGS.clear();
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()));
+             var configuration = MongoConfigurationDomain.openExisting(
+                     new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+            var running = RunningPipeline.started(server, directory, storage);
+            var control = running.control();
+            String pipeline = running.pipelineId();
+            running.stopAndSettle(false);
+            assertThat(server.stopPublishingObservations()).isOne();
+            server.awaitStopWorkerIdle(pipeline);
+            var scope = configuration.preparations().read(pipeline).orElseThrow().scope();
+            String hash = control.contentHash(pipeline);
+            server.deleteDuringLateClaim(scope, () -> control.deleteArtifact(pipeline, hash));
+            assertThat(control.artifact(pipeline)).isEmpty();
+            assertThat(READINGS).singleElement().satisfies(receipt ->
+                    requireBudget("late-claim", receipt, PREPARED_MAX_COMMANDS));
+        } finally { READINGS.clear(); }
+    }
+
     @Test void stopPurgeAndDeleteDoNotStarveConcurrentCacheIdentityAuthWrites() throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();

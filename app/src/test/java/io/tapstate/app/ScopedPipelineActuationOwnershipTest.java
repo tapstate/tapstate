@@ -609,6 +609,58 @@ class ScopedPipelineActuationOwnershipTest {
         }
     }
 
+    @Test void stoppedDeletionWaitsForAClaimStartedAfterItsReservation() throws Exception {
+        var owner = ownership();
+        var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, Duration.ofSeconds(5)));
+        var thread = new Thread(deletion, "stopped-delete");
+        var previous = owner.enterPass(FIRST);
+        doAnswer(call -> {
+            previous.close();
+            // DELETE can now see the acquisition but no active pass.
+            assertThatThrownBy(() -> deletion.get(200, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            return raw.acquire(KEY, OWNER, call.getArgument(2), TTL);
+        }).when(store).acquirePipeline(any(), any(), anyLong(), any());
+        try {
+            thread.start();
+            awaitPositionWait(thread, deletion);
+            var granted = owner.permit(FIRST);
+            try (var pass = owner.enterPass(FIRST)) {
+                assertThat(deletion.isDone()).isFalse();
+            }
+            try (var control = deletion.get(3, TimeUnit.SECONDS)) {
+                assertThat(control.claim()).isEqualTo(WorkloadClaimFence.from(granted.claim()));
+                control.requireActive();
+            }
+            verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
+        } finally {
+            previous.close();
+            deletion.cancel(true);
+            thread.join(5000);
+        }
+    }
+
+    @Test void aLateDenialBetweenWaitChecksCannotTurnIntoADeleteAcquisition() throws Exception {
+        var owner = ownership();
+        var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, Duration.ofSeconds(5)));
+        var thread = new Thread(deletion, "stopped-delete");
+        doThrow(fenced()).when(store).acquirePipeline(any(), any(), anyLong(), any());
+        try {
+            try (var previous = owner.enterPass(FIRST)) {
+                thread.start();
+                awaitPositionWait(thread, deletion);
+                assertThat(owner.permit(FIRST).granted()).isFalse();
+                nanos.addAndGet(RENEW.toNanos());
+            }
+            assertThatThrownBy(() -> deletion.get(3, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(TapstateException.class);
+            verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
+        } finally {
+            deletion.cancel(true);
+            thread.join(5000);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"timeout", "interrupt", "shutdown", "peer", "denied"})
     void aStoppedDeleteCannotAcquireAgainAfterAnUnsuccessfulHandoff(String reason) throws Exception {

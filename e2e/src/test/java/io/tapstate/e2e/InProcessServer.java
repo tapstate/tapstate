@@ -358,7 +358,10 @@ final class InProcessServer implements ServerHandle {
 
         forgetJetResult(pipeline, engine, run);
 
-        var ownership = field(actuator, "actuation");
+        endClaim(field(actuator, "actuation"), scope);
+    }
+
+    private static void endClaim(Object ownership, PipelineIntentScope scope) throws Exception {
         var control = ownership.getClass().getDeclaredMethod("control", io.tapstate.spi.store.PipelineIntentScope.class);
         control.setAccessible(true);
         try (var held = (AutoCloseable) control.invoke(ownership, scope)) {
@@ -609,6 +612,11 @@ final class InProcessServer implements ServerHandle {
     /** Hold this server's own local convergence slot until the command is queued or has failed. */
     <T> T duringLocalPass(io.tapstate.spi.store.PipelineIntentScope scope, java.util.concurrent.Callable<T> request)
             throws Exception {
+        return duringLocalPass(scope, request, () -> {});
+    }
+
+    private <T> T duringLocalPass(PipelineIntentScope scope, java.util.concurrent.Callable<T> request, Runnable queued)
+            throws Exception {
         var owner = field(convergenceDriver(), "actuation");
         var enter = owner.getClass().getDeclaredMethod("enterPass", scope.getClass());
         enter.setAccessible(true);
@@ -620,11 +628,46 @@ final class InProcessServer implements ServerHandle {
                 worker.start();
                 Await.until("the stopped command to reach the held pass", java.time.Duration.ofSeconds(10),
                         () -> waiting.contains(scope.pipelineId()) || call.isDone(), () -> scope.pipelineId());
+                if (!call.isDone()) queued.run();
             }
             return call.get(15, java.util.concurrent.TimeUnit.SECONDS);
         } finally {
             if (!call.isDone()) call.cancel(true);
             worker.join(5000);
+        }
+    }
+
+    /** Start the successor only once DELETE has reserved its wait, then close the old pass during claim IO. */
+    void deleteDuringLateClaim(PipelineIntentScope scope, Runnable delete) throws Exception {
+        var owner = field(convergenceDriver(), "actuation");
+        endClaim(owner, scope);
+        var permit = owner.getClass().getDeclaredMethod("permit", PipelineIntentScope.class);
+        var enter = owner.getClass().getDeclaredMethod("enterPass", PipelineIntentScope.class);
+        permit.setAccessible(true);
+        enter.setAccessible(true);
+        var acquiring = new java.util.concurrent.CompletableFuture<Void>();
+        var release = new java.util.concurrent.CompletableFuture<Void>();
+        var worker = new java.util.concurrent.FutureTask<>(() -> {
+            var result = permit.invoke(owner, scope);
+            if (field(result, "claim") == null) throw new AssertionError("successor claim denied");
+            try (var pass = (AutoCloseable) enter.invoke(owner, scope)) { return true; }
+        });
+        try (var barrier = aroundPipelineClaim((candidate, acquired) -> {
+            if (!acquired && scope.equals(candidate)) {
+                acquiring.complete(null);
+                release.orTimeout(5, java.util.concurrent.TimeUnit.SECONDS).join();
+            }
+        })) {
+            duringLocalPass(scope, java.util.concurrent.Executors.callable(delete), () -> {
+                Thread.startVirtualThread(worker);
+                acquiring.orTimeout(3, java.util.concurrent.TimeUnit.SECONDS).join();
+                java.util.concurrent.CompletableFuture.delayedExecutor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        .execute(() -> release.complete(null));
+            });
+            worker.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            release.complete(null);
+            worker.cancel(true);
         }
     }
 
