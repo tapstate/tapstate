@@ -1,6 +1,12 @@
 name: Download this run's Maven inputs
 description: Retrieve the uniquely sealed input from the original workflow run
 inputs:
+  release-seed:
+    description: Optional isolated repository for public releases from the sealed input
+    default: ''
+  source-sha:
+    description: Required source identity when materializing public releases
+    default: ''
   name:
     description: Stable artifact name for this lane
     required: true
@@ -37,7 +43,24 @@ runs:
     - uses: actions/download-artifact@v4
       with:
         artifact-ids: ${{ steps.identity.outputs.id }}
-        github-token: ${{ github.token }}
+        github-token: ${{ inputs.release-seed != 'native-m2' && github.token || '' }}
         run-id: ${{ github.run_id }}
         merge-multiple: true
         path: ${{ runner.temp }}/connector-maven/run
+    - name: Verify and seed public releases from the original run
+      if: inputs.release-seed != ''
+      shell: bash
+      env:
+        SOURCE_SHA: ${{ inputs.source-sha }}
+        SEED: ${{ inputs.release-seed }}
+      run: |
+        set -euo pipefail
+        case "$SEED" in connector-m2|native-m2) ;; *) exit 2 ;; esac
+        scripts="$GITHUB_ACTION_PATH/../../scripts"
+        export CONNECTOR_MAVEN_DESTINATION="$RUNNER_TEMP/sealed-maven"
+        bash "$scripts/connector-maven-inputs.sh" restore
+        python3 -B "$scripts/nightly-maven-releases.py" seed "$CONNECTOR_MAVEN_DESTINATION" "$RUNNER_TEMP/$SEED"
+        if [[ "$SEED" == native-m2 ]]; then
+          python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" configure "$HOME/.m2/settings.xml" "$RUNNER_TEMP/nightly-settings.xml"
+          echo "MAVEN_ARGS=${MAVEN_ARGS:-} --settings $RUNNER_TEMP/nightly-settings.xml -Dmaven.repo.local=$RUNNER_TEMP/$SEED" >> "$GITHUB_ENV"
+        fi

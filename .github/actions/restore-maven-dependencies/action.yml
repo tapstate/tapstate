@@ -4,6 +4,9 @@ inputs:
   token:
     description: Read-only GitHub API token
     required: true
+  seed:
+    description: Optional isolated Maven repository under runner temp
+    default: ''
   generation:
     description: Select current with fallback or only previous for rollback
     default: current
@@ -25,7 +28,11 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
-      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" read
+        SEED: ${{ inputs.seed }}
+      run: |
+        options=()
+        case "$SEED" in nightly-m2|performance-seed) options+=(--optional-seed) ;; esac
+        python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" read "${options[@]}"
     - name: Clear the restore destination
       shell: bash
       run: rm -rf "$RUNNER_TEMP/shared-maven-cache"
@@ -90,4 +97,22 @@ runs:
           printf 'cache-hit=false\nkey=\ndigest=\n' >> "$GITHUB_OUTPUT"
           echo 'SHARED_MAVEN_CACHE_KEY=cold' >> "$GITHUB_ENV"
           echo 'Maven starts cold because no complete verified generation was restored.'
+        fi
+    - name: Materialize public releases for the Nightly build
+      if: inputs.seed != ''
+      shell: bash
+      env:
+        SEED: ${{ inputs.seed }}
+      run: |
+        case "$SEED" in
+          connector-m2|nightly-m2|performance-seed) ;;
+          *) exit 2 ;;
+        esac
+        repo="$RUNNER_TEMP/$SEED"
+        options=()
+        if [[ "$SEED" == performance-seed ]]; then options+=(--hashed); fi
+        python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" seed "$RUNNER_TEMP/shared-maven-cache/repository" "$repo" "${options[@]}"
+        if [[ "$SEED" == nightly-m2 ]]; then
+          python3 -B "$GITHUB_ACTION_PATH/../../scripts/nightly-maven-releases.py" configure "$HOME/.m2/settings.xml" "$RUNNER_TEMP/nightly-settings.xml"
+          echo "MAVEN_ARGS=${MAVEN_ARGS:-} --settings $RUNNER_TEMP/nightly-settings.xml -Dmaven.repo.local=$repo" >> "$GITHUB_ENV"
         fi

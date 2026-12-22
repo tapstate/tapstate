@@ -293,9 +293,8 @@ def check(text):
     assert '-Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=' in witness
     assert ' -am ' not in witness
     assert 'restore-keys:' not in jars
-    assert 'cache-dependency-path: |' in jars
-    for dependency in ['**/pom.xml', '.github/scripts/connector-cache.sh', 'scripts/build-real-connectors.sh', '.github/maven-settings-connectors.xml']:
-        assert re.search(r'^            ' + re.escape(dependency) + r'$', jars, re.M)
+    assert 'cache: maven' not in jars and '$HOME/.m2/repository' not in jars
+    assert jars.index('uses: ./.github/actions/download-maven-inputs') < jars.index('release-seed: connector-m2') < jars.index('id: pdk')
     assert jars.count('path: ${{ runner.temp }}/connector-m2/io/tapdata') == 2
     pdk_key="key: pdk-inputs-${{ runner.os }}-${{ steps.source.outputs.oss_sha }}-${{ steps.source.outputs.enterprise_sha }}-${{ hashFiles('.github/scripts/connector-cache.sh', 'scripts/build-real-connectors.sh', '.github/maven-settings-connectors.xml') }}"
     assert jars.count(pdk_key) == 2
@@ -371,6 +370,7 @@ mutations = [
     ('connector-cache.sh prepare --modules "$CONNECTOR_MODULES"', 'connector-cache.sh prepare'),
     ('scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES"', 'scripts/build-real-connectors.sh'),
     (',mongodb-atlas=connectors/mongodb-atlas-connector,aws-rds-mysql=connectors/aws-rds-mysql-connector', ''),
+    ('release-seed: connector-m2', 'seed: nightly-m2'),
     ('path: ${{ runner.temp }}/connector-m2/io/tapdata', 'path: ~/.m2/repository'),
     ('pdk-inputs-${{ runner.os }}-${{ steps.source.outputs.oss_sha }}-${{ steps.source.outputs.enterprise_sha }}-', 'pdk-inputs-${{ runner.os }}-'),
     ('-${{ steps.source.outputs.enterprise_sha }}-', '-'),
