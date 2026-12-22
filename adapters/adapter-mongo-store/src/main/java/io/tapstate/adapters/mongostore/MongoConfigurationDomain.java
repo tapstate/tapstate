@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.client.ClientSession;
@@ -164,8 +165,12 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         if (clusterId.isBlank()) throw new IllegalArgumentException("expected Cluster identity must not be blank");
         try (var connection = MongoConnection.forConfiguration(settings)) {
             connection.verifyConnectivity();
+            var timeout = settings.serverSelectionTimeout();
+            if (!timeout.isPositive()) {
+                throw StoreIo.coded(new MongoOperationTimeoutException("read budget exhausted"));
+            }
             var database = connection.database();
-            return new MongoReadBudget(settings.serverSelectionTimeout()).transaction(connection.client(), session -> {
+            return new MongoReadBudget(timeout).transaction(connection.client(), session -> {
                 var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database)
                         .find(session, new Document("_id", CLUSTER_ROW_ID)).first();
                 var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)

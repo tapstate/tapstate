@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -31,6 +32,24 @@ class MongoConfigurationSchemaInspectionTest {
     void reportsTheInstalledVersionWithoutAdvancingTheMarker() {
         var schema = MongoFirstClearingStopSchema.enablement(CLUSTER, 3);
         assertThat(inspect(identity(), schema)).isEqualTo(new MongoConfigurationDomain.SchemaVersions(4, 6));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, -1})
+    void reportsAnExhaustedReadBudgetAfterSuccessfulSelection(long seconds) {
+        var settings = new MongoConnectionSettings("mongodb://fixture.invalid/config", null, Duration.ofSeconds(seconds));
+        var connection = mock(MongoConnection.class);
+        try (var connections = mockStatic(MongoConnection.class)) {
+            connections.when(() -> MongoConnection.forConfiguration(settings)).thenReturn(connection);
+            assertThatThrownBy(() -> MongoConfigurationDomain.inspectSchema(settings, CLUSTER))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
+                        assertThat(error.args()).containsEntry("detail", "MongoOperationTimeoutException");
+                    });
+            verify(connection).verifyConnectivity();
+            verify(connection).close();
+            verify(connection, never()).client();
+        }
     }
 
     static Stream<Arguments> invalidIdentities() {
