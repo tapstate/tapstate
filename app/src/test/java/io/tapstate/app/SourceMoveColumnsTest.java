@@ -60,6 +60,24 @@ class SourceMoveColumnsTest {
     }
 
     @Test
+    void aStableColumnInACompleteImageDoesNotIdentifyACompositeJoinDimension() {
+        var primary = List.of("hospital", "number");
+        var id = new io.tapstate.spi.store.SrsReplicaSettingsStore.Identity("src", "capture", "", "", "cases");
+        var key = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.DISCOVERED, primary);
+        var settings = new io.tapstate.spi.store.SrsReplicaSettingsStore.Settings(id, true, key, 1);
+        var pin = JoinReplicaPreparation.DimensionKey.proven(primary, settings);
+        assertThat(pin).isNull();
+        var before = Map.<String, Object>of("hospital", "H1", "number", "7", "patient", "P1");
+        var after = Map.<String, Object>of("hospital", "H1", "number", "7", "patient", "P9");
+        var complete = new io.tapstate.core.event.RowDelta("hospital", List.of("number", "patient"), List.of(), true);
+        var change = Envelope.update(1, "cases", before, after, null).withRowDelta(complete);
+        var fields = List.of("hospital", "number", "patient");
+        assertThat(ScopedKeyMoveGuard.mayMove(change, fields)).isTrue();
+        assertThat(ScopedKeyMoveGuard.journaledAssociation(change, fields, pin)).isFalse();
+    }
+
+    @Test
     void nestChecksRenamedKeysAndUniqueIndexesOnTheirSourceColumns() {
         var table = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)),
                 List.of(new TargetIndex(List.of("number"), true)));
