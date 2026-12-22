@@ -1813,15 +1813,39 @@ class MongoCachePipelineRebuildsIT {
     }
     @Test void aLostPrivateScopeCannotBeReinterpretedAsTheRemainingCompleteSet() {
         withFixture(f -> {
-            var notes=f.configuration.requiredNotes();
-            notes.initialize(RequiredNoteOwner.forNode(1,new io.tapstate.core.model.PipelineNode("flow","one"),io.tapstate.core.model.PipelineNode.Purpose.CAPTURE,1));
-            notes.initialize(RequiredNoteOwner.forNode(1,new io.tapstate.core.model.PipelineNode("flow","two"),io.tapstate.core.model.PipelineNode.Purpose.SYNC,1));
-            var pipeline=f.configuration.artifacts().get("flow").orElseThrow();
-            var request=new PipelineRetirementRequest("delete-missing-note",f.scope,CanonicalHash.of(pipeline),java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"),0)));
-            var pending=f.configuration.retirements().begin(request);assertThat(pending.privateScopesCount()).isEqualTo(2);
-            var receipt=f.domain.pipelineRetirements(f.business,ACTIVE).retire(pending,f.node);
-            notes.retirements(f.scope,request.operationId()).getFirst().completeAfterVerifiedRelease();
-            var table=SystemCollections.PDK_NOTE_SCOPES.on(f.config);table.deleteOne(new Document("_id",table.find().first().get("_id")));
+            var notes = f.configuration.requiredNotes();
+            var capture = notes.initialize(RequiredNoteOwner.forNode(f.scope.bindingVersion(),
+                    new PipelineNode("flow", "one"), PipelineNode.Purpose.CAPTURE, f.scope.stateGeneration()));
+            var sync = notes.initialize(RequiredNoteOwner.forNode(f.scope.bindingVersion(),
+                    new PipelineNode("flow", "two"), PipelineNode.Purpose.SYNC, f.scope.stateGeneration()));
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var request = new PipelineRetirementRequest("delete-missing-note", f.scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"), 0)));
+            var pending = f.configuration.retirements().begin(request);
+            assertThat(pending.privateScopesCount()).isEqualTo(2);
+            assertThat(pending.privateScopesHash()).isEqualTo(MongoPipelineRetirementFacts.notesHash(List.of(capture, sync)));
+            var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+
+            var released = notes.retirements(f.scope, request.operationId()).stream()
+                    .filter(token -> token.scope().equals(capture)).findFirst().orElseThrow()
+                    .completeAfterVerifiedRelease();
+            var retained = notes.retirements(f.scope, request.operationId());
+            assertThat(retained).extracting(RequiredNoteRetirement::scope, RequiredNoteRetirement::completed)
+                    .containsExactlyInAnyOrder(tuple(capture, true), tuple(sync, false));
+
+            var table = SystemCollections.PDK_NOTE_SCOPES.on(f.config);
+            var missingScope = new Document("_id", new Document("bindingVersion", sync.owner().bindingVersion())
+                    .append("namespace", sync.owner().namespace()))
+                    .append("ownerKind", sync.owner().kind().name())
+                    .append("ownerId", sync.owner().ownerId())
+                    .append("generation", sync.generation());
+            var releasedScope = new Document("_id", new Document("bindingVersion", released.owner().bindingVersion())
+                    .append("namespace", released.owner().namespace()))
+                    .append("generation", released.generation())
+                    .append("lastRetirement.operationId", request.operationId());
+            assertThat(table.deleteOne(missingScope).getDeletedCount()).isOne();
+            assertThat(table.countDocuments(releasedScope)).isOne();
+
             assertCode(() -> f.configuration.retirements().pending(f.scope,request.operationId()),IoError.DOCUMENT_UNREADABLE);
             assertCode(() -> f.configuration.retirements().complete(receipt),IoError.DOCUMENT_UNREADABLE);
             assertThat(f.configuration.artifacts().get("flow")).contains(pipeline);
