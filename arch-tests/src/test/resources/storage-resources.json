@@ -1114,13 +1114,13 @@
     },
     "cache-nest-missing-objects-v1": {
       "goal": "Continue only from complete original durable Nest state, including responsibility for missing object references; otherwise require explicitly scoped recovery.",
-      "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. Storage recovery via storage.recovery.plan/confirm remains the only admitted rebuild entry. Ordinary selected-key root deletion replay requires the original target binding, root position and a persisted first-delete receipt. Original document identity is read from the primary. Conditional deletion uses the original MongoDB ObjectId and historical key. An ambiguous legacy tombstone or missing ownership stops before progress.",
+      "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. For incompatible Nest records the operator must stop and clear pipeline state, then rerun to build a fresh cache. Recovery of lost storage still requires storage.recovery.plan/confirm. Ordinary selected-key root deletion replay requires the original target binding, root position and a persisted first-delete receipt. Original document identity is read from the primary. Conditional deletion uses the original MongoDB ObjectId and historical key. An ambiguous legacy tombstone or missing ownership stops before progress.",
       "prerequisites": [
         "Original CACHE identity, membership, full claim/fence and model/checkpoint closure are intact for continuation.",
         "Loss does not mint creation rights; isolate old writers and confirm source, model, target and scope before rebuilding.",
         "Each sparse missing-reference entry contains its stable slot path, lookup namespace and composite key, stored alongside the root emitted state.",
         "Snapshot completion is scoped to the source generation and all producers and lookup partitions; an old generation cannot settle a new load.",
-        "Older serialized RootAssembly bytes without this optional field mean pending re-determination; no reset, forced reload or automatic creation substitutes for compatible recovery."
+        "Only ordinary format 4 payloads may resume. Reserved binary target delete receipts retain their independent format. Incompatible cache detection does not alter the DSL, checkpoint or target."
       ]
     },
     "legacy-observation-retained-v2": {
@@ -4572,15 +4572,15 @@
     },
     {
       "id": "mongo.cache.nest_state",
-      "resourceVersion": 2,
-      "proposalVersion": 9,
+      "resourceVersion": 3,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_state"
       ],
-      "responsibility": "Write-through Nest payload state. Outer format 3 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. The first BSON stage preserves full private images and ordered append assembly. Proven legacy state is retained for explicit reset and full rebuild; absence, corruption and unsupported formats are distinct. Direct leaf departures stay at the original root address during handover and retain each slot, its order and covered source orders. Roots written before this optional field load with no recorded departures. For new deletes retain the previous per-target output history and exact input positions with the covered positions. The optional root deletion proof is distinct from legacy BSON before-images. Retain UID 2 stream compatibility. Keep the original native target identifier as a reserved binary companion under the same root placement. A replay missing the required proof fails closed.",
+      "responsibility": "Write-through Nest payload state. Outer format 4 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. Version 4 separates the current Nest semantics from earlier caches. Reject recognized Java v2 and BSON v3 payloads before startup and retain them until an explicit state reset and rerun; absence, corruption and unsupported formats are distinct. Direct leaf departures stay at the original root address during handover and retain each slot, its order and covered source orders. Roots written before this optional field load with no recorded departures. For new deletes retain the previous per-target output history and exact input positions with the covered positions. The optional root deletion proof is distinct from legacy BSON before-images. Keep the original native target identifier as a reserved binary companion under the same root placement. A replay missing the required proof fails closed.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4597,6 +4597,7 @@
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AMissingObjectReferenceKeepsTheRootDocumentTest.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/ADocumentGoesOutAtOnceAndThenOnceAWindowTest.java",
         "e2e/src/test/java/io/tapstate/e2e/DefaultKeyMoveRecoveryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AQuietNestTableResumesAfterRestartIT.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AssemblerRetainsTrackedLeafDeparturesTest.java",
         "arch-tests/src/test/java/io/tapstate/archtests/NestStateSerialFormGatesTest.java"
       ]

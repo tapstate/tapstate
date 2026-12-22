@@ -294,5 +294,9 @@
   "TS0480073": {
     "message": "Pipeline {pipeline} cannot distinguish Join results using the selected target key.",
     "solution": "Choose non-null fields that distinguish every result, or prepare a compatible table for repeated rows. Verify existing results before rebuilding."
+  },
+  "TS0480074": {
+    "message": "Pipeline {pipeline} cannot start because its Nest cache uses an older, incompatible format.",
+    "solution": "Run `stop {pipeline}` without `--keep-state` and confirm clearing the pipeline state. Wait for the reset to finish, then run `start {pipeline}` to rebuild the Nest cache."
   }
 }

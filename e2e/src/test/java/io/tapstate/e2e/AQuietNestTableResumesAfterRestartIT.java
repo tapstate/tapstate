@@ -15,6 +15,8 @@ import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
@@ -296,9 +298,11 @@ class AQuietNestTableResumesAfterRestartIT {
         }
     }
 
-    @Test
-    void oneExplicitClearRebuildsLegacyStateAndResumesTheNewGeneration(@TempDir Path plugins) throws Exception {
-        String uri = SharedMongo.replicaSetUrl("nest_upgrade_input");
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3})
+    void oneExplicitClearRebuildsLegacyStateAndResumesTheNewGeneration(int format, @TempDir Path plugins) throws Exception {
+        String uri = SharedMongo.replicaSetUrl("nest_upgrade_input_" + format);
+        String previous = format == 3 ? System.getProperty("tapstate.e2e.nest-predecessor-jar") : null;
         var input = EndpointAddress.uri(uri);
         try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
                 var documents = new NativeSrsDocuments(storage); var client = MongoClients.create(storage.cacheUri())) {
@@ -314,7 +318,11 @@ class AQuietNestTableResumesAfterRestartIT {
             String consumer;
             long checkpoint;
             long rebuilt;
-            try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+            String published;
+            try (var server = previous == null ? Tiers.IN_PROCESS.launch(storage, plugins)
+                    : RealProcessServer.startPrepared(storage.configurationUri(), Path.of(previous), plugins,
+                            port -> List.of("--tapstate.cluster.id=" + storage.clusterId(), "--tapstate.hz.member-port=0",
+                                    "--tapstate.hz.jet.cooperative-thread-count=2"))) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 mongo.seed(input, "orders", List.of(Map.of("_id", 101, "id", 101, "note", "before")));
@@ -328,6 +336,8 @@ class AQuietNestTableResumesAfterRestartIT {
                 control.apply(Map.of(SOURCE + ".tap.yml", resources.get(SOURCE + ".tap.yml")));
                 control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", uri, "preImage", true));
                 control.apply(resources);
+                published = control.contentHash(PIPELINE);
+                assertThat(control.artifact(PIPELINE).orElseThrow().canonicalForm()).contains("arrayKey");
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 awaitVersion(control, mongo, target, "one");
                 var key = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
@@ -340,21 +350,35 @@ class AQuietNestTableResumesAfterRestartIT {
                 control.stop(PIPELINE, false);
                 Await.until("the original run to stop", WAIT,
                         () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED, () -> control.failure(PIPELINE).toString());
+            }
+            try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                assertThat(control.contentHash(PIPELINE)).isEqualTo(published);
                 var held = replicas.find(identity).first();
                 var old = states.find(new Document("state.kind", "root")).first();
                 var oldId = new Document("_id", old.get("_id"));
-                var root = new io.tapstate.runtime.engine.nest.RootAssembly();
-                root.applyRoot(Map.of("_id", 101L, "id", 101L, "note", "legacy"), io.tapstate.core.event.SourceOrder.snapshotRow(1));
-                var bytes = new java.io.ByteArrayOutputStream();
-                try (var stream = new java.io.ObjectOutputStream(bytes)) { stream.writeObject(root); }
-                var legacy = new Document(old).append("formatVersion", 2).append("state", new org.bson.types.Binary(bytes.toByteArray()));
-                assertThat(states.replaceOne(oldId, legacy).getMatchedCount()).isOne();
+                // An explicit predecessor must supply the real cache. Only the self-contained
+                // fixtures replace the header or provide a retired Java stream.
+                if (previous == null) {
+                    var fixture = new Document(old).append("formatVersion", format);
+                    if (format == 2) fixture.append("state", legacyRoot());
+                    assertThat(states.replaceOne(oldId, fixture).getMatchedCount()).isOne();
+                }
+                var legacy = states.find(oldId).first();
+                assertThat(legacy).containsEntry("formatVersion", format);
+                System.out.println("Nest upgrade format=" + format + " predecessor=" + (previous != null));
                 var retained = documents.consumerOffset(chain, consumer);
-                var expected = io.tapstate.spi.store.IoError.PIPELINE_STATE_REBUILD_REQUIRED.code();
+                var expected = io.tapstate.spi.store.IoError.NEST_STATE_REBUILD_REQUIRED.code();
                 var checks = control.sourceResponse("GET", "/api/pipelines/" + PIPELINE + "/start-checks", null, null);
                 assertThat(checks.statusCode()).isEqualTo(409);
-                assertThat(checks.body()).contains(expected, PIPELINE, "solution");
-                assertThat(control.startExpectingRefusal(PIPELINE).code()).isEqualTo(expected);
+                assertThat(checks.body()).contains(expected, PIPELINE, "solution", "stop " + PIPELINE, "start " + PIPELINE);
+                var refused = control.start(PIPELINE, List.of(), null);
+                assertThat(refused.status()).isEqualTo(409);
+                assertThat(refused.body()).containsEntry("code", expected);
+                assertThat(refused.body().get("solution").toString())
+                        .containsSubsequence("stop " + PIPELINE, "--keep-state", "start " + PIPELINE);
+                assertThat(control.contentHash(PIPELINE)).isEqualTo(published);
                 assertThat(states.find(oldId).first()).isEqualTo(legacy);
                 assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(retained);
                 assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
@@ -390,7 +414,9 @@ class AQuietNestTableResumesAfterRestartIT {
                                 .append("registered", 1L).append("settled", 1L)) == 1,
                         () -> control.failure(PIPELINE).toString());
                 assertThat(states.find(new Document("state.kind", "root").append("_id.placement.scope.stateGeneration", rebuilt)).first())
-                        .containsEntry("formatVersion", 3);
+                        .containsEntry("formatVersion", 4);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
+                assertThat(control.artifact(PIPELINE).orElseThrow().canonicalForm()).contains("arrayKey");
                 mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "three"));
                 awaitVersion(control, mongo, target, "three");
                 Await.until("the rebuilt consumer to confirm its new position", WAIT,
@@ -413,6 +439,14 @@ class AQuietNestTableResumesAfterRestartIT {
                         .containsEntry("registered", 1L).containsEntry("settled", 1L);
             }
         }
+    }
+
+    private static org.bson.types.Binary legacyRoot() throws java.io.IOException {
+        var root = new io.tapstate.runtime.engine.nest.RootAssembly();
+        root.applyRoot(Map.of("_id", 101L, "id", 101L, "note", "legacy"), io.tapstate.core.event.SourceOrder.snapshotRow(1));
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var stream = new java.io.ObjectOutputStream(bytes)) { stream.writeObject(root); }
+        return new org.bson.types.Binary(bytes.toByteArray());
     }
 
     private static void awaitVersion(ControlPlane control, MongoEndpoints mongo, EndpointAddress target, String sku) {

@@ -230,6 +230,7 @@ class ApiExceptionHandler {
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_STAGING_CAPACITY.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_TARGET_UNPROVEN.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_STATE_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.NEST_STATE_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.KEY_MOVE_RECOVERY_UNCERTAIN.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_CLEAR_UNPROVEN.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT.code(), HttpStatus.CONFLICT),

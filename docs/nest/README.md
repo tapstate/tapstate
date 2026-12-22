@@ -26,3 +26,18 @@ The pages here answer the questions that come next, once something is running:
 | [Structural key changes](structural-key-changes.md) | A row's key was *edited* - it did not just change, it changed **where it belongs**. What that costs, what you switch on for it to work, what happens when you leave it off, and what it needs from the source. |
 | [Soft delete](../soft-delete/) | Keep a deleted root or child row in the document marked deleted, instead of removing the document or the array element. |
 | [Throughput limits](throughput-limits.md) | The unit a nest sends is the **whole document**, so any row feeding a root rewrites that root in full. Arithmetic you can do on your own numbers, before you run it, to see whether your data shape fits. |
+
+## Upgrade a pipeline with an older Nest cache
+
+Existing pipeline definitions, including explicit `arrayKey` fields, still work.
+If an earlier version wrote the Nest cache, start checks and startup return
+`TS0480074`. The failed start preserves the cache, checkpoint and target.
+
+1. Check that the source can supply the data needed to rebuild the pipeline.
+2. Run `stop <pipeline-id>` and confirm clearing the pipeline state. Omit
+   `--keep-state` because that option would retain the incompatible cache.
+3. Wait for the reset to finish, then run `start <pipeline-id>` with the same
+   definition. If the target already contains data, review the separate target
+   decision before proceeding. Clearing pipeline state does not clear the target.
+4. Check that the pipeline is running, the initial load has completed and the
+   target is up to date. A subsequent keep-state restart can use the new cache.
