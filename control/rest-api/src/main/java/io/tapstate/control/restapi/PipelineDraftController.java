@@ -42,6 +42,7 @@ import java.util.Objects;
 @RestController
 class PipelineDraftController {
     private static final String PIPELINE_ID = "pipelineId";
+    private static final String ARTIFACT_HASH = "artifactHash";
     private static final String REVISION = "revision";
     private static final String CANDIDATE = "candidate";
     private static final String SOURCE = "source";
@@ -238,12 +239,12 @@ class PipelineDraftController {
     @PostMapping("/pipelines/{id}/draft:publish")
     Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body, HttpServletRequest http) {
         long expected = number(body.get(REVISION), REVISION);
-        String artifactHash = body.get("artifactHash") instanceof String value ? value : null;
+        String artifactHash = body.get(ARTIFACT_HASH) instanceof String value ? value : null;
         PipelineDraftService.PublishResult result = service().publish(
                 id, expected, artifactHash, AuthenticatedCaller.subject(),
                 AnalyticsContext.of(AnalyticsRetryHeaders.read(http), CloudAnalyticsActor.resolve(http)));
         refuse(result.mutation(), id);
-        return Map.of(PIPELINE_ID, id, REVISION, expected, "artifactHash", result.artifactHash(),
+        return Map.of(PIPELINE_ID, id, REVISION, expected, ARTIFACT_HASH, result.artifactHash(),
                 "published", true, "warnings", result.warnings());
     }
 
@@ -252,11 +253,11 @@ class PipelineDraftController {
     ResponseEntity<Map<String, Object>> rebase(@PathVariable("id") String id,
             @RequestBody Map<String, Object> body) {
         long expected = number(body.get(REVISION), REVISION);
-        if (!body.containsKey("artifactHash")) {
+        if (!body.containsKey(ARTIFACT_HASH)) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "artifactHash must be provided, as a string or null"), null);
         }
-        Object hash = body.get("artifactHash");
+        Object hash = body.get(ARTIFACT_HASH);
         if (hash != null && !(hash instanceof String)) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "artifactHash must be a string or null"), null);
