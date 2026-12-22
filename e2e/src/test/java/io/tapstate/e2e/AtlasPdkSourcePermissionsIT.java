@@ -24,15 +24,19 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -50,10 +54,15 @@ class AtlasPdkSourcePermissionsIT {
     private static final String CONNECTOR = "mongodb-atlas";
     private static final String PREIMAGE_REFUSAL_ARTIFACT =
             "515c1e4babfe252a26d3b8034072ac9eec6efaf22c258cc44afb35147a59c879";
+    private static final String WATCH_WRITE_REFUSAL_ARTIFACT =
+            "2f70bfe42baafcadb0c2d88042e173156c714f508d5089ce7eb8eab7edaa8e18";
+    private static final String READ_PRIVILEGE_REFUSAL = "Missing privileges when read data on mongodb.";
+    private static final String WRITE_PRIVILEGE_REFUSAL = "Missing privileges when write data on mongodb.";
     private static final String TABLE = "probe";
     private static final String REPLICA_SET = "pdk-permissions-rs";
     private static final String PASSWORD = "controlled-pdk-permissions-password";
     private static final Duration TIMEOUT = Duration.ofSeconds(120);
+    private static final Duration DENIAL_LOG_BOUND = Duration.ofSeconds(5);
 
     @Container
     private static final GenericContainer<?> MONGO = authenticatedMongo();
@@ -160,8 +169,7 @@ class AtlasPdkSourcePermissionsIT {
                     assertDenied(() -> reader.getDatabase(fixture.database).getCollection(TABLE).find().first());
                 }
                 control.lifecycle(pipeline, LifecycleVerb.START);
-                assertSafeCaptureFailure(control, pipeline, fixture.sourceUri(),
-                        "Missing privileges when read data on mongodb.");
+                assertSafeCaptureFailure(control, pipeline, fixture.sourceUri(), READ_PRIVILEGE_REFUSAL);
                 MongoCollection<Document> targetRows = targetClient.getDatabase(targetDatabase).getCollection(TABLE);
                 assertThat(rows(targetRows)).as("a refused source read delivers no rows").isEmpty();
 
@@ -229,6 +237,8 @@ class AtlasPdkSourcePermissionsIT {
         String snapshot = "permission_snapshot_pipeline";
         String cdc = "permission_cdc_pipeline";
         String source = "permission_cdc_source";
+        String probeApp = "atlas-watch-probe-" + suffix;
+        String cdcApp = "atlas-watch-cdc-" + suffix;
 
         try (SourceUser fixture = new SourceUser("ts_plan_pcs_" + suffix);
              MongoClient targetClient = MongoClients.create(snapshotTargetUri);
@@ -241,7 +251,8 @@ class AtlasPdkSourcePermissionsIT {
              AtlasRuntime runtime = new AtlasRuntime(mode, prepared);
              ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
             fixture.permissions(true, false);
-            try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
+            logSourceAuthorizationDenials(fixture.admin);
+            try (MongoClient reader = MongoClients.create(fixture.sourceUri() + "&appName=" + probeApp)) {
                 MongoCollection<Document> sourceRows = reader.getDatabase(fixture.database).getCollection(TABLE);
                 assertThat(rows(sourceRows)).containsExactlyInAnyOrderEntriesOf(Map.of("first", 10L, "second", 20L));
                 assertDenied(() -> {
@@ -250,6 +261,7 @@ class AtlasPdkSourcePermissionsIT {
                     }
                 });
             }
+            assertWatchDenials(fixture.database, probeApp, new Date(0));
             ControlPlane control = runtime.control(server, true);
             runtime.register(control, CONNECTOR);
             control.apply(workspace("permission_snapshot_source", "permission_snapshot_target", snapshot,
@@ -265,15 +277,18 @@ class AtlasPdkSourcePermissionsIT {
             awaitState(control, snapshot, PipelineState.COMPLETED);
 
             // Exercise watch authorization independently of the permission to prepare pre-images.
-            var cdcSettings = Map.<String, Object>of("isUri", true, "uri", fixture.sourceUri(), "preImage", false);
+            String cdcUri = fixture.sourceUri() + "&appName=" + cdcApp;
+            var cdcSettings = Map.<String, Object>of("isUri", true, "uri", cdcUri, "preImage", false);
             control.apply(workspace(source, "permission_cdc_target", cdc, cdcSettings, cdcTargetUri,
                     "snapshot_and_cdc"));
             control.discoverSchema(source, CONNECTOR, cdcSettings);
+            Date beforeCdc = fixture.admin.getDatabase("admin").runCommand(new Document("hello", 1)).getDate("localTime");
             control.lifecycle(cdc, LifecycleVerb.START);
-            // The connector's stream reader uses its shared write-privilege exception collector.
-            // The successful snapshot and refused watch above identify this as a CDC permission failure.
-            assertSafeCaptureFailure(control, cdc, fixture.sourceUri(),
-                    "Missing privileges when write data on mongodb.");
+            // Both upstream inputs report a read refusal in ON_PREM. The locked input uses the write diagnostic.
+            String expectedDetail = mode == AtlasRuntime.Mode.CLOUD || WATCH_WRITE_REFUSAL_ARTIFACT.equals(atlasArtifactHash())
+                    ? WRITE_PRIVILEGE_REFUSAL : READ_PRIVILEGE_REFUSAL;
+            assertSafeCaptureFailure(control, cdc, fixture.sourceUri(), expectedDetail);
+            assertWatchDenials(fixture.database, cdcApp, beforeCdc);
 
             fixture.permissions(true, true);
             control.stop(cdc, false);
@@ -299,10 +314,7 @@ class AtlasPdkSourcePermissionsIT {
     @ParameterizedTest(name = "shared capture: {0}")
     @ValueSource(booleans = {false, true})
     void missingPreImagePreparationPrivilegeKeepsTheOriginalRefusal(boolean shared) throws Exception {
-        String artifactHash;
-        try (var artifact = Files.newInputStream(ConnectorJars.pathFor(CONNECTOR))) {
-            artifactHash = ContentHash.of(artifact);
-        }
+        String artifactHash = atlasArtifactHash();
         String suffix = suffix(AtlasRuntime.Mode.ON_PREM);
         String targetDatabase = "ts_plan_preimage_target_" + suffix;
         String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
@@ -315,14 +327,12 @@ class AtlasPdkSourcePermissionsIT {
              AtlasRuntime runtime = new AtlasRuntime(AtlasRuntime.Mode.ON_PREM, prepared);
              ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
             fixture.permissions(true, true);
-            fixture.admin.getDatabase("admin").runCommand(new Document("setParameter", 1)
-                    .append("logComponentVerbosity", new Document("command", new Document("verbosity", 1))
-                            .append("accessControl", new Document("verbosity", 2))));
+            logSourceAuthorizationDenials(fixture.admin);
             try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
                 assertDenied(() -> reader.getDatabase(fixture.database).runCommand(new Document("collMod", TABLE)
                         .append("changeStreamPreAndPostImages", new Document("enabled", true))));
             }
-            Await.until("the direct collMod refusal in the database command log", Duration.ofSeconds(5),
+            Await.until("the direct collMod refusal in the database command log", DENIAL_LOG_BOUND,
                     () -> collModDenials(fixture.database) == 1,
                     () -> "denied collMod commands=" + collModDenials(fixture.database));
             long before = collModDenials(fixture.database);
@@ -400,14 +410,58 @@ class AtlasPdkSourcePermissionsIT {
         assertThat(upstream.get("arguments")).isEqualTo(List.of(TABLE));
     }
 
+    private static void logSourceAuthorizationDenials(MongoClient admin) {
+        admin.getDatabase("admin").runCommand(new Document("setParameter", 1)
+                .append("logComponentVerbosity", new Document("command", new Document("verbosity", 1))
+                        .append("accessControl", new Document("verbosity", 2))));
+    }
+
+    private static String atlasArtifactHash() throws IOException {
+        try (var artifact = Files.newInputStream(ConnectorJars.pathFor(CONNECTOR))) {
+            return ContentHash.of(artifact);
+        }
+    }
+
+    private static void assertWatchDenials(String database, String appName, Date since) {
+        var denials = Await.answered("a MongoDB authorization refusal for " + appName, DENIAL_LOG_BOUND, () -> {
+            var events = MONGO.getLogs().lines()
+                    .filter(line -> line.contains("\"id\":51800") || line.contains("\"id\":51803"))
+                    .map(Document::parse).toList();
+            var connections = events.stream().filter(event -> event.getInteger("id") == 51800)
+                    .filter(event -> appName.equals(event.getEmbedded(List.of("attr", "doc", "application", "name"),
+                            String.class)))
+                    .map(event -> event.getString("ctx")).collect(Collectors.toSet());
+            var commands = events.stream()
+                    .filter(event -> connections.contains(event.getString("ctx")) && event.getDate("t").after(since))
+                    .map(AtlasPdkSourcePermissionsIT::deniedCommand)
+                    .filter(command -> command != null && database.equals(command.getString("$db")))
+                    .toList();
+            return commands.isEmpty() ? Optional.empty() : Optional.of(commands);
+        });
+        assertThat(denials).as("authorization refusals for " + appName).isNotEmpty()
+                .allSatisfy(command -> assertThat(isChangeStream(command))
+                        .as("each refused command is a change stream").isTrue());
+    }
+
+    private static Document deniedCommand(Document event) {
+        if (event.getInteger("id") != 51803
+                || !Integer.valueOf(13).equals(event.getEmbedded(List.of("attr", "errCode"), Integer.class))) {
+            return null;
+        }
+        return event.getEmbedded(List.of("attr", "command"), Document.class);
+    }
+
+    private static boolean isChangeStream(Map<?, ?> command) {
+        return command.containsKey("aggregate") && command.get("pipeline") instanceof List<?> stages
+                && stages.stream().anyMatch(stage -> stage instanceof Map<?, ?> fields
+                        && fields.containsKey("$changeStream"));
+    }
+
     private static long collModDenials(String database) {
-        return MONGO.getLogs().lines()
-                .filter(line -> line.contains("\"id\":51803") && line.contains("\"errCode\":13"))
-                .map(JsonReader::parse)
-                .map(value -> (Map<?, ?>) ((Map<?, ?>) value).get("attr"))
-                .filter(event -> event.get("command") instanceof Map<?, ?> command
-                        && TABLE.equals(command.get("collMod")) && database.equals(command.get("$db")))
-                .count();
+        return MONGO.getLogs().lines().filter(line -> line.contains("\"id\":51803"))
+                .map(Document::parse).map(AtlasPdkSourcePermissionsIT::deniedCommand)
+                .filter(command -> command != null && database.equals(command.getString("$db"))
+                        && TABLE.equals(command.getString("collMod"))).count();
     }
 
     private static void assertSafeCaptureFailure(ControlPlane control, String pipeline, String sourceUri,
@@ -422,11 +476,12 @@ class AtlasPdkSourcePermissionsIT {
         assertThat(parsed).isInstanceOf(Map.class);
         Map<?, ?> failure = (Map<?, ?>) ((Map<?, ?>) parsed).get("failure");
         assertThat(failure).isNotNull();
+        assertThat(failure.get("code")).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
         assertThat(failure.get("params")).isInstanceOf(Map.class);
-        Map<?, ?> params = (Map<?, ?>) failure.get("params");
-        assertThat(params.get("connector")).isEqualTo(CONNECTOR);
-        assertThat(params.get("detail")).isInstanceOf(String.class);
-        assertThat((String) params.get("detail")).startsWith(expectedDetail);
+        var params = (Map<String, Object>) failure.get("params");
+        assertThat(params).containsEntry("connector", CONNECTOR);
+        assertThat(params.get("detail")).isInstanceOfSatisfying(String.class,
+                detail -> assertThat(detail).startsWith(expectedDetail));
         assertThat(control.logs(pipeline)).doesNotContain(PASSWORD, sourceUri);
         System.out.println("PERMISSION_DIAGNOSTIC " + JsonWriter.write(Map.of(
                 "pipeline", pipeline, "code", failure.get("code"), "detail", params.get("detail"))));

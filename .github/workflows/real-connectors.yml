@@ -67,6 +67,9 @@ jobs:
           echo "matrix=$(jq -c '{shard: [.shards[].id]}' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
           echo "requires_atlas=$(jq -r '.requires_atlas_fixtures' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
           jq -r '.connector_deferrals | "## Deferred external Atlas acceptance\n\(.reason)\nFollow-up: \(.issue)\n", (.classes[] | "- " + .)' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.manual_srs_measurements // {} | to_entries | select(length > 0) |
+            "\n## Manual SRS measurements\nUse the locked MongoDB connector and the original options.",
+            (.[] | "- `\(.key)` with `\(.value)`")' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Require controlled Atlas fixture inputs when selected
         if: steps.plan.outputs.requires_atlas == 'true'
         env:
@@ -325,6 +328,27 @@ jobs:
         with:
           name: ${{ needs.connector-jars.outputs.artifact-prefix }}connector-jars
           path: ${{ runner.temp }}/connectors
+      - name: Prepare the published SRS predecessor for its witness
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          needs_predecessor=$(jq -r --arg shard "$SHARD" '
+            any(.shards[] | select(.id == $shard) | .tests[];
+                .class == "io.tapstate.e2e.SrsPublishedCaptureUpgradeIT")
+          ' "$RUNNER_TEMP/connector-shards.json")
+          if [[ "$needs_predecessor" == true ]]; then
+            image=ghcr.io/tapstate/tapstate@sha256:da1e0db1ccf7e7fbcfd7ea21f7280bc26b202724d32de41981e9342c7c6929bc
+            container=$(docker create --platform linux/amd64 "$image")
+            trap 'docker rm "$container" >/dev/null' EXIT
+            jar="$RUNNER_TEMP/srs-predecessor.jar"
+            docker cp "$container:/opt/tapstate/tapstate.jar" "$jar"
+            checksum=$(sha256sum "$jar")
+            if [[ "${checksum%% *}" != 318d876f3ac9af8c285bd676eea520579fbbfa1411dc7560dc833acfab7a8886 ]]; then
+              echo "::error::The v0.9.0 SRS predecessor JAR differs from the witness input"
+              exit 1
+            fi
+            echo "SRS_PREDECESSOR_JAR=$jar" >> "$GITHUB_ENV"
+          fi
       - name: Restore verified Maven dependencies
         timeout-minutes: 5
         run: |
@@ -355,6 +379,16 @@ jobs:
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors -Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar
         run: |
+          release_mongo="-Dtapstate.e2e.srs-release-mongo-jar=$TAPSTATE_TEST_CLOUD_RELEASE_DIR/connectors/mongodb-connector.jar"
+          if [[ -n "${SRS_PREDECESSOR_JAR:-}" ]]; then
+            export MAVEN_ARGS="$MAVEN_ARGS $release_mongo -Dtapstate.e2e.srs-predecessor-jar=$SRS_PREDECESSOR_JAR"
+          fi
+          if [[ "$NIGHTLY_LANE" == feature ]] && jq -e --arg shard "$SHARD" '
+            any(.shards[] | select(.id == $shard) | .tests[];
+                .class == "io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT")
+          ' "$RUNNER_TEMP/connector-shards.json" >/dev/null; then
+            export MAVEN_ARGS="$MAVEN_ARGS $release_mongo -Dtapstate.e2e.srs-index-sample=true"
+          fi
           command=(.github/scripts/connector-witnesses.sh run ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2")
           if [[ "$NIGHTLY_LANE" != feature ]]; then
             exec "${command[@]}"
