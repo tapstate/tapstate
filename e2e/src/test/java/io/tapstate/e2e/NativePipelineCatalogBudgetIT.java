@@ -203,57 +203,71 @@ class NativePipelineCatalogBudgetIT {
             var cache = client.getDatabase(storage.cacheDatabase());
             assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
 
-            // A check runs on a virtual thread outside the HTTP thread's diagnostics.
-            // Observe this fixture's isolated owner collection on the server as well.
-            var profile = cache.getCollection("system.profile");
-            cache.runCommand(new org.bson.Document("profile", 2));
-            try {
-                var report = control.startChecks("join_resume");
-                assertThat(report.get("outcome")).isEqualTo("BLOCKED");
-                assertThat(report.get("findings").toString()).contains("join-target-identity", "TS0060003");
-                var check = requestReading();
-                printReading(storage, "join-check", Double.NaN, check);
-                assertThat(((Number) ((Map<?, ?>) check.get("mongo")).get("started")).longValue())
-                        .isLessThanOrEqualTo(256);
-            } finally {
-                cache.runCommand(new org.bson.Document("profile", 0));
-            }
-            var commands = profile.find(new org.bson.Document("ns", owners.getNamespace().getFullName()))
-                    .into(new java.util.ArrayList<>());
-            assertThat(commands).singleElement().satisfies(command -> {
-                assertThat(command.getString("op")).isEqualTo("query");
-                assertThat(command.get("command", org.bson.Document.class).get("filter", org.bson.Document.class))
-                        .containsEntry("run.scope", saved).containsEntry("run.step", "joined");
-                assertThat(command.get("docsExamined", Number.class).longValue()).isOne();
-            });
-            assertThat(owners.find().first()).isEqualTo(stored);
-
-            // Expire only the unconsumed fixture application. No writer was admitted.
-            var id = new org.bson.Document("_id", stored.get("_id"));
-            assertThat(owners.updateOne(id, new org.bson.Document("$set",
-                    new org.bson.Document("application.until", 1L))).getModifiedCount()).isOne();
-            var withdraw = new java.util.HashMap<String, Object>(request);
-            withdraw.put("retire", true);
-            var exported = control.sourceResponse("POST", base + "request-join-target", withdraw, null);
-            assertThat(exported.statusCode()).as(exported.body()).isEqualTo(200);
-            checkJoinBudget(storage, "retire-export", 2);
-            var retirement = (String) ((Map<?, ?>) JsonReader.parse(exported.body())).get("statement");
-            assertThat(retirement).contains("join-retire-drained-v1");
-            receipt.put("retire", true);
-            var wrong = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
-            assertThat(wrong.statusCode()).isEqualTo(409);
-            assertThat(wrong.body()).contains("TS0480071");
-            checkJoinBudget(storage, "retire-reject", 1);
-            signing.update(retirement.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            receipt.put("signature", base64.encodeToString(signing.sign()));
-            var withdrawn = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
-            assertThat(withdrawn.statusCode()).as(withdrawn.body()).isEqualTo(204);
-            checkJoinBudget(storage, "retire-submit", 2);
-            assertThat(owners.find(id).first().get("application", org.bson.Document.class)).containsKey("withdrawnAt");
-            assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
+            checkStoppedJoin(storage, control, cache, stored, saved);
+            retireExpiredJoin(storage, control, cache, stored, request, receipt, signing);
         } finally {
             READINGS.clear();
         }
+    }
+
+    private static void checkStoppedJoin(PreparedNativeStore storage, ControlPlane control,
+            com.mongodb.client.MongoDatabase cache, org.bson.Document stored, org.bson.Document saved) throws Exception {
+        var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache);
+        // A check runs on a virtual thread outside the HTTP thread's diagnostics.
+        // Observe this fixture's isolated owner collection on the server as well.
+        var profile = cache.getCollection("system.profile");
+        cache.runCommand(new org.bson.Document("profile", 2));
+        try {
+            var report = control.startChecks("join_resume");
+            assertThat(report.get("outcome")).isEqualTo("BLOCKED");
+            assertThat(report.get("findings").toString()).contains("join-target-identity", "TS0060003");
+            var check = requestReading();
+            printReading(storage, "join-check", Double.NaN, check);
+            assertThat(((Number) ((Map<?, ?>) check.get("mongo")).get("started")).longValue())
+                    .isLessThanOrEqualTo(256);
+        } finally {
+            cache.runCommand(new org.bson.Document("profile", 0));
+        }
+        var commands = profile.find(new org.bson.Document("ns", owners.getNamespace().getFullName()))
+                .into(new java.util.ArrayList<>());
+        assertThat(commands).singleElement().satisfies(command -> {
+            assertThat(command.getString("op")).isEqualTo("query");
+            assertThat(command.get("command", org.bson.Document.class).get("filter", org.bson.Document.class))
+                    .containsEntry("run.scope", saved).containsEntry("run.step", "joined");
+            assertThat(command.get("docsExamined", Number.class).longValue()).isOne();
+        });
+        assertThat(owners.find().first()).isEqualTo(stored);
+    }
+
+    private static void retireExpiredJoin(PreparedNativeStore storage, ControlPlane control,
+            com.mongodb.client.MongoDatabase cache, org.bson.Document stored, Map<String, Object> request,
+            Map<String, Object> receipt, java.security.Signature signing) throws Exception {
+        var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache);
+        var base = "/api/pipelines/join_resume:";
+        var base64 = java.util.Base64.getEncoder();
+        // Expire only the unconsumed fixture application. No writer was admitted.
+        var id = new org.bson.Document("_id", stored.get("_id"));
+        assertThat(owners.updateOne(id, new org.bson.Document("$set",
+                new org.bson.Document("application.until", 1L))).getModifiedCount()).isOne();
+        var withdraw = new java.util.HashMap<String, Object>(request);
+        withdraw.put("retire", true);
+        var exported = control.sourceResponse("POST", base + "request-join-target", withdraw, null);
+        assertThat(exported.statusCode()).as(exported.body()).isEqualTo(200);
+        checkJoinBudget(storage, "retire-export", 2);
+        var retirement = (String) ((Map<?, ?>) JsonReader.parse(exported.body())).get("statement");
+        assertThat(retirement).contains("join-retire-drained-v1");
+        receipt.put("retire", true);
+        var wrong = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
+        assertThat(wrong.statusCode()).isEqualTo(409);
+        assertThat(wrong.body()).contains("TS0480071");
+        checkJoinBudget(storage, "retire-reject", 1);
+        signing.update(retirement.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        receipt.put("signature", base64.encodeToString(signing.sign()));
+        var withdrawn = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
+        assertThat(withdrawn.statusCode()).as(withdrawn.body()).isEqualTo(204);
+        checkJoinBudget(storage, "retire-submit", 2);
+        assertThat(owners.find(id).first().get("application", org.bson.Document.class)).containsKey("withdrawnAt");
+        assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
     }
 
     @Test void artifactListStaysConstantCommandsAcrossDistinctSources() throws Exception {
