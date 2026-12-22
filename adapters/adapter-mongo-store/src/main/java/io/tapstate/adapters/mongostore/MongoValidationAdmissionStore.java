@@ -415,9 +415,18 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);
                 if (owner.tasks.updateOne(session, new Document("_id", row.get("_id")).append("taskGeneration", row.get("taskGeneration"))
                         .append("revision", row.get("revision")), new Document("$set", new Document("closed", true))).getMatchedCount() != 1) throw unreadable("task-close");
-                for (var selected : ValidationMode.values()) { var permission = permission(mode(row, selected)); if (permission != null) owner.closeInTransaction(session, decodeIdentity(permission.get("identity", Document.class))); }
+                closeTaskPermissions(session, row);
                 return Closure.CLOSED;
             });
+        }
+
+        private void closeTaskPermissions(ClientSession session, Document row) {
+            for (var selected : ValidationMode.values()) {
+                var permission = permission(mode(row, selected));
+                if (permission != null) {
+                    owner.closeInTransaction(session, decodeIdentity(permission.get("identity", Document.class)));
+                }
+            }
         }
 
         private boolean currentResources(ClientSession session, io.tapstate.core.validation.ValidationTaskSpec comparison) {
