@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
+import io.tapstate.control.core.ArtifactMutationService;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
@@ -11,6 +12,7 @@ import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -358,7 +360,10 @@ final class InProcessServer implements ServerHandle {
 
         forgetJetResult(pipeline, engine, run);
 
-        var ownership = field(actuator, "actuation");
+        endClaim(field(actuator, "actuation"), scope);
+    }
+
+    private static void endClaim(Object ownership, PipelineIntentScope scope) throws Exception {
         var control = ownership.getClass().getDeclaredMethod("control", io.tapstate.spi.store.PipelineIntentScope.class);
         control.setAccessible(true);
         try (var held = (AutoCloseable) control.invoke(ownership, scope)) {
@@ -582,8 +587,37 @@ final class InProcessServer implements ServerHandle {
         return publishers.getFirst();
     }
 
+    /** Delay only a real acquisition for this server. The delegate decides every claim and fence. */
+    AutoCloseable aroundPipelineClaim(BiConsumer<PipelineIntentScope, Boolean> barrier)
+            throws ReflectiveOperationException {
+        var claims = field(field(convergenceDriver(), "actuation"), "claims");
+        var store = claims.getClass().getDeclaredField("store");
+        store.setAccessible(true);
+        var type = io.tapstate.spi.store.DeadlineWorkloadClaimStore.class;
+        var original = type.cast(store.get(claims));
+        store.set(claims, java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                (proxy, method, args) -> {
+                    var scope = (method.getName().equals("acquireNodeBackedPipeline")
+                            || method.getName().equals("acquirePipeline")) ? (PipelineIntentScope) args[0] : null;
+                    if (scope != null) barrier.accept(scope, false);
+                    try {
+                        var result = method.invoke(original, args);
+                        if (scope != null) barrier.accept(scope, true);
+                        return result;
+                    } catch (java.lang.reflect.InvocationTargetException failed) {
+                        throw failed.getCause();
+                    }
+                }));
+        return () -> store.set(claims, original);
+    }
+
     /** Hold this server's own local convergence slot until the command is queued or has failed. */
     <T> T duringLocalPass(io.tapstate.spi.store.PipelineIntentScope scope, java.util.concurrent.Callable<T> request)
+            throws Exception {
+        return duringLocalPass(scope, request, () -> {});
+    }
+
+    private <T> T duringLocalPass(PipelineIntentScope scope, java.util.concurrent.Callable<T> request, Runnable queued)
             throws Exception {
         var owner = field(convergenceDriver(), "actuation");
         var enter = owner.getClass().getDeclaredMethod("enterPass", scope.getClass());
@@ -596,11 +630,82 @@ final class InProcessServer implements ServerHandle {
                 worker.start();
                 Await.until("the stopped command to reach the held pass", java.time.Duration.ofSeconds(10),
                         () -> waiting.contains(scope.pipelineId()) || call.isDone(), () -> scope.pipelineId());
+                if (!call.isDone()) queued.run();
             }
             return call.get(15, java.util.concurrent.TimeUnit.SECONDS);
         } finally {
             if (!call.isDone()) call.cancel(true);
             worker.join(5000);
+        }
+    }
+
+    /** Pause the audited action on its request thread, preserving the original prepared command. */
+    AutoCloseable beforeDeletionRuns(Runnable barrier) throws ReflectiveOperationException {
+        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var mutations = business.getBean(ArtifactMutationService.class);
+        var slot = ArtifactMutationService.class.getDeclaredField("pipelineDeletion");
+        slot.setAccessible(true);
+        var original = (ArtifactMutationService.PipelineDeletion) slot.get(mutations);
+        slot.set(mutations, (ArtifactMutationService.PipelineDeletion) (pipeline, hash) -> {
+            var command = original.prepare(pipeline, hash);
+            return () -> {
+                barrier.run();
+                command.run();
+            };
+        });
+        return () -> slot.set(mutations, original);
+    }
+
+    /** Start the successor only once DELETE has reserved its wait, then close the old pass during claim IO. */
+    void deleteDuringLateClaim(PipelineIntentScope scope, Runnable delete) throws Exception {
+        deleteDuringLateClaim(scope, delete, false);
+    }
+
+    void deleteDuringLateClaim(PipelineIntentScope scope, Runnable delete, boolean timeoutWorker) throws Exception {
+        var owner = field(convergenceDriver(), "actuation");
+        endClaim(owner, scope);
+        var permit = owner.getClass().getDeclaredMethod("permit", PipelineIntentScope.class);
+        var enter = owner.getClass().getDeclaredMethod("enterPass", PipelineIntentScope.class);
+        permit.setAccessible(true);
+        enter.setAccessible(true);
+        var acquiring = new java.util.concurrent.CompletableFuture<Void>();
+        var release = new java.util.concurrent.CompletableFuture<Void>();
+        var worker = new java.util.concurrent.FutureTask<>(() -> {
+            var result = permit.invoke(owner, scope);
+            if (timeoutWorker) {
+                if (field(result, "claim") != null) throw new AssertionError("timed-out worker acquired a claim");
+                return false;
+            }
+            var claim = (WorkloadClaim) field(result, "claim");
+            if (claim == null) throw new AssertionError("successor claim denied");
+            synchronized (owner) {
+                // Run the next tick after the handoff pass closes but before DELETE polls again.
+                ((AutoCloseable) enter.invoke(owner, scope)).close();
+                var next = (WorkloadClaim) field(permit.invoke(owner, scope), "claim");
+                if (next == null || !WorkloadClaimFence.from(claim).equals(WorkloadClaimFence.from(next))) {
+                    throw new AssertionError("next tick did not reuse the handed-off claim");
+                }
+                try (var pass = (AutoCloseable) enter.invoke(owner, scope)) { return true; }
+            }
+        });
+        try (var barrier = aroundPipelineClaim((candidate, acquired) -> {
+            if (!acquired && scope.equals(candidate) && acquiring.complete(null)) {
+                release.orTimeout(5, java.util.concurrent.TimeUnit.SECONDS).join();
+                if (timeoutWorker) throw new io.tapstate.core.common.TapstateException(
+                        io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                        java.util.Map.of("detail", "MongoOperationTimeoutException"), null);
+            }
+        })) {
+            duringLocalPass(scope, java.util.concurrent.Executors.callable(delete), () -> {
+                Thread.startVirtualThread(worker);
+                acquiring.orTimeout(3, java.util.concurrent.TimeUnit.SECONDS).join();
+                java.util.concurrent.CompletableFuture.delayedExecutor(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        .execute(() -> release.complete(null));
+            });
+            worker.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            release.complete(null);
+            worker.cancel(true);
         }
     }
 

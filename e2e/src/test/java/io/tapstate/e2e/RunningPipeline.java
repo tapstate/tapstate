@@ -116,6 +116,12 @@ final class RunningPipeline {
     }
 
     private static RunningPipeline started(ControlPlane control, Path directory) throws Exception {
+        var running = applied(control, directory);
+        running.start();
+        return running;
+    }
+
+    static RunningPipeline applied(ControlPlane control, Path directory) throws Exception {
         control.registerConnector(
                 E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
 
@@ -136,14 +142,15 @@ final class RunningPipeline {
 
         control.discoverSchema(sourceId, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceDirectory.toString()));
         control.apply(resources);
-        control.lifecycle(pipelineId, LifecycleVerb.START);
-
-        RunningPipeline running = new RunningPipeline(
+        return new RunningPipeline(
                 control, pipelineId, sourceId, targetId, sourceDirectory, targetDirectory);
+    }
+
+    void start() {
+        control.lifecycle(pipelineId, LifecycleVerb.START);
         Await.until(
                 pipelineId + " to reach " + PipelineState.RUNNING,
                 () -> control.state(pipelineId).filter(PipelineState.RUNNING::equals).isPresent(),
                 () -> String.valueOf(control.state(pipelineId)));
-        return running;
     }
 }
