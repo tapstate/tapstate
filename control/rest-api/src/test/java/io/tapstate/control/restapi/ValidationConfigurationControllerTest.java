@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.TestingAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import tools.jackson.databind.json.JsonMapper;
@@ -27,7 +28,7 @@ class ValidationConfigurationControllerTest {
     }
 
     @Test
-    void listReturnsNoStorePageAndRejectsInvalidPaging() {
+    void listReturnsNoStorePageAndRejectsInvalidPaging() throws Exception {
         var task = new ValidationReportAdmission.Task("cluster", "flow", "count-1", GENERATION);
         var comparison = comparison();
         var snapshot = new ValidationTaskStore.Snapshot(task, 2, UUID.randomUUID(), comparison,
@@ -38,21 +39,42 @@ class ValidationConfigurationControllerTest {
                 new ValidationReports.Reference("flow", "count-1", ValidationMode.FULL, "run-1", GENERATION, 1),
                 ValidationMethod.COUNT, true, ValidationRunState.COMPLETED, Instant.EPOCH, Instant.EPOCH.plusSeconds(10),
                 null, 0, 64, 2, 0)));
-        var controller = controller(store, reports, null);
-
-        var response = controller.list("flow", "0", "20", false);
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
-        assertThat(response.getBody()).isNotNull();
-        assertThat(response.getBody().total()).isEqualTo("1");
-        assertThat(response.getBody().items()).singleElement().satisfies(item -> {
-            assertThat(item.task().taskId()).isEqualTo("count-1");
-            assertThat(item.latestReport().runId()).isEqualTo("run-1");
-            assertThat(item.latestReport().countedTables()).isEqualTo("2");
-        });
-
-        assertThatThrownBy(() -> controller.list("flow", "0", "99", false))
+        var budget = new ValidationMetadataBudget();
+        reports.beforeRead = () -> assertThat(budget.inUse()).isEqualTo(2);
+        var controller = controller(store, reports, null, budget);
+        var response = new MockHttpServletResponse() {
+            @Override public jakarta.servlet.ServletOutputStream getOutputStream() {
+                assertThat(budget.inUse()).isEqualTo(2);
+                return super.getOutputStream();
+            }
+        };
+        controller.list("flow", "0", "20", false, response);
+        assertThat(response.getStatus()).isEqualTo(HttpStatus.OK.value());
+        assertThat(response.getHeader("Cache-Control")).isEqualTo("no-store");
+        var page = JsonMapper.builder().build().readTree(response.getContentAsByteArray());
+        assertThat(page.get("total").asString()).isEqualTo("1");
+        assertThat(page.get("items").size()).isOne();
+        var item = page.get("items").get(0);
+        assertThat(item.get("task").get("taskId").asString()).isEqualTo("count-1");
+        assertThat(item.get("latestReport").get("runId").asString()).isEqualTo("run-1");
+        assertThat(item.get("latestReport").get("countedTables").asString()).isEqualTo("2");
+        assertThat(budget.inUse()).isZero();
+        assertThatThrownBy(() -> controller.list("flow", "0", "99", false, response))
                 .isInstanceOf(BadRequestCodedException.class);
+        var disconnected = new MockHttpServletResponse() {
+            @Override public jakarta.servlet.ServletOutputStream getOutputStream() {
+                assertThat(budget.inUse()).isEqualTo(2);
+                throw new java.io.UncheckedIOException(new java.io.IOException("disconnected"));
+            }
+        };
+        assertThatThrownBy(() -> controller.list("flow", "0", "20", false, disconnected))
+                .isInstanceOf(java.io.UncheckedIOException.class);
+        try (var first = budget.acquire(this); var second = budget.acquire(this); var third = budget.acquire(this)) {
+            assertThatThrownBy(() -> controller.list("flow", "0", "20", false, response))
+                    .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            assertThat(budget.inUse()).isEqualTo(3);
+        }
+        assertThat(budget.inUse()).isZero();
     }
 
     @Test
@@ -112,6 +134,11 @@ class ValidationConfigurationControllerTest {
     }
 
     private static ValidationConfigurationController controller(ValidationTaskStore store, ValidationReports reports, ValidationStopProbe stops) {
+        return controller(store, reports, stops, new ValidationMetadataBudget());
+    }
+
+    private static ValidationConfigurationController controller(ValidationTaskStore store, ValidationReports reports,
+            ValidationStopProbe stops, ValidationMetadataBudget budget) {
         ValidationEvaluationProbe probe = request -> { throw new AssertionError("evaluate unused"); };
         ValidationSchedule.Calculator calculator = new ValidationSchedule.Calculator() {
             @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule, Instant base, long revision, ValidationSchedule.SearchBudget budget) { throw new AssertionError("unused"); }
@@ -119,13 +146,14 @@ class ValidationConfigurationControllerTest {
         };
         var service = new ValidationConfigurationService("cluster", store, probe, calculator, new AuditGate(ignored -> {}, CLOCK),
                 CLOCK, new ValidationConfigurationService.Dependencies(null, ValidationScheduleObservations.EMPTY,
-                        ignored -> ValidationOperation.OwnerLease.UNKNOWN, reports, stops));
+                        ignored -> ValidationOperation.OwnerLease.UNKNOWN, reports, stops, null));
         var beans = new DefaultListableBeanFactory();
         beans.registerSingleton("config", service);
+        beans.registerSingleton("budget", budget);
         return new ValidationConfigurationController(
                 beans.getBeanProvider(ValidationConfigurationService.class),
                 beans.getBeanProvider(ValidationExecutionService.class),
-                JsonMapper.builder().build());
+                JsonMapper.builder().build(), beans.getBeanProvider(ValidationMetadataBudget.class));
     }
 
     private static ValidationTaskSpec comparison() {
@@ -150,10 +178,11 @@ class ValidationConfigurationControllerTest {
     }
 
     private static final class StubReports implements ValidationReports {
+        private Runnable beforeRead = () -> {};
         private final Map<String, Summary> latest;
         StubReports(Map<String, Summary> latest) { this.latest = latest; }
         @Override public Page<Summary> history(String pipeline, String task, ValidationMode mode, Paging page) { throw new AssertionError("unused"); }
-        @Override public Map<String, Summary> latestSummaries(String pipeline, Collection<String> taskIds, ValidationMode mode) { return latest; }
+        @Override public Map<String, Summary> latestSummaries(String pipeline, Collection<String> taskIds, ValidationMode mode) { beforeRead.run(); return latest; }
         @Override public Optional<Snapshot> find(Reference reference) { throw new AssertionError("unused"); }
         @Override public Page<RootSummary> roots(Reference reference, Paging page) { throw new AssertionError("unused"); }
         @Override public Optional<RootDetail> root(Reference reference, String hash) { throw new AssertionError("unused"); }

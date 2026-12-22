@@ -34,11 +34,18 @@ class ValidationConfigurationServiceTest {
             ValidationOperation.Context context,
             java.util.function.Function<ValidationTaskStore.Snapshot,ValidationOperation.OwnerLease> leases,
             ValidationReports reports,ValidationStopProbe stops){
+        return service(store, probe, audit, context, leases, reports, stops, null);
+    }
+    private static ValidationConfigurationService service(Store store,Probe probe,AuditStore audit,
+            ValidationOperation.Context context,
+            java.util.function.Function<ValidationTaskStore.Snapshot,ValidationOperation.OwnerLease> leases,
+            ValidationReports reports,ValidationStopProbe stops,
+            java.util.function.Predicate<ValidationReportAdmission.Start> closedDrain){
         return new ValidationConfigurationService("cluster",store,probe,new ValidationSchedule.Calculator(){
             @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){throw new AssertionError("no schedule");}
             @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw new AssertionError("no scheduler");}
         },new AuditGate(audit,CLOCK),CLOCK,new ValidationConfigurationService.Dependencies(
-                context,ValidationScheduleObservations.EMPTY,leases,reports,stops));
+                context,ValidationScheduleObservations.EMPTY,leases,reports,stops,closedDrain));
     }
     private static final class Probe implements ValidationEvaluationProbe {
         ValidationEvaluation.Request last;
@@ -342,14 +349,16 @@ class ValidationConfigurationServiceTest {
         assertThat(second.outcome()).isEqualTo("ALREADY_CLOSED");assertThat(second.closed()).isTrue();
         assertThat(audits).hasSize(3).allSatisfy(record->assertThat(record.operationId()).isEqualTo("validation.close"));
     }
-    @Test void closeStopsActiveRunDisablesScheduleAndClosesOnlyOnceDrained(){
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(ValidationTaskStore.Phase.class)
+    void closeStopsActiveRunDisablesScheduleAndClosesOnlyOnceDrained(ValidationTaskStore.Phase phase){
         var comparison=comparison("a".repeat(64));
         var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);
         var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
         var spec=new ValidationRunSpec(comparison,ValidationMode.FULL,ValidationMethod.COUNT);
         var run=new ValidationRunIdentity(owner,"task","active-run",ValidationMode.FULL,spec.fingerprint(),1,comparison.comparisonRulesVersion());
         var startCmd=UUID.randomUUID().toString();
-        var activePermission=new ValidationTaskStore.Permission(new ValidationReportAdmission.Start(task,4,1,startCmd,run),ValidationTaskStore.Phase.OPEN);
+        var activePermission=new ValidationTaskStore.Permission(new ValidationReportAdmission.Start(task,4,1,startCmd,run),phase);
         var scheduleOn=new java.util.concurrent.atomic.AtomicBoolean(true);
         var currentRevision=new java.util.concurrent.atomic.AtomicLong(4);
         var lastCmd=new java.util.concurrent.atomic.AtomicReference<>(UUID.randomUUID());
@@ -378,7 +387,11 @@ class ValidationConfigurationServiceTest {
             @Override public void close(){}
         };
         var ctx=new ValidationOperation.Context("cluster","node","boot",UUID.randomUUID(),UUID.randomUUID());
-        var service=service(store,new Probe(),ignored->{},ctx,ignored->ValidationOperation.OwnerLease.LIVE,null,stops);
+        var service=service(store,new Probe(),ignored->{},ctx,ignored->ValidationOperation.OwnerLease.LIVE,null,
+                phase == ValidationTaskStore.Phase.CLOSED ? null : stops, original -> {
+                    assertThat(original).isEqualTo(activePermission.start());
+                    return drain.get() == ValidationOperation.Drain.DRAINED;
+                });
         var closeCmd=UUID.randomUUID().toString();
         var stopping=service.close("alice",new ValidationConfigurationService.Close("flow","task",GENERATION.toString(),"4",closeCmd));
         assertThat(stopping.outcome()).isEqualTo("STOPPING");

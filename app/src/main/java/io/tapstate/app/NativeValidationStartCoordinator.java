@@ -85,6 +85,27 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 ||!permission.start().task().equals(saved.task())||!context.cluster().equals(saved.task().clusterId()))return OwnerLease.UNKNOWN;
         return observation.apply(permission.start().run().owner());
     }
+    boolean closedPermissionDrained(ValidationReportAdmission.Start start) {
+        try (var scope = new ResponseScope()) {
+            return paid(scope, () -> {
+                require();
+                var command = ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.STATUS,
+                        request(start), start.run().owner());
+                var reply = router.command(command);
+                if (reply.outcome() == ValidationOwnerRouter.Outcome.ACCEPTED) {
+                    return !reply.unknown() && reply.drained();
+                }
+                return reply.outcome() == ValidationOwnerRouter.Outcome.REJECTED
+                        && (NativeValidationCommands.RELEASED.equals(reply.reasonCode()) || completedAndReleased(start));
+            });
+        }
+    }
+    private boolean completedAndReleased(ValidationReportAdmission.Start start) {
+        // COMPLETED requires processor exit. Only a finished reading window also proves reader release.
+        var report = configuration.validationReports(this::require).find(reference(start)).orElse(null);
+        return report != null && report.admission().equals(start) && report.terminal() == ValidationRunState.COMPLETED
+                && report.window() != null && report.window().finishedAt() != null;
+    }
     Response start(ValidationOperation original){return response(original,Verb.START,null);}
     Response startScheduled(ValidationOperation original,java.time.Instant latest){return response(original,Verb.START,Objects.requireNonNull(latest));}
     Response read(ValidationOperation original){return response(original,Verb.READ,null);}
@@ -607,7 +628,10 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 retained==null||retained.stopReason()==null?null:retained.stopReason().name());
     }
     private static Status project(ValidationOperation operation,ValidationOwnerRouter.CommandReply reply){
-        if(reply.outcome()!=ValidationOwnerRouter.Outcome.ACCEPTED)return status(operation,outcome(reply.outcome()),reply.reasonCode());
+        if (reply.outcome() != ValidationOwnerRouter.Outcome.ACCEPTED) {
+            var reason = NativeValidationCommands.RELEASED.equals(reply.reasonCode()) ? null : reply.reasonCode();
+            return status(operation, outcome(reply.outcome()), reason);
+        }
         return new Status(operation,reply.original().request().run(),Outcome.ACCEPTED,reply.state(),reply.admitted(),reply.waiting(),reply.unknown(),reply.retired(),
                 reply.drained()?Drain.DRAINED:Drain.NOT_DRAINED,reply.reasonCode(),reply.tables().stream().map(table->new Table(table.mappingId(),table.phase().name())).toList(),reply.stopReason());
     }

@@ -5,6 +5,7 @@ import io.tapstate.control.core.ValidationConfigurationService;
 import io.tapstate.control.core.ValidationExecutionService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.ValidationError;
+import io.tapstate.core.validation.ValidationMetadataBudget;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.ObjectProvider;
@@ -19,7 +20,10 @@ import java.util.Map;
 class ValidationConfigurationController {
     private static final int MAX_REQUEST_BYTES=256*1024;
     private final ObjectProvider<ValidationConfigurationService> services;private final ObjectProvider<ValidationExecutionService> executions;private final ObjectMapper json;private final ObjectMapper requests;
-    ValidationConfigurationController(ObjectProvider<ValidationConfigurationService> services,ObjectProvider<ValidationExecutionService> executions,ObjectMapper json){this.services=services;this.executions=executions;this.json=json;
+    private final ObjectProvider<ValidationMetadataBudget> budgets;
+    ValidationConfigurationController(ObjectProvider<ValidationConfigurationService> services,
+            ObjectProvider<ValidationExecutionService> executions,ObjectMapper json,ObjectProvider<ValidationMetadataBudget> budgets){
+        this.services=services;this.executions=executions;this.json=json;this.budgets=budgets;
         requests=json.rebuild().enable(tools.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
                     tools.jackson.databind.DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
                     tools.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
@@ -50,10 +54,19 @@ class ValidationConfigurationController {
                 .cacheControl(CacheControl.noStore()).body(result);
     }
     @Verb("validation.list") @GetMapping("/pipelines/{pipeline}/validation-tasks")
-    ResponseEntity<ValidationConfigurationService.TaskPage> list(@PathVariable("pipeline") String pipeline,
+    void list(@PathVariable("pipeline") String pipeline,
             @RequestParam(value="offset",defaultValue="0") String offset,@RequestParam(value="limit",defaultValue="20") String limit,
-            @RequestParam(value="includeClosed",defaultValue="false") boolean includeClosed){
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(input(()->service().list(pipeline,offset,limit,includeClosed)));
+            @RequestParam(value="includeClosed",defaultValue="false") boolean includeClosed,
+            HttpServletResponse response) throws IOException {
+        var configuration = service();
+        var budget = budgets.getObject();
+        // One frame for the task page, another for the report cursor and decoded header.
+        try (var tasks = budget.acquire(response); var reports = budget.acquire(response)) {
+            var page = input(() -> configuration.list(pipeline, offset, limit, includeClosed));
+            tasks.requireRetained(response);
+            reports.requireRetained(response);
+            write(response, page);
+        }
     }
     @Verb("validation.get") @GetMapping("/pipelines/{pipeline}/validation-tasks/{task}")
     ResponseEntity<ValidationConfigurationService.Task> read(@PathVariable("pipeline") String pipeline,@PathVariable("task") String task){
@@ -93,7 +106,7 @@ class ValidationConfigurationController {
         var original=body(request,ValidationExecutionService.Input.class);input(()->{ValidationExecutionService.validate(original);return null;});
         try(var result=execution().stop(AuthenticatedCaller.subject(),original)){write(response,result.view());}
     }
-    private void write(HttpServletResponse response,ValidationExecutionService.View value)throws IOException{
+    private void write(HttpServletResponse response,Object value)throws IOException{
         response.setHeader(HttpHeaders.CACHE_CONTROL,"no-store");response.setContentType(MediaType.APPLICATION_JSON_VALUE);json.writeValue(response.getOutputStream(),value);
     }
     private ValidationExecutionService execution(){

@@ -78,7 +78,8 @@ public final class ValidationConfigurationService {
             io.tapstate.spi.store.ValidationScheduleObservations observations,
             Function<ValidationTaskStore.Snapshot,OwnerLease> ownerLeases,
             io.tapstate.spi.store.ValidationReports reports,
-            io.tapstate.runtime.probe.ValidationStopProbe stops) {}
+            io.tapstate.runtime.probe.ValidationStopProbe stops,
+            java.util.function.Predicate<ValidationReportAdmission.Start> closedDrain) {}
     public record Preview(String base,String inputRevision,String zoneId,String rulesVersion,List<Occurrence> occurrences) {}
     private final String cluster;private final ValidationTaskStore tasks;private final ValidationEvaluationProbe evaluations;
     private final ValidationSchedule.Calculator schedules;private final AuditGate audit;private final Clock clock;
@@ -86,6 +87,7 @@ public final class ValidationConfigurationService {
     private final Function<ValidationTaskStore.Snapshot,OwnerLease> ownerLeases;
     private final io.tapstate.spi.store.ValidationReports reports;
     private final io.tapstate.runtime.probe.ValidationStopProbe stops;
+    private final java.util.function.Predicate<ValidationReportAdmission.Start> closedDrain;
     public ValidationConfigurationService(String cluster,ValidationTaskStore tasks,ValidationEvaluationProbe evaluations,
             ValidationSchedule.Calculator schedules,AuditGate audit,Clock clock){
         this(cluster,tasks,evaluations,schedules,audit,clock,null,io.tapstate.spi.store.ValidationScheduleObservations.EMPTY);
@@ -98,14 +100,14 @@ public final class ValidationConfigurationService {
     public ValidationConfigurationService(String cluster,ValidationTaskStore tasks,ValidationEvaluationProbe evaluations,
             ValidationSchedule.Calculator schedules,AuditGate audit,Clock clock,io.tapstate.runtime.probe.ValidationOperation.Context context,
             io.tapstate.spi.store.ValidationScheduleObservations observations,Function<ValidationTaskStore.Snapshot,OwnerLease> ownerLeases){
-        this(cluster,tasks,evaluations,schedules,audit,clock,new Dependencies(context,observations,ownerLeases,null,null));
+        this(cluster,tasks,evaluations,schedules,audit,clock,new Dependencies(context,observations,ownerLeases,null,null,null));
     }
     public ValidationConfigurationService(String cluster,ValidationTaskStore tasks,ValidationEvaluationProbe evaluations,
             ValidationSchedule.Calculator schedules,AuditGate audit,Clock clock,Dependencies dependencies){
         Objects.requireNonNull(dependencies);
         this.context=dependencies.context();this.observations=Objects.requireNonNull(dependencies.observations());
         this.ownerLeases=Objects.requireNonNull(dependencies.ownerLeases());
-        this.reports=dependencies.reports();this.stops=dependencies.stops();
+        this.reports=dependencies.reports();this.stops=dependencies.stops();this.closedDrain=dependencies.closedDrain();
         this.cluster=Objects.requireNonNull(cluster);this.tasks=Objects.requireNonNull(tasks);this.evaluations=Objects.requireNonNull(evaluations);
         this.schedules=Objects.requireNonNull(schedules);this.audit=Objects.requireNonNull(audit);this.clock=Objects.requireNonNull(clock);
     }
@@ -227,7 +229,7 @@ public final class ValidationConfigurationService {
             effectiveRevision=revision+1;
         }
         var active=current.full().permission();
-        if(active!=null&&active.phase()!=ValidationTaskStore.Phase.CLOSED&&!isDrainedForClose(original,active)){
+        if(active!=null&&!isDrainedForClose(original,active)){
             return new Closed("STOPPING",original.generation().toString(),Long.toString(effectiveRevision),command.toString(),false);
         }
         return finalizeClose(current,effectiveRevision,command);
@@ -243,6 +245,9 @@ public final class ValidationConfigurationService {
         return new Closed(OUTCOME_CONFLICT,null,null,command.toString(),null);
     }
     private boolean isDrainedForClose(ValidationReportAdmission.Task original,ValidationTaskStore.Permission active){
+        if (active.phase() == ValidationTaskStore.Phase.CLOSED) {
+            return closedDrain != null && closedDrain.test(active.start());
+        }
         if(stops==null||context==null){
             return false;
         }

@@ -131,7 +131,9 @@ class NativeValidationCommandsIT {
                     public boolean drained(){return closed.get()&&allowDrain.get();}public void close(){closed.set(true);}
                 };};
             var commands=new NativeValidationCommands(f.owners,runs,f.member,processors,f.process,factory);
-            try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,commands,()->{},Duration.ofSeconds(5))){
+            var ownerGone = new AtomicBoolean();
+            Commands route = command -> ownerGone.get() ? commandUnavailable(command, Outcome.REJECTED, null) : commands.execute(command);
+            try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,route,()->{},Duration.ofSeconds(5))){
                 try{
                 var request=f.request("FULL",1);var reservation=router.reserve(request);assertThat(reservation.outcome()).isEqualTo(Outcome.ACCEPTED);
                 var owner=owner(reservation);var activate=Command.of(Action.ACTIVATE,request,owner);
@@ -155,7 +157,16 @@ class NativeValidationCommandsIT {
                 assertThat(counting.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
                 assertThat(router.command(Command.of(Action.STATUS,request,owner)).tables()).singleElement().satisfies(table->assertThat(table.phase()).isEqualTo(ValidationRunLifecycle.ReadPhase.READING));
                 releaseCount.countDown();await(()->router.command(Command.of(Action.STATUS,request,owner)).tables().stream().anyMatch(table->table.phase()==ValidationRunLifecycle.ReadPhase.READ_COMPLETE));
-                assertThat(reports.find(reference).orElseThrow().terminal()).isNull();assertThat(f.resources.snapshot().processReserved().isEmpty()).isFalse();allowDrain.set(true);
+                assertThat(reports.find(reference).orElseThrow().terminal()).isNull();assertThat(f.resources.snapshot().processReserved().isEmpty()).isFalse();
+                var original = f.tasks.read("flow", "task").orElseThrow().full().permission().start();
+                try (var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+                    assertThat(coordinator.closedPermissionDrained(original)).isFalse();
+                    ownerGone.set(true);
+                    assertThat(coordinator.closedPermissionDrained(original)).isFalse();
+                    ownerGone.set(false);
+                    allowDrain.set(true);
+                    await(() -> coordinator.closedPermissionDrained(original));
+                }
                 await(()->reports.find(reference).map(value->value.terminal()==ValidationRunState.COMPLETED).orElse(false));
                 await(()->f.resources.snapshot().metadataFrames()==0);assertThat(prepared).hasValue(1);assertThat(counts).hasValue(2);assertThat(f.member.getJet().getJobs()).hasSize(1);
                 assertThat(reports.find(reference).orElseThrow().counts()).singleElement().satisfies(value->{assertThat(value.sourceCount()).isEqualTo(9007199254740993L);assertThat(value.targetCount()).isEqualTo(9007199254740992L);});
@@ -163,6 +174,12 @@ class NativeValidationCommandsIT {
                 assertThat(router.command(Command.of(Action.ACTIVATE,next,nextOwner)).outcome()).isEqualTo(Outcome.ACCEPTED);
                 await(()->router.command(Command.of(Action.STATUS,next,nextOwner)).waiting());
                 assertThat(router.command(Command.of(Action.STOP,request,owner)).outcome()).isEqualTo(Outcome.REJECTED);
+                try (var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+                    assertThat(coordinator.closedPermissionDrained(original)).isTrue();
+                    ownerGone.set(true);
+                    assertThat(coordinator.closedPermissionDrained(original)).isTrue();
+                    ownerGone.set(false);
+                }
                 assertThat(router.command(Command.of(Action.STATUS,next,nextOwner)).waiting()).isTrue();
                 assertThat(router.command(Command.of(Action.STOP,next,nextOwner)).outcome()).isEqualTo(Outcome.ACCEPTED);
                 var second=new ValidationReports.Reference("flow","task",ValidationMode.FULL,next.run(),f.task.generation(),2);
