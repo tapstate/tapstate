@@ -71,13 +71,15 @@ class UpgradeFromPublishedImageIT {
             var config = client.getDatabase(NativeUpgradeInstallation.CONFIG);
             assertThat(UpgradeStoreImage.configVersion(config)).containsEntry("installedVersion", 4);
             var stopped = snapshot(client);
-            for (String mode : List.of("--status", "--dry-run")) {
-                String report = installation.runCommand(jar, "migrate", mode);
+            String explicitUri = "--tapstate.store.mongo.uri=" + mongo.uriForContainers(NativeUpgradeInstallation.CONFIG);
+            for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
+                    List.of("migrate", "--status", explicitUri))) {
+                String report = installation.runCommand(jar, args.toArray(String[]::new));
                 assertThat(report.lines().dropWhile(line -> !line.startsWith("installed:")).toList())
-                        .as("offline CONFIG inspection with %s", mode)
+                        .as("offline CONFIG inspection with %s", args)
                         .containsExactly("installed: 4", "supported: 6",
-                                mode.equals("--dry-run") ? "would run: none" : "pending:   none");
-                assertThat(snapshot(client)).as("%s leaves the stopped installation intact", mode)
+                                args.contains("--dry-run") ? "would run: none" : "pending:   none");
+                assertThat(snapshot(client)).as("%s leaves the stopped installation intact", args)
                         .isEqualTo(stopped);
             }
         }

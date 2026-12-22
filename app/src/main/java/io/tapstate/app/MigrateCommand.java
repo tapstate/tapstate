@@ -17,6 +17,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.ConfigurableEnvironment;
 
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -195,9 +197,29 @@ final class MigrateCommand {
         };
     }
 
-    private static InstallationFiles installationFiles(String directory) {
-        try { return new InstallationFiles(Path.of(directory)); }
+    private static Path installationPath(String directory) {
+        try { return Path.of(directory).toAbsolutePath().normalize(); }
         catch (java.nio.file.InvalidPathException invalid) { throw InstallationFiles.refused(); }
+    }
+
+    private static InstallationFiles installationFiles(String directory) {
+        return new InstallationFiles(installationPath(directory));
+    }
+
+    private static InstallationFiles inspectionFiles(ConfigurableEnvironment environment) {
+        String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
+        if (directory == null || directory.isBlank()) return null;
+        Path path = installationPath(directory);
+        String explicit = environment.getProperty("tapstate.store.mongo.uri");
+        if (explicit == null || explicit.isBlank()) return new InstallationFiles(path);
+
+        // A legacy invocation may inherit an unused directory. Never bypass a partial installation.
+        if (Files.notExists(path.resolve("owner.lock"), LinkOption.NOFOLLOW_LINKS)
+                && Files.notExists(path.resolve("stage.json"), LinkOption.NOFOLLOW_LINKS)
+                && Files.notExists(path.resolve("configuration.uri"), LinkOption.NOFOLLOW_LINKS)) return null;
+        var files = new InstallationFiles(path);
+        if (files.configurationUri().filter(explicit::equals).isEmpty()) throw InstallationFiles.refused();
+        return files;
     }
 
     private static InstallationFiles.Stage verifiedStage(InstallationFiles files) {
@@ -217,21 +239,16 @@ final class MigrateCommand {
                     .map(changeSet -> changeSet.version() + " " + changeSet.changeSetName()).toList());
             return;
         }
-        // An explicit URI still selects the legacy store, even with an inherited installation directory.
-        String explicitUri = environment.getProperty("tapstate.store.mongo.uri");
-        if (!cloud.cloud() && (explicitUri == null || explicitUri.isBlank())) {
-            String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
-            if (directory != null && !directory.isBlank()) {
-                var files = installationFiles(directory);
-                var stage = verifiedStage(files);
-                var versions = MongoConfigurationDomain.inspectSchema(
-                        OnPremInstallation.settings(files, properties), stage.scope().clusterId());
-                out.println("installed: " + versions.installed());
-                out.println("supported: " + versions.supported());
-                // CONFIG feature activation requires an explicit maintenance command.
-                printChangeSets(out, given.contains(DRY_RUN) ? "would run" : "pending", List.of());
-                return;
-            }
+        var files = cloud.cloud() ? null : inspectionFiles(environment);
+        if (files != null) {
+            var stage = verifiedStage(files);
+            var versions = MongoConfigurationDomain.inspectSchema(
+                    OnPremInstallation.settings(files, properties), stage.scope().clusterId());
+            out.println("installed: " + versions.installed());
+            out.println("supported: " + versions.supported());
+            // CONFIG feature activation requires an explicit maintenance command.
+            printChangeSets(out, given.contains(DRY_RUN) ? "would run" : "pending", List.of());
+            return;
         }
         try (MongoConnection connection = new MongoConnection(new MongoConnectionSettings(
                 cloud.metadataUri(properties.getUri()),

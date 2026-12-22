@@ -249,20 +249,35 @@ class MigrateCommandCloudConfigTest {
                 OnPremInstallation.configurationHash(OnPremInstallation.connection(files)));
         files.saveStage(stage);
         String directory = "--tapstate.installation.directory=" + files.directory();
+        String explicit = "--tapstate.store.mongo.uri=" + uri;
         var settings = new MongoConnectionSettings(uri, files.caFile().toString(), java.time.Duration.ofSeconds(7));
-        try (var config = mockStatic(MongoConfigurationDomain.class)) {
+        try (var config = mockStatic(MongoConfigurationDomain.class); var clients = mockStatic(MongoClients.class)) {
             config.when(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()))
                     .thenReturn(new MongoConfigurationDomain.SchemaVersions(5, 6));
             var status = run("migrate", directory, "--tapstate.store.mongo.server-selection-timeout=7s");
             assertThat(status.exitCode()).as(status.err()).isZero();
             assertThat(status.out()).contains("installed: 5", "pending:   none");
-            config.verify(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()));
+            var dryRun = run("migrate", "--dry-run", directory, explicit, "--tapstate.store.mongo.server-selection-timeout=7s");
+            assertThat(dryRun.exitCode()).as(dryRun.err()).isZero();
+            assertThat(dryRun.out()).contains("installed: 5", "supported: 6", "would run: none");
+            config.verify(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()),
+                    org.mockito.Mockito.times(2));
 
+            var mismatch = run("migrate", "--status", directory, "--tapstate.store.mongo.uri=mongodb://other.invalid/config");
+            assertThat(mismatch.exitCode()).isOne();
+            assertThat(mismatch.out()).isEmpty();
+            assertThat(mismatch.err()).isNotBlank().doesNotContain("other.invalid");
+
+            var incomplete = InstallationFiles.initialize(work.resolve("incomplete"));
+            assertThat(run("migrate", "--status", "--tapstate.installation.directory=" + incomplete.directory(),
+                    explicit).exitCode()).isOne();
             files.saveStage(stage.withHandoff(stage.handoff(), "0".repeat(64)));
             assertThat(run("migrate", "--dry-run", directory).exitCode()).isOne();
+            assertThat(run("migrate", "--status", directory, explicit).exitCode()).isOne();
             assertThat(run("migrate", "--status", directory + "-missing").exitCode()).isOne();
             assertThat(run("migrate", "--list", directory).exitCode()).isZero();
             config.verifyNoMoreInteractions();
+            clients.verifyNoInteractions();
         }
     }
 
