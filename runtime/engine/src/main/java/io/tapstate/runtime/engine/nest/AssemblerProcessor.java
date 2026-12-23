@@ -94,6 +94,20 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private final Map<String, NestStore<Map<String, Object>>> referenced;
     private Map<String, NestBinding.ReplicaLookup> replicaLookups = Map.of();
     private NestBinding.ReplicaSnapshotRows replicaSnapshotRows;
+    private NestRelations relations;
+
+    AssemblerProcessor withRelations(NestRelations relations) {
+        this.relations = relations;
+        return this;
+    }
+
+    private void loadRows(Collection<RootAssembly> roots) {
+        if (relations == null || roots.isEmpty()) return;
+        var batch = relations.new Batch();
+        roots.forEach(root -> root.requestRows(batch, relations));
+        batch.resolve();
+    }
+
     private NestSnapshotBatch prepared;
     private NestInbound preparedEdge;
     private long preparedAt;
@@ -891,7 +905,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         boolean guardedTouchReadAhead = edge.carriesTouches() && vertex.pathId().isEmpty();
         boolean ownedChildSnapshotWrites = childSnapshotWaves && sending.foldingAllowed()
                 && hasDirectOwnedSnapshotShape() && containsOnlyReads(inbox);
-        boolean ownedRootWaves = rootReadAhead && hasDirectOwnedSnapshotShape();
+        boolean ownedRootWaves = relations == null && rootReadAhead && hasDirectOwnedSnapshotShape();
         Map<String, Map<Object, Map<String, Object>>> leafReferences = null;
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
@@ -937,7 +951,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     drainSnapshotWrites();
                 }
                 // A replica drain needs all of its new images before selecting missing siblings.
-                Object leafRoot = replicaSnapshotRows == null ? independentLeafRoot(edge, item) : null;
+                Object leafRoot = relations == null && replicaSnapshotRows == null ? independentLeafRoot(edge, item) : null;
                 if (leafRoot != null) {
                     if (!touched.isEmpty()) {
                         settle(touched, false, false, null, ownedChildSnapshotWrites);
@@ -1024,7 +1038,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             document.assembly.replaceMembership(update.elements());
             if (update.root()) document.assembly.absorb(cause.positions());
         }
-        settle(touched, false, false, update.references());
+        var references = update.references();
+        if (relations != null) references.replaceAll((name, selected) -> replicaLookups.get(name).read(selected));
+        settle(touched, false, false, references);
     }
 
     private Object independentLeafRoot(NestInbound edge, Object item) {
@@ -1400,6 +1416,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         for (var entry : wave.entrySet()) {
             Touched document = entry.getValue();
             document.assembly.reconcileMissingObjects(slots);
+            compactChildren(document);
             writes.add(entry.getKey(), document);
         }
         writes.flush();
@@ -1906,6 +1923,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         boolean rootDeparture = item instanceof Tuple2<?, ?>;
         Envelope event = item instanceof Tuple2<?, ?> departure ? (Envelope) departure.f1() : (Envelope) item;
+        if (relations != null) relations.await(edge.alias(), event);
         NestKeys.requireBeforeImageWhereKeysAreTracked(edge, event, vertex.trackedColumns(edge));
         Map<String, Object> row = NestKeys.rowOf(event);
         SourceOrder order = NestKeys.orderOf(event);
@@ -2190,6 +2208,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     private void hand(ParkedSubtree.At at, List<NestElement> subtree, Map<String, ChainPosition> since,
             ParkedSubtree.Transfer transfer) {
+        if (relations != null) subtree = subtree.stream().map(relations::select).toList();
         if (subtree.isEmpty() && !at.pathId().isEmpty()) {
             return;
         }
@@ -2250,6 +2269,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return false;
         }
         takeIn(assembly, at, waiting, move);
+        if (relations != null) assembly.compact(relations);
         store.save(key, assembly);
         letGoOf(at, waiting.batches());
         handedOver.remove(at);
@@ -2440,6 +2460,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private Map<String, Map<Object, Map<String, Object>>> referencesFor(RootAssembly assembly) {
+        loadRows(List.of(assembly));
         resolveChildren(assembly);
         return resolveReferences(List.of(assembly), Function.identity());
     }
@@ -2521,7 +2542,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
-        if (replicaSnapshotRows != null) {
+        if (relations != null) loadRows(touched.values().stream().map(document -> document.assembly).toList());
+        else if (replicaSnapshotRows != null) {
             resolveChildren(touched.values().stream().map(document -> document.assembly).toList(), null, false);
         }
         Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null
@@ -2563,7 +2585,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private void resolveChildren(Collection<RootAssembly> roots, ElementRef subtree, boolean transferring) {
-        if (replicaSnapshotRows == null || roots.isEmpty()) return;
+        if (relations != null || replicaSnapshotRows == null || roots.isEmpty()) return;
         for (var branch : snapshotBranches) {
             if (branch.lookup() == null) {
                 RootAssembly.resolveChildren(roots, branch.edge(), replicaSnapshotRows, subtree, transferring);
@@ -2575,6 +2597,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private void compactChildren(Touched document) {
+        if (relations != null) {
+            document.assembly.compact(relations);
+            document.encoded = null;
+            return;
+        }
         if (coveredSnapshotOrdinals.isEmpty() && snapshotBranches.isEmpty()) return;
         for (var branch : snapshotBranches) {
             if (branch.lookup() == null) {

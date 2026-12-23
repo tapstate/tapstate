@@ -21,7 +21,7 @@ public final class SharedReplicaInputs {
     public record Dependency(String node, String table, String operator) {}
 
     public static Set<Dependency> resolve(PipelineResource pipeline, Map<String, Resource> resources) {
-        if (pipeline.transforms() == null || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY) {
+        if (pipeline.transforms() == null) {
             return Set.of();
         }
         var wiring = new Wiring(pipeline, resources);
@@ -31,6 +31,9 @@ public final class SharedReplicaInputs {
                 case Step.Inline inline -> inline.body();
                 case Step.Use use -> resources.get(use.use()) instanceof TransformResource definition ? definition.body() : null;
             };
+            if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY
+                    && (!(body instanceof TransformBody.Nest nest) || nest.root().embed() == null
+                            || nest.root().embed().isEmpty())) continue;
             if (body instanceof TransformBody.Nest || body instanceof TransformBody.Join || body instanceof TransformBody.Aggregate) {
                 wiring.reachingBindings(step.from()).forEach(input -> result.add(new Dependency(input.source(), input.table(), body.type())));
             }

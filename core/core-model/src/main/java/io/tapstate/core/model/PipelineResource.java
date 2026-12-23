@@ -59,6 +59,14 @@ public record PipelineResource(
         return Collections.unmodifiableList(ids);
     }
 
+    /** A finite Nest with relationships consumes a shared snapshot, but never follows the change tail. */
+    public boolean replicaSnapshotOnly() {
+        return settings != null && settings.readMode() == ReadMode.SNAPSHOT_ONLY && transforms != null
+                && transforms.stream().anyMatch(step -> step instanceof Step.Inline inline
+                        && inline.body() instanceof TransformBody.Nest nest && nest.root().embed() != null
+                        && !nest.root().embed().isEmpty());
+    }
+
     /** Input names used in the graph, independent of the shared Source artifact ids. */
     public List<String> sourceBindings() {
         return sources.stream().map(SourceRef::binding).distinct().toList();

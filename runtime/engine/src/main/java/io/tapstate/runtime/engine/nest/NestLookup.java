@@ -134,7 +134,7 @@ public record NestLookup(
 
     /** Persist the selected row identity, relation and fields required for a later departure. */
     public Map<String, Object> selection(Map<String, Object> row, List<String> replicaKey) {
-        if (row.isEmpty() || alternative && rowIdentity.isEmpty()) return row;
+        if (row.isEmpty()) return row;
         var projection = new LinkedHashMap<String, Object>();
         for (String field : replicaKey) projection.put(field, row.get(field));
         for (String field : rowIdentity) projection.put(field, row.get(field));

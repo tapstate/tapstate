@@ -327,7 +327,7 @@ final class NativePipelineRecovery {
             if(!capture.isCapturing(id) || capture.captureFailure(id).isPresent())return;
             var bindings=capture.captureBindings();
             if(!bindings.freshFullLoad() || !bindings.original().equals(fence))return;
-            if(!bindings.snapshots().isEmpty() || !capture.loadDelivered(id))return;
+            if(capture.finiteLoad() || !capture.loadDelivered(id))return;
             permission.requireActive();
             // The real target evidence is already fixed. The CONFIG callback uses only the captured local proof.
             commands.guardedBy(() -> {requireAvailable();permission.requireActive();authorization.requireLocal(fence);}).complete(plan);

@@ -28,6 +28,16 @@ class NestSharedSubtreeIT {
                             .filter(io.tapstate.core.lifecycle.PipelineState.COMPLETED::equals).isPresent(),
                     () -> test.control.state("case_documents") + " " + test.control.failure("case_documents"));
             check(test, test.rows());
+            var replicas = test.replicaIdentities();
+            String next = "other_cases";
+            test.publish(next, "peer_cases", definition.replace("id: case_documents", "id: " + next)
+                    .replace("- source: documents", "- source: documents\n      rename: { prefix: peer_ }"), false);
+            Await.until("second snapshot-only Nest completion", java.time.Duration.ofSeconds(90),
+                    () -> test.control.state(next)
+                            .filter(io.tapstate.core.lifecycle.PipelineState.COMPLETED::equals).isPresent(),
+                    () -> test.control.state(next) + " " + test.control.failure(next));
+            assertThat(test.replicaIdentities()).isEqualTo(replicas);
+            check(test, test.rows());
         }
     }
 

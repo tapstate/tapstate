@@ -310,7 +310,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (source == null) throw fenced();
             if(!(reference instanceof SourceRef.Spec spec))throw new IllegalStateException("a capture requires a materialized source switch");
             var readMode=pipeline.settings()==null || pipeline.settings().readMode()==null?ReadMode.SNAPSHOT_AND_CDC:pipeline.settings().readMode();
-            var mode=readMode==ReadMode.SNAPSHOT_ONLY?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
+            var mode=readMode==ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly()?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
             var settings = PipelineSourceConfig.settings(reference, source);
             var direct = mode == CapturePreparation.Mode.DIRECT ? PipelineSourceConfig.directCoordinate(reference, source) : null;
             String canonical = switch (mode) {
@@ -475,7 +475,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             var source = verified.sources().get(reference.id());
             if (source == null) throw fenced();
             var mode = pipeline.settings() == null ? null : pipeline.settings().readMode();
-            if (mode == ReadMode.SNAPSHOT_ONLY || !(reference instanceof SourceRef.Spec spec) || !spec.srs())
+            if (mode == ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly() || !(reference instanceof SourceRef.Spec spec) || !spec.srs())
                 return Optional.empty();
             String chain = PipelineSourceConfig.chain(reference, source);
             if (!canonicalChain.equals(chain)) throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());

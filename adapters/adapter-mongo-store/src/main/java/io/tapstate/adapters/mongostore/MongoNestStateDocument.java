@@ -16,8 +16,8 @@ import java.util.Set;
 
 /** BSON translation for the NEST byte port. The top-level version belongs to the stored row. */
 final class MongoNestStateDocument {
-    static final int FORMAT = 4;
-    private static final int LEGACY_BSON = 3;
+    static final int FORMAT = 5;
+    private static final Set<Integer> LEGACY_BSON = Set.of(3, 4);
     private static final JsonWriterSettings EXACT = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
     private static final Set<String> KINDS = Set.of("root", "resolver", "parked", "lookup", "references", "member", "referenceHead");
 
@@ -44,11 +44,11 @@ final class MongoNestStateDocument {
             }
             throw access.unreadable("operator-state");
         }
-        if (number != FORMAT && number != LEGACY_BSON) throw access.unreadable("operator-state-format-version-" + number);
+        if (number != FORMAT && !LEGACY_BSON.contains(number)) throw access.unreadable("operator-state-format-version-" + number);
         if (!(state instanceof Document document)) throw access.unreadable("operator-state");
         BsonDocument bson = document.toBsonDocument();
         validate(access, bson);
-        if (number == LEGACY_BSON) throw rebuildRequired(access);
+        if (LEGACY_BSON.contains(number)) throw rebuildRequired(access);
         return bson.toJson(EXACT).getBytes(StandardCharsets.UTF_8);
     }
 

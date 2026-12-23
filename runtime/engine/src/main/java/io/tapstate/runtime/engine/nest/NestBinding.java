@@ -52,6 +52,8 @@ public record NestBinding(
         ReplicaLookups NONE = (member, lookup) -> null;
         ReplicaLookup bind(HazelcastInstance member, NestLookup lookup);
 
+        default Map<String, RowSource> bindRows(HazelcastInstance member, NestVertex root) { return Map.of(); }
+
         default ReplicaSnapshotRows bindSnapshot(HazelcastInstance member, NestVertex root) {
             return null;
         }
@@ -69,6 +71,11 @@ public record NestBinding(
 
         default Set<Integer> coveredOrdinals() { return Set.of(); }
 
+        default List<SnapshotChild> descendants(List<String> path, Envelope parent) {
+            if (!path.isEmpty()) throw new IllegalStateException("missing subtree reader");
+            return read(List.of(parent)).orElseThrow();
+        }
+
         default List<NestTopology.Branch> branches() { return List.of(); }
 
         default List<String> rowKey(int ordinal) { return List.of(); }
@@ -82,6 +89,16 @@ public record NestBinding(
         default void awaitCascade(int ordinal, Map<String, io.tapstate.core.event.ChainPosition> positions) {}
 
         default SnapshotWrites writes() { return null; }
+    }
+
+    /** One physical table as seen through a Nest input alias. */
+    public interface RowSource {
+        List<String> key();
+        Object scope();
+        void await(Envelope event);
+        Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys);
+        default Map<String, Object> physical(Map<String, Object> selection) { return selection; }
+        default Map<String, Object> project(Map<String, Object> row) { return row; }
     }
 
     public interface SnapshotWrites {

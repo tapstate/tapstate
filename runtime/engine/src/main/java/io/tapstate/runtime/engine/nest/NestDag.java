@@ -197,10 +197,11 @@ public final class NestDag {
         var axes = frontier == null ? null : frontier.axes();
         var settings = binding.settings();
         var stores = binding.stores();
+        var replicas = binding.replicaLookups();
         String name = root.name() + ":membership";
         var single = NodeWidth.totalOne(width.node(), null).drawingInto(width.drawn());
         var owner = single.sized(dag.newVertex(name, single.metaSupplier(name, ProcessorSupplier.of(
-                () -> new NestMembershipProcessor(topology, settings, stores, inputs, axes, chains)), axes, chains)));
+                () -> new NestMembershipProcessor(topology, settings, stores, inputs, axes, chains).withReplicas(replicas)), axes, chains)));
         single.buffer(owner, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.addExact(settings.pendingAllowedIn(root.mapName()), settings.elementsAllowedIn(root.mapName()))
                         + (long) NestReferencePages.ROWS * (NestReferencePages.READ_WIDTH + topology.streams().size()), 1, true));
@@ -209,7 +210,7 @@ public final class NestDag {
         var processor = new NestVertexSupplier(root, topology, stores, binding.deadLetter(), nodeId,
                 outputStream, axes, incoming, binding.replayFloor(), settings, binding.clock(),
                 NestSendPolicy.everyChange(), topology.lookups(), binding.settleMissingReferencesOnComplete(),
-                lookupSnapshots(topology, binding, frontier), NestBinding.ReplicaLookups.NONE,
+                lookupSnapshots(topology, binding, frontier), replicas,
                 binding.compiledPlan().map(plan -> plan.steps().get(outputStream)).orElse(null));
         var assembler = width.sized(dag.newVertex(root.name(), width.metaSupplier(root.name(), processor, axes, incoming)));
         width.measured();
@@ -772,6 +773,8 @@ public final class NestDag {
         private final NestBinding.ReplicaLookups replicas;
         private transient Map<String, NestBinding.ReplicaLookup> readers;
         private transient NestBinding.ReplicaSnapshotRows snapshotRows;
+        private final NestTopology topology;
+        private transient NestRelations relations;
         private final boolean settleMissingReferencesOnComplete;
         private final Map<String, LookupSnapshot> lookupSnapshots;
         private final List<NestBinding.OutputTarget> outputs;
@@ -786,6 +789,7 @@ public final class NestDag {
                 NestSettings settings, NestClock clock, NestSendPolicy sending, List<NestLookup> lookups,
                 boolean settleMissingReferencesOnComplete, Map<String, LookupSnapshot> lookupSnapshots,
                 NestBinding.ReplicaLookups replicas, NestBinding.CompiledStep plan) {
+            this.topology = topology;
             this.outputs = plan == null ? List.of() : plan.outputs();
             this.stages = plan == null ? List.of() : plan.stages();
             this.lookups = lookups;
@@ -822,10 +826,12 @@ public final class NestDag {
             // Bound for the same reason and at the same moment: somewhere to keep what cannot be assembled
             // is reached through a handle that does not travel with the graph.
             boundDeadLetter = deadLetter.bind(context.hazelcastInstance());
+            var rows = replicas.bindRows(member, topology.assembler());
+            if (!rows.isEmpty()) relations = new NestRelations(topology, rows);
             readers = new LinkedHashMap<>();
             if (spec.isAssembler()) {
                 // Eligibility follows the compiled root mode. A zero send window only disables folding.
-                snapshotRows = replicas.bindSnapshot(member, spec);
+                if (!topology.requiresMembership()) snapshotRows = replicas.bindSnapshot(member, spec);
                 for (NestLookup lookup : lookups) {
                     var reader = replicas.bind(member, lookup);
                     if (reader != null) readers.put(lookup.mapName(), reader);
@@ -845,11 +851,11 @@ public final class NestDag {
                                 axes, chainsByOrdinal, floor, settings, clock, sending,
                                 bound.forParking(spec), boundDeadLetter, referenced(),
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
-                                .withOutputStages(stages).withReplicaLookups(readers)
+                                .withOutputStages(stages).withReplicaLookups(readers).withRelations(relations)
                                 .withLocalKeys(localKeys).withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member).withLogicalNode(nodeId)
                                 .withRootDeleteReceipts(receipts, receiptStore)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
-                                chainsByOrdinal, floor, clock, settings, bound.forParking(spec)).withSnapshotTransport(member));
+                                chainsByOrdinal, floor, clock, settings, bound.forParking(spec)).withRelations(relations).withSnapshotTransport(member));
             }
             return processors;
         }

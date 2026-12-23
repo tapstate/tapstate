@@ -804,6 +804,12 @@ class PreparedSrsSnapshotIT {
                                         failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
                         assertThat(consumers.progress(run.context())).contains(unchanged);
                     }
+                    var failedJob = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
+                    terminalFailure.set(failedJob);
+                    assertThatThrownBy(() -> reader.read(List.of(root))).isSameAs(failedJob);
+                    assertThatThrownBy(() -> reader.selected(1, Map.of(42, Map.of("_id", 42)))).isSameAs(failedJob);
+                    assertThat(consumers.progress(run.context())).contains(unchanged);
+                    terminalFailure.set(null);
                     var beforeFailure = controls.load(id).orElseThrow();
                     var orphaned = beforeFailure.beginWrite("job", new SrsReplicaControl.Write("orphaned", 103));
                     assertThat(controls.replace(beforeFailure, orphaned)).isTrue();

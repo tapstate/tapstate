@@ -636,6 +636,13 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         return true;
     }
 
+    private NestRelations relations;
+
+    ResolverProcessor withRelations(NestRelations relations) {
+        this.relations = relations;
+        return this;
+    }
+
     private void handle(NestInbound edge, Object item, Map<Object, ResolverState> touched) {
         if (item instanceof NestReleaseRecovery.Wake wake) {
             if (edge != null) throw new IllegalStateException("recovery wake arrived on a data edge");
@@ -670,6 +677,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             return;
         }
         Envelope event = (Envelope) item;
+        if (relations != null) relations.await(edge.alias(), event);
         NestKeys.requireBeforeImageWhereKeysAreTracked(edge, event, vertex.trackedColumns(edge));
         Map<String, Object> row = NestKeys.rowOf(event);
         if (edge.pathId().equals(vertex.pathId())) {
@@ -1066,7 +1074,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
                 NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName()), identity);
         ElementRef from = was == null ? null : new ElementRef(edge.pathId(), parentIdentityWas,
                 NestKeys.valuesOf(was, edge.elementKey(), vertex.mapName()), identity);
-        return new NestElement(ref, NestKeys.isDeletion(event) ? null : row,
+        return new NestElement(ref, NestKeys.isDeletion(event) ? null : relations == null ? row : relations.select(edge.pathId(), row),
                 NestKeys.orderOf(event), event.positions(), from);
     }
 

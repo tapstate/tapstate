@@ -32,6 +32,13 @@ final class NestMembership {
             Map<String, Object> before, NestMember next, boolean redrawOnly) {}
     private record Route(List<Object> key, List<List<Object>> parents) {}
 
+    private NestRelations relations;
+
+    NestMembership withRelations(NestRelations relations) {
+        this.relations = relations;
+        return this;
+    }
+
     private final NestTopology topology;
     private final NestStore<NestMember> rows;
     private final NestReferencePages links;
@@ -239,7 +246,22 @@ final class NestMembership {
                 && NestKeys.matchesPredicates(child, parent, filters.get(edge.pathId()));
     }
 
+    boolean needsDiscovery(NestStream stream, Envelope event) {
+        var edges = children.getOrDefault(stream.pathId(), List.of());
+        if (edges.isEmpty()) return false;
+        if (event.op() == Op.READ || event.op() == Op.INSERT) return true;
+        var current = row(stream, key(stream, event.after()));
+        if (!live(current)) return true;
+        for (var edge : edges) {
+            var next = tuple(edge, event.after(), true);
+            if (next != null && (!next.equals(tuple(edge, current.image(), true))
+                    || !next.equals(tuple(edge, event.before(), true)))) return true;
+        }
+        return false;
+    }
+
     Iterator<Update> apply(String alias, Envelope event) {
+        if (relations != null) relations.await(alias, event);
         var changes = new ArrayList<Change>();
         for (var stream : topology.streams()) {
             if (!stream.alias().equals(alias)) continue;
@@ -253,7 +275,10 @@ final class NestMembership {
             var stream = change.stream();
             if (!change.oldKey().equals(change.key()))
                 rows.save(address(stream, change.oldKey()), new NestMember(event.src(), change.next().order(), List.of(), null));
-            rows.save(address(stream, change.key()), change.next());
+            var next = change.next();
+            if (relations != null) next = new NestMember(next.chain(), next.order(), next.owner(),
+                    relations.select(stream.pathId(), next.image()));
+            rows.save(address(stream, change.key()), next);
             var lookup = lookups.get(stream.pathId());
             if (lookup != null) select(lookup, change);
             else if (!stream.isRoot()) register(stream, false, change);
@@ -295,7 +320,7 @@ final class NestMembership {
             if (!lookup.alternative() || previous != null && !previous.isEmpty()
                     && key(change.stream(), previous).equals(change.oldKey())) store.save(from, NestLookup.gone());
         }
-        if (to != null && !to.contains(null)) store.save(to, after);
+        if (to != null && !to.contains(null)) store.save(to, relations == null ? after : relations.select(change.stream().pathId(), after));
     }
 
     private void checkLocalKeys(Change change) {

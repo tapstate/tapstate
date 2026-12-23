@@ -283,7 +283,7 @@ class AQuietNestTableResumesAfterRestartIT {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {2, 3})
+    @ValueSource(ints = {2, 3, 4})
     void oneExplicitClearRebuildsLegacyStateAndResumesTheNewGeneration(int format, @TempDir Path plugins) throws Exception {
         String uri = SharedMongo.replicaSetUrl("nest_upgrade_input_" + format);
         String previous = format == 3 ? System.getProperty("tapstate.e2e.nest-predecessor-jar") : null;
@@ -398,7 +398,7 @@ class AQuietNestTableResumesAfterRestartIT {
                                 .append("registered", 1L).append("settled", 1L)) == 1,
                         () -> control.failure(PIPELINE).toString());
                 assertThat(states.find(new Document("state.kind", "root").append("_id.placement.scope.stateGeneration", rebuilt)).first())
-                        .containsEntry("formatVersion", 4);
+                        .containsEntry("formatVersion", 5);
                 assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
                 assertThat(control.artifact(PIPELINE).orElseThrow().canonicalForm()).contains("arrayKey");
                 mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "three"));

@@ -30,6 +30,60 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class NestMembershipTest {
+    @Test void wideRowsAreReadAgainAfterColdRegistrationWithoutRetainingBusinessValues() throws Exception {
+        var current = new LinkedHashMap<String, Map<String, Object>>();
+        var calls = new ArrayList<String>();
+        var bindings = new LinkedHashMap<String, NestBinding.RowSource>();
+        Map.of("cases", List.of("hospital", "case"), "patients", List.of("id"),
+                "payments", List.of("physical")).forEach((alias, key) -> bindings.put(alias, new NestBinding.RowSource() {
+            @Override public List<String> key() { return key; }
+            @Override public Object scope() { return alias; }
+            @Override public void await(Envelope event) { assertThat(event.src()).isEqualTo(alias); }
+            @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                calls.add(alias);
+                var row = current.get(alias);
+                var identity = NestKeys.valuesOf(row, key);
+                assertThat(selected.keySet()).containsExactly(identity);
+                return Map.of(identity, row);
+            }
+        }));
+        var relations = new NestRelations(TREE, bindings);
+        String wide = "private-value-" + "z".repeat(1_310_720);
+        current.put("cases", row("hospital", 1, "case", 2, "patient", 3, "note", wide));
+        current.put("patients", row("id", 3, "number", 7, "name", "private-patient"));
+        current.put("payments", row("payment", "K", "physical", 11, "number", 7, "text", "private-payment"));
+        var step = open().withRelations(relations);
+        feed(step, read("payments", current.get("payments")));
+        feed(step, read("patients", current.get("patients")));
+        var result = deliver(step, reopenAssembler().withRelations(relations), output, read("cases", current.get("cases")));
+        assertThat(result.getFirst().after()).containsEntry("note", wide);
+        assertThat(patientOf(result.getFirst())).containsEntry("name", "private-patient")
+                .containsEntry("payments", List.of(current.get("payments")));
+        assertThat(calls).containsExactlyInAnyOrder("payments", "patients");
+        checkSelections();
+        calls.clear();
+        current.put("cases", row("hospital", 1, "case", 2, "patient", 3, "note", "private-second-root"));
+        var before = current.put("payments", payment(11, 45, 7));
+        var edit = Envelope.update(1, "payments", before, current.get("payments"), null)
+                .withPosition(new ChainPosition(at(101), "payment-101"));
+        result = deliver(open().withRelations(relations), reopenAssembler().withRelations(relations), output, edit);
+        assertThat(result.getFirst().after()).containsEntry("note", "private-second-root");
+        assertThat(patientOf(result.getFirst())).containsEntry("name", "private-patient")
+                .containsEntry("payments", List.of(current.get("payments")));
+        assertThat(calls).contains("cases", "patients");
+        checkSelections();
+    }
+
+    private void checkSelections() {
+        for (var store : List.of(rows.data, links.data, assemblies.data)) {
+            assertThat(store).isNotEmpty();
+            for (var entry : store.values()) {
+                assertThat(entry.length).isLessThan(8192);
+                assertThat(new String(entry, java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("private-");
+            }
+        }
+    }
+
     private final Cold<NestMember> rows = new Cold<>();
     private final Cold<Set<Object>> links = new Cold<>();
 

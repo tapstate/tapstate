@@ -239,6 +239,19 @@ final class NestRelationFixture implements AutoCloseable {
                 tier, pipeline, scope.stateGeneration(), table, head, retained.size(), record.get("generation"), record.get("keyVersion"));
     }
 
+    Map<String, List<Object>> replicaIdentities() {
+        var cache = client.getDatabase(storage.cacheDatabase());
+        var result = new java.util.TreeMap<String, List<Object>>();
+        for (var row : SystemCollections.SRS_REPLICA_CONTROL.on(cache).find(new Document("_id.sourceId", "relations"))) {
+            assertThat(row.getString("phase")).isEqualTo("READY");
+            String table = row.get("_id", Document.class).getString("table");
+            assertThat(result.put(table, List.of(row.get("_id"), row.get("collection"),
+                    row.get("generation"), row.get("keyVersion")))).isNull();
+        }
+        assertThat(result.keySet()).containsExactlyInAnyOrderElementsOf(inputs);
+        return result;
+    }
+
     void restart() {
         server.close();
         launch();

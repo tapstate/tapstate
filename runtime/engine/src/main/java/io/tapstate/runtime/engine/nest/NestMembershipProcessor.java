@@ -38,6 +38,13 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
     private Iterator<NestMembership.Update> cursor;
     private Object offering;
     private NestMembership membership;
+    private NestBinding.ReplicaSnapshotRows discovery;
+    private NestBinding.ReplicaLookups replicas = NestBinding.ReplicaLookups.NONE;
+
+    NestMembershipProcessor withReplicas(NestBinding.ReplicaLookups replicas) {
+        this.replicas = replicas;
+        return this;
+    }
     private NestFailureRecording failures;
 
     NestMembershipProcessor(NestTopology topology, NestSettings settings, NestBinding.NestStores stores,
@@ -57,6 +64,9 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         var bound = stores.bind(context.hazelcastInstance(), JetNestStateGauge::new);
         var root = topology.assembler();
         membership = new NestMembership(topology, bound.forMembers(root), bound.forLinks(root), settings, bound::forLookup);
+        discovery = replicas.bindSnapshot(context.hazelcastInstance(), root);
+        var sources = replicas.bindRows(context.hazelcastInstance(), root);
+        if (!sources.isEmpty()) membership.withRelations(new NestRelations(topology, sources));
         failures = NestFailureRecording.of(context);
     }
 
@@ -94,6 +104,18 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
 
     private void start(Input input) {
         active = input.event();
+        if (discovery != null && !NestKeys.isDeletion(active)) {
+            var stream = topology.streams().stream().filter(candidate -> candidate.alias().equals(input.alias()))
+                    .findFirst().orElseThrow();
+            if (membership.needsDiscovery(stream, active)) {
+                for (var child : discovery.descendants(stream.pathId(), active)) {
+                    var branch = discovery.branches().stream()
+                            .filter(candidate -> candidate.ordinal() == child.inboundOrdinal()).findFirst().orElseThrow();
+                    // Register only. Synthetic READs neither consume child log records nor publish independent roots.
+                    membership.apply(branch.edge().alias(), child.row());
+                }
+            }
+        }
         cursor = membership.apply(input.alias(), active);
         if (!cursor.hasNext()) offering = new SettledPositions(active.positions());
     }

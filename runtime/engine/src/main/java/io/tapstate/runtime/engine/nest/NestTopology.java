@@ -220,6 +220,11 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         }
     }
 
+    /** A membership owner can cover scans only when it can rediscover whole subtrees on later arrivals. */
+    public boolean canDiscoverSubtrees() {
+        return requiresMembership() && streams.stream().map(NestStream::alias).distinct().count() == streams.size();
+    }
+
     /** A bounded snapshot or selected-row lookup alone cannot rediscover all members on CDC resume. */
     public boolean canReplaceChildScans() {
         return foldingAllowed && !isPassthrough() && !requiresMembership();

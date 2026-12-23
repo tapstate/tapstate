@@ -86,6 +86,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         var controls = bound.cache().srsReplicaControls(input.run().cacheScope(), current);
         for (;;) {
             current.run();
+            requireHealthy(input.id(), logged.run().miningChainId());
             var control = controls.load(input.id()).orElse(null);
             if (control != null && control.pendingWrite() == null
                     && control.canRead(control.generation(), input.keyVersion(), floor)) {
@@ -97,7 +98,6 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
                         control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES);
             }
-            requireHealthy(input.id(), logged.run().miningChainId());
             if (configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
                     .map(SrsReplicaSettingsStore.Settings::keyVersion).orElse(-1L) != input.keyVersion()
                     || control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();

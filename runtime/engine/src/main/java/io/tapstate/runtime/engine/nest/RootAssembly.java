@@ -165,6 +165,7 @@ public final class RootAssembly implements Serializable {
     @SuppressWarnings("unchecked")
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
         var fields = in.readFields();
+        rootKeyOnly = fields.get("rootKeyOnly", false);
         rootFields = (Map<String, Object>) fields.get("rootFields", null);
         rootOrder = (SourceOrder) fields.get("rootOrder", null);
         rootPresent = fields.get("rootPresent", false);
@@ -235,6 +236,7 @@ public final class RootAssembly implements Serializable {
                 "rootLowest", positions(fromRoot.lowest), "rootHighest", positions(fromRoot.highest),
                 "held", array(heldElements, NestStateEncoding::element), "history", history(outputHistory),
                 "nodes", nodes.documents);
+        if (rootKeyOnly) state.put("rootKeyOnly", true);
         if (leafDepartures != null) {
             // Direct leaf slots only need their embed path and element key.
             state.put("leafDepartures", entries(leafDepartures,
@@ -257,6 +259,7 @@ public final class RootAssembly implements Serializable {
     static RootAssembly fromColdState(Fields state) {
         var root = new RootAssembly();
         root.rootFields = row(state.get("rootRow"));
+        root.rootKeyOnly = state.document().containsKey("rootKeyOnly") && state.bool("rootKeyOnly");
         root.rootOrder = readOrder(state.get("rootOrder"));
         root.rootPresent = state.bool("rootPresent");
         if (root.rootPresent && (root.rootFields == null || root.rootOrder == null)) throw new IllegalArgumentException();
@@ -447,6 +450,64 @@ public final class RootAssembly implements Serializable {
         }
     }
 
+    private boolean rootKeyOnly;
+    private transient Map<String, Object> rootImage;
+
+    /** Only the batch performing a render can own business values. */
+    void compact(NestRelations relations) {
+        rootImage = null;
+        if (rootPresent && !rootKeyOnly) {
+            rootFields = relations.select(List.of(), rootFields);
+            rootKeyOnly = true;
+        }
+        compactTree(relations, children, List.of());
+        heldElements.replaceAll(relations::select);
+        for (var bucket : waiting.values()) {
+            bucket.replaceAll(pending -> {
+                var held = relations.select(pending.held());
+                if (pending.node() != null) compactNode(relations, pending.node(), held.ref().pathId());
+                return new Pending(held, pending.node());
+            });
+        }
+    }
+
+    private static void compactTree(NestRelations relations, Map<String, Map<List<Object>, ElementNode>> tree,
+            List<String> parent) {
+        tree.forEach((field, slot) -> {
+            var path = deeper(parent, field);
+            for (var node : slot.values()) compactNode(relations, node, path);
+        });
+    }
+
+    private static void compactNode(NestRelations relations, ElementNode node, List<String> path) {
+        node.image = null;
+        if (!node.deleted() && !node.replicaKey) {
+            node.fields = relations.select(path, node.fields);
+            node.replicaKey = true;
+        }
+        compactTree(relations, node.children, path);
+    }
+
+    void requestRows(NestRelations.Batch batch, NestRelations relations) {
+        if (!rootPresent) return;
+        if (rootKeyOnly && rootImage == null) batch.add(List.of(), rootFields, row -> rootImage = row);
+        requestChildren(batch, relations, children, List.of());
+    }
+
+    private static void requestChildren(NestRelations.Batch batch, NestRelations relations,
+            Map<String, Map<List<Object>, ElementNode>> tree, List<String> parent) {
+        tree.forEach((field, slot) -> {
+            var path = deeper(parent, field);
+            for (var node : slot.values()) {
+                if (node.deleted()) continue;
+                if (!node.replicaKey && node.fields.keySet().equals(relations.select(path, node.fields).keySet()))
+                    node.replicaKey = true;
+                if (node.replicaKey && node.image == null) batch.add(path, node.fields, row -> node.image = row);
+                requestChildren(batch, relations, node.children, path);
+            }
+        });
+    }
+
     private Map<String, Object> rootFields;
 
     private SourceOrder rootOrder;
@@ -539,7 +600,7 @@ public final class RootAssembly implements Serializable {
 
     /** A cold compact row has identities for routing, but no historical child image. */
     boolean hasCompactChildren() {
-        if (hasCompactNodes(children)) return true;
+        if (rootKeyOnly || hasCompactNodes(children)) return true;
         for (var bucket : waiting.values()) {
             for (var pending : bucket) {
                 var node = pending.node();
@@ -614,6 +675,8 @@ public final class RootAssembly implements Serializable {
             return false;
         }
         pendingDelete = null;
+        rootKeyOnly = false;
+        rootImage = null;
         rootFields = copyOf(fields);
         rootOrder = order;
         rootPresent = true;
@@ -670,6 +733,8 @@ public final class RootAssembly implements Serializable {
         }
         pendingDelete = null;
         rootFields = null;
+        rootKeyOnly = false;
+        rootImage = null;
         rootOrder = order;
         rootPresent = false;
         rootDeletion = null;
@@ -963,12 +1028,12 @@ public final class RootAssembly implements Serializable {
             List<String> pathId = deeper(holderPathId, embed.getKey());
             for (Map.Entry<List<Object>, ElementNode> held : embed.getValue().entrySet()) {
                 ElementNode node = held.getValue();
-                if (node.replicaKey && node.fields().isEmpty()) {
+                if (node.replicaKey && node.image != null && node.image.isEmpty()) {
                     throw NestStateEncoding.unreadable("nest", "child-handover");
                 }
                 Object identity = identityOf(pathId, node);
                 into.add(new NestElement(new ElementRef(pathId, holderIdentity, held.getKey(), identity),
-                        node.fields(), node.order(), Map.of()));
+                        node.fields, node.order(), Map.of()));
                 nodes.add(node);
                 paths.add(pathId);
                 identities.add(identity);
@@ -1144,10 +1209,11 @@ public final class RootAssembly implements Serializable {
         if (!rootPresent) {
             return Optional.empty();
         }
-        Map<String, Object> document = new LinkedHashMap<>(rootFields);
+        var rootRow = rootImage == null ? rootFields : rootImage;
+        Map<String, Object> document = new LinkedHashMap<>(rootRow);
         this.foldTimer = foldTimer;
         try {
-            renderInto(document, rootFields, children, slots,
+            renderInto(document, rootRow, children, slots,
                     new RenderContext(resolved, root, RollupLevel.ROOT, true));
         } finally {
             this.foldTimer = null;

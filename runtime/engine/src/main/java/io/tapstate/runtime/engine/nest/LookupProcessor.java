@@ -467,7 +467,9 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         // moment is the answer missing for the next document that does - and that document waits for an
         // arrival already in the past, for the life of the job, with nothing thrown and no count moved.
         boolean firstFiling = filed.add(key);
-        store.save(key, NestKeys.isDeletion(event) ? NestLookup.gone() : row, firstFiling);
+        if (replica != null) replica.await(event);
+        store.save(key, NestKeys.isDeletion(event) ? NestLookup.gone()
+                : replica == null ? row : replica.selection(row), firstFiling);
         wake(key, event, firstFiling);
     }
 
