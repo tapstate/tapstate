@@ -56,7 +56,8 @@ class NestHpiReplicaIT {
         var pg = SharedPostgres.settings(database);
         try (var connection = SharedPostgres.connect(pg);
                 var sql = connection.createStatement();
-                var store = PreparedNativeStore.create().retainingConnectorDirectory();
+                var databaseServer = databaseServer();
+                var store = PreparedNativeStore.createOn(databaseServer).retainingConnectorDirectory();
                 var mongo = MongoClients.create(store.cacheUri());
                 var offsets = new NativeSrsDocuments(store)) {
             sql.execute(Files.readString(INPUT.resolve("seed.sql")));
@@ -68,7 +69,7 @@ class NestHpiReplicaIT {
             try (var server = tier.launch(store)) {
                 var control = new ControlPlane(server.baseUrl());
                 store.loginAndAwaitBusiness(control);
-                cases.publish(control, pg, SharedMongo.replicaSetUrl(database));
+                cases.publish(control, pg, databaseServer.getReplicaSetUrl(database));
                 hash = control.contentHash(PIPELINE);
                 generation = NativePipelineScopes.current(store, PIPELINE).stateGeneration();
                 cases.check("full", "P1", "P2", "P3");
@@ -100,9 +101,18 @@ class NestHpiReplicaIT {
                         + " WHERE patient_key='P1' AND hospital_code='H1'", "d", "P1");
                 cases.change(HOSPITALS, "INSERT INTO cpi_patient_hospital_data (patient_key,hospital_code)"
                         + " VALUES ('P1','H1')", "i", "P1");
-                if (note) cases.rejectReplicaWrite();
+                if (note) cases.rejectReplicaWrite(mongo.getDatabase("admin"));
             }
         }
+    }
+
+    private static org.testcontainers.containers.MongoDBContainer databaseServer() {
+        var database = new org.testcontainers.containers.MongoDBContainer(SharedMongo.IMAGE)
+                .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1");
+        io.tapstate.testsupport.ContainerLabels.configure(database);
+        database.start();
+        return database;
     }
 
     private record Binding(String chain, String consumer, String capture, String collection,
@@ -319,15 +329,46 @@ class NestHpiReplicaIT {
             System.out.println("HPI " + stage + " writes=" + recent + " records=" + states.size() + " target=" + actual);
         }
 
-        void rejectReplicaWrite() throws Exception {
+        void rejectReplicaWrite(MongoDatabase admin) throws Exception {
+            // Keep the capture live after Nest stops. With no consumer the writer is
+            // retired and the administration endpoint shows only the retained control.
+            var peer = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: hospital_copy
+                    source: [{id: HPI, as: input_hosp, srs: true, nodeConfig: {batchReadThreadSize: 8}}]
+                    settings: {read_mode: snapshot_and_cdc}
+                    serve:
+                      from: input_hosp.cpi_patient_hospital_data
+                      sync: [{source: atlas_store, write_mode: upsert, rename: {prefix: peer_}}]
+                    """;
+            control.sourceRequest("POST", "/api/artifacts:apply", Map.of("resolveStored", true,
+                    "drafts", List.of(Map.of("source", "peer.tap.yml", "content", peer))), null, 200);
+            control.lifecycle("hospital_copy", LifecycleVerb.START);
+            var peerRows = target.getCollection("peer_" + HOSPITALS);
+            await("the copy to share the hospital log", () -> peerRows.countDocuments() == 4);
+            var peerId = offsets.pipelineMembership("hospital_copy", "input_hosp").get("_id", Document.class);
+            assertThat(peerId.getString("chain")).isEqualTo(bindings.get(HOSPITALS).chain());
             var before = progress(HOSPITALS);
             var original = documents();
             var collection = bindings.get(HOSPITALS).collection();
             cache.runCommand(new Document("collMod", collection)
                     .append("validator", new Document("note", new Document("$ne", "blocked"))));
+            var gate = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("update"))
+                            .append("namespace", cache.getName() + "." + collection)
+                            .append("blockConnection", true).append("blockTimeMS", 12000)));
             try {
                 assertThat(sql.executeUpdate("UPDATE cpi_patient_hospital_data SET note='blocked'"
                         + " WHERE patient_key='P1' AND hospital_code='H1'")).isOne();
+                admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                        .append("timesEntered", gate.get("count", Number.class).longValue() + 1).append("maxTimeMS", 60000));
+                assertThat(replica(HOSPITALS, bindings.get(HOSPITALS).capture()).get("write")).isNotNull();
+                assertThat(progress(HOSPITALS)).isEqualTo(new Progress(before.head() + 1, before.applied(),
+                        before.ack(), before.durable()));
+                assertThat(attempts()).hasSize(sent);
+                assertThat(documents()).isEqualTo(original);
                 Await.until("the isolated replica write to fail", WAIT,
                         () -> "FAILED".equals(status(HOSPITALS).get("state")), () -> status(HOSPITALS).toString());
                 Await.until("Nest to report the failed replica", WAIT,
@@ -337,8 +378,14 @@ class NestHpiReplicaIT {
                         before.ack(), before.durable()));
                 assertThat(attempts()).hasSize(sent);
                 assertThat(documents()).isEqualTo(original);
+                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo("TS0060027");
+                var blocked = new Document("patient_key", "P1").append("hospital_code", "H1").append("note", "blocked");
+                assertThat(cache.getCollection(collection).countDocuments(blocked)).isZero();
+                Await.until("the independent copy to commit the same change", WAIT,
+                        () -> peerRows.countDocuments(blocked) == 1, () -> control.failure("hospital_copy").toString());
                 System.out.println("HPI failed replica " + progress(HOSPITALS) + " " + control.failure(PIPELINE));
             } finally {
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
                 cache.runCommand(new Document("collMod", collection).append("validator", new Document()));
             }
         }
