@@ -2724,7 +2724,7 @@ class PipelineApiTest {
             return new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), revision, draft.mode(), draft.name(),
                     draft.description(), draft.graph(), draft.wizard(), draft.baseArtifactHash(),
                     draft.publishedDraftRevision(), draft.publishedArtifactHash(), draft.createdAt(),
-                    draft.updatedAt(), draft.updatedBy());
+                    draft.updatedAt(), draft.updatedBy(), draft.settings());
         }
     }
 

@@ -4,6 +4,7 @@ import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.DraftNodeModels;
 import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.messages.MessageCatalog;
 import io.tapstate.spi.store.DraftModelStore;
 import io.tapstate.spi.store.PipelineDraft;
 import org.junit.jupiter.api.Test;
@@ -51,7 +52,8 @@ class PipelineDraftControllerNodeModelsTest {
         var service = new PipelineDraftService(draftStore);
         var nodeModels = new DraftNodeModels(() -> modelStore, (d, n, t) -> List.of());
 
-        var controller = new PipelineDraftController(provider(service), new ObjectMapper(), provider(nodeModels));
+        var controller = new PipelineDraftController(provider(service), new ObjectMapper(), provider(nodeModels),
+                MessageCatalog.bundled());
         var body = new LinkedHashMap<String, Object>();
         body.put("revision", 1);
         body.put("nodeIds", List.of("target"));
