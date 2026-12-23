@@ -1049,7 +1049,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (update.root()) document.assembly.absorb(cause.positions());
         }
         var references = update.references();
-        if (relations != null) references.replaceAll((name, selected) -> replicaLookups.get(name).read(selected));
+        if (relations != null) {
+            var groups = new LinkedHashMap<Object, ReferenceReads>();
+            references.replaceAll((name, selected) -> resolveSelections(
+                    Objects.requireNonNull(replicaLookups.get(name)), selected, groups));
+            groups.values().forEach(ReferenceReads::resolve);
+        }
         settle(touched, false, false, references);
     }
 
@@ -2457,25 +2462,34 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         var resolved = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
         var groups = new LinkedHashMap<Object, ReferenceReads>();
         needed.forEach((namespace, keys) -> {
-            if (replicaLookups.get(namespace) instanceof NestBinding.SharedLookup reader) {
+            var reader = replicaLookups.get(namespace);
+            if (reader instanceof NestBinding.SharedLookup) {
                 var selected = referenced.get(namespace).loadAll(new LinkedHashSet<>(keys));
-                var result = new LinkedHashMap<Object, Map<String, Object>>();
-                resolved.put(namespace, result);
-                ReferenceReads group = null;
-                for (var entry : selected.entrySet()) {
-                    if (entry.getValue().isEmpty()) {
-                        result.put(entry.getKey(), Map.of());
-                        continue;
-                    }
-                    if (group == null) group = groups.computeIfAbsent(reader.readScope(), ignored -> new ReferenceReads(reader));
-                    group.add(reader, entry.getKey(), entry.getValue(), result);
-                }
+                resolved.put(namespace, resolveSelections(reader, selected, groups));
             } else {
                 resolved.put(namespace, readReferences(namespace, new LinkedHashSet<>(keys)));
             }
         });
         groups.values().forEach(ReferenceReads::resolve);
         return resolved;
+    }
+
+    // Different relation keys may select one physical row. Share its read, then
+    // check each path independently against the row returned by the replica.
+    private Map<Object, Map<String, Object>> resolveSelections(NestBinding.ReplicaLookup replica,
+            Map<Object, Map<String, Object>> selected, Map<Object, ReferenceReads> groups) {
+        if (!(replica instanceof NestBinding.SharedLookup reader)) return replica.read(selected);
+        var result = new LinkedHashMap<Object, Map<String, Object>>();
+        ReferenceReads group = null;
+        for (var entry : selected.entrySet()) {
+            if (entry.getValue().isEmpty()) {
+                result.put(entry.getKey(), Map.of());
+                continue;
+            }
+            if (group == null) group = groups.computeIfAbsent(reader.readScope(), ignored -> new ReferenceReads(reader));
+            group.add(reader, entry.getKey(), entry.getValue(), result);
+        }
+        return result;
     }
 
     private static final class ReferenceReads {

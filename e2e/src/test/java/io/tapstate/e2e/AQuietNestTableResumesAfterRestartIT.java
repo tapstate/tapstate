@@ -768,8 +768,8 @@ class AQuietNestTableResumesAfterRestartIT {
                     .replace("- { from: i, on: { order_id: id }, as: array, path: items, arrayKey: [ id ] }", """
                             - { from: c, on: { _id: customer_id }, as: object, path: by_id }
                                     - { from: c, on: { code: customer_code }, as: object, path: by_code, orOn: [ { _id: fallback_id } ] }""");
-            // An independent business identity needs the registration writer. Only the
-            // physical key can use a shared indexed fetch for the two paths.
+            // The independent business identity uses the registration writer.
+            // Both routes must read the selected customer once per redraw.
             if (physicalRoot) {
                 pipeline = pipeline.replace("key: [ id ]", "key: [ _id ]").replace("primary_key: id", "primary_key: _id");
             }
@@ -805,13 +805,9 @@ class AQuietNestTableResumesAfterRestartIT {
                         .map(command -> command.get("command", Document.class).get("filter", Document.class))
                         .filter(filter -> filter.containsKey("$or") || filter.get("_id") instanceof Document predicate
                                 && predicate.containsKey("$eq")).toList();
-                if (physicalRoot) {
-                    assertThat(reads).as("one physical customer for two relation keys").singleElement().satisfies(predicate ->
-                            assertThat(predicate.get("_id", Document.class).get("$eq", Number.class).longValue())
-                                    .isEqualTo(41L));
-                } else {
-                    assertThat(reads).as("redraw from registered inputs").isEmpty();
-                }
+                assertThat(reads).as("one physical customer for two relation keys").singleElement().satisfies(predicate ->
+                        assertThat(predicate.get("_id", Document.class).get("$eq", Number.class).longValue())
+                                .isEqualTo(41L));
 
                 mongo.insert(input, "customers", List.of(Map.of("_id", 42, "id", 42, "code", "X", "name", "B")));
                 awaitCustomer(control, mongo, target, "by_code", "B");
@@ -836,8 +832,7 @@ class AQuietNestTableResumesAfterRestartIT {
                         .filter(filter -> filter.get("_id") instanceof Document predicate && predicate.containsKey("$eq"))
                         .count();
                 System.out.printf("Indexed SRS lookup commands: %d%n", lookups);
-                if (physicalRoot) assertThat(lookups).isPositive();
-                else assertThat(lookups).isZero();
+                assertThat(lookups).isPositive();
                 control.stop(PIPELINE, false);
                 Await.until("lookup pipeline to stop", WAIT,
                         () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED,
