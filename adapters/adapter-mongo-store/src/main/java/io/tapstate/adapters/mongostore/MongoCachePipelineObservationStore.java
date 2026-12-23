@@ -101,11 +101,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                     .find(session, new Document("_id", pipelineId)).first();
             var id = claimKey(access);
             var reading = reading(session, access, state, claims(session, access, List.of(id)).get(id));
-            var row = collection().find(session, new Document("_id", reading.key())).first();
-            var selected = new HashMap<Object, Document>();
-            if (row != null) selected.put(reading.key(), row);
-            var terminal = terminalDetails(session, access, List.of(reading), selected, access.originalClaim() == null);
-            return select(reading, row, terminal.get(pipelineId));
+            return readRows(session, List.of(reading)).select(reading);
         });
     }
 
@@ -244,6 +240,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                     .or(() -> Optional.of(new Observation(reading.pipeline(), actual, Map.of(), Map.of(), Map.of(),
                             failure, null, List.of())));
         }
+        if (actual == PipelineState.STOPPED && current.isPresent()) return current;
         if (terminal != null) return decode(reading.access(), terminal, terminal.get("_id", Document.class));
         if (current.isPresent()) return current;
         if (closing) return Optional.of(new Observation(reading.pipeline(), actual,
@@ -274,11 +271,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
             if (exact != null && PipelineState.RUNNING.name().equals(exact.get(STATE))) {
                 if (!reading.live()) unavailable.add(reading.pipeline());
             } else {
-                var prefix = new Document(SCOPE, MongoPipelinePreparationFacts.scope(reading.access().scope))
-                        .append(EPOCH, reading.epoch());
-                previousRuns.add(new Document("_id", new Document("$gte",
-                        new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MinKey()))
-                        .append("$lt", new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MaxKey()))));
+                previousRuns.add(epochRange(reading));
             }
         }
         if (!previousRuns.isEmpty()) {
@@ -291,40 +284,85 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         return unavailable;
     }
 
-    static Map<String, Document> terminalDetails(ClientSession session, MongoCachePipelineAccess access,
-            List<Reading> readings, Map<Object, Document> current, boolean includeStopped) {
+    record Rows(Map<Object, Document> current, Map<String, Document> terminal) {
+        Optional<Observation> select(Reading reading) {
+            return MongoCachePipelineObservationStore.select(reading, current.get(reading.key()), terminal.get(reading.pipeline()));
+        }
+    }
+
+    static Rows readRows(ClientSession session, List<Reading> readings) {
+        var collection = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(readings.getFirst().access().database);
+        var keys = readings.stream().map(Reading::key).toList();
+        var exact = new Document("_id", new Document("$in", keys));
+        var current = new HashMap<Object, Document>();
+        var terminal = new HashMap<String, Document>();
+        var stopped = new ArrayList<Document>();
+        for (var reading : readings) {
+            if (reading.access().originalClaim() == null && reading.actual() == PipelineState.STOPPED && !reading.closing())
+                stopped.add(stoppedFilter(reading));
+        }
+        if (stopped.isEmpty()) {
+            for (var row : collection.find(session, exact)) current.put(row.get("_id"), row);
+        } else {
+            // Keep exact rows separate so even a stop refusal is decoded before considering retained details.
+            stopped.add(exact);
+            var isExact = new Document("$in", List.of("$_id", new Document("$literal", keys)));
+            var group = new Document("$cond", List.of(isExact, "$_id", "$pipelineId"));
+            for (var row : latestRows(session, collection, stopped, group)) {
+                var value = row.get("row", Document.class);
+                if (row.get("_id") instanceof Document key) current.put(key, value);
+                else terminal.put(row.getString("_id"), value);
+            }
+        }
+        terminalDetails(session, collection, readings, current, terminal);
+        return new Rows(current, terminal);
+    }
+
+    private static Document epochRange(Reading reading) {
+        var prefix = new Document(SCOPE, MongoPipelinePreparationFacts.scope(reading.access().scope)).append(EPOCH, reading.epoch());
+        var range = new Document("$gte", new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MinKey()))
+                .append("$lt", new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MaxKey()));
+        return new Document("_id", range);
+    }
+
+    private static Document stoppedFilter(Reading reading) {
+        return epochRange(reading).append(STATE, PipelineState.STOPPED.name())
+                .append(ID_CLAIM_GENERATION, new Document("$lte", reading.claim().getLong(CLAIM_GENERATION)))
+                .append(ID_EXECUTION_GENERATION, new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)))
+                .append(ID_TOPOLOGY_REVISION, new Document("$lte", reading.claim().getLong(TOPOLOGY_REVISION)))
+                .append("failure", new Document("$eq", null));
+    }
+
+    private static void terminalDetails(ClientSession session, MongoCollection<Document> collection,
+            List<Reading> readings, Map<Object, Document> current, Map<String, Document> terminal) {
         var filters = new java.util.ArrayList<Document>();
         for (var reading : readings) {
             var state = reading.actual();
-            boolean reusableStopped = includeStopped && state == PipelineState.STOPPED && !reading.closing();
-            if ((!reusableStopped && state != PipelineState.FAILED && state != PipelineState.COMPLETED)
+            if ((state != PipelineState.FAILED && state != PipelineState.COMPLETED)
                     || hasTerminalDetails(reading, state, current.get(reading.key()))) continue;
             var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
-            else if (state == PipelineState.STOPPED)
-                filter.append(ID_CLAIM_GENERATION, new Document("$lte", reading.claim().getLong(CLAIM_GENERATION)))
-                        .append(ID_EXECUTION_GENERATION, new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)))
-                        .append(ID_TOPOLOGY_REVISION, new Document("$lte", reading.claim().getLong(TOPOLOGY_REVISION)))
-                        .append("failure", new Document("$eq", null));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),
                     new Document("snapshot", new Document("$exists", true).append("$ne", new Document()))));
             filters.add(filter);
         }
-        if (filters.isEmpty()) return Map.of();
-        var result = new HashMap<String, Document>();
-        for (var row : SystemCollections.CACHE_PIPELINE_OBSERVATION.on(access.database).aggregate(session, List.of(
+        if (filters.isEmpty()) return;
+        for (var row : latestRows(session, collection, filters, "$pipelineId"))
+            terminal.put(row.getString("_id"), row.get("row", Document.class));
+    }
+
+    private static Iterable<Document> latestRows(ClientSession session, MongoCollection<Document> collection,
+            List<Document> filters, Object group) {
+        return collection.aggregate(session, List.of(
                 new Document("$match", new Document("$or", filters)),
                 new Document("$sort", new Document(ID_CLAIM_GENERATION, -1)
                         .append(ID_EXECUTION_GENERATION, -1)
                         .append("observedAt", -1)),
-                new Document("$group", new Document("_id", "$pipelineId").append("row", new Document("$first", "$$ROOT"))))))
-            result.put(row.getString("_id"), row.get("row", Document.class));
-        return result;
+                new Document("$group", new Document("_id", group).append("row", new Document("$first", "$$ROOT")))));
     }
 
     private static boolean hasTerminalDetails(Reading reading, PipelineState state, Document exact) {
         if (exact == null || !state.name().equals(exact.get(STATE))) return false;
-        if (state == PipelineState.STOPPED) return true;
         if (state == PipelineState.FAILED) return exact.containsKey("failure") || reading.terminalFailure() != null;
         return exact.containsKey("initialLoad") || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty();
     }
