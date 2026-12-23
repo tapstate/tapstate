@@ -18,6 +18,8 @@ public interface ValidationRunHistory {
     }
     Terminals terminals(WorkloadClaimFence currentNode,Selection selection);
     Optional<ValidationControlStore.Status> terminal(WorkloadClaimFence currentNode,ValidationControlStore.Run original);
+    /** A retained release attestation for this exact admission, independent of the original boot. */
+    boolean reportlessDrained(WorkloadClaimFence currentNode, ValidationReportAdmission.Start start);
     /** Irreversibly closed CONFIG birth and absent original CACHE row; local disposal only, never a terminal receipt. */
     boolean expired(WorkloadClaimFence currentNode,ValidationControlStore.Run original);
     private static TapstateException invalid(String field){return new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field",field),null);}

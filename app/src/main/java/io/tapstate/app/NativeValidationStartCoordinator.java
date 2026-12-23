@@ -96,14 +96,17 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                     return !reply.unknown() && reply.drained();
                 }
                 return reply.outcome() == ValidationOwnerRouter.Outcome.REJECTED
-                        && (NativeValidationCommands.RELEASED.equals(reply.reasonCode()) || completedAndReleased(start));
+                        && (NativeValidationCommands.RELEASED.equals(reply.reasonCode()) || reportConfirmsRelease(start));
             });
         }
     }
-    private boolean completedAndReleased(ValidationReportAdmission.Start start) {
-        // COMPLETED requires processor exit. Only a finished reading window also proves reader release.
+    private boolean reportConfirmsRelease(ValidationReportAdmission.Start start) {
         var report = configuration.validationReports(this::require).find(reference(start)).orElse(null);
-        return report != null && report.admission().equals(start) && report.terminal() == ValidationRunState.COMPLETED
+        if (report == null) return router.reportlessDrained(start);
+        if (!report.admission().equals(start)) return false;
+        if (ValidationReports.supportsDrain(report.terminal(), start.run().mode())) return report.drainedAt() != null;
+        // COMPLETED requires processor exit. Only a finished reading window also proves reader release.
+        return report.terminal() == ValidationRunState.COMPLETED
                 && report.window() != null && report.window().finishedAt() != null;
     }
     Response start(ValidationOperation original){return response(original,Verb.START,null);}
