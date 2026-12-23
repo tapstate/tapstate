@@ -224,7 +224,7 @@ class MongoCacheOperatorStateStoreIT {
                     "doc", "[]", "links");
             var order = new Document("epoch", 1L).append("sequence", 41L);
             var payload = new Document("chain", "payments").append("order", order)
-                    .append("owner", List.of(11)).append("row", new Document("type", "map")
+                    .append("owner", List.of(11)).append("relation", new Document("type", "map")
                             .append("value", List.of(List.of("id", 11), List.of("number", 7))));
             var state = new Document("kind", "member").append("payloadVersion", 1).append("payload", payload);
             var page = new Document("kind", "referenceHead").append("payloadVersion", 1)

@@ -37,6 +37,11 @@ final class NestRelations {
         }
     }
 
+    void check() {
+        var checked = new LinkedHashSet<>();
+        for (var reader : sources.values()) if (checked.add(reader.scope())) reader.check();
+    }
+
     void await(String alias, Envelope event) {
         sources.get(alias).await(event);
     }
@@ -55,7 +60,7 @@ final class NestRelations {
 
     NestElement select(NestElement element) {
         return element.deletion() ? element : new NestElement(element.ref(), select(element.ref().pathId(), element.fields()),
-                element.order(), element.positions(), element.movedFrom(), element.departed());
+                element.order(), element.positions(), element.movedFrom(), element.departed(), true);
     }
 
     /** Coalesce physical reads before applying each alias's projection and membership test. */
@@ -63,7 +68,8 @@ final class NestRelations {
         private final Map<Object, Group> groups = new LinkedHashMap<>();
         private long bytes;
 
-        void add(List<String> path, Map<String, Object> relation, Consumer<Map<String, Object>> accept) {
+        void add(List<String> path, Map<String, Object> relation, io.tapstate.core.event.SourceOrder order,
+                Consumer<Map<String, Object>> accept) {
             var alias = aliases.get(path);
             var reader = sources.get(alias);
             var group = groups.computeIfAbsent(reader.scope(), ignored -> new Group(reader));
@@ -71,13 +77,13 @@ final class NestRelations {
             group.keys.putIfAbsent(key, reader.physical(relation));
             group.deliveries.add(found -> {
                 var row = found.get(key);
-                if (row == null || row.isEmpty()) throw NestStateEncoding.unreadable(namespace, "replica-row");
-                var projected = reader.project(row);
+                var projected = row == null || row.isEmpty() ? Map.<String, Object>of() : reader.project(row);
                 var retained = List.copyOf(columns.get(alias));
                 if (projected.isEmpty() || !NestKeys.valuesOf(relation, retained, namespace)
                         .equals(NestKeys.valuesOf(projected, retained, namespace))) {
                     // A newer replica must not migrate this member ahead of its own input.
-                    if (path.isEmpty()) throw NestStateEncoding.unreadable(namespace, "root-replica");
+                    if (!reader.advancedBeyond(order))
+                        throw NestStateEncoding.unreadable(namespace, "replica-row");
                     accept.accept(Map.of());
                 } else accept.accept(projected);
             });

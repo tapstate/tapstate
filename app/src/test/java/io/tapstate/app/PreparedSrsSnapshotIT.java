@@ -804,6 +804,31 @@ class PreparedSrsSnapshotIT {
                                         failure -> assertThat(failure.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
                         assertThat(consumers.progress(run.context())).contains(unchanged);
                     }
+                    // The current table has _id=42, qty=3. Each lookup must reapply its own path.
+                    var reference = new io.tapstate.runtime.engine.nest.NestLookup(List.of("product"), "item",
+                            "item", "selections", List.of("line_id"), "orders", List.of("selected"),
+                            List.of("id"), List.of(), 1);
+                    var from = io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal(table));
+                    var rename = io.tapstate.core.model.Step.inline("rename", from, new TransformBody.MapProjection(
+                            Map.of("line_id", new io.tapstate.core.model.FieldRule.Rename("_id"),
+                                    "quantity", new io.tapstate.core.model.FieldRule.Rename("qty"))), null);
+                    for (boolean visible : List.of(true, false)) {
+                        var filter = io.tapstate.core.model.Step.inline("visible", from,
+                                new TransformBody.Filter("after.qty " + (visible ? "==" : "!=") + " 3"), null);
+                        var stages = List.of(filter, rename).stream().map(step ->
+                                new io.tapstate.runtime.engine.nest.NestBinding.OutputStage(step.id(),
+                                        StoreBackedDagSource.transformPort(step, List.of()))).toList();
+                        var path = new ScopedNestReplicaLookups.Projection(input, table, List.of("line_id"), stages, false);
+                        var projected = new ScopedNestReplicaLookups(Map.of("selections", input), Map.of(), null, Map.of(),
+                                Map.of(), Map.of(), Map.of("selections", path)).bind(hz, reference);
+                        var selected = projected.selection(Map.of("line_id", 42, "quantity", 2));
+                        assertThat(selected).containsOnlyKeys("line_id");
+                        var result = projected.read(Map.of(List.of(42), selected)).get(List.of(42));
+                        if (visible) assertThat(result).containsEntry("line_id", 42).containsEntry("quantity", 3)
+                                .doesNotContainKeys("_id", "qty");
+                        else assertThat(result).isEmpty();
+                    }
+
                     var failedJob = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
                     terminalFailure.set(failedJob);
                     assertThatThrownBy(() -> reader.read(List.of(root))).isSameAs(failedJob);

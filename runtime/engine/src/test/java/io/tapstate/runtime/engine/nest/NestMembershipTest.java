@@ -33,21 +33,7 @@ class NestMembershipTest {
     @Test void wideRowsAreReadAgainAfterColdRegistrationWithoutRetainingBusinessValues() throws Exception {
         var current = new LinkedHashMap<String, Map<String, Object>>();
         var calls = new ArrayList<String>();
-        var bindings = new LinkedHashMap<String, NestBinding.RowSource>();
-        Map.of("cases", List.of("hospital", "case"), "patients", List.of("id"),
-                "payments", List.of("physical")).forEach((alias, key) -> bindings.put(alias, new NestBinding.RowSource() {
-            @Override public List<String> key() { return key; }
-            @Override public Object scope() { return alias; }
-            @Override public void await(Envelope event) { assertThat(event.src()).isEqualTo(alias); }
-            @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
-                calls.add(alias);
-                var row = current.get(alias);
-                var identity = NestKeys.valuesOf(row, key);
-                assertThat(selected.keySet()).containsExactly(identity);
-                return Map.of(identity, row);
-            }
-        }));
-        var relations = new NestRelations(TREE, bindings);
+        var relations = readers(current, calls, false);
         String wide = "private-value-" + "z".repeat(1_310_720);
         current.put("cases", row("hospital", 1, "case", 2, "patient", 3, "note", wide));
         current.put("patients", row("id", 3, "number", 7, "name", "private-patient"));
@@ -72,6 +58,59 @@ class NestMembershipTest {
                 .containsEntry("payments", List.of(current.get("payments")));
         assertThat(calls).contains("cases", "patients");
         checkSelections();
+    }
+
+    private static NestRelations readers(Map<String, Map<String, Object>> current, List<String> calls, boolean ahead) {
+        var bindings = new LinkedHashMap<String, NestBinding.RowSource>();
+        Map.of("cases", List.of("hospital", "case"), "patients", List.of("id"),
+                "payments", List.of("physical")).forEach((alias, key) -> bindings.put(alias, new NestBinding.RowSource() {
+            @Override public List<String> key() { return key; }
+            @Override public boolean advancedBeyond(SourceOrder order) { return ahead; }
+            @Override public Object scope() { return alias; }
+            @Override public void await(Envelope event) { assertThat(event.src()).isEqualTo(alias); }
+            @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                calls.add(alias);
+                var row = current.get(alias);
+                if (row == null) return Map.of();
+                var identity = NestKeys.valuesOf(row, key);
+                assertThat(selected.keySet()).containsExactly(identity);
+                return Map.of(identity, row);
+            }
+        }));
+        return new NestRelations(TREE, bindings);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void theOriginalRootEventSettlesAChildWhenTheReplicaAlreadyMovedOrDeletedIt(boolean delete) throws Exception {
+        var current = new LinkedHashMap<String, Map<String, Object>>();
+        current.put("cases", row("hospital", 1, "case", 2, "patient", 3, "note", "first"));
+        current.put("patients", row("id", 3, "number", 7, "name", "old"));
+        current.put("payments", payment(11, 30, 7));
+        var relations = readers(current, new ArrayList<>(), true);
+        var step = open().withRelations(relations);
+        feed(step, read("payments", current.get("payments")));
+        feed(step, read("patients", current.get("patients")));
+        var initial = deliver(step, reopenAssembler().withRelations(relations), output, read("cases", current.get("cases")));
+        assertThat(initial).hasSize(1);
+        var prior = current.remove("cases");
+        if (!delete) current.put("cases", row("hospital", 1, "case", 2, "patient", 4, "note", "moved"));
+        var before = current.put("payments", payment(11, 45, 7));
+        var edit = Envelope.update(1, "payments", before, current.get("payments"), null)
+                .withPosition(new ChainPosition(at(101), "payment-101"));
+        var unproven = readers(current, new ArrayList<>(), false);
+        assertThatThrownBy(() -> deliver(open().withRelations(unproven),
+                reopenAssembler().withRelations(unproven), output, edit)).isInstanceOf(TapstateException.class);
+        var result = deliver(open().withRelations(relations), reopenAssembler().withRelations(relations), output, edit);
+        assertThat(result).isEmpty();
+        assertThat(assemblies.load(List.of(1, 2)).lowestUnsentByChain()).containsEntry("payments", edit.position());
+        var next = (delete ? Envelope.delete(2, "cases", prior, null)
+                : Envelope.update(2, "cases", prior, current.get("cases"), null))
+                .withPosition(new ChainPosition(at(102), "root-102"));
+        result = deliver(open().withRelations(relations), reopenAssembler().withRelations(relations), output, next);
+        assertThat(result).hasSize(1);
+        if (delete) assertThat(result.getFirst().op()).isEqualTo(io.tapstate.core.event.Op.DELETE);
+        else assertThat(result.getFirst().after()).containsEntry("note", "moved").containsEntry("patient", 4);
     }
 
     private void checkSelections() {

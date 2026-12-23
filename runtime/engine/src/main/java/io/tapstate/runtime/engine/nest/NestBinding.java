@@ -95,6 +95,8 @@ public record NestBinding(
     public interface RowSource {
         List<String> key();
         Object scope();
+        default boolean advancedBeyond(io.tapstate.core.event.SourceOrder order) { return false; }
+        default void check() {}
         void await(Envelope event);
         Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys);
         default Map<String, Object> physical(Map<String, Object> selection) { return selection; }

@@ -239,6 +239,23 @@ final class NestRelationFixture implements AutoCloseable {
                 tier, pipeline, scope.stateGeneration(), table, head, retained.size(), record.get("generation"), record.get("keyVersion"));
     }
 
+    void verifyRelationState() {
+        var cache = client.getDatabase(storage.cacheDatabase());
+        var states = SystemCollections.CACHE_NEST_STATE.on(cache).find().into(new ArrayList<>());
+        assertThat(states).isNotEmpty();
+        var kinds = new java.util.HashSet<String>();
+        for (var state : states) {
+            assertThat(state.getInteger("formatVersion")).isEqualTo(5);
+            var record = state.get("state", Document.class);
+            kinds.add(record.getString("kind"));
+            assertThat(record.toJson()).doesNotContain("private-root", "private-child", "private-detail",
+                    "source_note", "source_memo", "source_description", "amount");
+            if ("root".equals(record.getString("kind")))
+                assertThat(record.get("payload", Document.class).getBoolean("rootKeyOnly")).isTrue();
+        }
+        assertThat(kinds).contains("root", "member", "references");
+    }
+
     Map<String, List<Object>> replicaIdentities() {
         var cache = client.getDatabase(storage.cacheDatabase());
         var result = new java.util.TreeMap<String, List<Object>>();
@@ -277,7 +294,11 @@ final class NestRelationFixture implements AutoCloseable {
     }
 
     List<Document> rows() {
-        return client.getDatabase(database).getCollection(root).find().projection(new Document("_id", 0))
+        return rows(root);
+    }
+
+    List<Document> rows(String table) {
+        return client.getDatabase(database).getCollection(table).find().projection(new Document("_id", 0))
                 .into(new ArrayList<>());
     }
 

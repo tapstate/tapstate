@@ -125,6 +125,17 @@ final class ThreeLayerStorePort implements StorePort {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);
     }
+    Map<String, String> nestCaptureBindings(PipelineIntentScope scope) {
+        active();
+        var result = new java.util.LinkedHashMap<String, String>();
+        configuration.intents().connectorBindings().load(scope).ifPresent(bindings -> {
+            for (var binding : bindings.effective()) {
+                if (binding.purpose() == io.tapstate.core.model.PipelineNode.Purpose.CAPTURE && binding.captureId() != null) result.put(binding.nodeId(), binding.captureId());
+            }
+        });
+        return result;
+    }
+
     Map<SrsReplicaSettingsStore.Identity, SrsReplicaSettingsStore.Settings> replicaSettings(
             List<SrsReplicaSettingsStore.Identity> identities) {
         active();

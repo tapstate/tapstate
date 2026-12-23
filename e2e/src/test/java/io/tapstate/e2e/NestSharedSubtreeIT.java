@@ -19,6 +19,9 @@ class NestSharedSubtreeIT {
     void snapshotOnlyUsesBothSidesOfEachRelation(Tiers tier, @TempDir Path directory) throws Exception {
         try (var test = new NestRelationFixture(tier, directory)) {
             test.seed();
+            test.sql("ALTER TABLE cases ADD source_note VARCHAR(50) DEFAULT 'private-root'");
+            test.sql("ALTER TABLE patients ADD source_memo VARCHAR(50) DEFAULT 'private-child'");
+            test.sql("ALTER TABLE hospital_data ADD source_description VARCHAR(50) DEFAULT 'private-detail'");
             test.prepare("cases, patients, hospital_data, visits, payments, patient_ext");
             var definition = NestRelationFixture.example("case_documents")
                     .replace("snapshot_and_cdc", "snapshot_only");
@@ -28,7 +31,11 @@ class NestSharedSubtreeIT {
                             .filter(io.tapstate.core.lifecycle.PipelineState.COMPLETED::equals).isPresent(),
                     () -> test.control.state("case_documents") + " " + test.control.failure("case_documents"));
             check(test, test.rows());
+            var first = test.rows();
+            assertThat(first.toString()).contains("private-root", "private-child", "private-detail");
+            test.verifyRelationState();
             var replicas = test.replicaIdentities();
+            test.sql("UPDATE payments SET amount=65 WHERE payment_id='M1'");
             String next = "other_cases";
             test.publish(next, "peer_cases", definition.replace("id: case_documents", "id: " + next)
                     .replace("- source: documents", "- source: documents\n      rename: { prefix: peer_ }"), false);
@@ -38,6 +45,20 @@ class NestSharedSubtreeIT {
                     () -> test.control.state(next) + " " + test.control.failure(next));
             assertThat(test.replicaIdentities()).isEqualTo(replicas);
             check(test, test.rows());
+            test.verifyRelationState();
+            test.control.stop(next, true);
+            Await.until("reset only the second pipeline", java.time.Duration.ofSeconds(60),
+                    () -> test.control.state(next).orElse(null) == io.tapstate.core.lifecycle.PipelineState.STOPPED,
+                    () -> test.control.state(next) + " " + test.control.failure(next));
+            assertThat(test.replicaIdentities()).isEqualTo(replicas);
+            test.control.startAnswering(next, "target-not-empty", "clear");
+            Await.until("repeat the finite load", java.time.Duration.ofSeconds(90),
+                    () -> test.control.state(next).orElse(null) == io.tapstate.core.lifecycle.PipelineState.COMPLETED,
+                    () -> test.control.state(next) + " " + test.control.failure(next));
+            check(test, test.rows());
+            test.verifyRelationState();
+            assertThat(test.replicaIdentities()).isEqualTo(replicas);
+            assertThat(test.rows("cases")).containsExactlyInAnyOrderElementsOf(first);
         }
     }
 

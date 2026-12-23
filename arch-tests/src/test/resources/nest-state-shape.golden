@@ -43,12 +43,13 @@ io.tapstate.runtime.engine.nest.NestElement :: field :: movedFrom :: io.tapstate
 io.tapstate.runtime.engine.nest.NestElement :: field :: order :: io.tapstate.core.event.SourceOrder
 io.tapstate.runtime.engine.nest.NestElement :: field :: positions :: java.util.Map<java.lang.String, io.tapstate.core.event.ChainPosition>
 io.tapstate.runtime.engine.nest.NestElement :: field :: ref :: io.tapstate.runtime.engine.nest.ElementRef
+io.tapstate.runtime.engine.nest.NestElement :: field :: selection :: boolean
 io.tapstate.runtime.engine.nest.NestElement :: record :: uid=0
 # Version four introduces a separate row namespace. No earlier payload is decoded as a member.
 io.tapstate.runtime.engine.nest.NestMember :: field :: chain :: java.lang.String
-io.tapstate.runtime.engine.nest.NestMember :: field :: image :: java.util.Map<java.lang.String, java.lang.Object>
 io.tapstate.runtime.engine.nest.NestMember :: field :: order :: io.tapstate.core.event.SourceOrder
 io.tapstate.runtime.engine.nest.NestMember :: field :: owner :: java.util.List<java.lang.Object>
+io.tapstate.runtime.engine.nest.NestMember :: field :: relation :: java.util.Map<java.lang.String, java.lang.Object>
 io.tapstate.runtime.engine.nest.NestMember :: record :: uid=0
 # A subtree between documents, and the address an entry of them is filed under. Both are written to a
 # store and read back by whatever build is running when the document that was owed the rows takes them,

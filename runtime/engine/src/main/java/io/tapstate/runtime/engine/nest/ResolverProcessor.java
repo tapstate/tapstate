@@ -725,7 +725,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             return arriving;
         }
         return new NestElement(arriving.ref(), arriving.fields(), arriving.order(), arriving.positions(),
-                arriving.movedFrom(), true);
+                arriving.movedFrom(), true, arriving.selection());
     }
 
     /**
@@ -1075,7 +1075,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         ElementRef from = was == null ? null : new ElementRef(edge.pathId(), parentIdentityWas,
                 NestKeys.valuesOf(was, edge.elementKey(), vertex.mapName()), identity);
         return new NestElement(ref, NestKeys.isDeletion(event) ? null : relations == null ? row : relations.select(edge.pathId(), row),
-                NestKeys.orderOf(event), event.positions(), from);
+                NestKeys.orderOf(event), event.positions(), from, false, relations != null && !NestKeys.isDeletion(event));
     }
 
     private ResolverState stateFor(Object key, Map<Object, ResolverState> touched) {

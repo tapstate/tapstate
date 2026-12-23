@@ -19,6 +19,36 @@ import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 
 class NestDiagnosticContractTest {
+    @Test void aCompositeKeyMayBeRenamedButCannotBeDroppedOrReplacedBeforeNest() {
+        var key = List.of("site", "id");
+        var from = io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("items"));
+        var rename = new io.tapstate.core.model.Step.Inline("rename", from, new TransformBody.MapProjection(
+                Map.of("line_id", new io.tapstate.core.model.FieldRule.Rename("id"))), null);
+        assertThat(StoreBackedDagSource.projectedReplicaKey("items", key, List.of(rename)))
+                .containsExactly("site", "line_id");
+        for (var body : List.<TransformBody>of(new TransformBody.Filter("op == 'i'"),
+                new TransformBody.MapProjection(Map.of("derived", new io.tapstate.core.model.FieldRule.Computed("ts"))))) {
+            var eventDependent = new io.tapstate.core.model.Step.Inline("event_only", from, body, null);
+            assertThatThrownBy(() -> StoreBackedDagSource.projectedReplicaKey("items", key, List.of(eventDependent)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(NestError.INPUT_NOT_REPLAYABLE));
+        }
+        for (var rule : List.of(new io.tapstate.core.model.FieldRule.Drop(),
+                new io.tapstate.core.model.FieldRule.Literal("private-sentinel"))) {
+            var remove = new io.tapstate.core.model.Step.Inline("remove", from,
+                    new TransformBody.MapProjection(Map.of("line_id", rule)), null);
+            var failure = catchThrowableOfType(TapstateException.class,
+                    () -> StoreBackedDagSource.projectedReplicaKey("items", key, List.of(rename, remove)));
+            var reported = PipelineFailures.of("p", failure);
+            assertThat(reported.code()).isEqualTo("TS0490046");
+            for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+                var text = MessageCatalog.bundled().render(reported.code(), new HashMap<>(reported.params()), locale);
+                assertThat(text.message()).contains("items", "remove").doesNotContain("private-sentinel");
+                assertThat(text.solution()).contains("Nest", "Filter", "Map");
+            }
+        }
+    }
+
     @Test void aLiveConflictReachesThePipelineFailureWithConfigurationOnly() {
         var catalog = MessageCatalog.bundled();
         for (var shape : List.of(EmbedAs.OBJECT, EmbedAs.FLAT)) {
@@ -81,12 +111,12 @@ class NestDiagnosticContractTest {
     @Test void remainingDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = new ArrayList<TapstateErrorCode>();
         codes.addAll(List.of(NestError.values()));
-        assertThat(codes).hasSize(37);
+        assertThat(codes).hasSize(38);
         var canonicalOnly = Set.of(NestError.ROOT_HANDOVER_UNCONFIRMED,
                 NestError.UNSUPPORTED_KEY_TYPE, NestError.STATE_VALUE_NOT_SERIALIZABLE,
                 NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED, NestError.ROOT_DELETE_UNPROVEN,
                 NestError.ROW_KEY_COLLISION, NestError.ELEMENT_KEY_COLLISION,
-                NestError.OBJECT_CARDINALITY_VIOLATION, NestError.APPEND_MODE_REMOVED);
+                NestError.OBJECT_CARDINALITY_VIOLATION, NestError.APPEND_MODE_REMOVED, NestError.INPUT_NOT_REPLAYABLE);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "nest." + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');

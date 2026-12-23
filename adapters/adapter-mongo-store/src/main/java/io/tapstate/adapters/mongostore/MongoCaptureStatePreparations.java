@@ -310,7 +310,8 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (source == null) throw fenced();
             if(!(reference instanceof SourceRef.Spec spec))throw new IllegalStateException("a capture requires a materialized source switch");
             var readMode=pipeline.settings()==null || pipeline.settings().readMode()==null?ReadMode.SNAPSHOT_AND_CDC:pipeline.settings().readMode();
-            var mode=readMode==ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly()?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
+            var mode=readMode==ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly(
+                    id -> artifacts.getInTransaction(session, id).orElseThrow(MongoCaptureStatePreparations::fenced))?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
             var settings = PipelineSourceConfig.settings(reference, source);
             var direct = mode == CapturePreparation.Mode.DIRECT ? PipelineSourceConfig.directCoordinate(reference, source) : null;
             String canonical = switch (mode) {

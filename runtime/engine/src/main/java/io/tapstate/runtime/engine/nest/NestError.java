@@ -103,6 +103,7 @@ public enum NestError implements TapstateErrorCode {
      */
     CHAIN_AXIS_LIMIT_EXCEEDED(NestErrorDefinitions.CHAIN_AXIS_LIMIT_EXCEEDED),
 
+    INPUT_NOT_REPLAYABLE(NestErrorDefinitions.INPUT_NOT_REPLAYABLE),
     APPEND_MODE_REMOVED(NestErrorDefinitions.APPEND_MODE_REMOVED),
 
     /** Retained to render failures recorded before the removal of append roots. */

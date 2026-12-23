@@ -28,6 +28,35 @@ class NestSiblingRelationsIT {
 
     @ParameterizedTest
     @EnumSource(Tiers.class)
+    void removingThePhysicalKeyBeforeNestIsRefusedAtChecksAndStart(Tiers tier, @TempDir Path directory)
+            throws Exception {
+        try (var test = new NestRelationFixture(tier, directory)) {
+            test.seed();
+            test.sql("ALTER TABLE transactions ADD local_key VARCHAR(16)");
+            test.sql("UPDATE transactions SET local_key=reference_id");
+            test.prepare("customers, accounts, transactions, cards");
+            var definition = NestRelationFixture.example("customer_documents")
+                    .replace("transforms:", "transforms:\n  - {id: hide_id, from: transactions, type: map, fields: {reference_id: false}}")
+                    .replace("txn: transactions", "txn: hide_id")
+                    .replace("key: [reference_id]", "key: [local_key]")
+                    .replace("      match_fields: [customer_id]", "");
+            var applied = test.control.sourceResponse("POST", "/api/artifacts:apply",
+                    Map.of("resolveStored", true, "drafts", List.of(Map.of("source", "customer_documents.tap.yml",
+                            "content", definition))), null);
+            assertThat(applied.statusCode()).as(applied.body()).isEqualTo(200);
+            var response = test.control.sourceResponse("GET", "/api/pipelines/customer_documents/start-checks", null, null);
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+            assertThat(response.body()).contains("TS0490046", "hide_id", "txn", "solution", "Nest");
+            var start = test.control.start("customer_documents", List.of(), null);
+            assertThat(start.status()).isEqualTo(400);
+            assertThat(start.body()).containsEntry("code", "TS0490046");
+            assertThat(test.control.state("customer_documents").orElse(null))
+                    .isNotEqualTo(io.tapstate.core.lifecycle.PipelineState.RUNNING);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
     void filteredTransactionsAndUnreferencedCardsStayIndependent(Tiers tier, @TempDir Path directory)
             throws Exception {
         try (var test = new NestRelationFixture(tier, directory)) {

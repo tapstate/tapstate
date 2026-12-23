@@ -40,6 +40,64 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
+    @Test void oneLineUpdateReadsOnlyTheMissingRootAndSiblingAfterRestart() throws Exception {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var calls = new ArrayList<String>();
+        var orders = new java.util.LinkedHashMap<Integer, Map<String, Object>>();
+        var items = new java.util.LinkedHashMap<Integer, Map<String, Object>>();
+        var readers = new java.util.LinkedHashMap<String, NestBinding.RowSource>();
+        Map.of("orders", orders, "items", items).forEach((alias, rows) -> readers.put(alias, new NestBinding.RowSource() {
+            @Override public Object scope() { return alias; }
+            @Override public List<String> key() { return List.of("id"); }
+            @Override public void await(Envelope event) { assertThat(event.src()).isEqualTo(alias); }
+            @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                calls.add(alias + selected.keySet());
+                var result = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                selected.forEach((id, key) -> result.put(id, rows.get(key.get("id"))));
+                return result;
+            }
+        }));
+        var relations = new NestRelations(tree, readers);
+        withBackedStore(tree, (topology, store, cold, counts) -> {
+            var assembly = new RootAssembly();
+            var order = SourceOrder.snapshotRow(1);
+            orders.put(101, row("id", 101, "note", "root-private"));
+            assembly.applyRoot(orders.get(101), order);
+            for (int id : List.of(41, 42)) {
+                items.put(id, row("order_id", 101, "id", id, "description", "line-private-" + id));
+                assembly.applyElement(new ElementRef(List.of("items"), null, List.of(id), null), items.get(id), order, Map.of());
+            }
+            assembly.compact(relations);
+            byte[] shortState = NestStateEncoding.encode(assembly);
+            assertThat(new String(shortState, java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("private", "description", "note");
+            store.save(List.of(101), (RootAssembly) NestStateEncoding.decode("test", shortState));
+            for (int seq = 1; seq <= 2; seq++) {
+                calls.clear();
+                var note = seq == 1 ? "root-private" : "root-private" + "x".repeat(1_310_720);
+                orders.put(101, row("id", 101, "note", note));
+                var processor = new AssemblerProcessor(tree.assembler(), tree.slots(), store, "doc").withRelations(relations);
+                var output = new TestOutbox(4);
+                processor.init(output, new TestProcessorContext());
+                var before = items.put(42, row("order_id", 101, "id", 42, "description", "new-" + seq));
+                var edit = Envelope.update(seq, "items", before, items.get(42), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, seq), "log-" + seq));
+                processor.process(1, new TestInbox(List.of(edit)));
+                var sent = new ArrayList<Object>();
+                output.drainQueueAndReset(0, sent, false);
+                assertThat(calls).containsExactly("orders[[101]]", "items[[41]]");
+                assertThat(sent).singleElement().satisfies(item -> assertThat(((Envelope) item).after())
+                        .containsEntry("note", note).containsEntry("items", List.of(items.get(41), items.get(42))));
+                for (var saved : List.of(store.load(List.of(101)), cold.lastCommittedRoot(List.of(101)))) {
+                    var bytes = NestStateEncoding.encode(saved);
+                    assertThat(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+                            .doesNotContain("private", "description", "note", "new-");
+                    assertThat(bytes.length).isLessThan(shortState.length + 512);
+                }
+            }
+        });
+    }
 
     @Test void aCompactGrandchildReplaysItsCommittedHistoryUnderAnUncompactedParent() {
         var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),

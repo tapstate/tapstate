@@ -31,7 +31,7 @@ import java.util.function.Supplier;
 /** Reads each selected lookup row from the table and replica key bound to the original consumer. */
 record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots,
         ScopedNestLoad delivery, Map<String, List<NestTopology.Branch>> trees, Map<String, Integer> widths,
-        Map<String, Map<String, Projection>> bindings)
+        Map<String, Map<String, Projection>> bindings, Map<String, Projection> lookupProjections)
         implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
     private static final int KEYS_PER_QUERY = 16;
@@ -68,7 +68,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         }
     }
 
-    record Projection(Input input, String stream, List<String> key, List<NestBinding.OutputStage> stages)
+    record Projection(Input input, String stream, List<String> key, List<NestBinding.OutputStage> stages, boolean finite)
             implements Serializable {
         Projection {
             key = List.copyOf(key);
@@ -78,7 +78,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
     ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots,
             ScopedNestLoad delivery, Map<String, List<NestTopology.Branch>> trees, Map<String, Integer> widths) {
-        this(inputs, snapshots, delivery, trees, widths, Map.of());
+        this(inputs, snapshots, delivery, trees, widths, Map.of(), Map.of());
     }
 
     ScopedNestReplicaLookups(Map<String, Input> inputs) {
@@ -88,6 +88,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     ScopedNestReplicaLookups {
         inputs = Map.copyOf(inputs);
         bindings = Map.copyOf(bindings);
+        lookupProjections = Map.copyOf(lookupProjections);
         trees = Map.copyOf(trees);
         widths = Map.copyOf(widths);
         var prepared = new LinkedHashMap<String, List<SnapshotInput>>();
@@ -98,18 +99,19 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     @Override
     public Map<String, NestBinding.RowSource> bindRows(HazelcastInstance member, NestVertex root) {
         var result = new LinkedHashMap<String, NestBinding.RowSource>();
+        var readers = new LinkedHashMap<Input, Read>();
         bindings.getOrDefault(root.name(), Map.of()).forEach((alias, projection) -> {
             var input = projection.input();
             long generation = snapshots.getOrDefault(root.name(), List.of()).stream()
                     .filter(child -> child.replica().equals(input)).mapToLong(SnapshotInput::generation)
                     .findFirst().orElse(0L);
-            var reader = open(member, input, null, generation);
+            var reader = readers.computeIfAbsent(input, key -> open(member, key, null, generation));
             result.put(alias, new Projected(reader, projection));
         });
         return result;
     }
 
-    private static final class Projected implements NestBinding.RowSource {
+    private static final class Projected implements NestBinding.RowSource, NestBinding.ReplicaLookup {
         private final Read reader;
         private final Projection projection;
         private final List<? extends io.tapstate.spi.transform.TransformPort> stages;
@@ -122,6 +124,27 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         @Override public List<String> key() { return projection.key(); }
         @Override public Object scope() { return reader; }
+        @Override public void check() { reader.readScope(); }
+
+        @Override public boolean advancedBeyond(SourceOrder order) {
+            // A finite load has no tail that can supply a later withdrawal.
+            if (projection.finite()) throw reader.unavailable(null);
+            return reader.advancedBeyond(order);
+        }
+        @Override public Map<String, Object> selection(Map<String, Object> row) {
+            return reader.relation.selection(row, key());
+        }
+
+        @Override public Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selections) {
+            var keys = new LinkedHashMap<Object, Map<String, Object>>();
+            selections.forEach((key, selection) -> keys.put(key, selection.isEmpty() ? Map.of() : physical(selection)));
+            var result = readPhysical(keys);
+            result.replaceAll((key, row) -> {
+                var image = row.isEmpty() ? row : project(row);
+                return !image.isEmpty() && reader.matches(key, image) ? image : Map.of();
+            });
+            return result;
+        }
         @Override public void await(Envelope event) { reader.await(event); }
         @Override public Map<String, Object> physical(Map<String, Object> selection) {
             var result = new LinkedHashMap<String, Object>();
@@ -151,7 +174,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         if (input == null) return null;
         var pinned = snapshots.values().stream().flatMap(List::stream)
                 .filter(child -> child.replica().equals(input)).findFirst();
-        return open(member, input, lookup, pinned.map(SnapshotInput::generation).orElse(0L));
+        var reader = open(member, input, lookup, pinned.map(SnapshotInput::generation).orElse(0L));
+        var path = lookupProjections.get(lookup.mapName());
+        return path == null || path.stages().isEmpty() ? reader : new Projected(reader, path);
     }
 
     @Override
@@ -436,6 +461,11 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         private boolean sameGeneration(SrsReplicaControl control) {
             return control.generation() == generation && control.keyVersion() == input.keyVersion();
+        }
+
+        private synchronized boolean advancedBeyond(SourceOrder order) {
+            require(input.floor());
+            return applied > Math.max(input.floor(), order.seq());
         }
 
         private void ready(long required) {

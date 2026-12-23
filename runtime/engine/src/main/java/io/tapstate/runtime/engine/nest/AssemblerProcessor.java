@@ -103,8 +103,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void loadRows(Collection<RootAssembly> roots) {
         if (relations == null || roots.isEmpty()) return;
+        relations.check();
         var batch = relations.new Batch();
-        roots.forEach(root -> root.requestRows(batch, relations));
+        roots.forEach(root -> root.requestRows(batch));
         batch.resolve();
     }
 
@@ -2552,11 +2553,17 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             document.emissionBytes = -1;
             document.snapshotOutput = null;
             recentReferenceStates.remove(key);
-            document.assembly.reconcileMissingObjects(slots);
-            document.assembly.render(slots, resolved, String.valueOf(key), store::folded).ifPresentOrElse(
+            if (document.assembly.awaitingRootChange()) {
+                // A later root event is in the original stream. Hold this input until that
+                // event supplies the new root or withdraws the old one, even after restart.
+                waitingPositions.put(key, document.assembly.lowestUnsentByChain());
+            } else {
+                document.assembly.reconcileMissingObjects(slots);
+                document.assembly.render(slots, resolved, String.valueOf(key), store::folded).ifPresentOrElse(
                     rendered -> settleRendered(key, document, rendered, resolved,
                             allowMissingReferences, allowMissingObjects, writes),
                     () -> settleDeleted(key, document));
+            }
             compactChildren(document);
             if (batchLeaf && document.assembly.tombstones() <= tombstoneLimit) {
                 rootBatch.add(key, document.assembly);
@@ -3146,6 +3153,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Optional<Map<String, Object>> rendered = assembly == null
                 ? Optional.empty()
                 : assembly.render(slots, references, String.valueOf(entry.getKey()), store::folded);
+        if (assembly != null && assembly.awaitingRootChange()) {
+            waitingPositions.put(entry.getKey(), assembly.lowestUnsentByChain());
+            assembly.compact(relations);
+        }
         if (rendered.isEmpty()) {
             open.remove();
             return false;

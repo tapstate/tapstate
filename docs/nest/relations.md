@@ -137,9 +137,49 @@ required reference can make a dependent sum null even with a default, while
 an independent count still counts the element. [Ordered fallback](or-embeds.md)
 with `orOn` keeps its separate restrictions and takes the first live alternative.
 
+## Share a snapshot across pipelines
+
+Use a CDC-capable Source with shared reading enabled for Nest relationships,
+including a pipeline with `read_mode: snapshot_only`. This mode finishes after
+the target writers confirm the snapshot. The shared service maintains the
+table replicas independently. A preview works on its selected sample.
+
+For example, two pipelines reading the same orders and items can share the
+items replica. Each has its own progress and output. The first load waits
+for the replica and its indexes to reach the required position. A later load
+can start immediately when the same replica is healthy and caught up.
+Check the Source, capture binding, database, schema, table, generation and
+replica key version. Different pipeline names alone do not create replicas.
+
+When the complete tree can be read by indexed conditions, Nest scans the
+root and looks up its children in batches. Inputs with upstream transforms,
+different captures, or other consumers of the same scan can still require
+the original scans to identify members. Shared rows are read by physical key
+and the appropriate input projection is applied before rendering.
+
+Nest keeps identities, relationship fields, memberships and recovery evidence.
+The shared replica supplies missing values, including the root when a child
+changes. If a replica falls behind, check its applied position and pending
+write. For a failed replica, resolve the reported failure and retain the
+source log and pipeline state for recovery. Clearing pipeline state to upgrade
+an old cache does not require clearing the shared replicas.
+
+### Keep the replica key available until assembly
+
+A Filter or Map can precede Nest if the result can be reproduced from one
+replica row. Keep every physical key component, including through a direct
+rename. For example, rename `id` to `line_id` and use that name consistently.
+Dropping `id` and substituting the order number would make two lines of one
+order indistinguishable. A new Nest `key` cannot restore that information.
+
+If the destination should omit a key, remove it after Nest. Keep all fields
+needed to match or delete a destination document. A top-level Map affects the
+root. For `items[].id`, reshape each array element in a
+[downstream script](scripts-after-a-nest.md).
+
 ## Choose keys at the right level
 
-1. **Source replica.** Except in `snapshot_only`, Nest inputs require shared
+1. **Source replica.** Nest inputs with relationships require shared
    reading (SRS) on the pipeline source node and the Source itself
    (`TS0350018`, `TS0350019`). Automatic replica key selection uses the
    discovered primary key. Without one, configure a verified manual replica
@@ -173,6 +213,7 @@ only. Keep actual row values, credentials and full events out of diagnostic repo
 | Code | What to inspect | Correction |
 |---|---|---|
 | `TS0490006`, `TS0490007`, `TS0490008` | Missing root identity, missing child identity or competing unique indexes | Discover the table and set `root.key` or the embed's `key` explicitly. |
+| `TS0490046` | The named upstream step lost a replica key or cannot reproduce the input from one replica row. | Keep the full source key. Move field removal, scripts or other non-reproducible steps after Nest. Recheck the destination key. |
 | `TS0490042` | Two proven live rows share a stream key, even across different parents. For example, `payment` keyed by `patient_no`. | Set `key: [payment_id]` if that ID is unique across payments. Changing the output shape cannot separate those rows. |
 | `TS0490044`, `TS0490014` | Two different rows pass the full `on` for one object or flat embed. For example, two extension IDs have the same owner. | Correct the source or narrow `on` using fields present on both inputs. If both rows belong, use `as: array` with a distinct `path` and review readers. |
 | `TS0490003`, `TS0490005`, `TS0490030` | Overlapping paths, merged fields or aggregate names | Rename conflicting outputs, or rename child columns before Nest and adjust the keys and comparisons. |

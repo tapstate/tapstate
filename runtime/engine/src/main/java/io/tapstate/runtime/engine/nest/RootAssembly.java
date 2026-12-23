@@ -453,6 +453,10 @@ public final class RootAssembly implements Serializable {
     private boolean rootKeyOnly;
     private transient Map<String, Object> rootImage;
 
+    boolean awaitingRootChange() {
+        return rootPresent && rootKeyOnly && rootImage != null && rootImage.isEmpty();
+    }
+
     /** Only the batch performing a render can own business values. */
     void compact(NestRelations relations) {
         rootImage = null;
@@ -488,22 +492,20 @@ public final class RootAssembly implements Serializable {
         compactTree(relations, node.children, path);
     }
 
-    void requestRows(NestRelations.Batch batch, NestRelations relations) {
+    void requestRows(NestRelations.Batch batch) {
         if (!rootPresent) return;
-        if (rootKeyOnly && rootImage == null) batch.add(List.of(), rootFields, row -> rootImage = row);
-        requestChildren(batch, relations, children, List.of());
+        if (rootKeyOnly && rootImage == null) batch.add(List.of(), rootFields, rootOrder, row -> rootImage = row);
+        requestChildren(batch, children, List.of());
     }
 
-    private static void requestChildren(NestRelations.Batch batch, NestRelations relations,
+    private static void requestChildren(NestRelations.Batch batch,
             Map<String, Map<List<Object>, ElementNode>> tree, List<String> parent) {
         tree.forEach((field, slot) -> {
             var path = deeper(parent, field);
             for (var node : slot.values()) {
                 if (node.deleted()) continue;
-                if (!node.replicaKey && node.fields.keySet().equals(relations.select(path, node.fields).keySet()))
-                    node.replicaKey = true;
-                if (node.replicaKey && node.image == null) batch.add(path, node.fields, row -> node.image = row);
-                requestChildren(batch, relations, node.children, path);
+                if (node.replicaKey && node.image == null) batch.add(path, node.fields, node.order, row -> node.image = row);
+                requestChildren(batch, node.children, path);
             }
         });
     }
@@ -864,6 +866,7 @@ public final class RootAssembly implements Serializable {
             }
         }
         moved.set(change.fields(), change.order(), change.positions());
+        moved.replicaKey = change.selection();
         absorbed(change);
         Map<String, Map<List<Object>, ElementNode>> target = containerFor(to);
         if (target == null) {
@@ -988,7 +991,7 @@ public final class RootAssembly implements Serializable {
         for (List<Pending> bucket : waiting.values()) {
             for (Pending pending : bucket) {
                 NestElement held = pending.held();
-                handedOver.add(new NestElement(held.ref(), held.fields(), held.order(), Map.of()));
+                handedOver.add(new NestElement(held.ref(), held.fields(), held.order(), Map.of(), null, false, held.selection()));
                 if (pending.node() != null) {
                     // A node moved to a parent that had not arrived is attached as it stands, so its own
                     // subtree is hanging off it and is here rather than in the tree above.
@@ -1033,7 +1036,7 @@ public final class RootAssembly implements Serializable {
                 }
                 Object identity = identityOf(pathId, node);
                 into.add(new NestElement(new ElementRef(pathId, holderIdentity, held.getKey(), identity),
-                        node.fields, node.order(), Map.of()));
+                        node.fields, node.order(), Map.of(), null, false, node.replicaKey));
                 nodes.add(node);
                 paths.add(pathId);
                 identities.add(identity);
@@ -1209,6 +1212,7 @@ public final class RootAssembly implements Serializable {
         if (!rootPresent) {
             return Optional.empty();
         }
+        if (awaitingRootChange()) return Optional.empty();
         var rootRow = rootImage == null ? rootFields : rootImage;
         Map<String, Object> document = new LinkedHashMap<>(rootRow);
         this.foldTimer = foldTimer;
@@ -1613,10 +1617,12 @@ public final class RootAssembly implements Serializable {
                 return false;
             }
             held.set(fields, order, change.positions());
+            held.replicaKey = change.selection();
             absorbed(change);
             return true;
         }
         ElementNode element = new ElementNode(fields, order, change.positions());
+        element.replicaKey = change.selection();
         slot.put(ref.elementKey(), element);
         absorbed(change);
         if (ref.identity() != null) {

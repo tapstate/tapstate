@@ -116,6 +116,9 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition APPEND_MODE_REMOVED =
             DEFINITIONS.define(45, Severity.ERROR, Set.of("rootAlias"));
 
+    public static final ProductErrorDefinition INPUT_NOT_REPLAYABLE =
+            DEFINITIONS.define(46, Severity.ERROR, Set.of("alias", "stage"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

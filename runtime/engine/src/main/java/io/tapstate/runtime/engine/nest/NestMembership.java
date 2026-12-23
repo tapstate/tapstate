@@ -171,11 +171,11 @@ final class NestMembership {
         }
         if (!key.equals(oldKey) && live(old) && !old.owner().isEmpty() && !prior.isEmpty()
                 && !old.owner().equals(prior)) throw conflict(stream, false);
-        if (live(old) && old.order().compareTo(order) < 0) before = old.image();
+        if (live(old) && old.order().compareTo(order) < 0) before = old.relation();
         if (live(current) && physical.isEmpty() && key.equals(oldKey)) physical = current.owner();
         if (event.op() == Op.READ && live(current) && current.order().equals(order)) {
             // A snapshot position is shared by all rows. Compare independent owners before folding.
-            image = current.image();
+            image = current.relation();
         }
         return new Change(stream, oldKey, key, before, new NestMember(event.src(), order, physical,
                 NestKeys.isDeletion(event) ? null : image), false);
@@ -186,7 +186,7 @@ final class NestMembership {
     }
 
     private static boolean live(NestMember member) {
-        return member != null && member.image() != null;
+        return member != null && member.relation() != null;
     }
 
     /** Full tuple for general edges. Keyed edges retain their typed route and numeric predicate comparison. */
@@ -211,7 +211,7 @@ final class NestMembership {
 
     private void register(NestStream edge, boolean parents, Change change) {
         var from = tuple(edge, change.before(), parents);
-        var to = tuple(edge, change.next().image(), parents);
+        var to = tuple(edge, change.next().relation(), parents);
         if (from != null && (!from.equals(to) || !change.oldKey().equals(change.key()))) {
             links.remove(NestLookup.bucketKey(group(edge, parents, from), NestLookup.bucketOf(change.oldKey())),
                     change.oldKey());
@@ -254,7 +254,7 @@ final class NestMembership {
         if (!live(current)) return true;
         for (var edge : edges) {
             var next = tuple(edge, event.after(), true);
-            if (next != null && (!next.equals(tuple(edge, current.image(), true))
+            if (next != null && (!next.equals(tuple(edge, current.relation(), true))
                     || !next.equals(tuple(edge, event.before(), true)))) return true;
         }
         return false;
@@ -277,7 +277,7 @@ final class NestMembership {
                 rows.save(address(stream, change.oldKey()), new NestMember(event.src(), change.next().order(), List.of(), null));
             var next = change.next();
             if (relations != null) next = new NestMember(next.chain(), next.order(), next.owner(),
-                    relations.select(stream.pathId(), next.image()));
+                    relations.select(stream.pathId(), next.relation()));
             rows.save(address(stream, change.key()), next);
             var lookup = lookups.get(stream.pathId());
             if (lookup != null) select(lookup, change);
@@ -289,12 +289,12 @@ final class NestMembership {
             if (change.stream().isRoot()) return List.of(change.key()).iterator();
             var keys = new LinkedHashSet<List<Object>>();
             keys.add(tuple(change.stream(), change.before(), false));
-            keys.add(tuple(change.stream(), change.next().image(), false));
+            keys.add(tuple(change.stream(), change.next().relation(), false));
             keys.remove(null);
             return expand(keys.iterator(), tuple -> expand(ascend(change.stream(), tuple, List.of(), change),
                     route -> {
                         var rootRow = row(topology.streamAt(List.of()), route.key());
-                        if (!live(rootRow) || !firstRoute(rootRow.image(), changes, change, route)) return Collections.emptyIterator();
+                        if (!live(rootRow) || !firstRoute(rootRow.relation(), changes, change, route)) return Collections.emptyIterator();
                         return List.of(route.key()).iterator();
                     }));
         });
@@ -312,7 +312,7 @@ final class NestMembership {
     private void select(NestLookup lookup, Change change) {
         var store = selections.get(lookup.mapName());
         var before = change.before();
-        var after = change.next().image();
+        var after = change.next().relation();
         var from = before == null ? null : NestKeys.valuesOf(before, lookup.partitionKey(), root.mapName());
         var to = after == null ? null : NestKeys.valuesOf(after, lookup.partitionKey(), root.mapName());
         if (from != null && !from.contains(null) && !from.equals(to)) {
@@ -325,7 +325,7 @@ final class NestMembership {
 
     private void checkLocalKeys(Change change) {
         var stream = change.stream();
-        var image = change.next().image();
+        var image = change.next().relation();
         if (image == null || stream.isRoot() || stream.arrayKey() == null || stream.relation().rowKey().isEmpty()
                 || stream.arrayKey().containsAll(stream.relation().rowKey())) return;
         var tuple = tuple(stream, image, false);
@@ -334,11 +334,11 @@ final class NestMembership {
             var other = others.next();
             if (other.equals(change.oldKey()) || other.equals(change.key())) continue;
             var held = row(stream, other);
-            if (!live(held) || !local(stream, image).equals(local(stream, held.image()))) continue;
+            if (!live(held) || !local(stream, image).equals(local(stream, held.relation()))) continue;
             var parents = members(stream, true, tuple);
             while (parents.hasNext()) {
                 var parent = row(parent(stream), parents.next());
-                if (live(parent) && matches(stream, parent.image(), image) && matches(stream, parent.image(), held.image()))
+                if (live(parent) && matches(stream, parent.relation(), image) && matches(stream, parent.relation(), held.relation()))
                     throw conflict(stream, true);
             }
         }
@@ -348,18 +348,18 @@ final class NestMembership {
         var parent = parent(edge);
         return expand(members(edge, true, tuple), key -> {
             var held = row(parent, key);
-            if (!live(held) || !tuple.equals(tuple(edge, held.image(), true))) return Collections.emptyIterator();
-            if (edge == origin.stream() && !affected(origin, held.image())) return Collections.emptyIterator();
+            if (!live(held) || !tuple.equals(tuple(edge, held.relation(), true))) return Collections.emptyIterator();
+            if (edge == origin.stream() && !affected(origin, held.relation())) return Collections.emptyIterator();
             if (parent.isRoot()) return List.of(new Route(key, below)).iterator();
             var route = new ArrayList<List<Object>>();
             route.add(key);
             route.addAll(below);
-            return ascend(parent, tuple(parent, held.image(), false), route, origin);
+            return ascend(parent, tuple(parent, held.relation(), false), route, origin);
         });
     }
 
     private boolean affected(Change change, Map<String, Object> parent) {
-        return matches(change.stream(), parent, change.before()) || matches(change.stream(), parent, change.next().image());
+        return matches(change.stream(), parent, change.before()) || matches(change.stream(), parent, change.next().relation());
     }
 
     // Canonical path per root instead of a growing set of all roots already handed off.
@@ -380,9 +380,9 @@ final class NestMembership {
         while (candidates.hasNext()) {
             var key = candidates.next();
             var held = row(edge, key);
-            if (!live(held) || !matches(edge, image, held.image())) continue;
+            if (!live(held) || !matches(edge, image, held.relation())) continue;
             path.add(key);
-            if (find(held.image(), change, path)) return true;
+            if (find(held.relation(), change, path)) return true;
             path.removeLast();
         }
         return false;
@@ -396,7 +396,7 @@ final class NestMembership {
     private Update build(List<Object> key, boolean own, boolean last) {
         var change = new Update(key, own, new ArrayList<>(), new LinkedHashMap<>(), last);
         var held = row(topology.streamAt(List.of()), key);
-        if (live(held)) collect(change, List.of(), null, held.image(), new long[]{0, PayloadBytes.ofRow(held.image())});
+        if (live(held)) collect(change, List.of(), null, held.relation(), new long[]{0, PayloadBytes.ofRow(held.relation())});
         return change;
     }
 
@@ -421,14 +421,14 @@ final class NestMembership {
             while (candidates.hasNext()) {
                 var key = candidates.next();
                 var child = row(edge, key);
-                if (!live(child) || !matches(edge, parent, child.image())) continue;
-                var local = local(edge, child.image());
+                if (!live(child) || !matches(edge, parent, child.relation())) continue;
+                var local = local(edge, child.relation());
                 if (!seen.add(local)) throw conflict(edge, true);
-                charge(budget, child.image());
+                charge(budget, child.relation());
                 var identity = children.containsKey(edge.pathId()) ? java.util.Arrays.asList(parentId, key) : null;
                 var ref = new ElementRef(edge.pathId(), parentId, local, identity);
-                change.elements().add(new NestElement(ref, child.image(), child.order(), Map.of()));
-                collect(change, edge.pathId(), identity, child.image(), budget);
+                change.elements().add(new NestElement(ref, child.relation(), child.order(), Map.of(), null, false, relations != null));
+                collect(change, edge.pathId(), identity, child.relation(), budget);
             }
         }
     }

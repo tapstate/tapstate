@@ -30,10 +30,12 @@ step by step.
 
 ## Upgrade a pipeline with an older Nest cache
 
-Plan downtime for a full rebuild. Check these three conditions independently.
+Plan downtime for a full rebuild. Check the [shared replica requirements](relations.md#share-a-snapshot-across-pipelines)
+even for a finite load. Check these three conditions independently.
 
-- **Definition.** Existing DSL remains valid, including [legacy element
-  keys](relations.md#legacy-element-identity), except for Nest `root.mode: append`.
+- **Definition.** Existing [legacy element keys](relations.md#legacy-element-identity)
+  remain valid. Check [input key preservation](relations.md#keep-the-replica-key-available-until-assembly)
+  before upgrading. Remove Nest `root.mode: append`.
   Saved definitions remain readable and editable. Validation, publication,
   start checks, start and resume reject that mode (`TS0490045`). If final state
   meets your needs, remove the root's `mode`, validate and republish. Check
@@ -43,7 +45,8 @@ Plan downtime for a full rebuild. Check these three conditions independently.
 - **Cache.** On a supported installation, start checks and startup refuse
   older Nest records in the pipeline's current generation, even mixed with
   new records (`TS0480074`, HTTP 409). This includes Java format 2 and BSON
-  format 3. The refusal preserves the cache, checkpoint and target. Retrying
+  formats 3 and 4, including intermediate builds that kept complete rows.
+  The refusal preserves the cache, checkpoint and target. Retrying
   with state retained will fail again. An empty cache needs no format reset.
 - **Data.** After rebuilding, an `object` with several matching live rows
   stops at evaluation (`TS0490044`). Earlier versions could choose the latest
@@ -66,7 +69,8 @@ Plan downtime for a full rebuild. Check these three conditions independently.
    in place. Reconcile stale documents that a fresh snapshot cannot remove,
    or rebuild into an independent empty target and verify it before cutover.
 4. Check `status <pipeline-id>`, initial load completion, new cache generation
-   (Nest format 4), documents by key and CDC progress. A later
+   (Nest format 5), documents by key and, for a continuous pipeline, CDC progress.
+   A later
    `stop <pipeline-id> --keep-state` followed by `start <pipeline-id>` should
    reuse the new generation. Verify another change without a fresh snapshot.
 
