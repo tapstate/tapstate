@@ -323,6 +323,10 @@ public final class MongoConnection implements AutoCloseable {
      * work on a store a normal start refuses on: they have to reach it without changing it.
      */
     public void verifyConnectivity() {
+        verifyConnectivity(null);
+    }
+
+    void verifyConnectivity(MongoReadBudget budget) {
         // A repeated verify() must not orphan a previously opened client (its pool and monitor threads).
         close();
 
@@ -337,7 +341,9 @@ public final class MongoConnection implements AutoCloseable {
         Document hello;
         try {
             opened = MongoClients.create(clientSettings);
-            hello = opened.getDatabase("admin").runCommand(new Document("hello", 1));
+            var admin = opened.getDatabase("admin");
+            if (budget != null) admin = budget.database(admin);
+            hello = admin.runCommand(new Document("hello", 1));
         } catch (MongoException e) {
             if (opened != null) {
                 opened.close();
