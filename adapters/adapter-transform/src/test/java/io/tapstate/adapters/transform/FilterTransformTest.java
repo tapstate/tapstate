@@ -342,6 +342,16 @@ class FilterTransformTest {
     }
 
     @Test
+    void anUnchangedKeyAloneCanProveThePreviousNonMatch() {
+        var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "inactive"), null)
+                .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));
+        assertThat(StatelessTransforms.filter("has(after._id) && after._id == 7").transform(row)).isEmpty();
+        var mixed = StatelessTransforms.filter("after._id == 2 && has(after.status) && after.status == 'active'");
+        assertThatThrownBy(() -> mixed.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.args()).containsEntry("fields", "status"));
+    }
+
+    @Test
     void missingImagesDoNotBlockKeptUpdatesOrOperationGuards() {
         var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "active"), null)
                 .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));

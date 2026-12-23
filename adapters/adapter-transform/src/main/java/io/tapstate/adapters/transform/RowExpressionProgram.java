@@ -199,12 +199,8 @@ final class RowExpressionProgram {
 
     // An unknown map keeps has(after.field) unknown. CEL can still prove a non-match,
     // for example when either side of a conjunction excludes updates by operation.
-    void requireNonMatchWithoutImage(Envelope event) {
-        if (!Boolean.FALSE.equals(evalBound(event, CelUnknownSet.create(CelAttribute.create("after"))))) {
-            var fields = RowExpressions.rowColumns(expr);
-            throw TransformErrors.filterRetractionMissingBefore(
-                    fields.isEmpty() ? "after" : String.join(", ", fields));
-        }
+    boolean excludesUnknownRow(Envelope event) {
+        return Boolean.FALSE.equals(evalBound(event, CelUnknownSet.create(CelAttribute.create("after"))));
     }
 
     private Object evalBound(Envelope event, Object after) {
