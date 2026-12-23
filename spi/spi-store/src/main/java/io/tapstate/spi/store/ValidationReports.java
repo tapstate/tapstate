@@ -86,8 +86,9 @@ public interface ValidationReports {
     /**
      * Caller supplies a known original CACHE retirement, never a request DTO or a cross-store commit
      * claim. CONFIG verifies its exact sealed report identity; this cannot reopen publication or birth.
-     * Only the original execution may supply drainedAt after all readers and processors have released.
-     * History replay and legacy callers leave it absent.
+     * This is a trusted internal SPI. The store checks identity and state, but cannot observe physical
+     * release. Only the original execution may supply drainedAt after all readers and processors have
+     * released. Never populate it from external input, history replay or an observed terminal status.
      */
     record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                           ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt){
@@ -107,7 +108,8 @@ public interface ValidationReports {
             checkDrain(drainedAt, known.state(), known.run().identity().mode());
         }
     }
-    private static void checkDrain(Instant drainedAt, ValidationRunState terminal, ValidationMode mode) {
+    /** Validate both new and retained evidence before it can be applied to a terminal report. */
+    static void checkDrain(Instant drainedAt, ValidationRunState terminal, ValidationMode mode) {
         if (drainedAt != null && (terminal != ValidationRunState.STOPPED || mode != ValidationMode.FULL))
             throw invalid("report.drainedAt");
     }

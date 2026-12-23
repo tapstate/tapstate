@@ -203,6 +203,8 @@ final class NativeValidationRuns implements AutoCloseable {
         private void onAllocationReleased(Throwable failure) {
             if (failure != null) {
                 reportFailure = NativeValidationReportFailure.capture(failure, reportRedactor);
+                // A failed release cannot attest to drain. Let the next control tick retry without recursion.
+                mirrorWaiting.set(false);
                 return;
             }
             // A history mirror can precede physical release. Only the original run can attest to it.

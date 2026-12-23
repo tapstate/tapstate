@@ -102,6 +102,8 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     }
     private boolean reportConfirmsRelease(ValidationReportAdmission.Start start) {
         var report = configuration.validationReports(this::require).find(reference(start)).orElse(null);
+        // No report can mean either refused birth or expired history. Only the original live receipt
+        // can confirm a reportless release. A FAILED terminal likewise does not attest to processor exit.
         if (report == null || !report.admission().equals(start)) return false;
         if (report.terminal() == ValidationRunState.STOPPED) return report.drainedAt() != null;
         // COMPLETED requires processor exit. Only a finished reading window also proves reader release.
