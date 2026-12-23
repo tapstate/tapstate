@@ -44,6 +44,15 @@ class NativeValidationRelationalApiIT {
     @Test
     @Timeout(180)
     void mysqlCustomerBalanceCanBeValidatedAfterCopyToAtlas() throws Exception {
+        customerBalance(false);
+    }
+
+    @Test @Timeout(240)
+    void runningCopyReportsOnlyObservedDeliveryIntervals() throws Exception {
+        customerBalance(true);
+    }
+
+    private void customerBalance(boolean checkDelivery) throws Exception {
         String table = "bmsql_customer";
         String ddl = "CREATE TABLE bmsql_customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, "
                 + "c_id INT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_no BIGINT NOT NULL, "
@@ -74,6 +83,7 @@ class NativeValidationRelationalApiIT {
                         "--tapstate.store.mongo.uri=" + storage.configurationUri(),
                         "--tapstate.connectors.seed-dir=" + seeds,
                         "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
+                        "--tapstate.metrics.history.sample-interval=" + (checkDelivery ? "5s" : "60s"),
                         "--tapstate.control.auth.jwt-secret=customer-balance-http-signing-key")) {
                     NativeAppStorage.awaitBusiness(app);
                     var child = NativeAppStorage.business(app);
@@ -104,6 +114,9 @@ class NativeValidationRelationalApiIT {
                                 + get(http, read, "/api/pipelines/balance_flow/status"), timedOut);
                     }
 
+                    var view = child.getBean(ViewCatalogService.class).list().stream()
+                            .filter(v -> v.pipelineId().equals("balance_flow")).findFirst().orElseThrow();
+                    String health = "/api/views/health?pipeline=balance_flow&view=" + view.id();
                     var selection = Map.of("pipelineId", "balance_flow", "taskId", "balance", "expectedRevision", "0",
                             "mappings", List.of(Map.of("mappingId", "customer", "outputId", "out", "sourceId", "input", "table", table)));
                     var input = new LinkedHashMap<String, Object>(selection);
@@ -141,6 +154,8 @@ class NativeValidationRelationalApiIT {
                             "sequence", "1", "command", UUID.randomUUID().toString());
                     assertThat(run(http, write, read, cleanRun))
                             .containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+                    var previous = (List<Map>) get(http, read, health).get("history");
+                    assertThat(previous.getFirst().get("confirmation")).isNull();
                     assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
                             new Document("c_balance", new Decimal128(new BigDecimal("-11.00"))))).getModifiedCount()).isEqualTo(1);
                     var driftRun = new LinkedHashMap<>(cleanRun);
@@ -148,6 +163,8 @@ class NativeValidationRelationalApiIT {
                     driftRun.put("command", UUID.randomUUID().toString());
                     var report = run(http, write, read, driftRun);
                     assertThat(report).containsEntry("result", "COMPLETE_WITH_OBSERVATIONS").containsEntry("rootCount", "1");
+                    var observations = (List<Map>) get(http, read, health).get("history");
+                    assertThat(observations.get(1)).isEqualTo(previous.getFirst());
                     var reference = (Map<?, ?>) report.get("reference");
                     String rootsPath = taskPath + "/reports/" + reference.get("run") + "/roots";
                     String query = "?generation=" + reference.get("generation") + "&sequence=" + reference.get("sequence");
@@ -167,7 +184,24 @@ class NativeValidationRelationalApiIT {
                     });
                     assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
                             new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
-                    verifyStoppedKeyCorrespondence(http, write, read, collection, input);
+                    if (!checkDelivery) verifyStoppedKeyCorrespondence(http, write, read, collection, input);
+                    else {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1))
+                                .untilAsserted(() -> assertThat((List<Map>) get(http, read, health).get("cdcDelivery")).isNotEmpty());
+                        var changed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
+                                "--password=" + PASSWORD, DB, "-e", "UPDATE bmsql_customer SET c_balance=12.00 WHERE c_id=1");
+                        assertThat(changed.getExitCode()).isZero();
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(45)).pollInterval(Duration.ofSeconds(1))
+                                .untilAsserted(() -> {
+                                    assertThat(collection.countDocuments(new Document("c_balance", new Decimal128(new BigDecimal("12.00"))))).isOne();
+                                    var intervals = (List<Map>) get(http, read, health).get("cdcDelivery");
+                                    assertThat(intervals).anySatisfy(point -> {
+                                        assertThat(point).containsEntry("samples", "1");
+                                        assertThat(((Number) point.get("averageMillis")).doubleValue()).isNotNegative();
+                                    });
+                                });
+                        stopCopy(http, write, read);
+                    }
                 } finally {
                     for (String database : List.of(storage.configurationDatabase(), storage.cacheDatabase(), storage.masterDatabase())) {
                         raw.getDatabase(database).drop();
@@ -177,15 +211,19 @@ class NativeValidationRelationalApiIT {
         }
     }
 
-    // Reuse the copied table and real validation readers. The old and proposed keys share c_w_id.
-    private static void verifyStoppedKeyCorrespondence(RestClient http, String write, String read,
-            com.mongodb.client.MongoCollection<Document> collection, Map<String, Object> selection) {
+    private static void stopCopy(RestClient http, String write, String read) {
         http.post().uri("/api/pipelines/balance_flow:stop").header("Authorization", "Bearer " + write)
                 .contentType(MediaType.APPLICATION_JSON).body(Map.of("purgeState", false)).retrieve().toBodilessEntity();
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
             var status = get(http, read, "/api/pipelines/balance_flow/status");
-            assertThat(status.getOrDefault("observedState", status.get("state"))).isEqualTo("STOPPED");
+            assertThat(status.getOrDefault("observedState", status.getOrDefault("state", status.get("displayState")))).isEqualTo("STOPPED");
         });
+    }
+
+    // Reuse the copied table and real validation readers. The old and proposed keys share c_w_id.
+    private static void verifyStoppedKeyCorrespondence(RestClient http, String write, String read,
+            com.mongodb.client.MongoCollection<Document> collection, Map<String, Object> selection) {
+        stopCopy(http, write, read);
         assertThat(collection.listIndexes().into(new ArrayList<>())).anySatisfy(index -> {
             assertThat(index.get("key")).isEqualTo(new Document("c_w_id", 1).append("c_no", 1));
             assertThat(index.get("unique")).isEqualTo(true);
