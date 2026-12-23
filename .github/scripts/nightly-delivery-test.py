@@ -4,6 +4,7 @@ from collections import Counter
 import copy
 from hashlib import sha256
 from datetime import datetime, timedelta
+from http.client import HTTPResponse, IncompleteRead
 import json
 from argparse import Namespace
 import importlib.util
@@ -15,7 +16,8 @@ import tempfile
 from time import monotonic
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import nightly_basic_card as basic_card
 import nightly_basic_counts as counts
@@ -221,6 +223,15 @@ class TransportTest(DeliveryFixture):
                          owner_chat='oc_owner', owner_open_id='ou_owner', lark='lark-cli',
                          as_identity='user')
 
+    @staticmethod
+    def wire_reply(status, body, missing=0):
+        headers = f'HTTP/1.1 {status} Test\r\nContent-Length: {len(body) + missing}\r\n\r\n'.encode()
+        socket = Mock()
+        socket.makefile.return_value = io.BytesIO(headers + body)
+        response = HTTPResponse(socket)
+        response.begin()
+        return response
+
     def test_ambiguous_group_send_does_not_block_private_delivery_or_repeat(self):
         first, second = self.planned()
         with tempfile.TemporaryDirectory() as directory:
@@ -278,6 +289,113 @@ class TransportTest(DeliveryFixture):
             with self.assertRaisesRegex(ValueError, 'unresolved'):
                 notifier.send_group('o/r', group, sha, webhook)
         request.assert_called_once()
+
+    def test_durable_reservation_without_a_transport_claim_can_resume_after_readback_failure(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        marker = f"nightly-control/delivery/{group['key']}"
+        records = {}
+        lose_reply = True
+
+        def publish(_, key, payload, source):
+            nonlocal lose_reply
+            saved = records.setdefault(key, (payload, source))
+            if key == marker and lose_reply:
+                lose_reply = False
+                raise subprocess.TimeoutExpired('reservation readback', 30)
+            return saved
+
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=publish), \
+                patch.object(notifier, 'urlopen', return_value=io.StringIO('{"code":0}')) as request:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                notifier.send_group('o/r', group, sha, 'https://example.test/webhook')
+            request.assert_not_called()
+            self.assertEqual(group, notifier.send_group('o/r', group, sha, 'https://example.test/webhook'))
+            notifier.send_group('o/r', group, sha, 'https://example.test/webhook')
+        request.assert_called_once()
+        self.assertIn(marker + '-accepted', records)
+
+    def test_confirmed_http_rate_limit_is_retryable_but_unknown_response_is_not(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        webhook = 'https://example.test/webhook'
+        for payload, retry in ((b'{"code":11232,"msg":"rate limit"}', True), (b'{"code":429}', False)):
+            with self.subTest(retry=retry):
+                records = {}
+                response = HTTPError(webhook, 429, 'Too Many Requests', {}, io.BytesIO(payload))
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))), \
+                        patch.object(notifier, 'urlopen',
+                                     side_effect=[response, io.StringIO('{"code":0}')]) as request:
+                    if retry:
+                        with self.assertRaisesRegex(ValueError, 'Feishu rejected.*11232'):
+                            notifier.send_group('o/r', group, sha, webhook)
+                        self.assertEqual(group, notifier.send_group('o/r', group, sha, webhook))
+                        self.assertEqual(2, request.call_count)
+                    else:
+                        with self.assertRaises(HTTPError):
+                            notifier.send_group('o/r', group, sha, webhook)
+                        with self.assertRaisesRegex(ValueError, 'unresolved'):
+                            notifier.send_group('o/r', group, sha, webhook)
+                        request.assert_called_once()
+
+    def test_short_fixed_length_reply_cannot_authorize_acceptance_or_retry(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        webhook = 'https://example.test/webhook'
+        for status, body in ((200, b'{"code":0}'), (429, b'{"code":11232}')):
+            with self.subTest(status=status):
+                records = {}
+                response = self.wire_reply(status, body, missing=10)
+                error = HTTPError(webhook, status, 'Rate limit', response.headers, response) if status == 429 else None
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))), \
+                        patch.object(notifier, 'urlopen', return_value=response, side_effect=error) as request:
+                    with self.assertRaisesRegex(ValueError, 'incomplete'):
+                        notifier.send_group('o/r', group, sha, webhook)
+                    with self.assertRaisesRegex(ValueError, 'unresolved'):
+                        notifier.send_group('o/r', group, sha, webhook)
+                request.assert_called_once()
+                self.assertFalse(any(key.endswith(('-accepted', '-rejected')) for key in records))
+
+    def test_complete_fixed_length_responses_keep_their_delivery_authority(self):
+        for status, code in ((200, 0), (429, 11232)):
+            with self.subTest(status=status):
+                response = self.wire_reply(status, json.dumps({'code': code}).encode())
+                error = HTTPError('https://example.test/webhook', status, 'Rate limit',
+                                  response.headers, response) if status == 429 else None
+                with patch.object(notifier, 'urlopen', return_value=response, side_effect=error):
+                    self.assertEqual(code, notifier.post_group(object()))
+
+    def test_only_the_matching_transport_claim_may_post_after_losing_a_write_response(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        webhook = 'https://example.test/webhook'
+        for won in (True, False):
+            with self.subTest(won=won):
+                records = {}
+
+                def publish(_, key, value, source):
+                    if key.endswith('-started'):
+                        persisted = value if won else dict(value, transmission='another-sender')
+                        records[key] = (persisted, source)
+                        raise subprocess.TimeoutExpired('transport claim readback', 30)
+                    return records.setdefault(key, (value, source))
+
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=publish), \
+                        patch.object(notifier, 'urlopen', return_value=io.StringIO('{"code":0}')) as request:
+                    self.assertEqual(group, notifier.send_group('o/r', group, sha, webhook))
+                    if won:
+                        notifier.send_group('o/r', group, sha, webhook)
+                        request.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'unresolved'):
+                            notifier.send_group('o/r', group, sha, webhook)
+                        request.assert_not_called()
 
     def test_unavailable_cli_can_retry_but_timeout_stays_unknown(self):
         owner = self.planned()[1]
@@ -423,6 +541,52 @@ class TransportTest(DeliveryFixture):
         track.assert_called_once_with('o/r', repository, '2026-12-04', retain_basic_jobs=True)
         send.assert_called_once_with('o/r', group, sha, 'webhook')
 
+    def test_truncated_webhook_response_does_not_abort_other_dates_in_the_same_poll(self):
+        newer = self.planned()[0]
+        self.context['batch_id'] = self.results['basic']['batch_id'] = '2026-12-03'
+        self.results.pop('feature')
+        older = self.planned()[0]
+        sha = self.context['tested_sha']
+        now = datetime.fromisoformat('2026-12-04T08:00:00+08:00')
+        with patch.object(notifier.batch, 'record', return_value=({'first_slot': '2026-12-03'}, sha)), \
+                patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                patch.object(notifier, 'exhausted_group_message', side_effect=[newer, older]), \
+                patch.object(notifier, 'send_group', side_effect=[IncompleteRead(b'{"code":', 1), older]) as send:
+            with self.assertRaisesRegex(ValueError, 'attention for 2026-12-04$'):
+                notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+        self.assertEqual([newer, older], [call.args[1] for call in send.call_args_list])
+
+    def test_reconciliation_reports_the_failed_date_and_run_for_exact_inbox_readback(self):
+        group = self.planned()[0]
+        slot, sha = group['batch_id'], self.context['tested_sha']
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'job-summary.md'
+            with patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    patch.object(notifier.batch, 'record', side_effect=lambda _, key:
+                                 ({'first_slot': slot}, sha) if key == notifier.batch.START_REF else None), \
+                    patch.object(notifier.batch, 'recorded_slots',
+                                 side_effect=subprocess.CalledProcessError(1, 'listing')), \
+                    patch.object(notifier, 'exhausted_group_message', return_value=group), \
+                    patch.object(notifier, 'send_group', side_effect=ValueError('unresolved')) as send:
+                with self.assertRaisesRegex(ValueError, f'attention for {slot}'):
+                    notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+            self.assertIn(f'--run 3 --basic-slot {slot}', summary.read_text())
+        send.assert_called_once()
+
+    def test_receipt_listing_failure_preserves_accepted_dates(self):
+        slot, sha = self.context['batch_id'], self.context['tested_sha']
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        records = {notifier.batch.START_REF: ({'first_slot': slot}, sha),
+                   f'{notifier.BASIC_WEBHOOK_RECEIPTS}/{slot}': ({'text_sha256': 'old'}, sha)}
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'recorded_slots', side_effect=TimeoutError('list')), \
+                patch.object(notifier, 'exhausted_group_message') as plan, \
+                patch.object(notifier, 'send_group') as send:
+            notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+        plan.assert_not_called()
+        send.assert_not_called()
+
     def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
         since = datetime.fromisoformat('2026-12-04T01:00:00+08:00')
         pages = [{'total_count': 2, 'workflow_runs': [{'id': 6}]},
@@ -452,14 +616,16 @@ class BasicGroupCardTest(DeliveryFixture):
         return {'run_started_at': '2026-12-03T17:20:00Z', 'updated_at': '2026-12-03T17:45:00Z',
                 'jobs': jobs, 'attempt_status': 'in_progress'}
 
-    def test_incomplete_evidence_suppresses_numeric_rows(self):
+    def test_incomplete_evidence_keeps_verified_rows_and_names_missing_shards(self):
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), {'connector': Counter(passed=8)}, {'reactor-regression'})
-        headline, timing, link = card['body']['elements']
+        card = basic_card.card('o/r', result, self.terminal(), {'connector': Counter(passed=8)},
+                               {'reactor-regression': ['e2e-5', 'app-1']})
+        headline, table, timing, link = card['body']['elements']
         self.assertEqual('red', card['header']['template'])
-        self.assertIn(basic_card.UNAVAILABLE, headline['content'])
-        self.assertNotIn('**8**', headline['content'])
-        self.assertTrue(timing['content'].endswith(basic_card.REGRESSION_PARTIAL))
+        self.assertIn(basic_card.PARTIAL, headline['content'])
+        self.assertIn('**8**', headline['content'])
+        self.assertEqual(['-', '-', '8'], [row['passed'] for row in table['rows']])
+        self.assertTrue(timing['content'].endswith(f'{basic_card.REGRESSION_PARTIAL} (app-1, e2e-5)'))
         self.assertTrue(link['content'].endswith('/actions/runs/3/attempts/1)'))
 
     def test_reconciliation_defers_without_projection_until_exact_report_finishes(self):
@@ -602,7 +768,8 @@ class BasicGroupCardTest(DeliveryFixture):
 
     def test_missing_reports_after_basic_starts_do_not_publish_zero_counts(self):
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), {}, {'reactor-regression', 'connector'})
+        card = basic_card.card('o/r', result, self.terminal(), {},
+                               {'reactor-regression': ['app-1'], 'connector': ['shard-1']})
         self.assertIn(basic_card.UNAVAILABLE, card['body']['elements'][0]['content'])
         self.assertNotIn('table', {item['tag'] for item in card['body']['elements']})
 
@@ -626,6 +793,94 @@ class BasicGroupCardTest(DeliveryFixture):
             self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'basic', self.destinations))
         read_jobs.assert_called_once_with('o/r', 'actions/runs/3/attempts/1/jobs', 'jobs', float('inf'))
         prepare.assert_not_called()
+
+    def test_exhausted_report_uses_its_own_reservation_and_never_backfills_legacy_tags(self):
+        slot, sha = self.context['batch_id'], self.context['tested_sha']
+        exhausted_name = f'{notifier.batch.EXHAUSTED}/{slot}'
+        exhausted = {'last_generation': 3, 'unexecuted': ['basic', 'feature'], 'aggregates': {}}
+        records = {exhausted_name: (exhausted, sha),
+                   notifier.batch.plan_name(slot, 3): ({'scope': 'both', 'health_run': 6}, sha)}
+
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish',
+                             side_effect=lambda _, key, body, source: records.setdefault(key, (body, source))), \
+                patch.object(notifier, 'urlopen', return_value=io.StringIO('{"code":0}')) as send:
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations))
+            exhausted['basic_report_run'] = 9
+            message = notifier.exhausted_group_message('o/r', slot, self.destinations)
+            self.assertEqual(9, message['results']['basic']['run_id'])
+            self.assertEqual(self.planned()[0]['key'], message['key'])
+            self.assertIn(basic_card.NOT_STARTED.format(generations=3), message['text'])
+            self.assertTrue(all(element['tag'] != 'table' for element in message['card']['body']['elements']))
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=9))
+            notifier.send_group('o/r', message, sha, 'https://example.test/webhook')
+            send.assert_called_once()
+            self.assertEqual(message, notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=9))
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=8))
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=9,
+                                                              expected_sha='b' * 40))
+            exhausted['aggregates']['basic'] = 'success'
+            with self.assertRaisesRegex(ValueError, 'verified exhaustion'):
+                notifier.exhausted_group_message('o/r', slot, self.destinations)
+
+    def test_health_run_can_confirm_a_report_when_no_batch_acquired_ownership(self):
+        slot, sha = self.context['batch_id'], self.context['tested_sha']
+        run = {'id': 6, 'path': notifier.batch.HEALTH, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'schedule'}
+        records = {f'{notifier.batch.EXHAUSTED}/{slot}': (
+            {'last_generation': 3, 'unexecuted': ['basic', 'feature'], 'aggregates': {}, 'basic_report_run': 6}, sha),
+            notifier.batch.plan_name(slot, 3): ({'scope': 'both', 'health_run': 5}, sha)}
+        aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'}}
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'recorded_slots', return_value={slot}), \
+                patch.object(consumer, 'github_run', return_value=run):
+            self.assertEqual([], list(consumer.validated_intents('o/r', 6, 'main')))
+            message = notifier.exhausted_group_message('o/r', slot, aliases)
+            records[f"nightly-control/delivery/{message['key']}"] = (
+                {'run_id': 6, 'text_sha256': message['text_sha256'], 'card': message['card']}, sha)
+            self.assertEqual([message], list(consumer.validated_intents('o/r', 6, 'main')))
+
+    def test_health_run_can_confirm_multiple_dates_without_blocking_other_readbacks(self):
+        first = self.planned()[0]
+        self.context['batch_id'] = self.results['basic']['batch_id'] = '2026-12-05'
+        self.results.pop('feature')
+        second = self.planned()[0]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(consumer, 'validated_intents', return_value=[first, second]), \
+                patch.object(consumer, 'deliver_message', side_effect=[ValueError('No exact message'), None]) as verify, \
+                patch.object(sys, 'argv', ['consumer', '--repo', 'o/r', '--run', '6', '--confirm-basic-receipt',
+                                           '--ledger', str(Path(directory) / 'ledger.json')]):
+            with self.assertRaises(SystemExit):
+                consumer.main()
+        self.assertEqual([first, second], [call.args[1] for call in verify.call_args_list])
+
+    def test_health_run_keeps_unaffected_dates_when_a_reservation_cannot_be_loaded(self):
+        first = self.planned()[0]
+        run = {'id': 6, 'path': notifier.batch.HEALTH, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'schedule'}
+        errors = []
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(notifier.batch, 'recorded_slots', return_value={'2026-12-03', '2026-12-04'}), \
+                patch.object(consumer, 'exhausted_group_message', side_effect=[TimeoutError('read'), first]):
+            self.assertEqual([first], list(consumer.validated_intents('o/r', 6, 'main', errors)))
+        self.assertEqual(['2026-12-03 basic: TimeoutError'], errors)
+
+    def test_exact_health_receipt_bypasses_the_historical_listing(self):
+        group = self.planned()[0]
+        run = {'id': 3, 'path': notifier.batch.HEALTH, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'schedule'}
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(notifier.batch, 'recorded_slots',
+                             side_effect=subprocess.CalledProcessError(1, 'listing')) as listing, \
+                patch.object(consumer, 'exhausted_group_message', return_value=group) as lookup, \
+                patch.object(consumer, 'dispatch') as dispatch, \
+                patch.object(sys, 'argv', ['consumer', '--repo', 'o/r', '--run', '3', '--confirm-basic-receipt',
+                                           '--basic-slot', group['batch_id'], '--ledger', 'unused']):
+            consumer.main()
+        self.assertEqual([group], dispatch.call_args.args[1])
+        self.assertEqual(group['batch_id'], lookup.call_args.args[1])
+        self.assertEqual(3, lookup.call_args.kwargs['readback_run'])
+        listing.assert_not_called()
 
     def test_interrupted_basic_uses_its_own_completion_without_feature_or_skipped_jobs(self):
         self.results['basic']['conclusion'] = 'cancelled'
@@ -777,6 +1032,30 @@ class BasicCountProjectionTest(unittest.TestCase):
             self.assertEqual([first, second],
                              counts.artifacts('o/r', 3, monotonic() + 5))
         self.assertEqual(3, read.call_count)
+
+    def test_projection_keeps_verified_counts_and_lists_unknown_and_zero_case_shards(self):
+        def evidence(artifact):
+            return {'artifact_id': artifact, 'digest': 'sha256:' + 'a' * 64}
+
+        def record(shard, artifact, job, passed):
+            return dict(evidence(artifact), family='reactor-regression', shard=shard, job_id=job,
+                        invocation_id='1' * 32, reports=1, zero_classes=int(passed == 0),
+                        zero_reports=int(passed == 0),
+                        counts={'integration': dict(passed=passed, failure=0, error=0, skipped=0)})
+
+        projection = {'schema': 1, 'scope': self.scope, 'source': evidence(1), 'plans': {
+            'reactor-regression': dict(evidence(2), plan_sha256=self.cohort, shards=['e2e-1', 'e2e-2']),
+            'connector': dict(evidence(3), plan_sha256=self.cohort, shards=['shard-3']),
+        }, 'records': [
+            dict(record('e2e-1', 10, 11, 4), reports=2, zero_classes=1, zero_reports=1),
+            record('e2e-2', 20, 22, 0),
+            {'family': 'connector', 'shard': 'shard-3', 'job_id': 33, 'unknown': 'Producer did not succeed'},
+        ]}
+        jobs = [{'name': f'basic / reactor-regression / test-shards (e2e-{shard})',
+                 'id': job, 'status': 'completed', 'conclusion': 'success'} for shard, job in ((1, 11), (2, 22))]
+        verified, missing = counts.projection_counts(projection, self.scope, jobs)
+        self.assertEqual({'integration': Counter(passed=4, failed=0, skipped=0)}, verified)
+        self.assertEqual({'connector': ['shard-3'], 'reactor-regression': ['e2e-1', 'e2e-2']}, missing)
 
 
 if __name__ == '__main__':

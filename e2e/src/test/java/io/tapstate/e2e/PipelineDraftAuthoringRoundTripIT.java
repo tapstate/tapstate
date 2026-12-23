@@ -8,6 +8,7 @@ import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.testsupport.DockerGate;
+import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -130,7 +131,8 @@ class PipelineDraftAuthoringRoundTripIT {
 
             var graph = Map.of(
                     "nodes", List.of(
-                            Map.of("id", "source", "type", "source", "sourceId", "input", "table", "orders"),
+                            Map.of("id", "source", "type", "source", "sourceId", "input", "table", "orders",
+                                    "metadata", Map.of("sourceSrs", false)),
                             Map.of("id", "agg-node", "type", "aggregate",
                                     "config", Map.of("key", List.of("id"), "groupBy", Map.of("seq", "$seq"),
                                             "fields", Map.of("order_count", Map.of("count", true))),
@@ -142,11 +144,43 @@ class PipelineDraftAuthoringRoundTripIT {
                             Map.of("id", "aggregate-target", "source", "agg-node", "target", "target")),
                     "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
             control.createPipelineDraft(pipeline, Map.of("pipelineId", pipeline, "mode", "dag", "graph", graph));
-
             String endpoint = "/api/pipelines/" + pipeline + "/draft";
-            var preview = control.sourceRequest("POST", endpoint + ":preview", Map.of("revision", 1), null, 200);
+            var appendGraph = new Document(graph);
+            var appendNodes = new java.util.ArrayList<Object>((List<?>) graph.get("nodes"));
+            appendNodes.set(2, Map.of("id", "target", "type", "target", "sourceId", "output", "table", "orders_summary"));
+            appendGraph.put("nodes", appendNodes);
+            var append = Map.of("pipelineId", pipeline, "mode", "dag", "graph", appendGraph);
+            var rebuild = Document.parse(control.sourceRequest("POST", endpoint + ":preview",
+                    Map.of("revision", 1, "configurationCheck", true, "candidate", append), null, 200).body());
+            assertThat(rebuild.getList("findings", Document.class)).singleElement().satisfies(finding -> {
+                assertThat(finding).containsEntry("code", "TS0500012").containsEntry("behavior", "BLOCK");
+                assertThat(finding.get("subject", Document.class)).containsEntry("nodeId", "agg-node")
+                        .containsEntry("step", "orders_by_seq").containsEntry("path", "on_full_load")
+                        .containsEntry("target", "target");
+                assertThat(finding.getString("solution")).contains("on_full_load: clear");
+            });
+
+            var checked = Document.parse(control.sourceRequest("POST", endpoint + ":preview",
+                    Map.of("revision", 1, "configurationCheck", true), null, 200).body());
+            var refusal = Document.parse(control.sourceRequest("POST", endpoint + ":publish",
+                    Map.of("revision", 1), null, 400).body());
+            assertThat(checked.getList("findings", Document.class)).singleElement().satisfies(finding -> {
+                assertThat(finding).containsEntry("code", "TS0350018").containsEntry("params", refusal.get("params"));
+                assertThat(finding.get("subject", Document.class)).containsEntry("nodeId", "source")
+                        .containsEntry("source", "input").containsEntry("operator", "aggregate");
+            });
+            assertThat(refusal.getString("code")).isEqualTo("TS0350018");
+            assertThat(control.artifact(pipeline)).isEmpty();
+
+            var repaired = new Document(graph);
+            var shared = new java.util.ArrayList<Object>((List<?>) graph.get("nodes"));
+            shared.set(0, Map.of("id", "source", "type", "source", "sourceId", "input", "table", "orders"));
+            repaired.put("nodes", shared);
+            control.sourceRequest("PUT", endpoint, Map.of("pipelineId", pipeline, "mode", "dag", "graph", repaired),
+                    "\"1\"", 200);
+            var preview = control.sourceRequest("POST", endpoint + ":preview", Map.of("revision", 2), null, 200);
             assertAggregateTarget((String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl"));
-            control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 1), null, 200);
+            control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 2), null, 200);
             assertAggregateTarget(control.artifact(pipeline).orElseThrow().canonicalForm());
         }
     }

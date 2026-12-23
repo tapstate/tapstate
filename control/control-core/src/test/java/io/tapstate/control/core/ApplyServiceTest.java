@@ -3,6 +3,7 @@ package io.tapstate.control.core;
 import io.tapstate.core.catalog.CatalogEntryReader;
 import io.tapstate.core.catalog.ConnectorCatalogEntry;
 import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.CaptureErrorDefinitions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslException;
@@ -521,6 +522,64 @@ class ApplyServiceTest {
             mode: cdc
             tables: [customers, orders]
             """;
+
+    @Test
+    void nestedBatchUsesMergedSourceAndRecordedNodeSwitchInEitherOrder() {
+        service.apply("author", nestBatch(null));
+        String previous = stored("nested_orders");
+        String original = stored("src_orders");
+        assertThat(previous).contains("srs: true");
+        String patch = """
+                version: tapstate/v1
+                kind: source
+                id: src_orders
+                connector: mysql
+                """;
+        var disabled = draft(patch + "srs: { enabled: false }\n");
+        var changed = draft(nestPipeline(null).replace("path: orders", "path: purchases"));
+        var rejected = List.of(changed, draft(TGT_MG), disabled);
+        assertSharedRefusal(rejected, CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED.code());
+        assertThat(stored("src_orders")).isEqualTo(original);
+        assertThat(stored("nested_orders")).isEqualTo(previous);
+
+        service.apply("author", List.of(disabled));
+        var existing = (PipelineResource) store.get("nested_orders").orElseThrow();
+        var candidate = (PipelineResource) new DslParser().parse(nestPipeline(null));
+        var check = service.checkDraftDefinition(candidate, existing);
+        assertThat(check.findings()).isEqualTo(service.validate(rejected).diagnostics());
+        assertThat(check.findings()).singleElement().satisfies(finding ->
+                assertThat(finding.code()).isEqualTo(CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED.code()));
+        var enabled = draft(patch + "srs: { enabled: true }\n");
+        var direct = draft(nestPipeline(null).replace("source: src_orders", "source: [{ id: src_orders, srs: false }]"));
+        assertSharedRefusal(List.of(enabled, direct, draft(TGT_MG)),
+                CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED.code());
+        assertThat(((SourceResource) store.get("src_orders").orElseThrow()).srsEnabled()).isFalse();
+        assertThat(stored("nested_orders")).isEqualTo(previous);
+
+        var repaired = List.of(enabled, changed, draft(TGT_MG));
+        assertThat(service.validate(repaired).valid()).isTrue();
+        service.apply("author", repaired);
+        assertThat(stored("src_orders")).isEqualTo(original);
+        assertThat(((SourceResource) store.get("src_orders").orElseThrow()).srsEnabled()).isTrue();
+        assertThat(stored("nested_orders")).contains("purchases", "srs: true");
+        var rechecked = service.checkDraftDefinition(candidate, existing);
+        assertThat(rechecked.findings()).isEmpty();
+        assertThat(rechecked.dependencyVersions()).containsKey("src_orders")
+                .doesNotContainEntry("src_orders", check.dependencyVersions().get("src_orders"));
+    }
+
+    private void assertSharedRefusal(List<ArtifactDraft> batch, String expected) {
+        var result = service.validate(batch);
+        assertThat(result.diagnostics()).singleElement().satisfies(diagnostic -> {
+            assertThat(diagnostic.code()).isEqualTo(expected);
+            assertThat(diagnostic.params()).containsEntry("source", "src_orders").containsEntry("node", "src_orders")
+                    .containsEntry("operator", "nest").containsEntry("pipeline", "nested_orders");
+        });
+        assertThatThrownBy(() -> service.apply("author", batch)).isInstanceOfSatisfying(TapstateException.class, e -> {
+            assertThat(e.code().code()).isEqualTo(expected);
+            assertThat(e.args()).isEqualTo(result.diagnostics().getFirst().params());
+        });
+    }
 
     private static List<ArtifactDraft> nestBatch(String database) {
         return List.of(draft(NEST_SOURCE), draft(TGT_MG), draft(nestPipeline(database)));
