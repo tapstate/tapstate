@@ -72,6 +72,75 @@ class MongoValidationRunHistoryIT {
         }
     }
 
+    @Test void reportlessReleaseSurvivesUntilTheNextFullAdmission() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var reserved = f.reserve(f.read(create.task()), "before-birth");
+            var access = reserved.access();
+            var start = reserved.start();
+            var spec = new ValidationRunSpec(create.comparison(), ValidationMode.FULL, create.settings().full().method());
+            var run = new ValidationControlStore.Run(start.run(), 1, start, spec);
+            var control = access.control();
+            var owner = start.run().owner();
+            access.admissions().close(start);
+            assertThat(control.abandonClosedStart(run)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            var known = control.read(owner, run).orElseThrow();
+            var node = node(f);
+            var history = access.history();
+            var expiry = new ValidationControlStore.Expiration(owner, known);
+            assertThat(history.reportlessDrained(node, start)).isFalse();
+            assertThat(control.expire(expiry)).isEqualTo(ValidationControlStore.Mutation.STALE);
+            var wrong = new ValidationControlStore.Status(run, known.state(), true, known.endedAt().plusSeconds(1));
+            var now = Instant.now();
+            assertThat(control.recordReportlessDrain(wrong, now)).isEqualTo(ValidationControlStore.Mutation.STALE);
+            assertThat(history.reportlessDrained(node, start)).isFalse();
+            assertThat(control.recordReportlessDrain(known, now)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            assertThat(control.recordReportlessDrain(known, now.plusSeconds(1))).isEqualTo(ValidationControlStore.Mutation.ALREADY_APPLIED);
+            assertThat(control.expire(expiry)).isEqualTo(ValidationControlStore.Mutation.STALE);
+            var rows = SystemCollections.VALIDATION_RUNS.on(f.cacheDb);
+            var id = new Document("_id", MongoValidationControlStore.runId(run));
+            assertThat(rows.find(id).first()).containsEntry("reportlessDrainedAt", now.toString());
+            rows.updateOne(id, new Document("$unset", new Document("retired", "")));
+            assertUnreadableReceipt(history, node, start);
+            rows.updateOne(id, new Document("$set", new Document("retired", "true")));
+            assertUnreadableReceipt(history, node, start);
+            rows.updateOne(id, new Document("$set", new Document("retired", true)));
+            verifyReceiptFence(history, node, control, known, rows, id, now);
+            var next = f.reserve(f.read(create.task()), "next");
+            assertThat(history.reportlessDrained(node, start)).isTrue();
+            assertThat(history.reportlessDrained(node, next.start())).isFalse();
+            assertThatThrownBy(() -> control.recordReportlessDrain(known, now)).isInstanceOf(TapstateException.class);
+            var successor = new ValidationControlStore.Expiration(next.start().run().owner(), known);
+            assertThat(next.access().control().expire(successor)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            assertThat(history.reportlessDrained(node, start)).isFalse();
+        }
+    }
+
+    private static void verifyReceiptFence(ValidationRunHistory history, WorkloadClaimFence node,
+            ValidationControlStore control, ValidationControlStore.Status known,
+            com.mongodb.client.MongoCollection<Document> rows, Document id, Instant now) {
+        var start = known.run().admission();
+        var other = new ValidationReportAdmission.Start(start.task(), start.configurationRevision(), start.sequence(),
+                UUID.randomUUID().toString(), start.run());
+        assertThat(history.reportlessDrained(node, other)).isFalse();
+        var pending = new ValidationControlStore.Status(known.run(), known.state(), false, known.endedAt());
+        var legacy = new ValidationControlStore.Status(known.run(), known.state(), true);
+        assertThat(control.recordReportlessDrain(pending, now)).isEqualTo(ValidationControlStore.Mutation.STALE);
+        assertThat(control.recordReportlessDrain(legacy, now)).isEqualTo(ValidationControlStore.Mutation.STALE);
+        for (Object corrupt : List.of(1L, "invalid")) {
+            rows.updateOne(id, new Document("$set", new Document("reportlessDrainedAt", corrupt)));
+            assertUnreadableReceipt(history, node, start);
+        }
+        rows.updateOne(id, new Document("$set", new Document("reportlessDrainedAt", now.toString())));
+    }
+
+    private static void assertUnreadableReceipt(ValidationRunHistory history, WorkloadClaimFence node,
+            ValidationReportAdmission.Start start) {
+        assertThatThrownBy(() -> history.reportlessDrained(node, start))
+                .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
     @Test void expiredCacheControlsRequireTheCurrentOwnerAndIrreversibleConfigurationClosure(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create("flow");var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT,1,null,false,1),proposal.settings().incremental());
