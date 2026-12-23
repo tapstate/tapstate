@@ -130,6 +130,14 @@ class NativeValidationStartCoordinatorTest {
                 return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.BUSY,null,null);
             });
             try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{})){
+                // The scheduler releases its definition before observing the old owner. A
+                // retained definition, response and native probe may still occupy three slots.
+                try (var retained = resources.admitRetainedMetadata();
+                        var response = resources.admitMetadata(); var probe = resources.admitProbe()) {
+                    assertThat(resources.snapshot().metadataFrames()).isEqualTo(3);
+                    assertThat(coordinator.scheduledOwnerLease(oldOwner)).isEqualTo(ValidationOperation.OwnerLease.NOT_LIVE);
+                    assertThat(resources.snapshot().metadataFrames()).isEqualTo(3);
+                }
                 var next=new ValidationOperation(coordinator.context(),"flow","task",GENERATION,1,2,UUID.randomUUID());
                 try(var response=coordinator.start(next)){
                     assertThat(response.value().outcome()).isIn(ValidationOperation.Outcome.PENDING,ValidationOperation.Outcome.BUSY);
@@ -221,7 +229,9 @@ class NativeValidationStartCoordinatorTest {
                 }
                 assertThat(routing.manualCounts).hasValue(reserved ? 1 : 0);
                 if (reserved) {
-                    assertThat(commands).singleElement().satisfies(command -> {
+                    // Maintenance may observe the original owner after cancellation.
+                    assertThat(commands).filteredOn(command -> command.action() != ValidationOwnerRouter.Action.STATUS)
+                            .singleElement().satisfies(command -> {
                         assertThat(command.action()).isEqualTo(ValidationOwnerRouter.Action.CANCEL_UNUSED);
                         assertThat(command.request().command()).isEqualTo(op.command());
                     });

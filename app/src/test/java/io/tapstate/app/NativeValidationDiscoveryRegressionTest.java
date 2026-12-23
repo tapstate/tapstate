@@ -89,15 +89,15 @@ class NativeValidationDiscoveryRegressionTest {
         var coordinator = mock(NativeValidationStartCoordinator.class);
         var context = new ValidationOperation.Context("cluster", "node", "boot", UUID.randomUUID(), UUID.randomUUID());
         when(coordinator.context()).thenReturn(context);
-        when(coordinator.permissionOwnerLease(busy)).thenReturn(ValidationOperation.OwnerLease.LIVE);
+        var expiredOwner = new ValidationOwner("cluster", "flow", "node", "old", 1, 1, 1);
+        var liveOwner = new ValidationOwner("cluster", "flow", "node", "boot", 2, 2, 1);
+        when(coordinator.scheduledOwnerLease(liveOwner)).thenReturn(ValidationOperation.OwnerLease.LIVE);
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var attempts = new CopyOnWriteArrayList<String>();
         when(coordinator.startScheduled(any(), eq(due.plusSeconds(30)))).thenAnswer(call -> {
             ValidationOperation op = call.getArgument(0);
             attempts.add(op.task());
-            entered.countDown();
-            if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("preparation blocked");
             var response = mock(ValidationOperation.Response.class);
             when(response.value()).thenReturn(new ValidationOperation.Status(op, null, ValidationOperation.Outcome.BUSY,
                     null, false, false, false, false, ValidationOperation.Drain.UNKNOWN, null, List.of()));
@@ -111,8 +111,15 @@ class NativeValidationDiscoveryRegressionTest {
                     facts, clock, new ValidationScheduleCalculator(), () -> {})) {
                 for (int i = 0; i < saved.size(); i++) scan(scheduler);
                 // A peer acquired these permissions after discovery, before the trigger read.
-                markBorn(duplicate, due);
-                markBorn(busy, due.minusSeconds(60));
+                markBorn(first, due.minusSeconds(60), expiredOwner);
+                markBorn(duplicate, due, liveOwner);
+                markBorn(busy, due.minusSeconds(60), liveOwner);
+                when(coordinator.scheduledOwnerLease(expiredOwner)).thenAnswer(call -> {
+                    assertThat(member.snapshot().metadataFrames()).isLessThanOrEqualTo(1);
+                    entered.countDown();
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("owner read blocked");
+                    return ValidationOperation.OwnerLease.NOT_LIVE;
+                });
                 now.set(due);
                 org.springframework.test.util.ReflectionTestUtils.invokeMethod(scheduler, "sendDue");
                 try {
@@ -120,7 +127,8 @@ class NativeValidationDiscoveryRegressionTest {
                     // A refusal behind the queued count proves the trigger worker made progress.
                     awaitState(view, refused, ValidationScheduleObservations.State.FAILED);
                     assertThat(view.read(refused.task(), 1).orElseThrow().reason()).isEqualTo(failure.code().code());
-                    awaitState(view, busy, ValidationScheduleObservations.State.SKIPPED_BUSY);
+                    verify(coordinator, never()).scheduledOwnerLease(liveOwner);
+                    assertThat(attempts).isEmpty();
                     assertThat(view.read(duplicate.task(), 1).orElseThrow().lastDue()).isNull();
                     assertThat(member.snapshot().metadataFrames()).isZero();
                     assertThat(member.snapshot().processReserved().workers()).isEqualTo(2);
@@ -128,22 +136,30 @@ class NativeValidationDiscoveryRegressionTest {
                     now.set(due.plusSeconds(elapsed));
                     release.countDown();
                 }
-                awaitState(view, second, elapsed > 30 ? ValidationScheduleObservations.State.SKIPPED_LATE
-                        : ValidationScheduleObservations.State.SKIPPED_BUSY);
-                assertThat(view.read(second.task(), 1).orElseThrow().lastDue()).isEqualTo(due);
-                awaitState(view, first, ValidationScheduleObservations.State.SKIPPED_BUSY);
+                var expected = elapsed > 30 ? ValidationScheduleObservations.State.SKIPPED_LATE
+                        : ValidationScheduleObservations.State.SKIPPED_BUSY;
+                for (var triggered : List.of(first, second, busy)) {
+                    awaitState(view, triggered, expected);
+                    assertThat(view.read(triggered.task(), 1).orElseThrow().lastDue()).isEqualTo(due);
+                }
+                verify(coordinator, times(elapsed > 30 ? 0 : 1)).scheduledOwnerLease(liveOwner);
             } finally {
                 release.countDown();
             }
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
                     .until(() -> member.snapshot().processReserved().isEmpty());
-            assertThat(attempts).isEqualTo(elapsed > 30 ? List.of("first") : List.of("first", "second"));
+            assertThat(attempts).isEqualTo(elapsed > 30 ? List.of() : List.of("first", "second"));
         }
     }
 
-    private static void markBorn(ValidationTaskStore.Snapshot saved, Instant previous) {
+    private static void markBorn(ValidationTaskStore.Snapshot saved, Instant previous, ValidationOwner owner) {
         var start = mock(ValidationReportAdmission.Start.class);
         var command = NativeValidationScheduler.command(saved.task(), 1, previous);
+        var run = mock(ValidationRunIdentity.class);
+        when(run.owner()).thenReturn(owner);
+        var task = saved.task();
+        when(start.task()).thenReturn(task);
+        when(start.run()).thenReturn(run);
         when(start.sequence()).thenReturn(1L);
         when(start.commandId()).thenReturn(command.toString());
         var permission = new ValidationTaskStore.Permission(start, ValidationTaskStore.Phase.BORN);

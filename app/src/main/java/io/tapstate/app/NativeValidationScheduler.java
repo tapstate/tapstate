@@ -25,6 +25,7 @@ final class NativeValidationScheduler implements AutoCloseable {
         Entry(ValidationTaskStore.Snapshot saved,Instant next){task=saved.task();revision=saved.revision();schedule=saved.settings().full().schedule();this.next=next;}
     }
     private record Due(Entry entry,Instant at,UUID command){}
+    private record Triggered(ValidationOperation operation, ValidationOwner previous) {}
     private final MongoConfigurationDomain configuration;private final ValidationMemberResources.Member resources;private final ValidationMemberResources process;
     private final Supplier<NativeValidationStartCoordinator> coordinators;private final MemoryValidationSchedules observations;private final Clock clock;
     private final ValidationSchedule.Calculator calculator;private final Runnable active;
@@ -154,7 +155,7 @@ final class NativeValidationScheduler implements AutoCloseable {
             catch(RejectedExecutionException full){entry.pending=false;publish(entry.task,entry.revision,entry.next,due,ValidationScheduleObservations.State.FAILED,ValidationError.VALUE_LIMIT_EXCEEDED.code(),request.command(),null);}
         }
     }
-    private void runStage(Due due, ValidationOperation triggered) {
+    private void runStage(Due due, Triggered triggered) {
         boolean handedOff = false;
         try {
             require();
@@ -162,8 +163,8 @@ final class NativeValidationScheduler implements AutoCloseable {
                 prepare(due, triggered);
                 return;
             }
-            var operation = fire(due);
-            handedOff = operation != null && enqueuePreparation(due, operation);
+            var request = fire(due);
+            handedOff = request != null && enqueuePreparation(due, request);
         } catch (TapstateException failed) {
             publish(due.entry().task, due.entry().revision, due.entry().next, due.at(),
                     ValidationScheduleObservations.State.FAILED, failed.code().code(), due.command(), null, 0, failed);
@@ -176,9 +177,9 @@ final class NativeValidationScheduler implements AutoCloseable {
             if (!handedOff) synchronized (this) { due.entry().pending = false; }
         }
     }
-    private boolean enqueuePreparation(Due due, ValidationOperation operation) {
+    private boolean enqueuePreparation(Due due, Triggered triggered) {
         try {
-            preparations.execute(() -> runStage(due, operation));
+            preparations.execute(() -> runStage(due, triggered));
             return true;
         } catch (RejectedExecutionException full) {
             publish(due.entry(), due, ValidationScheduleObservations.State.FAILED,
@@ -186,10 +187,11 @@ final class NativeValidationScheduler implements AutoCloseable {
             return false;
         }
     }
-    private ValidationOperation fire(Due due) {
+    private Triggered fire(Due due) {
         if (skipLate(due, LATENESS)) return null;
         var task = due.entry().task;
         final long sequence;
+        ValidationOwner previous = null;
         // Only the operation identity crosses the queue. Never retain the saved definition there.
         try (var frame = resources.admitMetadata()) {
             frame.requireRetained(resources);
@@ -203,20 +205,32 @@ final class NativeValidationScheduler implements AutoCloseable {
             // This is only an early refusal. The original CONFIG transaction arbitrates the ticket again.
             if (watermark != null && watermark.lastDue() != null && !due.at().isAfter(watermark.lastDue())) return null;
             if (permission != null && permission.start().commandId().equals(due.command().toString())) return null;
-            if (permission != null && permission.phase() != ValidationTaskStore.Phase.CLOSED
-                    && coordinator.permissionOwnerLease(saved) != ValidationOperation.OwnerLease.NOT_LIVE) {
-                publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_BUSY, null, null);
-                return null;
+            if (permission != null && permission.phase() != ValidationTaskStore.Phase.CLOSED) {
+                if (!permission.start().task().equals(task)) return null;
+                previous = permission.start().run().owner();
             }
             sequence = mode.nextStartSequence();
         }
         require();
         if (skipLate(due, LATENESS)) return null;
-        return new ValidationOperation(coordinator.context(), task.pipelineId(), task.taskId(),
+        var operation = new ValidationOperation(coordinator.context(), task.pipelineId(), task.taskId(),
                 task.generation(), due.entry().revision, sequence, due.command());
+        return new Triggered(operation, previous);
     }
-    private void prepare(Due due, ValidationOperation operation) {
+    private void prepare(Due due, Triggered triggered) {
         if (skipLate(due, ADMISSION_WINDOW)) return;
+        // The trigger frame is already closed. Lease I/O uses its own paid response and
+        // cannot stall other triggers or carry a saved definition across the queue.
+        if (triggered.previous() != null) {
+            var lease = coordinator.scheduledOwnerLease(triggered.previous());
+            require();
+            if (skipLate(due, ADMISSION_WINDOW)) return;
+            if (lease != ValidationOperation.OwnerLease.NOT_LIVE) {
+                publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_BUSY, null, null);
+                return;
+            }
+        }
+        var operation = triggered.operation();
         try (var result = coordinator.startScheduled(operation, due.at().plus(ADMISSION_WINDOW))) {
             if (NativeValidationStartCoordinator.skippedLate(result)) {
                 publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_LATE, null, null);

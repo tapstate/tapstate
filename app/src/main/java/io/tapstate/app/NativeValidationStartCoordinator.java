@@ -88,6 +88,17 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         }catch(RuntimeException|Error failed){member.getUserContext().remove(BINDING,this);registryBudget.close();throw failed;}
     }
     Context context(){require();return context;}
+    OwnerLease scheduledOwnerLease(ValidationOwner previous) {
+        if (!context.cluster().equals(previous.clusterId())) return OwnerLease.UNKNOWN;
+        try (var scope = new ResponseScope()) {
+            return paid(scope, () -> {
+                require();
+                return observeOwner.apply(previous);
+            });
+        } catch (TapstateException unavailable) {
+            return OwnerLease.UNKNOWN;
+        }
+    }
     OwnerLease permissionOwnerLease(ValidationTaskStore.Snapshot saved){
         try(var scope=new ResponseScope()){return paid(scope,()->observePermissionOwner(saved, observeOwner));}
         catch(TapstateException unavailable){return OwnerLease.UNKNOWN;}

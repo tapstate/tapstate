@@ -146,9 +146,13 @@ class NativeValidationSchedulerIT {
             try {
                 assertThat(preparing.await(10, TimeUnit.SECONDS)).isTrue();
                 // A barrier behind both triggers must pass while the first native probe is still held.
-                var dispatch = (ThreadPoolExecutor) org.springframework.test.util.ReflectionTestUtils
-                        .getField(scheduler, "starts");
-                dispatch.submit(() -> true).get(5, TimeUnit.SECONDS);
+                Future<Boolean> barrier;
+                synchronized (scheduler) {
+                    var dispatch = (ThreadPoolExecutor) org.springframework.test.util.ReflectionTestUtils
+                            .getField(scheduler, "starts");
+                    barrier = dispatch.submit(() -> true);
+                }
+                assertThat(barrier.get(5, TimeUnit.SECONDS)).isTrue();
             } finally {
                 time.now.set(due.plusSeconds(elapsed));
                 release.countDown();
