@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import static com.mongodb.client.model.Projections.include;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.awaitility.Awaitility.await;
 
 import com.mongodb.client.MongoClients;
@@ -11,6 +12,7 @@ import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.alerting.AlarmKey;
 import io.tapstate.core.alerting.AlertSnapshot;
+import io.tapstate.core.alerting.BuiltinAlarmTypes;
 import io.tapstate.core.alerting.CacheRtt;
 import io.tapstate.spi.store.AlertNodeLifecycleStore;
 import io.tapstate.spi.store.CacheAuthScope;
@@ -117,23 +119,26 @@ class NativeNodeLifecycleIT {
         assertThat(SystemCollections.ALERT_NODE_LIFECYCLES.on(db).find())
                 .as("retained lifecycle rows %s", phase).containsExactlyInAnyOrderElementsOf(retainedRows);
 
-        // The bound runtime provisions this rule. Its configuration is covered by AlertEvaluationHostIT.
-        // Read all rule identities so a write under any other scope or ID still fails the lifecycle test.
-        var ruleId = new Document("authorityId", scope.authorityId())
-                .append("clusterId", scope.clusterId()).append("id", CacheRtt.DEFAULT_RULE_ID);
+        // The bound runtime provisions both defaults. Scan beyond the expected count to catch any extra rule.
+        var ruleScope = new Document("authorityId", scope.authorityId()).append("clusterId", scope.clusterId());
+        var cacheRuleId = new Document(ruleScope).append("id", CacheRtt.DEFAULT_RULE_ID);
+        var srsRuleId = new Document(ruleScope).append("id", "builtin-" + BuiltinAlarmTypes.SRS_LOG_GAP);
         var rules = SystemCollections.ALERT_RULES.on(db).find()
-                .projection(include("_id", "body.typeId", "incarnation")).limit(2).into(new ArrayList<>());
-        assertThat(rules).as("alert rule identities and types %s", phase).singleElement().satisfies(rule -> {
-            assertThat(rule.get("_id")).isEqualTo(ruleId);
-            assertThat(rule.get("body", Document.class)).isEqualTo(new Document("typeId", CacheRtt.TYPE));
-            assertThat(rule.getString("incarnation")).isNotBlank();
-        });
+                .projection(include("_id", "body.typeId", "incarnation")).limit(3).into(new ArrayList<>());
+        assertThat(rules).as("alert rule identities and types %s", phase)
+                .extracting(rule -> rule.get("_id"), rule -> rule.get("body"))
+                .containsExactlyInAnyOrder(tuple(cacheRuleId, new Document("typeId", CacheRtt.TYPE)),
+                        tuple(srsRuleId, new Document("typeId", BuiltinAlarmTypes.SRS_LOG_GAP)));
+        assertThat(rules).as("alert rule incarnations %s", phase)
+                .allSatisfy(rule -> assertThat(rule.getString("incarnation")).isNotBlank());
+        var cacheIncarnation = rules.stream().filter(rule -> cacheRuleId.equals(rule.get("_id")))
+                .findFirst().orElseThrow().getString("incarnation");
 
         // The independent sampler may record a healthy reading or a threshold breach that has not opened an episode.
         var cacheStateId = new Document("authorityId", scope.authorityId()).append("clusterId", scope.clusterId())
                 .append("resourceKind", "cluster-storage").append("resourceId", "cache")
                 .append("resourceIncarnation", cache.cacheIncarnation() + ":" + cache.bindingVersion())
-                .append("typeId", CacheRtt.TYPE).append("qualifier", rules.getFirst().getString("incarnation"));
+                .append("typeId", CacheRtt.TYPE).append("qualifier", cacheIncarnation);
         assertThat(SystemCollections.ALERT_INSTANCES.on(db).find()
                 .projection(include("_id", "status", "episodeSequence", "episodeNumber"))
                 .limit(2)).as("only an episode-free CACHE RTT evaluation may be stored %s", phase)
