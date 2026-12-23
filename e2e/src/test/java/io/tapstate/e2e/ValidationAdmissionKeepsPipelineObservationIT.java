@@ -364,7 +364,8 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                                     && ("BORN".equals(permission.get("phase")) || "CLOSED".equals(permission.get("phase")))));
             String report = path + "/reports/" + observation.get("run") + "?generation=" + task.get("taskGeneration") + "&sequence=1";
             var result = Await.answered("the delayed count report to close", WAIT, () ->
-                    Optional.of(request(http, endpoint, token, report, null)).filter(row -> Boolean.TRUE.equals(row.get("closed"))));
+                    Optional.of(request(http, endpoint, token, report, null))
+                            .filter(row -> Boolean.TRUE.equals(row.get("closed")) && row.get("terminal") != null));
             assertThat(result).containsEntry("terminal", "COMPLETED");
             assertThat((List<?>) result.get("mappings")).hasSize(1);
             assertThat((List<?>) result.get("tableFailures")).isEmpty();
