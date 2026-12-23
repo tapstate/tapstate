@@ -187,7 +187,7 @@ public final class PipelineDraftService {
     }
 
     public PipelineDraftMutation save(String pipelineId, long expectedRevision, PipelineDraft replacement) {
-        return saveOwned(pipelineId, expectedRevision, replacement, replacement.updatedBy()).mutation();
+        return saveOwned(pipelineId, expectedRevision, replacement, replacement.updatedBy(), true).mutation();
     }
 
     public PipelineDraftMutation save(String principal, String pipelineId, long expectedRevision,
@@ -197,12 +197,17 @@ public final class PipelineDraftService {
 
     public WriteResult saveDraft(String principal, String pipelineId, long expectedRevision,
             PipelineDraft replacement) {
+        return saveDraft(principal, pipelineId, expectedRevision, replacement, true);
+    }
+
+    public WriteResult saveDraft(String principal, String pipelineId, long expectedRevision,
+            PipelineDraft replacement, boolean settingsProvided) {
         return audited(ControlOperations.PIPELINE_DRAFT_REPLACE, principal, pipelineId,
-                () -> saveOwned(pipelineId, expectedRevision, replacement, principal));
+                () -> saveOwned(pipelineId, expectedRevision, replacement, principal, settingsProvided));
     }
 
     private WriteResult saveOwned(String pipelineId, long expectedRevision,
-            PipelineDraft replacement, String principal) {
+            PipelineDraft replacement, String principal, boolean settingsProvided) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(replacement, "replacement");
         PipelineDraft current = store.get(pipelineId).orElse(null);
@@ -221,7 +226,7 @@ public final class PipelineDraftService {
                 expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
                 replacement.graph(), replacement.wizard(), current.baseArtifactHash(),
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
-                Instant.now(clock), requirePrincipal(principal), replacement.settings());
+                Instant.now(clock), requirePrincipal(principal), editorSettings(current, replacement, settingsProvided));
         PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
         return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
     }
@@ -325,68 +330,126 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, candidate);
     }
 
+    public record ConfigurationCheck(Map<String, String> dependencyVersions, List<ConfigurationFinding> findings,
+            PipelineDraft.Settings settings) {}
+
+    public record ConfigurationFinding(ValidationDiagnostic diagnostic, String nodeId) {}
+
+    /** Checks the exact saved revision or a transient editor candidate against stored definitions. */
+    public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate) {
+        return checkConfiguration(pipelineId, revision, candidate, candidate != null && candidate.settings() != null);
+    }
+
+    public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate,
+            boolean settingsProvided) {
+        PipelineDraft draft = modelCandidate(pipelineId, revision, candidate, settingsProvided);
+        PipelineResource previous = requireMatchingExistingPipeline(draft);
+        PipelineResource definition = compilePreview(draft, previous).validationCopy();
+        if (validation == null) {
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
+        }
+        var checked = validation.checkDraftDefinition(definition, previous);
+        var findings = checked.findings().stream()
+                .map(diagnostic -> authoringFinding(draft, previous, diagnostic)).toList();
+        return new ConfigurationCheck(checked.dependencyVersions(), findings, draft.settings());
+    }
+
+    private static ConfigurationFinding authoringFinding(PipelineDraft draft, PipelineResource previous,
+            ValidationDiagnostic diagnostic) {
+        String nodeId = PipelineDraftCompiler.authoringNode(draft, previous, diagnostic);
+        if (draft.wizard() != null && nodeId != null && diagnostic.params().containsKey("step")) {
+            var params = new java.util.LinkedHashMap<>(diagnostic.params());
+            params.put("step", nodeId);
+            return new ConfigurationFinding(new ValidationDiagnostic(diagnostic.code(), params), nodeId);
+        }
+        return new ConfigurationFinding(diagnostic, nodeId);
+    }
+
     /** Reads the saved authoring revision once and applies the same candidate-mode and marker checks as preview. */
     public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate) {
+        return modelCandidate(id, revision, candidate, candidate != null && candidate.settings() != null);
+    }
+
+    public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate, boolean settingsProvided) {
         var saved = find(id).orElseThrow(() -> new TapstateException(PipelineDraftError.NOT_FOUND, Map.of("id", id), null));
         if (saved.revision() != revision || candidate != null && candidate.revision() != revision) {
             throw new TapstateException(PipelineDraftError.REVISION_CONFLICT, Map.of("id", id), null);
         }
-        if (candidate == null) return saved;
+        return candidate == null ? saved : transientDraft(saved, candidate, settingsProvided);
+    }
+
+    private static PipelineDraft transientDraft(PipelineDraft saved, PipelineDraft candidate, boolean settingsProvided) {
+        String id = saved.pipelineId();
         if (!id.equals(candidate.pipelineId()) || candidate.mode() != saved.mode()) {
             throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
         }
         validateNewWizardMarkers(saved.wizard(), candidate.wizard());
-        return new PipelineDraft(id, saved.schemaVersion(), revision, saved.mode(), candidate.name(), candidate.description(),
-                candidate.graph(), candidate.wizard(), saved.baseArtifactHash(), saved.publishedDraftRevision(),
-                saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(), saved.updatedBy(), candidate.settings());
+        var settings = editorSettings(saved, candidate, settingsProvided);
+        return new PipelineDraft(id, saved.schemaVersion(), saved.revision(), saved.mode(), candidate.name(),
+                candidate.description(), candidate.graph(), candidate.wizard(), saved.baseArtifactHash(),
+                saved.publishedDraftRevision(), saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(),
+                saved.updatedBy(), settings);
     }
 
-    /** Compiles an editor candidate in memory without saving a draft revision. */
+    private static PipelineDraft.Settings editorSettings(PipelineDraft saved, PipelineDraft candidate,
+            boolean settingsProvided) {
+        // Explicit null or {} drops saved settings. Normalization still honors a legacy wizard.readMode.
+        if (settingsProvided || saved.settings() == null) return candidate.settings();
+        var current = saved.settings();
+        var legacyMode = candidate.wizard() == null ? null : candidate.wizard().readMode();
+        return legacyMode == null ? current
+                : new PipelineDraft.Settings(legacyMode, current.startFrom(), current.sourceStartFrom());
+    }
+
+    /** Compiles an in-process proposal whose revision metadata is not a client precondition. */
     public PipelineResource previewCandidate(String pipelineId, PipelineDraft candidate) {
         Objects.requireNonNull(candidate, "candidate");
-        PipelineDraft current = store.get(Objects.requireNonNull(pipelineId, "pipelineId"))
-                .orElseThrow(() -> new TapstateException(
-                        PipelineDraftError.NOT_FOUND, java.util.Map.of("id", pipelineId), null));
-        if (!pipelineId.equals(candidate.pipelineId()) || current.mode() != candidate.mode()) {
-            throw new TapstateException(PipelineDraftError.MODE_CONFLICT,
-                    java.util.Map.of("id", pipelineId), null);
-        }
-        validateNewWizardMarkers(current.wizard(), candidate.wizard());
-        PipelineDraft transientDraft = new PipelineDraft(pipelineId, current.schemaVersion(),
-                current.revision(), current.mode(), candidate.name(), candidate.description(),
-                candidate.graph(), candidate.wizard(), current.baseArtifactHash(),
-                current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
-                current.updatedAt(), current.updatedBy(), candidate.settings());
+        var saved = find(pipelineId).orElseThrow(() -> new TapstateException(
+                PipelineDraftError.NOT_FOUND, Map.of("id", pipelineId), null));
+        return previewTransient(transientDraft(saved, candidate, true));
+    }
+
+    /** Checks the requested revision before inheriting any saved settings for an editor preview. */
+    public PipelineResource previewCandidate(String pipelineId, long revision, PipelineDraft candidate,
+            boolean settingsProvided) {
+        Objects.requireNonNull(candidate, "candidate");
+        return previewTransient(modelCandidate(pipelineId, revision, candidate, settingsProvided));
+    }
+
+    private PipelineResource previewTransient(PipelineDraft transientDraft) {
         PipelineResource existing = requireMatchingExistingPipeline(transientDraft);
-        if (candidate.mode() == PipelineDraft.Mode.WIZARD && candidate.wizard() != null
-                && (candidate.wizard().output() == null || !hasDestination(candidate.wizard().output()))) {
-            try {
-                PipelineResource partial = compiler.compileCandidate(transientDraft, existing);
-                PipelineResource validationCandidate = withTemporaryValidationView(partial, candidate);
-                parser.parse(writer.write(validationCandidate));
-                validateAndPrepare(pipelineId, validationCandidate);
-                return partial;
-            } catch (DslException | IllegalArgumentException error) {
-                throw new TapstateException(PipelineDraftError.INVALID,
-                        java.util.Map.of("id", pipelineId, REASON, error.getMessage() == null
-                                ? "candidate cannot be compiled" : error.getMessage()), error);
-            }
-        }
-        return validateAndPrepare(pipelineId, compile(pipelineId, transientDraft, existing));
+        var preview = compilePreview(transientDraft, existing);
+        var prepared = validateAndPrepare(transientDraft.pipelineId(), preview.validationCopy());
+        return preview.partial() == null ? prepared : preview.partial();
     }
 
     private static final String TABLE = "table";
 
-    private static boolean hasDestination(PipelineDraft.Output output) {
-        Object source = output.config().get("sourceId");
-        Object table = output.config().get(TABLE);
-        return source instanceof String s && !s.isBlank() && table instanceof String t && !t.isBlank();
+    private record PreviewDefinition(PipelineResource validationCopy, PipelineResource partial) {}
+
+    private PreviewDefinition compilePreview(PipelineDraft draft, PipelineResource existing) {
+        if (draft.mode() != PipelineDraft.Mode.WIZARD || draft.wizard() == null
+                || !PipelineDraftCompiler.isIncompleteWizardOutput(draft.wizard().output())) {
+            return new PreviewDefinition(compile(draft.pipelineId(), draft, existing), null);
+        }
+        try {
+            var partial = compiler.compileCandidate(draft, existing);
+            var validationCopy = withTemporaryValidationView(partial, draft);
+            parser.parse(writer.write(validationCopy));
+            return new PreviewDefinition(validationCopy, partial);
+        } catch (DslException | IllegalArgumentException error) {
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", draft.pipelineId(), REASON, error.getMessage() == null
+                            ? "candidate cannot be compiled" : error.getMessage()), error);
+        }
     }
 
     private static PipelineResource withTemporaryValidationView(
             PipelineResource candidate, PipelineDraft draft) {
+        // A wizard without compiled steps has only the root input. Use its compiled binding.
         String upstream = candidate.transforms() == null || candidate.transforms().isEmpty()
-                ? draft.wizard().root().sourceId() + "." + draft.wizard().root().table()
+                ? candidate.sources().getFirst().binding() + "." + draft.wizard().root().table()
                 : candidate.transforms().getLast().id();
         boolean hasAggregate = candidate.transforms() != null && candidate.transforms().stream()
                 .anyMatch(step -> step instanceof Step.Inline inline
@@ -537,9 +600,7 @@ public final class PipelineDraftService {
             parser.parse(writer.write(candidate));
             return candidate;
         } catch (DslException diagnostic) {
-            String reason = validationReason(new ValidationDiagnostic(diagnostic.code().code(), diagnostic.args()));
-            throw new TapstateException(PipelineDraftError.INVALID,
-                    java.util.Map.of("id", pipelineId, REASON, reason), diagnostic);
+            throw invalidDefinition(pipelineId, diagnostic);
         } catch (IllegalArgumentException error) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     java.util.Map.of("id", pipelineId,
@@ -581,10 +642,13 @@ public final class PipelineDraftService {
         try {
             return (PipelineResource) validation.prepareTyped(candidate);
         } catch (TapstateException error) {
-            String reason = validationReason(new ValidationDiagnostic(error.code().code(), error.args()));
-            throw new TapstateException(PipelineDraftError.INVALID,
-                    java.util.Map.of("id", pipelineId, REASON, reason), error);
+            throw invalidDefinition(pipelineId, error);
         }
+    }
+
+    static TapstateException invalidDefinition(String pipelineId, TapstateException error) {
+        String reason = validationReason(new ValidationDiagnostic(error.code().code(), error.args()));
+        return new TapstateException(PipelineDraftError.INVALID, Map.of("id", pipelineId, REASON, reason), error);
     }
 
     private static final List<String> NEST_REASON_CONTEXT_KEYS = List.of(
