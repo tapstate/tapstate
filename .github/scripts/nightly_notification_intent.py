@@ -7,8 +7,10 @@ import os
 import re
 import subprocess
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from time import monotonic, sleep
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -20,6 +22,9 @@ import nightly_delivery as delivery
 
 
 BASIC_WEBHOOK_RECEIPTS = 'nightly-control/basic-webhook-accepted'
+TRANSPORT_CLAIM_PROTOCOL = 'claim-before-post'
+FEISHU_RATE_LIMIT_CODES = {11232, 99991400}
+MAX_WEBHOOK_REPLY_BYTES = 32 * 1024
 
 
 def result(lane, run, batch_id, sha, conclusion):
@@ -222,6 +227,46 @@ def prepare_group(repo, message, terminal, scope, *, counts_path=None, reconcile
     return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps))
 
 
+def webhook_code(response):
+    raw = response.read(MAX_WEBHOOK_REPLY_BYTES + 1)
+    if len(raw) > MAX_WEBHOOK_REPLY_BYTES:
+        raise ValueError('The scheduled Basic group webhook response exceeds the reply limit')
+    acknowledgement = json.loads(raw)
+    code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
+    if type(code) is not int:
+        raise ValueError('The scheduled Basic group webhook returned an ambiguous response')
+    return code
+
+
+def post_group(request):
+    try:
+        with urlopen(request, timeout=20) as response:
+            return webhook_code(response)
+    except HTTPError as error:
+        with error:
+            if error.code != 429:
+                raise
+            code = webhook_code(error)
+            if code not in FEISHU_RATE_LIMIT_CODES:
+                raise
+            return code
+
+
+def claim_transport(repo, key, digest, sha):
+    claim_name = key + '-started'
+    claim = {'transmission': uuid4().hex, 'text_sha256': digest}
+    try:
+        saved = batch.publish(repo, claim_name, claim, sha)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A lost write response is safe to recover only for this process's exact claim.
+        saved = batch.record(repo, claim_name)
+        if saved is None:
+            raise
+    if saved[1] != sha or saved[0].get('text_sha256') != digest:
+        raise ValueError('Basic transport claim does not match its reservation')
+    return saved == (claim, sha)
+
+
 def send_group(repo, message, sha, webhook):
     marker = f"nightly-control/delivery/{message['key']}"
     digest = message['text_sha256']
@@ -236,10 +281,13 @@ def send_group(repo, message, sha, webhook):
             return canonical
         rejected = batch.record(repo, key + '-rejected')
         if rejected is None:
-            # An acknowledged or ambiguous request cannot be retransmitted safely.
             if batch.record(repo, key + '-accepted') == ({'text_sha256': digest}, sha):
                 batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
                 return canonical
+            if (saved[0].get('transport_protocol') == TRANSPORT_CLAIM_PROTOCOL
+                    and batch.record(repo, key + '-started') is None):
+                break
+            # Legacy reservations and claimed sends may already have reached the webhook.
             raise ValueError('Basic group delivery is unresolved; confirm the recipient inbox before retry')
         if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
             raise ValueError('Basic report rejection does not match its reservation')
@@ -249,21 +297,21 @@ def send_group(repo, message, sha, webhook):
     if not webhook:
         raise ValueError('The scheduled Basic group webhook is not configured')
     reservation = {'transmission': uuid4().hex, 'run_id': message['results']['basic']['run_id'],
-                   'text_sha256': digest}
+                   'text_sha256': digest, 'transport_protocol': TRANSPORT_CLAIM_PROTOCOL}
     if 'card' in message:
         reservation['card'] = message['card']
         payload = {'msg_type': 'interactive', 'card': message['card']}
     else:
         payload = {'msg_type': 'text', 'content': {'text': message['text']}}
-    saved = batch.publish(repo, key, reservation, sha)
-    if saved != (reservation, sha):
-        return reserved_group_message(message, saved, repo=repo)
     request = Request(webhook, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
-    with urlopen(request, timeout=20) as response:
-        acknowledgement = json.load(response)
-    code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
-    if type(code) is not int:
-        raise ValueError('The scheduled Basic group webhook returned an ambiguous response')
+    if saved is None:
+        saved = batch.publish(repo, key, reservation, sha)
+    canonical = reserved_group_message(message, saved, repo=repo)
+    if canonical != message or saved[0].get('transport_protocol') != TRANSPORT_CLAIM_PROTOCOL:
+        return canonical
+    if not claim_transport(repo, key, digest, sha):
+        return canonical
+    code = post_group(request)
     if code != 0:
         batch.publish(repo, key + '-rejected', {'text_sha256': digest, 'code': code}, sha)
         raise ValueError(f'Feishu rejected the scheduled Basic group webhook: {code}')
@@ -295,6 +343,12 @@ def confirm_group_readback(repo, message, receipt):
             raise ValueError('Basic group readback and reservation disagree')
         if batch.record(repo, key + '-rejected') is not None:
             continue
+        if value.get('transport_protocol') == TRANSPORT_CLAIM_PROTOCOL:
+            started = batch.record(repo, key + '-started')
+            if started is None:
+                continue
+            if started[1] != sha or started[0].get('text_sha256') != digest:
+                raise ValueError('Basic group readback and transport claim disagree')
         if batch.publish(repo, key + '-accepted', *expected) != expected:
             raise ValueError('Basic group readback conflicts with a stored acknowledgement')
         if batch.publish(repo, accepted_marker, *expected) != expected:
@@ -330,7 +384,7 @@ def reconcile_group(repo, event, webhook, destinations, now):
                                             'basic', destinations, reconcile=True, deadline=deadline, admitted=observed)
             for message in messages:
                 send_group(repo, message, message['results']['basic']['tested_sha'], webhook)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
+        except (HTTPException, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'::warning::Nightly {slot} Basic group delivery deferred: {type(error).__name__}')
             errors.append(slot)
     if errors:

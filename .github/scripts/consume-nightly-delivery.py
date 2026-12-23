@@ -60,9 +60,15 @@ def validated_intents(repo, run_id, branch, errors=None):
             and run.get('id') == run_id and head_repository.get('full_name') == repo):
         # When no batch acquired ownership, the alert links to its scheduled coordinator.
         for slot in sorted(batch.recorded_slots(repo, batch.EXHAUSTED)):
-            message = exhausted_group_message(repo, slot, aliases, readback_run=run_id)
+            try:
+                message = exhausted_group_message(repo, slot, aliases, readback_run=run_id)
+            except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+                errors.append(f'{slot} basic: {type(error).__name__}')
+                continue
             if message is not None:
                 yield message
+        if own_errors and errors:
+            raise ValueError('Nightly lane evidence requires attention: ' + ', '.join(errors))
         return
     if (run.get('path', '').split('@', 1)[0] != BATCH_WORKFLOW
             or run.get('head_branch') != branch or run.get('event') != 'workflow_dispatch'
@@ -322,7 +328,7 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--send', action='store_true')
     action.add_argument('--confirm-basic-receipt', action='store_true',
-                        help='Verify one Basic inbox message and settle its existing GitHub reservation')
+                        help='Verify each Basic inbox message for the run and settle its existing GitHub reservation')
     args = parser.parse_args()
     if (args.send or args.confirm_basic_receipt) and args.ledger is None:
         parser.error('Delivery and reconciliation require a persistent --ledger')
@@ -337,8 +343,8 @@ def main():
             messages = list(validated_intents(args.repo, run, args.branch, errors))
             if args.confirm_basic_receipt:
                 group = [message for message in messages if message['lane'] == 'basic']
-                if len(group) != 1:
-                    raise ValueError('Cannot establish one scheduled Basic report for the selected run')
+                if not group or len({message['batch_id'] for message in group}) != len(group):
+                    raise ValueError('Cannot establish unique scheduled Basic reports for the selected run')
                 dispatch(args, group)
             elif args.send:
                 dispatch(args, messages)
