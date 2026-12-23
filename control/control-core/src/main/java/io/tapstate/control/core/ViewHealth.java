@@ -12,12 +12,15 @@ public final class ViewHealth {
     private ViewHealth() {}
 
     public record Result(String state, String task, List<String> choices, boolean truncated,
-                         String attempt, List<Run> history) {}
+                         String attempt, List<Run> history, List<Delivery> cdcDelivery) {}
+
+    public record Delivery(String at, String samples, Double averageMillis) {}
+    public record Confirmation(String from, String through, String checkedRoots, String differentRoots) {}
 
     public record Run(ValidationReportService.Reference reference, String method, String revision,
                       String terminal, String stopReason, ValidationReportService.Window window,
                       String scope, String mapping, String sourceCount, String targetCount,
-                      String retainedObservations) {}
+                      String retainedObservations, Confirmation confirmation) {}
 
     static Result read(ViewCatalogService.HealthTarget target, ValidationTaskStore tasks,
                        ValidationReports reports, String selected) {
@@ -31,7 +34,7 @@ public final class ViewHealth {
         if (candidate.isEmpty()) {
             String state = selected != null ? "TASK_UNAVAILABLE" : truncated ? "PARTIAL_INVENTORY"
                     : page.total() == 0 ? "NOT_CONFIGURED" : "NOT_COVERED";
-            return new Result(state, null, choices, truncated, null, List.of());
+            return new Result(state, null, choices, truncated, null, List.of(), target.delivery());
         }
         var task = candidate.get();
         var identity = task.task();
@@ -44,12 +47,12 @@ public final class ViewHealth {
         var current = tasks.inputs(identity, task.revision());
         if (current.isEmpty() || !current.get().task().comparison().equals(task.comparison())
                 || !current.get().task().full().equals(task.full())) {
-            return new Result("DEFINITION_CHANGED", id, choices, truncated, null, history);
+            return new Result("DEFINITION_CHANGED", id, choices, truncated, null, history, target.delivery());
         }
         var permission = task.full().permission();
         if (permission == null) {
             return new Result(task.incremental().permission() == null ? "NOT_RUN" : "INCREMENTAL_ONLY",
-                    id, choices, truncated, null, history);
+                    id, choices, truncated, null, history, target.delivery());
         }
         var start = permission.start();
         var run = start.run().runId();
@@ -60,7 +63,7 @@ public final class ViewHealth {
             state = "REPORT_UNAVAILABLE";
         } else if (start.configurationRevision() != task.revision()) state = "DEFINITION_CHANGED";
         else state = history.getFirst().scope();
-        return new Result(state, id, choices, truncated, run, history);
+        return new Result(state, id, choices, truncated, run, history, target.delivery());
     }
 
     private static boolean covers(ViewCatalogService.HealthTarget target, ValidationTaskSpec spec) {
@@ -82,10 +85,13 @@ public final class ViewHealth {
                 && c.outputId().equals(target.element())).findFirst().orElse(null);
         // A retained count is an observation index size, never a confirmed discrepancy count.
         boolean scoped = mapping != null && spec.method() != ValidationMethod.COUNT && spec.task().mappings().size() == 1;
+        var proof = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.confirmation() : null;
         return new Run(ValidationReportService.reference(row.reference()), spec.method().name(),
                 Long.toString(spec.task().mappingRevision()), row.terminal() == null ? null : row.terminal().name(),
                 row.stopReason() == null ? null : row.stopReason().name(), ValidationReportService.window(row.window()),
                 binding.state().name(), mapping, count == null ? null : Long.toString(count.sourceCount()),
-                count == null ? null : Long.toString(count.targetCount()), scoped ? Long.toString(row.rootCount()) : null);
+                count == null ? null : Long.toString(count.targetCount()), scoped ? Long.toString(row.rootCount()) : null,
+                proof == null ? null : new Confirmation(proof.from().toString(), proof.through().toString(),
+                        Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots())));
     }
 }

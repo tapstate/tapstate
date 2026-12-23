@@ -34,6 +34,7 @@ public final class ViewCatalogService {
     private final DataBrowserService browser;
     private final PipelineOutputNames outputs;
     private final Clock clock;
+    private final java.util.function.Function<String,List<ViewHealth.Delivery>> deliveries;
 
     public ViewCatalogService(ArtifactQueryService artifacts, PipelineObservationQueryService observations,
             DataBrowserService browser, PipelineOutputNames outputs) {
@@ -42,6 +43,13 @@ public final class ViewCatalogService {
 
     public ViewCatalogService(ArtifactQueryService artifacts, PipelineObservationQueryService observations,
             DataBrowserService browser, PipelineOutputNames outputs, Clock clock) {
+        this(artifacts, observations, browser, outputs, clock, id -> List.of());
+    }
+
+    public ViewCatalogService(ArtifactQueryService artifacts, PipelineObservationQueryService observations,
+            DataBrowserService browser, PipelineOutputNames outputs, Clock clock,
+            java.util.function.Function<String,List<ViewHealth.Delivery>> deliveries) {
+        this.deliveries = Objects.requireNonNull(deliveries);
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         this.observations = Objects.requireNonNull(observations, "observations");
         this.browser = Objects.requireNonNull(browser, "browser");
@@ -60,7 +68,9 @@ public final class ViewCatalogService {
         }
     }
 
-    public record HealthTarget(ViewCatalogItem view, String element) {}
+    public record HealthTarget(ViewCatalogItem view, String element, List<ViewHealth.Delivery> delivery) {
+        public HealthTarget(ViewCatalogItem view, String element) { this(view, element, List.of()); }
+    }
 
     /** Resolve the opaque catalog id from stored names. Never fetch collection stats or sample rows. */
     public Optional<HealthTarget> healthTarget(String pipelineId, String viewId) {
@@ -68,7 +78,8 @@ public final class ViewCatalogService {
         java.util.function.Function<String, Optional<Resource>> lookup = id -> cache.computeIfAbsent(id,
                 key -> artifacts.getResource(key).map(StoredResource::resource));
         if (!(lookup.apply(pipelineId).orElse(null) instanceof PipelineResource pipeline)) return Optional.empty();
-        var names = outputs.forArtifactPage(lookup).apply(pipeline);
+        var description = outputs.forCatalog(Map.of(pipelineId, pipeline), lookup).apply(pipeline);
+        var names = description.names();
         var matches = names.outputs().stream()
                 .filter(output -> (pipeline.id() + ":" + output.identity()).equals(viewId)).toList();
         if (matches.size() != 1) return Optional.empty();
@@ -76,8 +87,17 @@ public final class ViewCatalogService {
         var store = lookup.apply(output.connection()).orElse(null);
         var location = new ViewCatalogItem.Location(output.connection(),
                 store instanceof SourceResource source ? database(source) : null, output.table());
+        boolean direct = names.outputs().size() == 1 && names.unresolved().isEmpty()
+                && pipeline.sources().size() == 1 && pipeline.view() == null
+                && (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                && pipeline.serve() instanceof io.tapstate.core.model.ServeBlock.Inline serve
+                && serve.sync() != null && serve.sync().size() == 1 && (serve.push() == null || serve.push().isEmpty())
+                && store instanceof SourceResource sink && Set.of("mongodb", "mongodb-atlas").contains(sink.connector())
+                && lookup.apply(pipeline.sources().getFirst().id()).orElse(null) instanceof SourceResource input
+                && Set.of("mysql", "postgres", "postgresql").contains(input.connector())
+                && description.inputs().getOrDefault(output.identity(), Set.of()).size() == 1;
         return Optional.of(new HealthTarget(new ViewCatalogItem(viewId, output.kind(), location,
-                pipeline.id(), null, null, null, null), output.element()));
+                pipeline.id(), null, null, null, null), output.element(), direct ? deliveries.apply(pipelineId) : List.of()));
     }
 
     public Catalog catalog() {

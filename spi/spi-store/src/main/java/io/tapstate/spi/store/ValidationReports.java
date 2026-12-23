@@ -34,10 +34,32 @@ public interface ValidationReports {
             if(rootCount<0||retainedBytes<0||countedTables<0||mismatchedTables<0||mismatchedTables>countedTables
                     ||terminal!=null&&(!closed||!terminal.terminal()||terminalKnownAt==null))throw invalid("report.summary");}
     }
+    /** Original, complete comparison while both committed images were stable. Never inferred from samples. */
+    record Confirmation(Instant from, Instant through, long checkedRoots, long differentRoots) {
+        public Confirmation {
+            if (from == null || through == null || through.isBefore(from)
+                    || differentRoots < 0 || checkedRoots < differentRoots) throw invalid("report.confirmation");
+        }
+        public boolean applies(ValidationRunSpec spec, ValidationRunState state, ValidationReportMetadata.Window window) {
+            return state == ValidationRunState.COMPLETED && spec.mode() == ValidationMode.FULL
+                    && spec.method() == ValidationMethod.FULL_COLUMN && spec.task().mappings().size() == 1
+                    && spec.task().mappings().getFirst().operator() == null
+                    && spec.task().mappings().getFirst().outputKind() == ValidationTaskSpec.OutputKind.SYNC
+                    && window != null && window.finishedAt() != null
+                    && !from.isBefore(window.startedAt()) && !through.isAfter(window.finishedAt());
+        }
+    }
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
             long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
-            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds){
+            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Confirmation confirmation){
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,
+                    counts,tableFailures,stopReason,generatedRootIds,null);
+        }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
@@ -57,6 +79,9 @@ public interface ValidationReports {
             this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,List.of());
         }
         public Snapshot{
+            if (confirmation != null && (!confirmation.applies(specification,terminal,window)
+                    || confirmation.differentRoots() != rootCount || !tableFailures.isEmpty() || failure != null
+                    || stopReason != null || !counts.isEmpty())) throw invalid("report.confirmationScope");
             generatedRootIds = Set.copyOf(generatedRootIds);
             Objects.requireNonNull(admission);Objects.requireNonNull(specification);counts=List.copyOf(counts);tableFailures=List.copyOf(tableFailures);
             if(!admission.run().specHash().equals(specification.fingerprint())||rootCount<0||retainedBytes<0
@@ -80,7 +105,11 @@ public interface ValidationReports {
      * claim. CONFIG verifies its exact sealed report identity; this cannot reopen publication or birth.
      */
     record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
-                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds){
+                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Confirmation confirmation){
+        public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure, Set<String> generatedRootIds) {
+            this(known,knownAt,window,failure,generatedRootIds,null);
+        }
         public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                               ValidationReportMetadata.Failure failure) {
             this(known,knownAt,window,failure,Set.of());

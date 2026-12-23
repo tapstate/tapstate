@@ -1143,8 +1143,19 @@ class ControlPlaneConfiguration {
     @Bean
     ViewCatalogService viewCatalogService(ArtifactQueryService artifacts,
             PipelineObservationQueryService observations, DataBrowserService browser,
-            PipelineOutputNames outputNames) {
-        return new ViewCatalogService(artifacts, observations, browser, outputNames);
+            PipelineOutputNames outputNames, StorePort store, MetricsHistoryProperties history, Clock clock,
+            ObjectProvider<HazelcastInstance> members) {
+        var delivery = new io.tapstate.control.core.ViewDeliveryHistory(store.rateHistory(), clock,
+                history.getSampleInterval(), pipeline -> {
+                    var member = members.getIfAvailable();
+                    if (member == null) return null;
+                    var job = member.getJet().getJob(pipeline);
+                    if (job == null || job.getStatus() != com.hazelcast.jet.core.JobStatus.RUNNING) return null;
+                    var id = io.tapstate.runtime.engine.JetLiveExecution.current(member, job.getId());
+                    return id.isPresent() ? new io.tapstate.core.lifecycle.RateSample.StartupEvidence(
+                            job.getId(), id.getAsLong(), null) : null;
+                });
+        return new ViewCatalogService(artifacts, observations, browser, outputNames, clock, delivery);
     }
 
     @Bean

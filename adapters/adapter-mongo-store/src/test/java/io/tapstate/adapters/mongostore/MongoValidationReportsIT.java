@@ -183,6 +183,35 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void directProofSurvivesHistoryReplayWithoutAnOperatorPermit() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var original = open(f, create.task(), "direct");
+            var status = retire(original, ValidationRunState.COMPLETED);
+            var reports = original.reservation().access().reports();
+            var ref = reference(original.reservation().start());
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(2));
+            var known = Instant.EPOCH.plusSeconds(3);
+            var history = new ValidationReports.TerminalMirror(status, known, null, null);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
+            var proof = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 2, 0);
+            var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), proof);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var conflicting = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 5, 0);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, window, null, Set.of(), conflicting)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.conflictingConfirmation"));
+            assertThat(reports.find(ref).orElseThrow().confirmation()).isEqualTo(proof);
+        }
+    }
+
     @Test void theOriginalReaderCanSupplyGeneratedIdEvidenceAfterHistoryMirrorsTheStatus() throws Exception {
         try (var f = new MongoValidationTaskStoreIT.Fixture()) {
             var proposal = f.create(rowComparison(f));
