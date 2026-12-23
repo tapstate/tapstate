@@ -19,7 +19,7 @@ public final class WriteTableWitness {
         String writer = ProcessHandle.current().pid() + "/" + java.util.UUID.randomUUID();
         var sequence = new java.util.concurrent.atomic.AtomicLong();
         return (context, events, table, consumer) -> {
-            if (!java.util.Set.of("roots", "cases", "customers").contains(table.getId())) {
+            if (!java.util.Set.of("roots", "cases", "customers", "cpi_case").contains(table.getId())) {
                 delegate.writeRecord(context, events, table, consumer);
                 return;
             }

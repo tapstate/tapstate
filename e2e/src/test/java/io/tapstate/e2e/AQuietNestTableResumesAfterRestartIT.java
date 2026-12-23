@@ -286,7 +286,11 @@ class AQuietNestTableResumesAfterRestartIT {
     @ValueSource(ints = {2, 3, 4})
     void oneExplicitClearRebuildsLegacyStateAndResumesTheNewGeneration(int format, @TempDir Path plugins) throws Exception {
         String uri = SharedMongo.replicaSetUrl("nest_upgrade_input_" + format);
-        String previous = format == 3 ? System.getProperty("tapstate.e2e.nest-predecessor-jar") : null;
+        String previous = switch (format) {
+            case 3 -> System.getProperty("tapstate.e2e.nest-predecessor-jar");
+            case 4 -> System.getProperty("tapstate.e2e.nest-interim-jar");
+            default -> null;
+        };
         var input = EndpointAddress.uri(uri);
         try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
                 var documents = new NativeSrsDocuments(storage); var client = MongoClients.create(storage.cacheUri())) {
@@ -351,22 +355,30 @@ class AQuietNestTableResumesAfterRestartIT {
                 }
                 var legacy = states.find(oldId).first();
                 assertThat(legacy).containsEntry("formatVersion", format);
+                if (previous != null) assertThat(legacy.get("state", Document.class).toJson()).contains("before");
+                var keptState = states.find().into(new java.util.ArrayList<>());
+                var keptTarget = mongo.documents(target, VIEW);
                 System.out.println("Nest upgrade format=" + format + " predecessor=" + (previous != null));
                 var retained = documents.consumerOffset(chain, consumer);
                 var expected = io.tapstate.spi.store.IoError.NEST_STATE_REBUILD_REQUIRED.code();
-                var checks = control.sourceResponse("GET", "/api/pipelines/" + PIPELINE + "/start-checks", null, null);
-                assertThat(checks.statusCode()).isEqualTo(409);
-                assertThat(checks.body()).contains(expected, PIPELINE, "solution", "stop " + PIPELINE, "start " + PIPELINE);
-                var refused = control.start(PIPELINE, List.of(), null);
-                assertThat(refused.status()).isEqualTo(409);
-                assertThat(refused.body()).containsEntry("code", expected);
-                assertThat(refused.body().get("solution").toString())
-                        .containsSubsequence("stop " + PIPELINE, "--keep-state", "start " + PIPELINE);
-                assertThat(control.contentHash(PIPELINE)).isEqualTo(published);
-                assertThat(states.find(oldId).first()).isEqualTo(legacy);
-                assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(retained);
-                assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
-                assertThat(items(mongo, target)).containsExactly("two");
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    var checks = control.sourceResponse("GET", "/api/pipelines/" + PIPELINE + "/start-checks", null, null);
+                    assertThat(checks.statusCode()).isEqualTo(409);
+                    assertThat(checks.body()).contains(expected, PIPELINE, "solution", "stop " + PIPELINE, "start " + PIPELINE);
+                    var refused = control.start(PIPELINE, List.of(), null);
+                    assertThat(refused.status()).isEqualTo(409);
+                    assertThat(refused.body()).containsEntry("code", expected);
+                    assertThat(refused.body().get("solution").toString())
+                            .containsSubsequence("stop " + PIPELINE, "--keep-state", "start " + PIPELINE);
+                    assertThat(control.contentHash(PIPELINE)).isEqualTo(published);
+                    assertThat(states.find(oldId).first()).isEqualTo(legacy);
+                    assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(retained);
+                    assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
+                    assertThat(items(mongo, target)).containsExactly("two");
+                    assertThat(states.find().into(new java.util.ArrayList<>()))
+                            .containsExactlyInAnyOrderElementsOf(keptState);
+                    assertThat(mongo.documents(target, VIEW)).containsExactlyInAnyOrderElementsOf(keptTarget);
+                }
 
                 control.stop(PIPELINE, true);
                 Await.until("the requested clear to publish a new generation", WAIT,
@@ -397,8 +409,12 @@ class AQuietNestTableResumesAfterRestartIT {
                         () -> progress.countDocuments(new Document("_id.scope.stateGeneration", rebuilt)
                                 .append("registered", 1L).append("settled", 1L)) == 1,
                         () -> control.failure(PIPELINE).toString());
-                assertThat(states.find(new Document("state.kind", "root").append("_id.placement.scope.stateGeneration", rebuilt)).first())
-                        .containsEntry("formatVersion", 5);
+                var newRoot = states.find(new Document("state.kind", "root")
+                        .append("_id.placement.scope.stateGeneration", rebuilt)).first();
+                assertThat(newRoot).containsEntry("formatVersion", 5);
+                assertThat(newRoot.get("state", Document.class).toJson()).doesNotContain("rebuilt", "two", "before");
+                assertThat(newRoot.get("state", Document.class).get("payload", Document.class))
+                        .containsEntry("rootKeyOnly", true);
                 assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
                 assertThat(control.artifact(PIPELINE).orElseThrow().canonicalForm()).contains("arrayKey");
                 mongo.update(input, QUIET, Map.of("id", 42), Map.of("sku", "three"));

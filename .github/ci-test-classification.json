@@ -3094,6 +3094,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestHpiReplicaIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Compare PostgreSQL hospital changes with shared replicas and every affected case across restart."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestSharedSubtreeIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Shared patient subtrees follow changes and cold restarts with independent SQL totals."
