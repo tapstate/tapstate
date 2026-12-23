@@ -333,7 +333,7 @@ public final class PipelineDraftService {
     public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate) {
         PipelineDraft draft = modelCandidate(pipelineId, revision, candidate);
         PipelineResource previous = requireMatchingExistingPipeline(draft);
-        PipelineResource definition = compile(pipelineId, draft, previous);
+        PipelineResource definition = compilePreview(draft, previous).validationCopy();
         if (validation == null) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
@@ -377,29 +377,30 @@ public final class PipelineDraftService {
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
                 current.updatedAt(), current.updatedBy(), candidate.settings());
         PipelineResource existing = requireMatchingExistingPipeline(transientDraft);
-        if (candidate.mode() == PipelineDraft.Mode.WIZARD && candidate.wizard() != null
-                && (candidate.wizard().output() == null || !hasDestination(candidate.wizard().output()))) {
-            try {
-                PipelineResource partial = compiler.compileCandidate(transientDraft, existing);
-                PipelineResource validationCandidate = withTemporaryValidationView(partial, candidate);
-                parser.parse(writer.write(validationCandidate));
-                validateAndPrepare(pipelineId, validationCandidate);
-                return partial;
-            } catch (DslException | IllegalArgumentException error) {
-                throw new TapstateException(PipelineDraftError.INVALID,
-                        java.util.Map.of("id", pipelineId, REASON, error.getMessage() == null
-                                ? "candidate cannot be compiled" : error.getMessage()), error);
-            }
-        }
-        return validateAndPrepare(pipelineId, compile(pipelineId, transientDraft, existing));
+        var preview = compilePreview(transientDraft, existing);
+        var prepared = validateAndPrepare(pipelineId, preview.validationCopy());
+        return preview.partial() == null ? prepared : preview.partial();
     }
 
     private static final String TABLE = "table";
 
-    private static boolean hasDestination(PipelineDraft.Output output) {
-        Object source = output.config().get("sourceId");
-        Object table = output.config().get(TABLE);
-        return source instanceof String s && !s.isBlank() && table instanceof String t && !t.isBlank();
+    private record PreviewDefinition(PipelineResource validationCopy, PipelineResource partial) {}
+
+    private PreviewDefinition compilePreview(PipelineDraft draft, PipelineResource existing) {
+        if (draft.mode() != PipelineDraft.Mode.WIZARD || draft.wizard() == null
+                || !PipelineDraftCompiler.isIncompleteWizardOutput(draft.wizard().output())) {
+            return new PreviewDefinition(compile(draft.pipelineId(), draft, existing), null);
+        }
+        try {
+            var partial = compiler.compileCandidate(draft, existing);
+            var validationCopy = withTemporaryValidationView(partial, draft);
+            parser.parse(writer.write(validationCopy));
+            return new PreviewDefinition(validationCopy, partial);
+        } catch (DslException | IllegalArgumentException error) {
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", draft.pipelineId(), REASON, error.getMessage() == null
+                            ? "candidate cannot be compiled" : error.getMessage()), error);
+        }
     }
 
     private static PipelineResource withTemporaryValidationView(
@@ -556,9 +557,7 @@ public final class PipelineDraftService {
             parser.parse(writer.write(candidate));
             return candidate;
         } catch (DslException diagnostic) {
-            String reason = validationReason(new ValidationDiagnostic(diagnostic.code().code(), diagnostic.args()));
-            throw new TapstateException(PipelineDraftError.INVALID,
-                    java.util.Map.of("id", pipelineId, REASON, reason), diagnostic);
+            throw invalidDefinition(pipelineId, diagnostic);
         } catch (IllegalArgumentException error) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     java.util.Map.of("id", pipelineId,
@@ -600,10 +599,13 @@ public final class PipelineDraftService {
         try {
             return (PipelineResource) validation.prepareTyped(candidate);
         } catch (TapstateException error) {
-            String reason = validationReason(new ValidationDiagnostic(error.code().code(), error.args()));
-            throw new TapstateException(PipelineDraftError.INVALID,
-                    java.util.Map.of("id", pipelineId, REASON, reason), error);
+            throw invalidDefinition(pipelineId, error);
         }
+    }
+
+    static TapstateException invalidDefinition(String pipelineId, TapstateException error) {
+        String reason = validationReason(new ValidationDiagnostic(error.code().code(), error.args()));
+        return new TapstateException(PipelineDraftError.INVALID, Map.of("id", pipelineId, REASON, reason), error);
     }
 
     private static final List<String> NEST_REASON_CONTEXT_KEYS = List.of(

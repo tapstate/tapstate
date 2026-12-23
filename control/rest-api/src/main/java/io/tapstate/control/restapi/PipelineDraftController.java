@@ -142,23 +142,20 @@ class PipelineDraftController {
     Map<String, Object> preview(@PathVariable("id") String id,
             @RequestBody(required = false) Map<String, Object> body) {
         long expected = body == null ? currentRevision(id) : number(body.get(REVISION), REVISION);
+        PipelineDraft candidate = body != null && body.containsKey(CANDIDATE)
+                ? parseCandidate(id, expected, body.get(CANDIDATE)) : null;
         if (body != null && Boolean.TRUE.equals(body.get("configurationCheck"))) {
-            return configurationCheck(id, expected, body.get(CANDIDATE));
+            var result = service().checkConfiguration(id, expected, candidate);
+            return configurationCheck(id, expected, body.get(CANDIDATE), result);
         }
-        PipelineResource artifact;
-        if (body != null && body.containsKey(CANDIDATE)) {
-            artifact = service().previewCandidate(id,
-                    parseCandidate(id, expected, body.get(CANDIDATE)));
-        } else {
-            artifact = service().preview(id, expected);
-        }
+        PipelineResource artifact = candidate == null ? service().preview(id, expected)
+                : service().previewCandidate(id, candidate);
         return Map.of(PIPELINE_ID, id, REVISION, expected, "artifact", artifact,
                 "dsl", new CanonicalWriter().write(artifact));
     }
 
-    private Map<String, Object> configurationCheck(String id, long revision, Object candidate) {
-        var result = service().checkConfiguration(id, revision,
-                candidate == null ? null : parseCandidate(id, revision, candidate));
+    private Map<String, Object> configurationCheck(String id, long revision, Object candidate,
+            PipelineDraftService.ConfigurationCheck result) {
         return Map.of(PIPELINE_ID, id, REVISION, revision,
                 "candidateFingerprint", draftFingerprint(id, revision, candidate),
                 "dependencyVersions", result.dependencyVersions(),

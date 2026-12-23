@@ -1202,6 +1202,25 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void mapsWizardBranchStepsAndRelatedInputsWithoutGuessingSharedSources() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var policy = wizard.related().getFirst();
+        var related = new PipelineDraft.Related(policy.id(), policy.parentId(), "insurance", policy.table(),
+                policy.relation(), List.of(new PipelineDraft.Transform("noop", "map", Map.of()),
+                        new PipelineDraft.Transform("expand", "unwind", Map.of("path", "lines",
+                                "include_array_index", "ordinal"))));
+        var draft = withWizard(template, wizard.root(), List.of(related), List.of(), wizard.output());
+        var step = compiler.compile(draft).transforms().getFirst().id();
+        assertThat(PipelineDraftCompiler.authoringNode(draft, null,
+                new ValidationDiagnostic("TS0010025", Map.of("step", step)))).isEqualTo("expand");
+        assertThat(PipelineDraftCompiler.authoringNode(draft, null,
+                new ValidationDiagnostic("TS0350019", Map.of("node", "insurance")))).isEqualTo("policy");
+        assertThat(PipelineDraftCompiler.authoringNode(template, null,
+                new ValidationDiagnostic("TS0350019", Map.of("node", "crm")))).isNull();
+    }
+
+    @Test
     void sharedSourceDiagnosticDoesNotGuessWhichTableNodeNeedsAttention() {
         var customers = new PipelineDraft.Node("customer-input", "source", "shop", "customers", Map.of(), Map.of());
         var orders = new PipelineDraft.Node("order-input", "source", "shop", "orders", Map.of(), Map.of());

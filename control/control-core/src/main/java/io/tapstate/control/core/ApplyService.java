@@ -948,12 +948,20 @@ public final class ApplyService {
                 definitions.put(resource.id(), resource);
                 if (resource instanceof SourceResource source) sources.put(source.id(), source);
             }
+            for (SourceRef ref : pipeline.sources()) {
+                if (!ref.nodeConfig().isEmpty()) {
+                    SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
+                }
+            }
             var effective = withOwnSrsSwitches(pipeline, sources, previous);
             SharedReplicaInputs.requireSharedReading(effective, definitions);
             return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
         } catch (TapstateException refusal) {
             String code = refusal.code().code();
-            if (!DRAFT_CONFIGURATION_CONFLICTS.contains(code)) throw refusal;
+            if (refusal.code() == ControlError.MALFORMED_REQUEST) throw refusal;
+            if (!DRAFT_CONFIGURATION_CONFLICTS.contains(code)) {
+                throw PipelineDraftService.invalidDefinition(pipeline.id(), refusal);
+            }
             return new DraftDefinitionCheck(Map.copyOf(versions), List.of(new ValidationDiagnostic(code, refusal.args())));
         }
     }

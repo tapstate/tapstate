@@ -267,6 +267,28 @@ public final class PipelineDraftCompiler {
         Map<String, List<PipelineDraft.Related>> childrenByParent = groupRelatedByParent(wizard.related());
         Map<String, String> relationPaths = relationPaths(root.id(), childrenByParent);
 
+        var inputs = wizardSourceBindings(draft, existing, relationPaths);
+        var bindings = inputs.bindings();
+        var currentInputs = inputs.tables();
+        WizardBranches branches = new WizardBranches(
+                new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
+        branches.outputAliases().put(root.id(), compileBranch(
+                root.id(), bindings.get(root.id()).binding() + "." + root.table(),
+                root.preTransforms(), branches.aliases(), branches.steps(), currentInputs, PATH_ROOT_TRANSFORMS));
+        compileRelatedBranches(wizard, root, bindings, currentInputs, branches, relationPaths);
+
+        String previous = compileWizardAssembly(draft, wizard, root, branches);
+        previous = compileWizardTransforms(wizard.transforms(), previous, branches.steps(), currentInputs);
+        String outputInputTable = wizardOutputInputTable(wizard, branches.steps(), branches.outputAliases(), root);
+        return new WizardFlow(sourceRefs(bindings, inputs.unionSources()), branches.steps(), previous, outputInputTable);
+    }
+
+    private record WizardSources(Map<String, SourceRef> bindings, Set<String> tables, Set<String> unionSources) {}
+
+    private static WizardSources wizardSourceBindings(PipelineDraft draft, PipelineResource existing,
+            Map<String, String> relationPaths) {
+        var wizard = draft.wizard();
+        var root = wizard.root();
         Map<String, InputBinding> inputSources = new LinkedHashMap<>();
         Set<String> currentInputs = new LinkedHashSet<>();
         LinkedHashSet<String> unionSources = new LinkedHashSet<>();
@@ -286,18 +308,7 @@ public final class PipelineDraftCompiler {
         addUnionSources(wizard.transforms(), unionSources, PATH_TRANSFORMS);
         var bindings = sourceBindings(new BindingRequest(inputSources, unionSources, wizard.sourceNodeConfigs(),
                 Map.of(), wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing));
-
-        WizardBranches branches = new WizardBranches(
-                new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
-        branches.outputAliases().put(root.id(), compileBranch(
-                root.id(), bindings.get(root.id()).binding() + "." + root.table(),
-                root.preTransforms(), branches.aliases(), branches.steps(), currentInputs, PATH_ROOT_TRANSFORMS));
-        compileRelatedBranches(wizard, root, bindings, currentInputs, branches, relationPaths);
-
-        String previous = compileWizardAssembly(draft, wizard, root, branches);
-        previous = compileWizardTransforms(wizard.transforms(), previous, branches.steps(), currentInputs);
-        String outputInputTable = wizardOutputInputTable(wizard, branches.steps(), branches.outputAliases(), root);
-        return new WizardFlow(sourceRefs(bindings, unionSources), branches.steps(), previous, outputInputTable);
+        return new WizardSources(bindings, currentInputs, unionSources);
     }
 
     private record WizardBranches(
@@ -440,7 +451,7 @@ public final class PipelineDraftCompiler {
         return true;
     }
 
-    private static boolean isIncompleteWizardOutput(PipelineDraft.Output output) {
+    static boolean isIncompleteWizardOutput(PipelineDraft.Output output) {
         return output == null
                 || firstText(output.config(), FIELD_SOURCE_ID, FIELD_DESTINATION_ID, FIELD_SOURCE) == null
                 || firstText(output.config(), FIELD_TABLE, FIELD_DESTINATION_TABLE) == null;
@@ -2001,18 +2012,34 @@ public final class PipelineDraftCompiler {
     }
 
     static String authoringNode(PipelineDraft draft, PipelineResource previous, ValidationDiagnostic diagnostic) {
-        if (draft.graph() == null) return null;
         if (diagnostic.params().get("node") instanceof String binding) {
+            var bindings = draft.graph() == null ? wizardSourceBindings(draft, previous, Map.of()).bindings()
+                    : graphSourceBindings(draft, draft.graph(), previous);
             // A shared source binding does not identify a particular table node.
-            var matches = graphSourceBindings(draft, draft.graph(), previous).entrySet().stream()
+            var matches = bindings.entrySet().stream()
                     .filter(entry -> entry.getValue().binding().equals(binding))
                     .map(Map.Entry::getKey).limit(2).toList();
             return matches.size() == 1 ? matches.getFirst() : null;
         }
-        Object step = diagnostic.params().get("step");
+        if (!(diagnostic.params().get("step") instanceof String step)) return null;
+        if (draft.graph() == null) return wizardStepNode(draft.wizard(), step);
         return draft.graph().nodes().stream()
                 .filter(node -> isGraphTransform(node) && graphStepId(node).equals(step))
                 .map(PipelineDraft.Node::id).findFirst().orElse(null);
+    }
+
+    private static String wizardStepNode(PipelineDraft.Wizard wizard, String step) {
+        for (var input : wizardInputs(wizard)) {
+            int index = 0;
+            for (var transform : input.transforms()) {
+                index++;
+                if (!isNoOpMap(transform) && preTransformStepId(input.id(), index, transform.id()).equals(step)) {
+                    return transform.id();
+                }
+            }
+        }
+        return wizard.transforms().stream().map(PipelineDraft.Transform::id).filter(step::equals)
+                .findFirst().orElse(null);
     }
 
     private static Map<String, List<String>> graphInputRenames(List<String> inputIds, GraphInputs graph) {
