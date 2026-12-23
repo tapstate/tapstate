@@ -35,6 +35,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
     private static final int KEYS_PER_QUERY = 16;
+    private static final int QUERIES_PER_HEALTH_CHECK = 16;
     private static final long WAIT_MILLIS = 100;
     static final long TREE_BYTES = 32L * 1024 * 1024;
     private static final long SELECTED_BYTES_PER_QUERY = 8L * 1024 * 1024;
@@ -368,6 +369,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             Map<Object, Map<String, Object>> resolved = new LinkedHashMap<>();
             Map<Object, Map<String, Object>> batch = new LinkedHashMap<>();
             ready(input.floor());
+            int pages = 0;
             long batchBytes = 0;
             for (var entry : selected.entrySet()) {
                 var key = entry.getKey();
@@ -377,14 +379,17 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 long rowBytes = PayloadBytes.ofRow(row);
                 if (!batch.isEmpty() && (batch.size() == KEYS_PER_QUERY
                         || rowBytes > SELECTED_BYTES_PER_QUERY - batchBytes)) {
-                    readBatch(batch, resolved);
+                    readBatch(batch, resolved, pages++);
                     batch.clear();
                     batchBytes = 0;
                 }
                 batch.put(key, row);
                 batchBytes += rowBytes;
             }
-            if (!batch.isEmpty()) readBatch(batch, resolved);
+            if (!batch.isEmpty()) readBatch(batch, resolved, pages++);
+            // A multi-page read may only publish after checking the job again.
+            // Every page still checks authority and reads the control and rows together.
+            if (pages > 1) stores.requireHealthy().accept(id, input.run().miningChainId());
             return resolved;
         }
 
@@ -424,9 +429,10 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         }
 
         private void readBatch(Map<Object, Map<String, Object>> batch,
-                Map<Object, Map<String, Object>> resolved) {
+                Map<Object, Map<String, Object>> resolved, int page) {
             try {
-                resolved.putAll(readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch)));
+                resolved.putAll(readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch),
+                        page % QUERIES_PER_HEALTH_CHECK == 0));
             } catch (SrsReplicaRows.Failure invalid) {
                 throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
                         Map.of("source", id.sourceId(), "table", id.table()), invalid);
@@ -437,14 +443,15 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 List<String> association, int maxRows, long maxBsonBytes) {
             ready(input.floor());
             return readReplica(() -> lookup.matchingWithin(id, generation, input.keyVersion(), input.floor(),
-                    association, predicates, maxRows, maxBsonBytes));
+                    association, predicates, maxRows, maxBsonBytes), true);
         }
 
-        private <T> T readReplica(Supplier<Optional<T>> read) {
+        private <T> T readReplica(Supplier<Optional<T>> read, boolean checkHealth) {
             long unreadableRevision = -1;
             for (;;) {
                 active.run();
-                stores.requireHealthy().accept(id, input.run().miningChainId());
+                if (checkHealth) stores.requireHealthy().accept(id, input.run().miningChainId());
+                checkHealth = true;
                 var found = read.get();
                 if (found.isPresent()) return found.orElseThrow();
                 var control = stores.controls().load(id).orElseThrow(() -> unavailable(null));

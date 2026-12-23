@@ -712,12 +712,20 @@ class PreparedSrsSnapshotIT {
                 hz.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
                 var afterBlockedLookup = new AtomicReference<Runnable>();
                 var actualRows = f.domain.srsReplicaLookup(cache, () -> {});
+                var healthChecks = new java.util.concurrent.atomic.AtomicInteger();
+                var pages = new java.util.concurrent.atomic.AtomicInteger();
+                var failAfterPage = new AtomicReference<Runnable>();
                 var lookup = org.mockito.Mockito.mock(io.tapstate.spi.store.SrsReplicaLookup.Bounded.class,
                         org.mockito.AdditionalAnswers.delegatesTo(actualRows));
                 org.mockito.Mockito.doAnswer(invocation -> {
-                    var result = actualRows.matching(id, ready.generation(), 1, 100, List.of("_id"),
-                            List.of(Map.of("_id", 42)));
+                    List<Map<String, Object>> predicates = invocation.getArgument(5);
+                    assertThat(predicates).hasSizeLessThanOrEqualTo(16);
+                    var result = actualRows.matching(id, ready.generation(), 1, 100, List.of("_id"), predicates);
                     if (result.isEmpty()) afterBlockedLookup.getAndSet(null).run();
+                    if (pages.incrementAndGet() == 4) {
+                        var fail = failAfterPage.getAndSet(null);
+                        if (fail != null) fail.run();
+                    }
                     return result;
                 }).when(lookup).matching(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
                         org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
@@ -741,6 +749,7 @@ class PreparedSrsSnapshotIT {
                         (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, lookup, (replica, chain) -> {
                             assertThat(replica).isEqualTo(id);
                             assertThat(chain).isEqualTo(f.chain());
+                            healthChecks.incrementAndGet();
                             var failure = terminalFailure.get();
                             if (failure != null) throw failure;
                         }));
@@ -830,16 +839,40 @@ class PreparedSrsSnapshotIT {
                     }
 
                     var failedJob = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
-                    terminalFailure.set(failedJob);
+                    var keys = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                    for (int n = 1; n <= 64; n++) keys.put(n, Map.of("_id", n));
+                    pages.set(0);
+                    healthChecks.set(0);
+                    assertThat(reader.selected(1, keys)).containsEntry(42, latest);
+                    assertThat(pages.get()).isEqualTo(4);
+                    assertThat(healthChecks.get()).isEqualTo(2);
+                    pages.set(0);
+                    failAfterPage.set(() -> terminalFailure.set(failedJob));
+                    assertThatThrownBy(() -> reader.selected(1, keys)).isSameAs(failedJob);
+                    assertThat(pages.get()).isEqualTo(4);
+                    assertThat(consumers.progress(run.context())).contains(unchanged);
                     assertThatThrownBy(() -> reader.read(List.of(root))).isSameAs(failedJob);
                     assertThatThrownBy(() -> reader.selected(1, Map.of(42, Map.of("_id", 42)))).isSameAs(failedJob);
                     assertThat(consumers.progress(run.context())).contains(unchanged);
                     terminalFailure.set(null);
+                    // Even when every lookup succeeds, detect a dead job before page 17.
+                    for (int n = 65; n <= 257; n++) keys.put(n, Map.of("_id", n));
+                    pages.set(0);
+                    failAfterPage.set(() -> terminalFailure.set(failedJob));
+                    assertThatThrownBy(() -> reader.selected(1, keys)).isSameAs(failedJob);
+                    assertThat(pages.get()).isEqualTo(16);
+                    terminalFailure.set(null);
+
+                    // A blocked page must consult job health before retrying within the group.
                     var beforeFailure = controls.load(id).orElseThrow();
                     var orphaned = beforeFailure.beginWrite("job", new SrsReplicaControl.Write("orphaned", 103));
-                    assertThat(controls.replace(beforeFailure, orphaned)).isTrue();
                     var blocked = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
-                    terminalFailure.set(blocked);
+                    pages.set(0);
+                    failAfterPage.set(() -> assertThat(controls.replace(beforeFailure, orphaned)).isTrue());
+                    afterBlockedLookup.set(() -> terminalFailure.set(blocked));
+                    assertThatThrownBy(() -> reader.selected(1, keys)).isSameAs(blocked);
+                    assertThat(pages.get()).isEqualTo(5);
+                    assertThat(consumers.progress(run.context())).contains(unchanged);
                     assertThatThrownBy(() -> reader.read(List.of(root))).isSameAs(blocked);
                     assertThat(controls.load(id)).contains(orphaned);
                 } finally {

@@ -41,7 +41,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"count", "bytes", "epoch"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"count", "bytes", "epoch", "mixed"})
     void aReplicaBatchChecksItsLastPositionBeforeAnyRootCanLeave(String boundary) throws Exception {
         withBackedStore((topology, store, cold, counts) -> {
             var checked = new ArrayList<Long>();
@@ -70,12 +70,15 @@ class RootStateBatchTest {
                     policy.put("wide", "x".repeat(2304 * 1024));
                 }
                 var order = new SourceOrder(boundary.equals("epoch") && seq > 17 ? 2 : 1, seq);
-                changes.add(Envelope.insert(seq, "policy", policy, null).withOrder(order));
+                var change = boundary.equals("mixed") && (seq >= 9 && seq <= 16 || seq == 19)
+                        ? Envelope.update(seq, "policy", policy, policy, null)
+                        : Envelope.insert(seq, "policy", policy, null);
+                changes.add(change.withOrder(order));
             }
             out.queue(0).clear();
             cold.writes.clear();
             assertThatThrownBy(() -> processor.process(1, changes)).hasMessageContaining("failed replica");
-            if (boundary.equals("count")) {
+            if (boundary.equals("count") || boundary.equals("mixed")) {
                 assertThat(checked).containsExactly(16L, 19L);
                 assertThat(changes.size()).isEqualTo(3);
             } else {
@@ -86,6 +89,36 @@ class RootStateBatchTest {
             for (int seq = 17; seq <= 19; seq++)
                 assertThat(store.load(List.of("A" + seq)).elements()).isZero();
         });
+    }
+
+    @Test void aNoOpDepartureCannotExtendTheAlreadyCheckedPrefix() throws Exception {
+        var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),
+                NestTreeFixtures.tracking(embed("policy", "customer_id", "customer_id",
+                        EmbedAs.ARRAY, "policies", List.of("policy_id")))), tables());
+        var checked = new ArrayList<Long>();
+        var source = new NestBinding.RowSource() {
+            public List<String> key() { return List.of("policy_id"); }
+            public Object scope() { return this; }
+            public void await(Envelope event) { checked.add(event.position().order().seq()); }
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+                throw new AssertionError("no row moved");
+            }
+        };
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(), "doc")
+                .withRelations(new NestRelations(topology, Map.of("customer", source, "policy", source)))
+                .withReplicaSnapshotRows(roots -> { throw new AssertionError("not a snapshot"); });
+        var out = new TestOutbox(16);
+        processor.init(out, new TestProcessorContext());
+        var edge = topology.assembler().inbound().stream().filter(NestInbound::carriesDepartures).findFirst().orElseThrow();
+        var inbox = new TestInbox();
+        for (int n = 1; n <= 17; n++) {
+            var value = row("policy_id", n, "customer_id", 101);
+            inbox.add(Envelope.update(n, "policy", value, value, null).withOrder(NestFixtures.at(n)));
+        }
+        processor.process(edge.ordinal(), inbox);
+        assertThat(checked).containsExactly(16L, 17L);
+        assertThat(inbox.isEmpty()).isTrue();
+        assertThat(out.queue(0)).isEmpty();
     }
 
     @Test void oneLineUpdateReadsOnlyTheMissingRootAndSiblingAfterRestart() throws Exception {

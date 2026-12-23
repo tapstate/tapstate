@@ -98,6 +98,45 @@ class NestMembershipTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void movedRowsNeedOneContinuousProofPerEpochWithoutBorrowingAMatchingRowsPosition(boolean caughtUp) {
+        var checked = new ArrayList<SourceOrder>();
+        var delivered = new ArrayList<Map<String, Object>>();
+        var input = new NestBinding.RowSource() {
+            public List<String> key() { return List.of("physical"); }
+            public Object scope() { return this; }
+            public void await(Envelope event) {}
+            public boolean advancedBeyond(SourceOrder order) {
+                checked.add(order);
+                return order.seq() < (caughtUp ? 105 : 104);
+            }
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+                var result = new LinkedHashMap<Object, Map<String, Object>>();
+                keys.forEach((key, value) -> {
+                    int id = (int) value.get("physical");
+                    if (id != 3) result.put(key, payment(id, 9, id == 4 ? 7 : 8));
+                });
+                return result;
+            }
+        };
+        var relations = new NestRelations(TREE, Map.of("cases", input, "patients", input, "payments", input));
+        var batch = relations.new Batch();
+        var orders = List.of(at(104), at(101), new SourceOrder(2, 1), at(107));
+        for (int i = 0; i < orders.size(); i++) {
+            var selected = relations.select(List.of("patient", "payments"), payment(i + 1, 3, 7));
+            batch.add(List.of("patient", "payments"), selected, orders.get(i), delivered::add);
+        }
+        if (!caughtUp) {
+            assertThatThrownBy(batch::resolve).isInstanceOf(TapstateException.class);
+            assertThat(delivered).doesNotContain(Map.of());
+            return;
+        }
+        batch.resolve();
+        assertThat(checked).containsExactlyInAnyOrder(at(104), new SourceOrder(2, 1));
+        assertThat(delivered).containsExactlyInAnyOrder(Map.of(), Map.of(), Map.of(), payment(4, 9, 7));
+    }
+
     @Test void wideRowsAreReadAgainAfterColdRegistrationWithoutRetainingBusinessValues() throws Exception {
         var current = new LinkedHashMap<String, Map<String, Object>>();
         var calls = new ArrayList<String>();

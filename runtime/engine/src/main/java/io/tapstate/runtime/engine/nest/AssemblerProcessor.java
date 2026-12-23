@@ -1004,8 +1004,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 if (snapshotWaves && !snapshotRootsHaveHistory && touched.isEmpty() && processFreshSnapshotWave(inbox)) {
                     if (!flush()) return;
                 } else {
-                    if (touched.isEmpty() && replicaSnapshotRows != null && !edge.pathId().isEmpty()
-                            && !edge.isCascade() && !edge.carriesDepartures() && sending.foldingAllowed()
+                    if (checkedChanges == 0 && touched.isEmpty() && replicaSnapshotRows != null
+                            && !edge.pathId().isEmpty() && !edge.isCascade() && sending.foldingAllowed()
                             && item instanceof Envelope change && change.position() != null
                             && (change.op() == Op.UPDATE || change.op() == Op.INSERT)) {
                         checkedChanges = awaitChanges(edge, inbox, change);
@@ -1896,7 +1896,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         long bytes = 0;
         Envelope last = first;
         for (Object item : inbox) {
-            if (!(item instanceof Envelope event) || event.op() != first.op() || !first.src().equals(event.src())
+            if (!(item instanceof Envelope event) || (event.op() != Op.INSERT && event.op() != Op.UPDATE)
+                    || !first.src().equals(event.src())
                     || event.position() == null || event.position().order().epoch() != first.position().order().epoch()
                     || event.position().order().seq() < last.position().order().seq()) break;
             long size = PayloadBytes.of(event);

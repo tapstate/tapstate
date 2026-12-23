@@ -3,6 +3,7 @@ package io.tapstate.runtime.engine.nest;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.PayloadBytes;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.store.IoError;
 import java.util.*;
 import java.util.function.Consumer;
@@ -68,7 +69,7 @@ final class NestRelations {
         private final Map<Object, Group> groups = new LinkedHashMap<>();
         private long bytes;
 
-        void add(List<String> path, Map<String, Object> relation, io.tapstate.core.event.SourceOrder order,
+        void add(List<String> path, Map<String, Object> relation, SourceOrder order,
                 Consumer<Map<String, Object>> accept) {
             var alias = aliases.get(path);
             var reader = sources.get(alias);
@@ -81,10 +82,11 @@ final class NestRelations {
                 var retained = List.copyOf(columns.get(alias));
                 if (projected.isEmpty() || !NestKeys.valuesOf(relation, retained, namespace)
                         .equals(NestKeys.valuesOf(projected, retained, namespace))) {
-                    // A newer replica must not migrate this member ahead of its own input.
-                    if (!reader.advancedBeyond(order))
-                        throw NestStateEncoding.unreadable(namespace, "replica-row");
-                    accept.accept(Map.of());
+                    // A continuous applied position covers all earlier mismatches of
+                    // this reader in the same epoch. A matching row needs no such proof.
+                    group.required.merge(new Proof(alias, order.epoch()), order,
+                            (a, b) -> a.compareTo(b) >= 0 ? a : b);
+                    group.missing.add(accept);
                 } else accept.accept(projected);
             });
         }
@@ -98,12 +100,21 @@ final class NestRelations {
                         throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", namespace), null);
                 }
                 group.deliveries.forEach(deliver -> deliver.accept(found));
+                group.required.forEach((proof, order) -> {
+                    if (!sources.get(proof.alias()).advancedBeyond(order))
+                        throw NestStateEncoding.unreadable(namespace, "replica-row");
+                });
+                group.missing.forEach(accept -> accept.accept(Map.of()));
             }
             groups.clear();
         }
     }
 
+    private record Proof(String alias, long epoch) {}
+
     private static final class Group {
+        final Map<Proof, SourceOrder> required = new LinkedHashMap<>();
+        final List<Consumer<Map<String, Object>>> missing = new ArrayList<>();
         final NestBinding.RowSource reader;
         final Map<Object, Map<String, Object>> keys = new LinkedHashMap<>();
         final List<Consumer<Map<Object, Map<String, Object>>>> deliveries = new ArrayList<>();
