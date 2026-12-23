@@ -1002,7 +1002,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean @Lazy io.tapstate.control.core.ValidationReportService validationReportService(NativeBusinessContext owner,
                 io.tapstate.core.validation.ValidationMetadataBudget budget){
-            return new io.tapstate.control.core.ValidationReportService(owner.configuration.validationReports(owner.memberStorage::requireNode),budget);
+            return new io.tapstate.control.core.ValidationReportService(owner.configuration.validationReports(owner.memberStorage::requireNode),
+                    budget, () -> owner.configuration.validationTasks(owner.memberStorage::requireNode));
         }
         @Bean(destroyMethod="close") @Lazy NativeValidationStartCoordinator nativeValidationStartCoordinator(NativeBusinessContext owner,HazelcastInstance member,
                 ValidationOwnerRouter router,ValidationMemberResources.Member resources,ValidationMemberResources process,Clock clock,

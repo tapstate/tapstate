@@ -18,6 +18,27 @@ class MongoValidationReportsIT {
     @Container static final MongoDBContainer CACHE=MongoValidationTaskStoreIT.CACHE;
     private record Run(MongoValidationTaskStoreIT.Reserved reservation,ValidationControlStore.Run run){}
 
+    @Test void recentFullBoundsHistoryBeforeProjectionAndIsolatesTaskGenerations() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var task = create.task();
+            var first = open(f, task, "first");
+            retire(first, ValidationRunState.COMPLETED);
+            var second = open(f, task, "second");
+            var reports = second.reservation().access().reports();
+            assertThat(reports.recentFull(task, 12, row -> reference(row.admission()).runId()))
+                    .containsExactly("second", "first");
+            assertThat(reports.recentFull(task, 1, row -> reference(row.admission()).runId()))
+                    .containsExactly("second");
+            assertThat(reports.recentFull(task, 12, row -> row.closed() ? "closed" : null))
+                    .containsExactly("closed");
+            var other = new ValidationReportAdmission.Task(task.clusterId(), task.pipelineId(),
+                    task.taskId(), UUID.randomUUID());
+            assertThat(reports.recentFull(other, 12, row -> true)).isEmpty();
+        }
+    }
+
     @Test void limitSurvivesAReplacementGenerationBeforeTheOriginalReportIsMirrored() throws Exception {
         try(var f=new MongoValidationTaskStoreIT.Fixture(); var permit=f.configuration.permitOperatorValidation(f.cache)){
             var create=f.create("flow");f.tasks.create(create);var first=open(f,create.task(),"limited");
