@@ -28,6 +28,7 @@ import java.util.ArrayList;
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
     private static final String STOP_REASON = "stopReason";
+    private static final String KNOWN_AT = "knownAt";
     private static final String DRAINED_AT = "drainedAt";
     private static final String REPORT_TASK = "report.task";
     private static final String REPORT_BSON_SIZE = "report-bson-size";
@@ -139,7 +140,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     @Override public Mirror mirror(TerminalMirror command){
         Objects.requireNonNull(command);var known=command.known();var expected=known.run().report();requireCluster(expected);
         var initial=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
-                .append("knownAt",command.knownAt().toString());
+                .append(KNOWN_AT,command.knownAt().toString());
         if(known.endedAt()!=null)initial.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
         if(command.window()!=null)initial.put("window",window(command.window()));
         if(command.failure()!=null)initial.put("failure",failure(command.failure()));
@@ -180,7 +181,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(previous!=null){
                 if(!known.state().name().equals(previous.getString("state"))||number(previous,"countingGeneration")!=known.run().countingGeneration())
                     throw invalid("report.conflictingTerminal");
-                next.put("knownAt",previous.get("knownAt"));
+                next.put(KNOWN_AT,previous.get(KNOWN_AT));
                 if(!Objects.equals(previous.get("endedAt"),next.get("endedAt")))throw invalid("report.conflictingTerminalTime");
                 // A legacy replay can lack the cause already confirmed for this exact terminal.
                 var retainedReason = previous.get(STOP_REASON);
@@ -625,7 +626,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             }
             if(rootCount>MAX_STORED_ROOTS||retained<summaryBytes||retained>MAX_REPORT_BYTES)throw unreadable("report-accounting");
             return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
-                    terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
+                    terminal==null?null:java.time.Instant.parse(terminal.getString(KNOWN_AT)),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
                     generatedRootIds(terminal, specification), drainedAt(terminal));
@@ -666,7 +667,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 ||!Boolean.TRUE.equals(row.getBoolean("closed")))throw unreadable("report-terminal");
         try{
             if(!ValidationRunState.valueOf(terminal.getString("state")).terminal()||number(terminal,"countingGeneration")<1)throw unreadable("report-terminal");
-            java.time.Instant.parse(terminal.getString("knownAt"));terminalEnd(terminal);window(terminal);drainedAt(terminal);
+            java.time.Instant.parse(terminal.getString(KNOWN_AT));terminalEnd(terminal);window(terminal);drainedAt(terminal);
             if(terminal.containsKey("failure"))failure(terminal.get("failure",Document.class));
             if(terminal.containsKey("earlierFailure"))failure(terminal.get("earlierFailure",Document.class));
         }catch(RuntimeException bad){throw unreadable("report-terminal");}

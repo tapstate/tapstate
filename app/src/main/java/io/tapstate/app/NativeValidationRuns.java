@@ -112,7 +112,10 @@ final class NativeValidationRuns implements AutoCloseable {
         // Publishes actor handles or snapshots; inFlight, lifecycle and quota guards protect mutation.
         @SuppressWarnings("java:S3077")
         volatile ValidationControlStore.Status terminalKnown;
-        java.time.Instant terminalKnownAt,readingStarted,readingFinished,drainedAt;
+        java.time.Instant terminalKnownAt;
+        java.time.Instant readingStarted;
+        java.time.Instant readingFinished;
+        java.time.Instant drainedAt;
         boolean reportSettled,retirementReleased,expired;
         // Publishes actor handles or snapshots; inFlight, lifecycle and quota guards protect mutation.
         @SuppressWarnings("java:S3077")
