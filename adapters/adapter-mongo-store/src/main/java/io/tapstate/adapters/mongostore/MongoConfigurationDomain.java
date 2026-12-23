@@ -168,9 +168,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (!timeout.isPositive()) {
                 throw StoreIo.coded(new MongoOperationTimeoutException("read budget exhausted"));
             }
-            connection.verifyConnectivity();
+            var budget = new MongoReadBudget(timeout);
+            connection.verifyConnectivity(budget);
             var database = connection.database();
-            return new MongoReadBudget(timeout).transaction(connection.client(), session -> {
+            return budget.transaction(connection.client(), session -> {
                 var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database)
                         .find(session, new Document("_id", CLUSTER_ROW_ID)).first();
                 var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)

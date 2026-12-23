@@ -1,10 +1,13 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.TransactionBody;
@@ -12,6 +15,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -46,9 +50,29 @@ class MongoConfigurationSchemaInspectionTest {
                         assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
                         assertThat(error.args()).containsEntry("detail", "MongoOperationTimeoutException");
                     });
-            verify(connection, never()).verifyConnectivity();
             verify(connection).close();
-            verify(connection, never()).client();
+            verifyNoMoreInteractions(connection);
+        }
+    }
+
+    @Test
+    void boundsTheAdminHelloAndClosesTheClientOnTimeout() {
+        var settings = new MongoConnectionSettings("mongodb://fixture.invalid/config", null, Duration.ofSeconds(3));
+        var client = mock(MongoClient.class);
+        var admin = mock(MongoDatabase.class);
+        var bounded = mock(MongoDatabase.class);
+        when(client.getDatabase("admin")).thenReturn(admin);
+        when(admin.withTimeout(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(bounded);
+        when(bounded.runCommand(new Document("hello", 1))).thenThrow(new MongoOperationTimeoutException("stalled"));
+        try (var clients = mockStatic(MongoClients.class)) {
+            clients.when(() -> MongoClients.create(any(MongoClientSettings.class))).thenReturn(client);
+            assertThatThrownBy(() -> MongoConfigurationDomain.inspectSchema(settings, CLUSTER))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(StoreError.UNREACHABLE));
+            verify(admin).withTimeout(longThat(ms -> ms > 0 && ms <= settings.serverSelectionTimeout().toMillis()),
+                    eq(TimeUnit.MILLISECONDS));
+            verify(client, never()).startSession();
+            verify(client).close();
         }
     }
 
@@ -122,7 +146,7 @@ class MongoConfigurationSchemaInspectionTest {
         try (var connections = mockStatic(MongoConnection.class)) {
             connections.when(() -> MongoConnection.forConfiguration(settings)).thenReturn(connection);
             var versions = MongoConfigurationDomain.inspectSchema(settings, CLUSTER);
-            verify(connection).verifyConnectivity();
+            verify(connection).verifyConnectivity(any(MongoReadBudget.class));
             verify(connection).close();
             verify(session).withTransaction(any(), any(TransactionOptions.class));
             verifyNoMoreInteractions(ignoreStubs(database, identities, markers));
