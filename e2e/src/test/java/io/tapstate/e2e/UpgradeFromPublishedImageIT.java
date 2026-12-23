@@ -1,5 +1,6 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -51,6 +53,56 @@ class UpgradeFromPublishedImageIT {
             System.clearProperty(CONNECTORS_DIRECTORY);
         } else {
             System.setProperty(CONNECTORS_DIRECTORY, previousConnectorsDirectory);
+        }
+    }
+
+    @Test
+    void offlineInspectionPreservesTheStoppedRelease() throws Exception {
+        stageConnector();
+        var jar = RealProcessServer.bootJar();
+        try (var mongo = NetworkedMongo.start();
+                var installation = new NativeUpgradeInstallation(mongo, NativeUpgradeInstallation.OP_09);
+                var client = MongoClients.create(mongo.uriForThisHost(NativeUpgradeInstallation.CONFIG))) {
+            try (var release = installation.install(workspace, null, USER, PASSWORD)) {
+                new Example("offline").driveThrough(login(release));
+                release.stopGracefully();
+            }
+
+            var config = client.getDatabase(NativeUpgradeInstallation.CONFIG);
+            assertThat(UpgradeStoreImage.configVersion(config)).containsEntry("installedVersion", 4);
+            String explicitUri = "--tapstate.store.mongo.uri=" + mongo.uriForContainers(NativeUpgradeInstallation.CONFIG);
+            assertOfflineInspection(installation, jar, client, 4, explicitUri);
+
+            SystemCollections.SCHEMA_MIGRATIONS.on(config).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("installedVersion", 7)));
+            assertOfflineInspection(installation, jar, client, 7, explicitUri);
+        }
+    }
+
+    private static void assertOfflineInspection(NativeUpgradeInstallation installation, Path jar,
+            MongoClient client, int installed, String explicitUri) throws IOException, InterruptedException {
+        var stopped = snapshot(client);
+        var stoppedFiles = installation.fileHashes();
+        assertThat(stoppedFiles).as("files in the stopped installation").isNotEmpty();
+        String qualifier = installed < 6 ? " (manual CONFIG activations excluded)" : "";
+        for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
+                List.of("migrate", "--status", explicitUri))) {
+            String report = installation.runCommand(jar, args.toArray(String[]::new));
+            var lines = report.lines().dropWhile(line -> !line.startsWith("installed:")).toList();
+            if (args.contains(explicitUri)) {
+                // The explicit URI selects the legacy namespace even in the installed CONFIG database.
+                assertThat(lines).as("explicit URI inspection with %s", args)
+                        .startsWith("installed: 0", "supported: 12", "pending:   V1BaselineIndexes")
+                        .hasSize(14).endsWith("           V12EncryptSourceConfigs");
+            } else {
+                assertThat(lines).as("offline CONFIG inspection with %s", args)
+                        .containsExactly("installed: " + installed, "supported: 6",
+                                (args.contains("--dry-run") ? "would run: none" : "pending:   none") + qualifier);
+            }
+            assertThat(snapshot(client)).as("%s leaves the stopped databases intact", args)
+                    .isEqualTo(stopped);
+            assertThat(installation.fileHashes()).as("%s leaves the installation files intact", args)
+                    .isEqualTo(stoppedFiles);
         }
     }
 
@@ -141,6 +193,14 @@ class UpgradeFromPublishedImageIT {
             }
             assertThat(UpgradeStoreImage.snapshot(store)).as("the real legacy store").isEqualTo(original);
         }
+    }
+
+    private static Map<String, Map<String, Object>> snapshot(MongoClient client) {
+        var stores = new TreeMap<String, Map<String, Object>>();
+        for (String database : NativeUpgradeInstallation.DATABASES) {
+            stores.put(database, UpgradeStoreImage.snapshot(client.getDatabase(database)));
+        }
+        return stores;
     }
 
     private Path stageConnector() throws IOException {

@@ -1334,19 +1334,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 }
             }
             if (!readings.isEmpty()) {
-                var observationKeys = readings.stream().map(MongoCachePipelineObservationStore.Reading::key).toList();
-                var observations = observationRows(session, SystemCollections.CACHE_PIPELINE_OBSERVATION, observationKeys,
-                        new Document());
-                var terminal = MongoCachePipelineObservationStore.terminalDetails(
-                        session, accesses.getFirst(), readings, observations, true);
+                var observations = MongoCachePipelineObservationStore.readRows(session, readings);
                 var unavailable = includeDisplayState
-                        ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations)
+                        ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations.current())
                         : java.util.Set.<String>of();
                 var selected = new java.util.HashMap<String, Optional<Observation>>();
                 var pendingDiagnostics = new ArrayList<String>();
                 for (var reading : readings) {
-                    var observation = MongoCachePipelineObservationStore.select(
-                            reading, observations.get(reading.key()), terminal.get(reading.pipeline()));
+                    var observation = observations.select(reading);
                     selected.put(reading.pipeline(), observation);
                     if (reading.state().containsKey(MongoTerminalFailure.FIELD)
                             && observation.filter(MongoCacheDomain::needsTerminalDiagnostic).isPresent()) {
