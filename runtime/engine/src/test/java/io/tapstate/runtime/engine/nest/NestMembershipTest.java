@@ -30,6 +30,74 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class NestMembershipTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"same", "different", "fenced"})
+    void redrawChecksEachReferenceInItsOwnReplicaScope(String mode) throws Exception {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("people", "id", "person", EmbedAs.OBJECT, "by_id", null),
+                new Embed("people", Map.of("code", "code"), EmbedAs.OBJECT, "by_code", null, null,
+                        null, null, null, List.of(Map.of("id", "fallback")))),
+                alias -> new NestTable(alias, List.of(alias.equals("orders") ? "physical" : "id")));
+        var sources = new LinkedHashMap<String, NestBinding.RowSource>();
+        for (String alias : List.of("orders", "people")) sources.put(alias, new NestBinding.RowSource() {
+            public Object scope() { return alias; }
+            public List<String> key() { return List.of(alias.equals("orders") ? "physical" : "id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+                throw new AssertionError("the root came from the current event");
+            }
+        });
+        var calls = new ArrayList<String>();
+        var refs = new LinkedHashMap<String, Map<Object, Map<String, Object>>>();
+        var lookupReaders = new LinkedHashMap<String, NestBinding.ReplicaLookup>();
+        for (var path : tree.lookups()) {
+            boolean code = path.partitionKey().equals(List.of("code"));
+            if (path.alternative() && !code) continue;
+            String scope = code && !mode.equals("same") ? "second" : "first";
+            Object key = code ? "X" : 41;
+            refs.put(path.mapName(), Map.of(List.of(key), row("id", 41, "code", "X")));
+            lookupReaders.put(path.mapName(), new NestBinding.SharedLookup() {
+                public void await(Envelope event) {}
+                public Object readScope() { return scope; }
+                public Object identity(Map<String, Object> selected) { return selected.get("id"); }
+                public boolean matches(Object link, Map<String, Object> value) { return path.matchesRelation(link, value); }
+                public Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected) {
+                    throw new AssertionError("unbatched reference");
+                }
+                public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+                    assertThat(keys).containsOnlyKeys(41);
+                    calls.add(scope);
+                    if (scope.equals("second") && mode.equals("fenced")) throw new IllegalStateException("fenced");
+                    return Map.of(41, row("id", 41, "code", scope.equals("first") ? "Y" : "X", "name", scope));
+                }
+            });
+        }
+        assertThat(tree.lookups()).hasSize(3);
+        var processor = new AssemblerProcessor(tree.assembler(), tree.slots(), assemblies, "doc")
+                .withRelations(new NestRelations(tree, sources)).withReplicaLookups(lookupReaders);
+        processor.init(output, new TestProcessorContext());
+        var event = read("orders", row("physical", 7, "id", 10, "person", 41, "code", "X", "fallback", 99));
+        var update = new NestMembership.Update(List.of(10), true, List.of(), refs, true);
+        var inbox = new TestInbox(List.of(Tuple2.tuple2(event, update)));
+        if (mode.equals("fenced")) {
+            assertThatThrownBy(() -> processor.process(0, inbox)).hasMessageContaining("fenced");
+            assertThat(output.queue(0)).isEmpty();
+            assertThat(assemblies.data).isEmpty();
+            return;
+        }
+        processor.process(0, inbox);
+        assertThat(output.queue(0)).hasSize(1);
+        var doc = ((Envelope) output.queue(0).peek()).after();
+        assertThat(((Map<?, ?>) doc.get("by_id")).get("name")).isEqualTo("first");
+        if (mode.equals("same")) {
+            assertThat(calls).containsExactly("first");
+            assertThat(doc).doesNotContainKey("by_code");
+        } else {
+            assertThat(calls).containsExactlyInAnyOrder("first", "second");
+            assertThat(((Map<?, ?>) doc.get("by_code")).get("name")).isEqualTo("second");
+        }
+    }
+
     @Test void wideRowsAreReadAgainAfterColdRegistrationWithoutRetainingBusinessValues() throws Exception {
         var current = new LinkedHashMap<String, Map<String, Object>>();
         var calls = new ArrayList<String>();
