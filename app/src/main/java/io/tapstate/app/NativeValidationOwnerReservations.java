@@ -123,6 +123,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         var reading = configuration.routeValidationClaim(pipeline, scope, cache, node.get(), this::requireActive);
         requireActive(); return reading;
     }
+    @Override public boolean reportlessDrained(ValidationReportAdmission.Start start) {
+        requireActive();
+        var access = configuration.loadValidationAccess(start.task().pipelineId(), scope, cache, this::requireActive);
+        return access.history().reportlessDrained(node.get(), start);
+    }
     Optional<WorkloadClaimReading> readPreparedOwner(String pipeline) {
         requireActive();var existing=configuration.loadValidationAccess(pipeline,scope,cache,this::requireActive);
         var reading=existing.claims().read(ValidationClaims.key(scope.clusterId(),pipeline));requireActive();return reading;
