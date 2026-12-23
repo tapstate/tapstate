@@ -82,6 +82,8 @@ class UpgradeFromPublishedImageIT {
     private static void assertOfflineInspection(NativeUpgradeInstallation installation, Path jar,
             MongoClient client, int installed, String explicitUri) throws IOException, InterruptedException {
         var stopped = snapshot(client);
+        var stoppedFiles = installation.fileHashes();
+        assertThat(stoppedFiles).as("files in the stopped installation").isNotEmpty();
         String qualifier = installed < 6 ? " (manual CONFIG activations excluded)" : "";
         for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
                 List.of("migrate", "--status", explicitUri))) {
@@ -90,8 +92,10 @@ class UpgradeFromPublishedImageIT {
                     .as("offline CONFIG inspection with %s", args)
                     .containsExactly("installed: " + installed, "supported: 6",
                             (args.contains("--dry-run") ? "would run: none" : "pending:   none") + qualifier);
-            assertThat(snapshot(client)).as("%s leaves the stopped installation intact", args)
+            assertThat(snapshot(client)).as("%s leaves the stopped databases intact", args)
                     .isEqualTo(stopped);
+            assertThat(installation.fileHashes()).as("%s leaves the installation files intact", args)
+                    .isEqualTo(stoppedFiles);
         }
     }
 

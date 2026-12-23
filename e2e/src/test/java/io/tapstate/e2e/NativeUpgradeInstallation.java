@@ -110,6 +110,14 @@ final class NativeUpgradeInstallation implements AutoCloseable {
                 "restore the stopped installation volume");
     }
 
+    List<String> fileHashes() throws IOException, InterruptedException {
+        var result = runOwnedContainer("installation file hashes", List.of("--user", "0:0",
+                "-v", activeVolume + ":" + STATE + ":ro", "--entrypoint", "find", image,
+                STATE, "-type", "f", "-exec", "sha256sum", "{}", "+"));
+        requireSuccess(result, "hash the stopped installation files");
+        return result.output().lines().sorted().toList();
+    }
+
     String runCommand(Path candidate, String... action) throws IOException, InterruptedException {
         String activity = String.join(" ", action);
         var result = runOwnedContainer(activity, imageCommand(candidate, action));
@@ -118,9 +126,17 @@ final class NativeUpgradeInstallation implements AutoCloseable {
     }
 
     private List<String> imageCommand(Path candidate, String... action) {
+        boolean inspection = action.length >= 2 && action[0].equals("migrate")
+                && (action[1].equals("--status") || action[1].equals("--dry-run"));
         var args = new ArrayList<>(List.of("--network", mongo.network().getId(),
                 "-e", "JAVA_TOOL_OPTIONS=-Xmx768m -XX:ActiveProcessorCount=2",
-                "-v", activeVolume + ":" + STATE));
+                "-v", activeVolume + ":" + STATE + (inspection ? ":ro" : "")));
+        if (inspection) {
+            // Stage reads take an exclusive lock on the original inode. Keep logs off the volume.
+            args.addAll(List.of("-e", "TAPSTATE_LOG_DIR=/tmp/logs",
+                    "--mount", "type=volume,src=" + activeVolume + ",dst=" + INSTALLATION
+                            + "/owner.lock,volume-subpath=installation/owner.lock,volume-nocopy"));
+        }
         if (candidate != null) {
             args.addAll(List.of("-v", candidate + ":" + IMAGE_JAR + ":ro"));
         }
