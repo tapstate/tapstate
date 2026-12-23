@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.function.LongSupplier;
@@ -791,7 +792,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         }
         // Only original mapping identifiers, bounded by the saved task's mapping count.
         final Set<String> generatedRootIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        volatile ValidationReports.MonitorWindow monitorWindow;
+        final AtomicReference<ValidationReports.MonitorWindow> monitorWindow = new AtomicReference<>();
         private boolean directFull;
         private boolean manualOperator;
         boolean manualDirectFull() { requireReserved(); return directFull; }

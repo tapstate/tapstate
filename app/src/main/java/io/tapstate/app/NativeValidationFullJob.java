@@ -154,7 +154,7 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
                     require();scan.run();
                     if (observation != null && scan.complete() && failedMappings.isEmpty() && !differences) {
                         require();
-                        original.monitorWindow = observation.finish(checkedRoots, this::require);
+                        original.monitorWindow.set(observation.finish(checkedRoots, this::require));
                     }
                 }
             }

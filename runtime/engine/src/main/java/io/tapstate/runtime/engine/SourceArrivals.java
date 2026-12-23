@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine;
 
 import com.hazelcast.jet.core.metrics.JobMetrics;
+import com.hazelcast.jet.core.metrics.Measurement;
 import io.tapstate.core.lifecycle.CaptureReading;
 import java.time.Instant;
 import java.util.HashMap;
@@ -10,7 +11,7 @@ import java.util.Map;
 final class SourceArrivals {
     private static final String ROWS = "sourceRowsIn.", BYTES = "sourceBytesIn.", SINCE = "sourceCountingSince";
     static long oldestCounterSample(JobMetrics metrics) {
-        return metrics.get(SINCE).stream().mapToLong(point -> point.timestamp()).min().orElse(0);
+        return metrics.get(SINCE).stream().mapToLong(Measurement::timestamp).min().orElse(0);
     }
     static CaptureReading reading(JobMetrics metrics) {
         var since = metrics.get(SINCE).stream().mapToLong(value -> value.value()).max();

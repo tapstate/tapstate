@@ -40,11 +40,7 @@ final class ViewHealthReportScope {
         // The task can also map multiple tables through one sync element.
         ValidationTaskSpec.Mapping match = null;
         for (var mapping : saved.task().mappings()) {
-            var target = mapping.target();
-            if (!mapping.outputId().equals(element) || !target.nodeId().equals(element)
-                    || !target.sourceId().equals(view.location().storeId())
-                    || !target.table().equals(view.location().collection())
-                    || (target.database() != null && !target.database().equals(view.location().database()))) continue;
+            if (!matches(mapping, element, view.location())) continue;
             if (match != null) return new Binding(State.AMBIGUOUS_OUTPUT);
             match = mapping;
         }
@@ -61,5 +57,12 @@ final class ViewHealthReportScope {
         // Report-wide rootCount cannot be attributed to this mapping.
         return new Binding(report.terminal() == ValidationRunState.COMPLETED
                 ? State.OBSERVATIONS : State.PARTIAL, id);
+    }
+
+    private static boolean matches(ValidationTaskSpec.Mapping mapping, String element, ViewCatalogItem.Location location) {
+        var target = mapping.target();
+        return mapping.outputId().equals(element) && target.nodeId().equals(element)
+                && target.sourceId().equals(location.storeId()) && target.table().equals(location.collection())
+                && (target.database() == null || target.database().equals(location.database()));
     }
 }

@@ -27,6 +27,13 @@ class MongoValidationReportsIT {
             retire(first, ValidationRunState.COMPLETED);
             var second = open(f, task, "second");
             var reports = second.reservation().access().reports();
+            for (int invalid : List.of(0, 13)) {
+                assertThatThrownBy(() -> reports.recentFull(task, invalid, row -> true))
+                        .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            }
+            var foreign = new ValidationReportAdmission.Task("other-cluster", task.pipelineId(), task.taskId(), task.generation());
+            assertThatThrownBy(() -> reports.recentFull(foreign, 12, row -> true))
+                    .isInstanceOf(io.tapstate.core.common.TapstateException.class);
             assertThat(reports.recentFull(task, 12, row -> reference(row.admission()).runId()))
                     .containsExactly("second", "first");
             assertThat(reports.recentFull(task, 1, row -> reference(row.admission()).runId()))
@@ -273,9 +280,14 @@ class MongoValidationReportsIT {
             assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
             assertThat(reports.find(ref).orElseThrow().monitorWindow()).isNull();
             var evidence = new ValidationReports.MonitorWindow(Instant.EPOCH, Instant.EPOCH.plusSeconds(10), 2, 4, 4, 1, 2);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, null, null, Set.of(), null, null, evidence)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.invalidMonitorWindow"));
             var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), null, null, evidence);
             assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
             assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
             var other = new ValidationReports.MonitorWindow(Instant.EPOCH, Instant.EPOCH.plusSeconds(10), 2, 4, 4, 1, 3);
             assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
                     status, known, window, null, Set.of(), null, null, other)))
@@ -302,6 +314,10 @@ class MongoValidationReportsIT {
             assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
             assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
             var proof = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 2, 0);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, null, null, Set.of(), null, proof, null)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.invalidConfirmation"));
             var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), null, proof, null);
             assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
             assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);

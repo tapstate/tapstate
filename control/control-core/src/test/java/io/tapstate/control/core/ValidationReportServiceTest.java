@@ -117,13 +117,14 @@ class ValidationReportServiceTest {
     private static final class Definitions implements ValidationTaskStore {
         Snapshot value;
         boolean current = true;
+        boolean truncated;
         Definitions(ValidationReports.Snapshot report, Phase phase) {
             value = new Snapshot(report.admission().task(), 1, GENERATION, report.specification().task(),
-                    Settings.defaults(ValidationMethod.COUNT, 0), 1, GENERATION, false,
+                    Settings.defaults(report.specification().method(), 0), 1, GENERATION, false,
                     new Mode(2, new Permission(report.admission(), phase)), new Mode(1, null));
         }
         public Page list(String pipeline, int offset, int limit) {
-            return new Page(value == null ? List.of() : List.of(value), value == null ? 0 : 1, offset, limit);
+            return new Page(value == null ? List.of() : List.of(value), truncated ? 21 : (value == null ? 0 : 1), offset, limit);
         }
         public Optional<Snapshot> read(String pipeline, String task) { return Optional.ofNullable(value); }
         public Optional<Inputs> inputs(ValidationReportAdmission.Task task, long revision) {
@@ -248,6 +249,97 @@ class ValidationReportServiceTest {
                 List.of(), List.of(failure));
         assertThat(ViewHealthReportScope.resolve(view, "out", task, spec, failed).state())
                 .isEqualTo(ViewHealthReportScope.State.MAPPING_FAILED);
+    }
+
+    @Test void explicitTaskAndInventoryGapsNeverFallBackToAnotherOutput() {
+        var reports = new Reports();
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "customers"), "out");
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("NOT_COVERED");
+        definitions.truncated = true;
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("PARTIAL_INVENTORY");
+        assertThat(ViewHealth.read(target, definitions, reports, "task").state()).isEqualTo("TASK_UNAVAILABLE");
+        assertThat(reports.reads).isZero();
+        var active = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        assertThat(ViewHealth.read(active, definitions, reports, "task").history()).hasSize(1);
+        var original = definitions.value;
+        definitions.value = new ValidationTaskStore.Snapshot(original.task(), 1, GENERATION, original.comparison(),
+                original.settings(), 1, GENERATION, false, new ValidationTaskStore.Mode(1, null), original.incremental());
+        assertThat(ViewHealth.read(active, definitions, reports, null).state()).isEqualTo("NOT_RUN");
+    }
+
+    private static ValidationRunSpec directComparison() {
+        var base = snapshot().specification().task();
+        var mapping = base.mappings().getFirst();
+        var path = List.of(List.of("id"));
+        var keyed = new ValidationTaskSpec.Mapping("orders", ValidationTaskSpec.OutputKind.SYNC, "out",
+                mapping.source(), mapping.target(), ValidationTaskSpec.Keys.deferred("key", path, path));
+        return new ValidationRunSpec(new ValidationTaskSpec("flow", base.dependencyHashes(), 1, "direct-full-v1",
+                List.of(keyed)), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+    }
+
+    private static final Instant END = Instant.EPOCH.plusSeconds(10);
+    private static final ValidationReportMetadata.Window READ = new ValidationReportMetadata.Window(Instant.EPOCH, END);
+
+    private static ValidationReports.Snapshot reportWithProof(long roots, ValidationReports.Confirmation proof,
+            ValidationReports.MonitorWindow monitor) {
+        var report = snapshot(directComparison());
+        return new ValidationReports.Snapshot(report.admission(), report.specification(), true, ValidationRunState.COMPLETED,
+                END, END, READ, null, roots, 1, List.of(), List.of(), null, Set.of(), null, proof, monitor);
+    }
+
+    @Test void matchingWindowAndDirectDifferenceRemainDistinctAtTheReadBoundary() {
+        var reports = new Reports();
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var window = new ValidationReports.MonitorWindow(Instant.EPOCH, END, 9, 12, 11, 1, 2);
+        reports.row = reportWithProof(0, null, window);
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var monitor = ViewHealth.read(target, definitions, reports, null).history().getFirst();
+        assertThat(monitor.monitorWindow()).isEqualTo(
+                new ViewHealth.MonitorWindow(Instant.EPOCH.toString(), END.toString(), "9", "12", "11"));
+        assertThat(monitor.confirmation()).isNull();
+        var direct = new ValidationReports.Confirmation(Instant.EPOCH, END, 9, 1);
+        reports.row = reportWithProof(1, direct, null);
+        var confirmed = ViewHealth.read(target, definitions, reports, null).history().getFirst();
+        assertThat(confirmed.confirmation()).isEqualTo(
+                new ViewHealth.Confirmation(Instant.EPOCH.toString(), END.toString(), "9", "1"));
+        assertThat(confirmed.retainedObservations()).isEqualTo("1");
+        assertThat(confirmed.monitorWindow()).isNull();
+        assertThatThrownBy(() -> reportWithProof(1, null, window)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> reportWithProof(1, direct, window)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> reportWithProof(0, direct, null)).isInstanceOf(TapstateException.class);
+    }
+
+    @Test void evidenceIsRestrictedToACompletedFullColumnScanInsideItsReadingInterval() {
+        var spec = directComparison();
+        var complete = ValidationRunState.COMPLETED;
+        var monitor = new ValidationReports.MonitorWindow(Instant.EPOCH, END, 9, 12, 11, 1, 2);
+        assertThat(monitor.applies(spec, complete, READ)).isTrue();
+        assertThat(monitor.applies(snapshot().specification(), complete, READ)).isFalse();
+        assertThat(monitor.applies(spec, ValidationRunState.STOPPED, READ)).isFalse();
+        assertThat(monitor.applies(spec, complete, null)).isFalse();
+        assertThat(monitor.applies(spec, complete, new ValidationReportMetadata.Window(Instant.EPOCH, null))).isFalse();
+        assertThat(monitor.applies(spec, complete, new ValidationReportMetadata.Window(Instant.EPOCH.plusMillis(1), END))).isFalse();
+        assertThat(monitor.applies(spec, complete, new ValidationReportMetadata.Window(Instant.EPOCH, END.minusMillis(1)))).isFalse();
+    }
+
+    @Test void malformedEvidenceCannotAuthorizeVerification() {
+        var start = Instant.EPOCH;
+        for (var times : List.of(new Instant[]{null, END}, new Instant[]{start, null}, new Instant[]{END, start})) {
+            assertThatThrownBy(() -> new ValidationReports.MonitorWindow(times[0], times[1], 1, 1, 1, 1, 2))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> new ValidationReports.Confirmation(times[0], times[1], 1, 0))
+                    .isInstanceOf(TapstateException.class);
+        }
+        assertThatThrownBy(() -> new ValidationReports.Confirmation(start, END, 1, -1)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> new ValidationReports.Confirmation(start, END, 1, 2)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> new ValidationReports.MonitorWindow(start, start, 1, 1, 1, 1, 2)).isInstanceOf(TapstateException.class);
+        for (int field = 0; field < 5; field++) {
+            long[] values = {1, 1, 1, 1, 2};
+            values[field] = field < 3 ? -1 : 0;
+            assertThatThrownBy(() -> new ValidationReports.MonitorWindow(start, END,
+                    values[0], values[1], values[2], values[3], values[4])).isInstanceOf(TapstateException.class);
+        }
     }
 
     private static ValidationReports.Snapshot snapshot(){

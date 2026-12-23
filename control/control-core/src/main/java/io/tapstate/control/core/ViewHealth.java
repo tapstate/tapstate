@@ -34,8 +34,7 @@ public final class ViewHealth {
         var candidate = selected == null ? matches.stream().findFirst()
                 : tasks.read(pipeline, selected).filter(task -> !task.closed() && covers(target, task.comparison()));
         if (candidate.isEmpty()) {
-            String state = selected != null ? "TASK_UNAVAILABLE" : truncated ? "PARTIAL_INVENTORY"
-                    : page.total() == 0 ? "NOT_CONFIGURED" : "NOT_COVERED";
+            String state = missingTask(selected, truncated, page.total());
             return new Result(state, null, choices, truncated, null, List.of(), target.delivery());
         }
         var task = candidate.get();
@@ -56,16 +55,26 @@ public final class ViewHealth {
             return new Result(task.incremental().permission() == null ? "NOT_RUN" : "INCREMENTAL_ONLY",
                     id, choices, truncated, null, history, target.delivery());
         }
+        return new Result(latestState(task, permission, history), id, choices, truncated,
+                permission.start().run().runId(), history, target.delivery());
+    }
+
+    private static String missingTask(String selected, boolean truncated, long total) {
+        if (selected != null) return "TASK_UNAVAILABLE";
+        if (truncated) return "PARTIAL_INVENTORY";
+        return total == 0 ? "NOT_CONFIGURED" : "NOT_COVERED";
+    }
+
+    private static String latestState(ValidationTaskStore.Snapshot task, ValidationTaskStore.Permission permission,
+                                      List<Run> history) {
+        if (permission.phase() == ValidationTaskStore.Phase.OPEN) return "START_UNCONFIRMED";
+        if (history.isEmpty()) return "REPORT_UNAVAILABLE";
         var start = permission.start();
-        var run = start.run().runId();
-        String state;
-        if (permission.phase() == ValidationTaskStore.Phase.OPEN) state = "START_UNCONFIRMED";
-        else if (history.isEmpty() || !history.getFirst().reference().run().equals(run)
-                || !history.getFirst().reference().sequence().equals(Long.toString(start.sequence()))) {
-            state = "REPORT_UNAVAILABLE";
-        } else if (start.configurationRevision() != task.revision()) state = "DEFINITION_CHANGED";
-        else state = history.getFirst().scope();
-        return new Result(state, id, choices, truncated, run, history, target.delivery());
+        var latest = history.getFirst();
+        if (!latest.reference().run().equals(start.run().runId())
+                || !latest.reference().sequence().equals(Long.toString(start.sequence()))) return "REPORT_UNAVAILABLE";
+        if (start.configurationRevision() != task.revision()) return "DEFINITION_CHANGED";
+        return latest.scope();
     }
 
     private static boolean covers(ViewCatalogService.HealthTarget target, ValidationTaskSpec spec) {

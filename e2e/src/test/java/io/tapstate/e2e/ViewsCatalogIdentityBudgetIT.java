@@ -109,8 +109,7 @@ class ViewsCatalogIdentityBudgetIT {
         var response = control.sourceRequest("GET",
                 "/api/views/health?pipeline=order-catalog&view=order-catalog:order-view", null, null, 200);
         var body = (Map<?, ?>) JsonReader.parse(response.body());
-        assertThat(body.get("state")).isEqualTo("NOT_CONFIGURED");
-        assertThat(body.get("history")).isEqualTo(List.of());
+        assertThat(new java.util.LinkedHashMap<Object, Object>(body)).containsEntry("state", "NOT_CONFIGURED").containsEntry("history", List.of());
         return measured(body, database);
     }
 

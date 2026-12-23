@@ -246,7 +246,7 @@ final class NativeValidationRuns implements AutoCloseable {
             }
             var window=readingStarted==null?null:new ValidationReportMetadata.Window(readingStarted,readingFinished);
             var failure=NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor);
-            var evidence=reservation.monitorWindow;
+            var evidence=reservation.monitorWindow.get();
             if (failure != null || evidence != null && !evidence.applies(original.snapshot(),terminalKnown.state(),window))
                 evidence=null;
             var answer=reports.mirror(new ValidationReports.TerminalMirror(terminalKnown,terminalKnownAt,window,
