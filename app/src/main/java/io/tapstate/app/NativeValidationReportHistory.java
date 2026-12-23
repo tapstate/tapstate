@@ -101,7 +101,11 @@ final class NativeValidationReportHistory implements AutoCloseable {
             if(known.isPresent())reports.mirror(new ValidationReports.TerminalMirror(known.orElseThrow(),clock.instant(),null,null));
         }
         reports.retain(new ValidationReports.Retention(saved.task(),ValidationMode.FULL,saved.settings().full().historyLimit(),List.copyOf(pending.values())));
-        for(var known:selected.oldest())if(reports.find(reference(known.run())).isEmpty())expire.accept(known);
+        var current = saved.full().permission();
+        for (var known : selected.oldest()) {
+            if (current != null && current.start().equals(known.run().admission())) continue;
+            if (reports.find(reference(known.run())).isEmpty()) expire.accept(known);
+        }
     }
     private static ValidationReports.Reference reference(ValidationControlStore.Run run){
         var start=run.admission();return new ValidationReports.Reference(start.task().pipelineId(),start.task().taskId(),run.identity().mode(),

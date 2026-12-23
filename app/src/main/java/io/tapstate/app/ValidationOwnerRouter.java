@@ -13,6 +13,7 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimReading;
 import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.ValidationClaims;
+import io.tapstate.spi.store.ValidationReportAdmission;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.*;
@@ -90,6 +91,7 @@ final class ValidationOwnerRouter implements AutoCloseable {
         default Result reserveManualRows(Request request) { return reserve(request); }
         default Result reserveManualOperators(Request request) { return reserve(request); }
         /** Passive lookup only. Missing original state never authorizes preparation or a new reservation. */
+        default boolean reportlessDrained(ValidationReportAdmission.Start start) { return false; }
         default LocalReceipt receipt(Request request){return LocalReceipt.unknown();}
     }
     enum Action { ACTIVATE,STATUS,STOP,CANCEL_UNUSED }
@@ -413,6 +415,12 @@ final class ValidationOwnerRouter implements AutoCloseable {
         }
         if (members.isEmpty() || members.size() > 1024) throw unauthorized();
         return new Roster(committed.clusterId(), committed.revision(), Map.copyOf(identities), Map.copyOf(members));
+    }
+    boolean reportlessDrained(ValidationReportAdmission.Start start) {
+        requireActive();
+        boolean confirmed = local.reportlessDrained(start);
+        requireActive();
+        return confirmed;
     }
     private void requireActive() {
         if (closed) throw unauthorized(); active.run();
