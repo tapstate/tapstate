@@ -392,14 +392,7 @@ public final class ApplyService {
             }
         }
         var managedSource = publication == null ? store.managedDefaultSourceId() : publication.managedSource();
-        managedSource.ifPresent(managed -> {
-            for (Resource resource : submitted) {
-                if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
-                        || resource instanceof SourceResource source && storeMarked(source))
-                    throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                            Map.of(REASON, "the managed default target is not an authored input source"), null);
-            }
-        });
+        validateManagedInputs(submitted, managedSource);
         Set<String> submittedIds = submitted.stream().map(Resource::id).collect(java.util.stream.Collectors.toSet());
         List<Resource> storedResources = publication == null ? store.listReadable()
                 : publication.inventory().resources();
@@ -926,10 +919,21 @@ public final class ApplyService {
             CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED.code(),
             CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED.code());
 
+    private static void validateManagedInputs(List<Resource> submitted, Optional<String> managedSource) {
+        managedSource.ifPresent(managed -> {
+            for (Resource resource : submitted) {
+                if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
+                        || resource instanceof SourceResource source && storeMarked(source))
+                    throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                            Map.of(REASON, "the managed default target is not an authored input source"), null);
+            }
+        });
+    }
+
     /** Uses the authored dependency slice without deriving schemas or requesting runtime proof. */
     DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline, PipelineResource previous) {
-        var dependencies = store.draftPublicationInventory(pipeline)
-                .map(ArtifactStore.ReadableInventory::resources)
+        var inventory = store.draftPublicationInventory(pipeline);
+        var dependencies = inventory.map(ArtifactStore.ReadableInventory::resources)
                 .orElseGet(() -> readDraftDependencies(pipeline));
         List<Resource> candidate = new ArrayList<>();
         candidate.add(pipeline);
@@ -950,11 +954,13 @@ public final class ApplyService {
                 SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
             }
         }
+        validateManagedInputs(List.of(pipeline), store.managedDefaultSourceId());
+        stateDatabasePolicy.validate(inputs);
+        var liveCatalog = inventory.flatMap(ArtifactStore.ReadableInventory::connectorCatalog).orElseGet(catalog);
         try {
-            Workspace.of(inputs);
+            Workspace.of(inputs, liveCatalog);
             var effective = withOwnSrsSwitches(pipeline, sources, previous);
             SharedReplicaInputs.requireSharedReading(effective, definitions);
-            return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
         } catch (TapstateException refusal) {
             String code = refusal.code().code();
             if (!DRAFT_CONFIGURATION_CONFLICTS.contains(code)) {
@@ -962,6 +968,8 @@ public final class ApplyService {
             }
             return new DraftDefinitionCheck(Map.copyOf(versions), List.of(new ValidationDiagnostic(code, refusal.args())));
         }
+        TargetConnectorRules.validate(List.of(pipeline), candidate, liveCatalog, deploymentProfile == DeploymentProfile.CLOUD);
+        return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
     }
 
     private List<Resource> readDraftDependencies(PipelineResource pipeline) {

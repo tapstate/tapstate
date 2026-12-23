@@ -172,6 +172,98 @@ class PipelineDraftConfigurationTest {
     }
 
     @Test
+    void savingTheCheckedCandidatePreservesOmittedSettingsAndResetsExplicitNull() {
+        var candidate = draft(aggregateNode(), Map.of("sourceSrs", false), Map.of("onFullLoad", "clear"));
+        var original = new LinkedHashMap<>(candidate);
+        original.put("settings", Map.of("readMode", "snapshot_only"));
+        var created = controller.create(FLOW, original);
+        assertThat(check(candidate)).containsEntry("findings", List.of());
+        var saved = controller.replace(FLOW, created.getHeaders().getETag(), candidate);
+        assertThat(saved.getBody()).containsEntry("settings", original.get("settings"));
+        assertThat(controller.preview(FLOW, Map.of("revision", 2, "configurationCheck", true)))
+                .containsEntry("findings", List.of());
+        var reset = new LinkedHashMap<>(candidate);
+        reset.put("settings", null);
+        controller.replace(FLOW, saved.getHeaders().getETag(), reset);
+        assertThat(onlyFinding(controller.preview(FLOW, Map.of("revision", 3, "configurationCheck", true))))
+                .containsEntry("code", "TS0350018");
+    }
+
+    @Test
+    void legacyReadModePreservesSavedStartPointsInPreviewAndReplacement() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        ((Map<String, Object>) candidate.get("wizard")).put("readMode", "cdc_only");
+        var original = new LinkedHashMap<>(candidate);
+        String start = "2026-12-14T08:00:00+08:00";
+        original.put("settings", Map.of("readMode", "cdc_only", "sourceStartFrom", Map.of("shop", start)));
+        var created = controller.create(FLOW, original);
+        assertThat(previewDsl(candidate)).contains("cdc_only", start);
+        var saved = controller.replace(FLOW, created.getHeaders().getETag(), candidate);
+        assertThat(saved.getBody()).containsEntry("settings", original.get("settings"));
+    }
+
+    @Test
+    void identicalEditsBasedOnDifferentSettingsHaveDifferentFingerprints() {
+        var candidate = draft(aggregateNode(), Map.of("sourceSrs", false), Map.of("onFullLoad", "clear"));
+        var original = new LinkedHashMap<>(candidate);
+        original.put("settings", Map.of("readMode", "snapshot_only"));
+        var created = controller.create(FLOW, original);
+        var before = check(candidate);
+        assertThat(before).containsEntry("findings", List.of());
+        original.put("settings", Map.of("readMode", "cdc_only"));
+        controller.replace(FLOW, created.getHeaders().getETag(), original);
+        var after = controller.preview(FLOW, Map.of("revision", 2, "candidate", candidate, "configurationCheck", true));
+        assertThat(onlyFinding(after)).containsEntry("code", "TS0350018");
+        assertThat(after).containsKey(FINGERPRINT).doesNotContainEntry(FINGERPRINT, before.get(FINGERPRINT));
+    }
+
+    @Test
+    void rejectsSourceOnlyConnectorsAsWriteTargetsBeforePublication() {
+        artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: warehouse
+                connector: aws-rds-mysql
+                """);
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        controller.create(FLOW, candidate);
+        var error = catchThrowableOfType(TapstateException.class, () -> check(candidate));
+        assertThat(error).isNotNull();
+        assertThat(error.code().code()).isEqualTo("TS0010026");
+        assertThat(artifacts.get(FLOW)).isEmpty();
+    }
+
+    @Test
+    void wizardBranchConflictsDisplayTheAuthoredStepName() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines", "writeMode", "append"));
+        var payload = (Map<String, Object>) candidate.get("wizard");
+        var expand = Map.of("id", "expand", "type", "unwind", "fields",
+                Map.of("path", "items", "include_array_index", "ordinal", "element_type", "string"));
+        payload.put("root", Map.of("id", "orders-input", "sourceId", "shop", "table", "orders",
+                "key", List.of("id"), "preTransforms", List.of(expand)));
+        controller.create(FLOW, candidate);
+        var finding = onlyFinding(check(candidate));
+        assertThat(finding).containsEntry("code", "TS0010025");
+        assertThat(subject(finding)).containsEntry("nodeId", "expand").containsEntry("step", "expand");
+        assertThat((String) finding.get("message")).contains("expand").doesNotContain("__pre");
+    }
+
+    @Test
+    void publishingAnInvalidAggregateReturnsTheCodedClientError() {
+        controller.create(FLOW, draft(aggregateNode(), Map.of(), Map.of()));
+        assertAggregateRefusal("TS0500012");
+    }
+
+    private void assertAggregateRefusal(String code) {
+        var error = catchThrowableOfType(TapstateException.class, () -> controller.publish(FLOW,
+                Map.of("revision", 1), new org.springframework.mock.web.MockHttpServletRequest()));
+        var response = new ApiExceptionHandler(MessageCatalog.bundled()).handle(error);
+        assertThat(response.getBody().code()).isEqualTo(code);
+        assertThat(response.getStatusCode().value()).isEqualTo(400);
+        assertThat(artifacts.get(FLOW)).isEmpty();
+    }
+
+    @Test
     void staleCandidatesCannotPreviewSettingsFromANewerRevision() {
         var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
         var created = controller.create(FLOW, candidate);
@@ -274,6 +366,7 @@ class PipelineDraftConfigurationTest {
         var invalid = wizard(List.of(filter, totals()), Map.of("sourceId", "warehouse", "table", "totals",
                 "writeMode", "upsert", "onFullLoad", "clear"));
         controller.create(FLOW, invalid);
+        assertAggregateRefusal("TS0500002");
         for (boolean checking : List.of(false, true)) {
             var failure = catchThrowableOfType(TapstateException.class, () -> controller.preview(FLOW,
                     Map.of("revision", 1, "candidate", invalid, "configurationCheck", checking)));

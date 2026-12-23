@@ -122,7 +122,7 @@ class PipelineDraftController {
         long expected = expectedRevision(id, ifMatch);
         String actor = AuthenticatedCaller.subject();
         PipelineDraft replacement = parse(body, id, expected + 1, actor);
-        PipelineDraftMutation outcome = service().save(actor, id, expected, replacement);
+        PipelineDraftMutation outcome = service().saveDraft(actor, id, expected, replacement, hasSettings(body)).mutation();
         refuse(outcome, id);
         return response(service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id)));
     }
@@ -158,7 +158,7 @@ class PipelineDraftController {
     private Map<String, Object> configurationCheck(String id, long revision, Object candidate,
             PipelineDraftService.ConfigurationCheck result) {
         return Map.of(PIPELINE_ID, id, REVISION, revision,
-                "candidateFingerprint", draftFingerprint(id, revision, candidate),
+                "candidateFingerprint", draftFingerprint(id, revision, candidate, result.settings()),
                 "dependencyVersions", result.dependencyVersions(),
                 "findings", result.findings().stream().map(this::configurationFinding).toList());
     }
@@ -207,13 +207,18 @@ class PipelineDraftController {
         boolean unsaved = body.get(CANDIDATE) != null;
         var candidate = unsaved ? parseCandidate(id, revision, body.get(CANDIDATE)) : null;
         var draft = service().modelCandidate(id, revision, candidate, hasSettings(body.get(CANDIDATE)));
-        String fingerprint = draftFingerprint(id, revision, body.get(CANDIDATE));
+        String fingerprint = draftFingerprint(id, revision, body.get(CANDIDATE), draft.settings());
         return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
     }
 
-    private String draftFingerprint(String id, long revision, Object candidate) {
-        // Different transient edits can be based on the same saved revision.
-        var identity = candidate == null ? Map.of(PIPELINE_ID, id, REVISION, revision) : candidate;
+    private String draftFingerprint(String id, long revision, Object candidate, PipelineDraft.Settings settings) {
+        var identity = new LinkedHashMap<String, Object>();
+        identity.put(PIPELINE_ID, id);
+        identity.put(REVISION, revision);
+        if (candidate != null) {
+            identity.put(CANDIDATE, candidate);
+            identity.put("settings", settings);
+        }
         return CanonicalHash.ofText(json.writer()
                 .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
     }

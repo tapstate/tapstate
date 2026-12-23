@@ -187,7 +187,7 @@ public final class PipelineDraftService {
     }
 
     public PipelineDraftMutation save(String pipelineId, long expectedRevision, PipelineDraft replacement) {
-        return saveOwned(pipelineId, expectedRevision, replacement, replacement.updatedBy()).mutation();
+        return saveOwned(pipelineId, expectedRevision, replacement, replacement.updatedBy(), true).mutation();
     }
 
     public PipelineDraftMutation save(String principal, String pipelineId, long expectedRevision,
@@ -197,12 +197,17 @@ public final class PipelineDraftService {
 
     public WriteResult saveDraft(String principal, String pipelineId, long expectedRevision,
             PipelineDraft replacement) {
+        return saveDraft(principal, pipelineId, expectedRevision, replacement, true);
+    }
+
+    public WriteResult saveDraft(String principal, String pipelineId, long expectedRevision,
+            PipelineDraft replacement, boolean settingsProvided) {
         return audited(ControlOperations.PIPELINE_DRAFT_REPLACE, principal, pipelineId,
-                () -> saveOwned(pipelineId, expectedRevision, replacement, principal));
+                () -> saveOwned(pipelineId, expectedRevision, replacement, principal, settingsProvided));
     }
 
     private WriteResult saveOwned(String pipelineId, long expectedRevision,
-            PipelineDraft replacement, String principal) {
+            PipelineDraft replacement, String principal, boolean settingsProvided) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(replacement, "replacement");
         PipelineDraft current = store.get(pipelineId).orElse(null);
@@ -221,7 +226,7 @@ public final class PipelineDraftService {
                 expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
                 replacement.graph(), replacement.wizard(), current.baseArtifactHash(),
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
-                Instant.now(clock), requirePrincipal(principal), replacement.settings());
+                Instant.now(clock), requirePrincipal(principal), editorSettings(current, replacement, settingsProvided));
         PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
         return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
     }
@@ -325,13 +330,14 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, candidate);
     }
 
-    public record ConfigurationCheck(Map<String, String> dependencyVersions, List<ConfigurationFinding> findings) {}
+    public record ConfigurationCheck(Map<String, String> dependencyVersions, List<ConfigurationFinding> findings,
+            PipelineDraft.Settings settings) {}
 
     public record ConfigurationFinding(ValidationDiagnostic diagnostic, String nodeId) {}
 
     /** Checks the exact saved revision or a transient editor candidate against stored definitions. */
     public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate) {
-        return checkConfiguration(pipelineId, revision, candidate, false);
+        return checkConfiguration(pipelineId, revision, candidate, candidate != null && candidate.settings() != null);
     }
 
     public ConfigurationCheck checkConfiguration(String pipelineId, long revision, PipelineDraft candidate,
@@ -344,14 +350,25 @@ public final class PipelineDraftService {
                     Map.of("id", pipelineId, REASON, "configuration check unavailable"), null);
         }
         var checked = validation.checkDraftDefinition(definition, previous);
-        var findings = checked.findings().stream().map(diagnostic -> new ConfigurationFinding(diagnostic,
-                PipelineDraftCompiler.authoringNode(draft, previous, diagnostic))).toList();
-        return new ConfigurationCheck(checked.dependencyVersions(), findings);
+        var findings = checked.findings().stream()
+                .map(diagnostic -> authoringFinding(draft, previous, diagnostic)).toList();
+        return new ConfigurationCheck(checked.dependencyVersions(), findings, draft.settings());
+    }
+
+    private static ConfigurationFinding authoringFinding(PipelineDraft draft, PipelineResource previous,
+            ValidationDiagnostic diagnostic) {
+        String nodeId = PipelineDraftCompiler.authoringNode(draft, previous, diagnostic);
+        if (draft.wizard() != null && nodeId != null && diagnostic.params().containsKey("step")) {
+            var params = new java.util.LinkedHashMap<>(diagnostic.params());
+            params.put("step", nodeId);
+            return new ConfigurationFinding(new ValidationDiagnostic(diagnostic.code(), params), nodeId);
+        }
+        return new ConfigurationFinding(diagnostic, nodeId);
     }
 
     /** Reads the saved authoring revision once and applies the same candidate-mode and marker checks as preview. */
     public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate) {
-        return modelCandidate(id, revision, candidate, false);
+        return modelCandidate(id, revision, candidate, candidate != null && candidate.settings() != null);
     }
 
     public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate, boolean settingsProvided) {
@@ -368,12 +385,21 @@ public final class PipelineDraftService {
             throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
         }
         validateNewWizardMarkers(saved.wizard(), candidate.wizard());
-        // Explicit null or {} drops saved settings. Normalization still honors a legacy wizard.readMode.
-        var settings = settingsProvided || candidate.settings() != null ? candidate.settings() : saved.settings();
+        var settings = editorSettings(saved, candidate, settingsProvided);
         return new PipelineDraft(id, saved.schemaVersion(), saved.revision(), saved.mode(), candidate.name(),
                 candidate.description(), candidate.graph(), candidate.wizard(), saved.baseArtifactHash(),
                 saved.publishedDraftRevision(), saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(),
                 saved.updatedBy(), settings);
+    }
+
+    private static PipelineDraft.Settings editorSettings(PipelineDraft saved, PipelineDraft candidate,
+            boolean settingsProvided) {
+        // Explicit null or {} drops saved settings. Normalization still honors a legacy wizard.readMode.
+        if (settingsProvided || saved.settings() == null) return candidate.settings();
+        var current = saved.settings();
+        var legacyMode = candidate.wizard() == null ? null : candidate.wizard().readMode();
+        return legacyMode == null ? current
+                : new PipelineDraft.Settings(legacyMode, current.startFrom(), current.sourceStartFrom());
     }
 
     /** Compiles an in-process proposal whose revision metadata is not a client precondition. */
