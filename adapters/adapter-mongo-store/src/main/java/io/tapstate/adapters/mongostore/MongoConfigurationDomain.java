@@ -164,11 +164,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         Objects.requireNonNull(clusterId, "expectedClusterId");
         if (clusterId.isBlank()) throw new IllegalArgumentException("expected Cluster identity must not be blank");
         try (var connection = MongoConnection.forConfiguration(settings)) {
-            connection.verifyConnectivity();
             var timeout = settings.serverSelectionTimeout();
             if (!timeout.isPositive()) {
                 throw StoreIo.coded(new MongoOperationTimeoutException("read budget exhausted"));
             }
+            connection.verifyConnectivity();
             var database = connection.database();
             return new MongoReadBudget(timeout).transaction(connection.client(), session -> {
                 var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database)

@@ -36,7 +36,7 @@ class MongoConfigurationSchemaInspectionTest {
 
     @ParameterizedTest
     @ValueSource(longs = {0, -1})
-    void reportsAnExhaustedReadBudgetAfterSuccessfulSelection(long seconds) {
+    void rejectsNonPositiveReadBudgetsBeforeServerSelection(long seconds) {
         var settings = new MongoConnectionSettings("mongodb://fixture.invalid/config", null, Duration.ofSeconds(seconds));
         var connection = mock(MongoConnection.class);
         try (var connections = mockStatic(MongoConnection.class)) {
@@ -46,7 +46,7 @@ class MongoConfigurationSchemaInspectionTest {
                         assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
                         assertThat(error.args()).containsEntry("detail", "MongoOperationTimeoutException");
                     });
-            verify(connection).verifyConnectivity();
+            verify(connection, never()).verifyConnectivity();
             verify(connection).close();
             verify(connection, never()).client();
         }
@@ -122,6 +122,8 @@ class MongoConfigurationSchemaInspectionTest {
         try (var connections = mockStatic(MongoConnection.class)) {
             connections.when(() -> MongoConnection.forConfiguration(settings)).thenReturn(connection);
             var versions = MongoConfigurationDomain.inspectSchema(settings, CLUSTER);
+            verify(connection).verifyConnectivity();
+            verify(connection).close();
             verify(session).withTransaction(any(), any(TransactionOptions.class));
             verifyNoMoreInteractions(ignoreStubs(database, identities, markers));
             return versions;
