@@ -412,14 +412,14 @@ def projection_counts(projection, scope, jobs):
     require(isinstance(records, list) and 0 < len(expected) == len(records) <= KEYS,
             'Invalid Basic projection shard coverage')
     combined = defaultdict(Counter)
-    gaps = set()
+    gaps = defaultdict(list)
     for record in records:
         family, shard = record['family'], record['shard']
         require((family, shard) in expected, 'Unexpected or duplicate Basic projection shard')
         expected.remove((family, shard))
         if 'unknown' in record:
             require(isinstance(record['unknown'], str) and record['unknown'], 'Missing Basic evidence reason')
-            gaps.add(family)
+            gaps[family].append(shard)
             continue
         workflow, _, producer, _, _, _ = FAMILIES[family]
         job = one(jobs, f'basic / {workflow} / {producer} ({shard})')
@@ -440,11 +440,15 @@ def projection_counts(projection, scope, jobs):
             require(set(counters) == set(COUNTERS)
                     and all(type(value) is int and 0 <= value <= CASES for value in counters.values())
                     and not counters['failure'] and not counters['error'], 'Invalid Basic testcase counters')
-            cases += sum(counters.values())
-            combined[category].update(passed=counters['passed'], failed=counters['failure'] + counters['error'],
-                                      skipped=counters['skipped'])
+            observed_cases = sum(counters.values())
+            cases += observed_cases
+            if observed_cases:
+                combined[category].update(passed=counters['passed'], failed=counters['failure'] + counters['error'],
+                                          skipped=counters['skipped'])
         require(cases <= CASES, 'Basic testcase totals exceed budget')
-    return ({} if gaps else combined), gaps
+        if not cases or record['zero_classes']:
+            gaps[family].append(shard)
+    return combined, gaps
 
 
 def local_projection(path):
