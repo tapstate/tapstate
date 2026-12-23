@@ -249,7 +249,6 @@ class MigrateCommandCloudConfigTest {
                 OnPremInstallation.configurationHash(OnPremInstallation.connection(files)));
         files.saveStage(stage);
         String directory = "--tapstate.installation.directory=" + files.directory();
-        String explicit = "--tapstate.store.mongo.uri=" + uri;
         var settings = new MongoConnectionSettings(uri, files.caFile().toString(), java.time.Duration.ofSeconds(7));
         try (var config = mockStatic(MongoConfigurationDomain.class); var clients = mockStatic(MongoClients.class)) {
             var behind = new MongoConfigurationDomain.SchemaVersions(5, 6);
@@ -258,7 +257,8 @@ class MigrateCommandCloudConfigTest {
             var status = run("migrate", directory, "--tapstate.store.mongo.server-selection-timeout=7s");
             assertThat(status.exitCode()).as(status.err()).isZero();
             assertThat(status.out()).contains("installed: 5", "pending:   none (manual CONFIG activations excluded)");
-            var dryRun = run("migrate", "--dry-run", directory, explicit, "--tapstate.store.mongo.server-selection-timeout=7s");
+            var dryRun = run("migrate", "--dry-run", directory, "--tapstate.store.mongo.uri=",
+                    "--tapstate.store.mongo.server-selection-timeout=7s");
             assertThat(dryRun.exitCode()).as(dryRun.err()).isZero();
             assertThat(dryRun.out()).contains("installed: 5", "supported: 6",
                     "would run: none (manual CONFIG activations excluded)");
@@ -268,21 +268,39 @@ class MigrateCommandCloudConfigTest {
             config.verify(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()),
                     org.mockito.Mockito.times(3));
 
-            var mismatch = run("migrate", "--status", directory, "--tapstate.store.mongo.uri=mongodb://other.invalid/config");
-            assertThat(mismatch.exitCode()).isOne();
-            assertThat(mismatch.out()).isEmpty();
-            assertThat(mismatch.err()).isNotBlank().doesNotContain("other.invalid");
-
             var incomplete = InstallationFiles.initialize(work.resolve("incomplete"));
-            assertThat(run("migrate", "--status", "--tapstate.installation.directory=" + incomplete.directory(),
-                    explicit).exitCode()).isOne();
+            assertThat(run("migrate", "--status", "--tapstate.installation.directory=" + incomplete.directory())
+                    .exitCode()).isOne();
             files.saveStage(stage.withHandoff(stage.handoff(), "0".repeat(64)));
             assertThat(run("migrate", "--dry-run", directory).exitCode()).isOne();
-            assertThat(run("migrate", "--status", directory, explicit).exitCode()).isOne();
+            assertThat(run("migrate", "--status", directory).exitCode()).isOne();
             assertThat(run("migrate", "--status", directory + "-missing").exitCode()).isOne();
             assertThat(run("migrate", "--list", directory).exitCode()).isZero();
             config.verifyNoMoreInteractions();
             clients.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void explicitUriSkipsInstallationSelection(@org.junit.jupiter.api.io.TempDir Path work) {
+        var files = InstallationFiles.initialize(work.resolve("installation"));
+        String directory = "--tapstate.installation.directory=" + files.directory();
+        String uri = "mongodb://mongo:27017/config";
+        String matching = "--tapstate.store.mongo.uri=" + uri;
+        try (var config = mockStatic(MongoConfigurationDomain.class); var clients = mockStatic(MongoClients.class)) {
+            clients.when(() -> MongoClients.create(any(MongoClientSettings.class)))
+                    .thenThrow(new MongoTimeoutException("offline fixture"));
+            assertThat(run("migrate", "--status", directory, matching).err()).contains("mongo:27017");
+            files.saveConnection(uri, null);
+            var stage = files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED,
+                    OnPremInstallation.configurationHash(OnPremInstallation.connection(files)));
+            files.saveStage(stage);
+            assertThat(run("migrate", "--dry-run", directory, matching).err()).contains("mongo:27017");
+            assertThat(run("migrate", "--status", directory, "--tapstate.store.mongo.uri=mongodb://other.invalid/config")
+                    .err()).contains("Cannot reach the store at other.invalid.");
+            files.saveStage(stage.withHandoff(stage.handoff(), "0".repeat(64)));
+            assertThat(run("migrate", "--status", directory, matching).err()).contains("mongo:27017");
+            config.verifyNoInteractions();
         }
     }
 

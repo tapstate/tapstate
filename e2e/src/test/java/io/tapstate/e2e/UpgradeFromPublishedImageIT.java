@@ -88,10 +88,17 @@ class UpgradeFromPublishedImageIT {
         for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
                 List.of("migrate", "--status", explicitUri))) {
             String report = installation.runCommand(jar, args.toArray(String[]::new));
-            assertThat(report.lines().dropWhile(line -> !line.startsWith("installed:")).toList())
-                    .as("offline CONFIG inspection with %s", args)
-                    .containsExactly("installed: " + installed, "supported: 6",
-                            (args.contains("--dry-run") ? "would run: none" : "pending:   none") + qualifier);
+            var lines = report.lines().dropWhile(line -> !line.startsWith("installed:")).toList();
+            if (args.contains(explicitUri)) {
+                // The explicit URI selects the legacy namespace even in the installed CONFIG database.
+                assertThat(lines).as("explicit URI inspection with %s", args)
+                        .startsWith("installed: 0", "supported: 12", "pending:   V1BaselineIndexes")
+                        .hasSize(14).endsWith("           V12EncryptSourceConfigs");
+            } else {
+                assertThat(lines).as("offline CONFIG inspection with %s", args)
+                        .containsExactly("installed: " + installed, "supported: 6",
+                                (args.contains("--dry-run") ? "would run: none" : "pending:   none") + qualifier);
+            }
             assertThat(snapshot(client)).as("%s leaves the stopped databases intact", args)
                     .isEqualTo(stopped);
             assertThat(installation.fileHashes()).as("%s leaves the installation files intact", args)

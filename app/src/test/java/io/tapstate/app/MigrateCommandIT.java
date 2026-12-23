@@ -170,15 +170,25 @@ class MigrateCommandIT {
         assertThat(snapshot(database)).isEqualTo(before);
     }
 
-    @Test
-    void explicitUriRetainsLegacyInspectionWithAnInheritedDirectory(@org.junit.jupiter.api.io.TempDir Path work) {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "migrate_explicit", "migrate_other"})
+    void explicitUriRetainsLegacyInspectionWithAnInheritedDirectory(String installedDatabase,
+            @org.junit.jupiter.api.io.TempDir Path work) {
         String database = "migrate_explicit";
+        Path directory = work;
+        if (!installedDatabase.isEmpty()) {
+            var files = InstallationFiles.initialize(work.resolve("installation"));
+            files.saveConnection(uri(installedDatabase), null);
+            var hash = OnPremInstallation.configurationHash(OnPremInstallation.connection(files));
+            files.saveStage(files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED, hash));
+            directory = files.directory();
+        }
         drop(database);
         client().getDatabase(database).getCollection("system_meta")
                 .insertOne(new Document("_id", "schema").append("installedVersion", 12));
         var before = snapshot(database);
         for (String mode : List.of("--status", "--dry-run")) {
-            var result = run("migrate", mode, "--tapstate.installation.directory=" + work, uriArgument(database));
+            var result = run("migrate", mode, "--tapstate.installation.directory=" + directory, uriArgument(database));
             assertThat(result.exitCode()).as(result.err()).isZero();
             assertThat(result.out().lines().toList()).containsExactly("installed: 12", "supported: 12",
                     mode.equals("--dry-run") ? "would run: none" : "pending:   none");

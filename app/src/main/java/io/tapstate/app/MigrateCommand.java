@@ -17,8 +17,6 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.ConfigurableEnvironment;
 
 import java.io.PrintStream;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -197,29 +195,17 @@ final class MigrateCommand {
         };
     }
 
-    private static Path installationPath(String directory) {
-        try { return Path.of(directory).toAbsolutePath().normalize(); }
+    private static InstallationFiles installationFiles(String directory) {
+        try { return new InstallationFiles(Path.of(directory)); }
         catch (java.nio.file.InvalidPathException invalid) { throw InstallationFiles.refused(); }
     }
 
-    private static InstallationFiles installationFiles(String directory) {
-        return new InstallationFiles(installationPath(directory));
-    }
-
     private static InstallationFiles inspectionFiles(ConfigurableEnvironment environment) {
-        String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
-        if (directory == null || directory.isBlank()) return null;
-        Path path = installationPath(directory);
+        // An explicit URI selects the legacy schema even if it points at the installed CONFIG database.
         String explicit = environment.getProperty("tapstate.store.mongo.uri");
-        if (explicit == null || explicit.isBlank()) return new InstallationFiles(path);
-
-        // A legacy invocation may inherit an unused directory. Never bypass a partial installation.
-        if (Files.notExists(path.resolve("owner.lock"), LinkOption.NOFOLLOW_LINKS)
-                && Files.notExists(path.resolve("stage.json"), LinkOption.NOFOLLOW_LINKS)
-                && Files.notExists(path.resolve("configuration.uri"), LinkOption.NOFOLLOW_LINKS)) return null;
-        var files = new InstallationFiles(path);
-        if (files.configurationUri().filter(explicit::equals).isEmpty()) throw InstallationFiles.refused();
-        return files;
+        if (explicit != null && !explicit.isBlank()) return null;
+        String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
+        return directory == null || directory.isBlank() ? null : installationFiles(directory);
     }
 
     private static InstallationFiles.Stage verifiedStage(InstallationFiles files) {
