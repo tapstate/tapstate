@@ -4,11 +4,13 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.NullValue;
 import com.google.protobuf.Timestamp;
 import dev.cel.common.CelAbstractSyntaxTree;
+import dev.cel.runtime.CelAttribute;
 import dev.cel.runtime.CelEvaluationException;
 import dev.cel.runtime.CelFunctionBinding;
 import dev.cel.runtime.CelLateFunctionBindings;
 import dev.cel.runtime.CelRuntime;
 import dev.cel.runtime.CelRuntimeFactory;
+import dev.cel.runtime.CelUnknownSet;
 import io.tapstate.core.dsl.DecimalComparisonFunctions;
 import io.tapstate.core.dsl.RowClock;
 import io.tapstate.core.dsl.RowExpressions;
@@ -192,12 +194,26 @@ final class RowExpressionProgram {
 
     /** Evaluates a row image as {@code after}, keeping the original event's other bindings. */
     Object eval(Envelope event, Map<String, Object> after) {
+        return evalBound(event, bind(after));
+    }
+
+    // An unknown map keeps has(after.field) unknown. CEL can still prove a non-match,
+    // for example when either side of a conjunction excludes updates by operation.
+    void requireNonMatchWithoutImage(Envelope event) {
+        if (!Boolean.FALSE.equals(evalBound(event, CelUnknownSet.create(CelAttribute.create("after"))))) {
+            var fields = RowExpressions.rowColumns(expr);
+            throw TransformErrors.filterRetractionMissingBefore(
+                    fields.isEmpty() ? "after" : String.join(", ", fields));
+        }
+    }
+
+    private Object evalBound(Envelope event, Object after) {
         Map<String, Object> vars = new HashMap<>(8);
         vars.put("op", event.op().symbol());
         vars.put("ts", event.ts());
         vars.put("src", event.src());
         vars.put("before", bind(event.before()));
-        vars.put("after", bind(after));
+        vars.put("after", after);
         vars.put("schema", bind(event.schema()));
         try {
             return unbound(program.eval(name -> Optional.ofNullable(vars.get(name)),

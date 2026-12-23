@@ -60,6 +60,19 @@ If predicate evaluation reads a missing before-image field, it reports the
 existing `TS0450001` diagnostic. The filter does not fetch
 old rows from the source or reconstruct missing values.
 
+For MongoDB shared capture, enable change stream pre-images on the collection
+and set `preImage: true` on the source. A document can legitimately lack a
+field such as `status`. In that case `has(after.status)` returns false when
+the filter checks the old document.
+
+If the update identifies a stable document key but supplies no previous
+document, a filter directly on that stream cannot use `has()` to rule out
+a retraction. When the new row no longer matches and the old row is needed,
+the pipeline fails with `TS0450010` before acknowledging the update. The
+target keeps the last confirmed row. Enabling pre-images protects future
+updates only. Restore the missing history or rebuild into a separate target
+from a fresh snapshot and verify it before switching readers.
+
 ## Ignoring an update that carries an older timestamp
 
 Two DATETIME, DATE or TIME values of the same type can be ordered with `<`,

@@ -34,5 +34,9 @@
   "TS0450009": {
     "message": "A transform exceeded its limit of {limit} rows for one expansion.",
     "solution": "Reduce the number of rows produced from a single input record."
+  },
+  "TS0450010": {
+    "message": "Filter cannot determine whether to retract the previous row because the update has no old values for {fields}.",
+    "solution": "Enable full pre-images for future updates. Recover the missing history or rebuild the affected target from a fresh snapshot before resuming."
   }
 }

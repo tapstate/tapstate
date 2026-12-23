@@ -27,8 +27,13 @@ final class FilterPort implements RowFilter {
         if (visible(event, false)) {
             return List.of(event);
         }
-        if (event.op() == Op.UPDATE && event.before() != null
-                && visible(event, true)) {
+        if (event.op() == Op.UPDATE && event.rowDelta() != null
+                && (event.before() == null || event.before().isEmpty())) {
+            // The original document had a stable key. Even that key is absent here.
+            predicate.requireNonMatchWithoutImage(event);
+            return List.of();
+        }
+        if (event.op() == Op.UPDATE && event.before() != null && visible(event, true)) {
             return List.of(new Envelope(Op.DELETE, event.ts(), event.src(), event.before(), null,
                     event.schema(), event.positions(), event.removed()));
         }

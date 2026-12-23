@@ -8,6 +8,7 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.FieldRule;
@@ -16,6 +17,7 @@ import io.tapstate.core.model.TransformResource;
 import io.tapstate.spi.transform.TransformPort;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
@@ -322,6 +324,31 @@ class FilterTransformTest {
 
         assertThat(filter.transform(update)).isEmpty();
         assertThat(filter.transform(Envelope.delete(2L, "shipments", matching, null))).isEmpty();
+    }
+
+    @Test
+    void aGuardCannotTurnAnUnavailablePreviousDocumentIntoAConfirmedNonMatch() {
+        var filter = StatelessTransforms.filter("has(after.status) && after.status == 'active'");
+        var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "inactive"), null);
+        var delta = new RowDelta("_id", List.of("status"), List.of());
+        assertThatThrownBy(() -> filter.transform(row.withRowDelta(delta)))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code().code()).isEqualTo("TS0450010");
+                    assertThat(failure.args()).containsEntry("fields", "status");
+                });
+        assertThat(filter.transform(row)).isEmpty();
+        var omitted = Envelope.update(1L, "orders", Map.of("_id", 2), row.after(), null).withRowDelta(delta);
+        assertThat(filter.transform(omitted)).isEmpty();
+    }
+
+    @Test
+    void missingImagesDoNotBlockKeptUpdatesOrOperationGuards() {
+        var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "active"), null)
+                .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));
+        assertThat(StatelessTransforms.filter("has(after.status)").transform(row)).containsExactly(row);
+        assertThat(StatelessTransforms.filter("op == 'i' && has(after.status)").transform(row)).isEmpty();
+        assertThat(StatelessTransforms.filter("has(after.status) && op == 'i'").transform(row)).isEmpty();
+        assertThat(StatelessTransforms.filter("op == 'i'").transform(row)).isEmpty();
     }
 
     @Test

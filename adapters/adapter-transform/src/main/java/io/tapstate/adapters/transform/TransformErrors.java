@@ -16,6 +16,10 @@ final class TransformErrors {
         return new TapstateException(TransformError.ROW_EXPANSION_LIMIT, Map.of("limit", limit), null);
     }
 
+    static TapstateException filterRetractionMissingBefore(String fields) {
+        return new TapstateException(TransformError.FILTER_RETRACTION_MISSING_BEFORE, Map.of("fields", fields), null);
+    }
+
     private TransformErrors() {
     }
 
