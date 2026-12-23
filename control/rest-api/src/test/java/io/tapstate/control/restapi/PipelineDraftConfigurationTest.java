@@ -1,0 +1,475 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.control.core.ApplyService;
+import io.tapstate.control.core.ArtifactQueryService;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.ConnectorDetail;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.DeploymentProfile;
+import io.tapstate.control.core.PipelineDraftError;
+import io.tapstate.control.core.PipelineDraftService;
+import io.tapstate.control.core.PlanAdvisories;
+import io.tapstate.control.core.ResourceAttributionPolicy;
+import io.tapstate.control.core.SchemaDerivation;
+import io.tapstate.control.core.SpecSource;
+import io.tapstate.control.core.StateDatabasePolicy;
+import io.tapstate.control.core.Scope;
+import io.tapstate.control.core.TapstatePrincipal;
+import io.tapstate.control.core.VerifiedToken;
+import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.messages.MessageCatalog;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.security.core.context.SecurityContextHolder;
+import tools.jackson.databind.ObjectMapper;
+
+import java.time.Clock;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
+
+class PipelineDraftConfigurationTest {
+    private static final String FLOW = "order_lines";
+    private static final String FINGERPRINT = "candidateFingerprint";
+    private final PipelineApiTest.FakeArtifactStore artifacts = new PipelineApiTest.FakeArtifactStore();
+    private final PipelineApiTest.FakePipelineDraftStore drafts = new PipelineApiTest.FakePipelineDraftStore(artifacts);
+    private PipelineDraftController controller;
+
+    @BeforeEach
+    void setUp() {
+        artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: shop
+                connector: mysql
+                mode: cdc
+                tables: [orders]
+                """);
+        artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: warehouse
+                connector: mongodb
+                """);
+        var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
+        var spec = SpecSource.of("hash", """
+                {"configOptions":{"node":{"properties":{
+                  "preImage":{"type":"boolean"},"callbackToken":{"type":"string","writeOnly":true}
+                }}}}
+                """);
+        var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, new EmptySchemaStore(),
+                PlanAdvisories.none(), SchemaDerivation.none(), null, ResourceAttributionPolicy.onPrem(),
+                StateDatabasePolicy.ON_PREM, DeploymentProfile.ON_PREM, id -> new ConnectorDetail(id, id, "", "database",
+                        List.of(), "", false, false, "", List.of(), spec, true));
+        var service = new PipelineDraftService(drafts, new ArtifactQueryService(artifacts), audit, apply);
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("drafts", service);
+        controller = new PipelineDraftController(beans.getBeanProvider(PipelineDraftService.class), new ObjectMapper(),
+                beans.getBeanProvider(io.tapstate.control.core.DraftNodeModels.class), MessageCatalog.bundled());
+        SecurityContextHolder.getContext().setAuthentication(new TapstateAuthentication(
+                TapstatePrincipal.machineToken(new VerifiedToken("author", Scope.WRITE))));
+    }
+
+    @AfterEach
+    void clearCaller() {
+        SecurityContextHolder.clearContext();
+    }
+
+    @Test
+    void checkingAnUnsavedRepairLeavesTheStoredConflictAndItsIdentityIntact() {
+        var unwind = Map.of("id", "expand-node", "type", "unwind", "metadata", Map.of("stepId", "expanded"),
+                "config", Map.of("path", "items", "include_array_index", "ordinal", "element_type", "string"));
+        controller.create(FLOW, draft(unwind, Map.of(), Map.of("writeMode", "append")));
+        var original = drafts.get(FLOW).orElseThrow();
+        var saved = controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true));
+        assertThat(saved).containsEntry("revision", 1L).containsEntry("pipelineId", FLOW)
+                .containsKey(FINGERPRINT).doesNotContainKeys("dsl", "artifact");
+        assertThat((Map<String, String>) saved.get("dependencyVersions")).containsOnlyKeys("shop", "warehouse");
+        var finding = onlyFinding(saved);
+        assertThat(finding).containsEntry("code", "TS0010025").containsEntry("behavior", "BLOCK");
+        assertThat((String) finding.get("solution")).contains("upsert");
+        assertThat(subject(finding)).containsEntry("step", "expanded").containsEntry("nodeId", "expand-node")
+                .containsEntry("target", "sink");
+
+        var fixed = draft(unwind, Map.of(), Map.of("writeMode", "upsert"));
+        var report = controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true, "candidate", fixed));
+        assertThat(report).containsEntry("findings", List.of()).containsKey(FINGERPRINT)
+                .doesNotContainEntry(FINGERPRINT, saved.get(FINGERPRINT));
+        assertThat(drafts.get(FLOW)).contains(original);
+        assertThat(artifacts.get(FLOW)).isEmpty();
+        assertThat(controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true))).isEqualTo(saved);
+    }
+
+    @Test
+    void fixingAggregateLoadPolicyRevealsTheSeparateSourceOverrideAtItsOwnNode() {
+        var aggregate = aggregateNode();
+        var direct = Map.of("sourceSrs", false);
+        controller.create(FLOW, draft(aggregate, direct, Map.of()));
+        var load = onlyFinding(controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true)));
+        assertThat(load).containsEntry("code", "TS0500012");
+        assertThat(subject(load)).containsEntry("path", "on_full_load").containsEntry("nodeId", "totals")
+                .containsEntry("target", "sink").containsEntry("step", "by_region");
+        var candidate = draft(aggregate, direct, Map.of("onFullLoad", "clear"));
+        var source = onlyFinding(controller.preview(FLOW,
+                Map.of("revision", 1, "configurationCheck", true, "candidate", candidate)));
+        assertThat(source).containsEntry("code", "TS0350018");
+        assertThat((Map<String, Object>) source.get("params")).containsEntry("node", "shop");
+        assertThat(subject(source)).containsEntry("source", "shop").doesNotContainKey("node")
+                .containsEntry("nodeId", "input")
+                .containsEntry("operator", "aggregate");
+    }
+
+    @Test
+    void keepsTheSourceBindingSeparateFromTheCanvasNodeId() {
+        var draft = draft(aggregateNode(), Map.of("sourceSrs", false, "sourceAlias", "orders_input"),
+                Map.of("onFullLoad", "clear"));
+        controller.create(FLOW, draft);
+        var source = onlyFinding(check(draft));
+        assertThat(source).containsEntry("code", "TS0350018");
+        assertThat((Map<String, Object>) source.get("params")).containsEntry("node", "orders_input");
+        assertThat(subject(source)).containsEntry("source", "shop").doesNotContainKey("node")
+                .containsEntry("nodeId", "input");
+    }
+
+    @Test
+    void omittedSettingsKeepTheSavedSnapshotModeWhileExplicitSettingsReplaceIt() {
+        var candidate = draft(aggregateNode(), Map.of("sourceSrs", false), Map.of("onFullLoad", "clear"));
+        var original = new LinkedHashMap<>(candidate);
+        original.put("settings", Map.of("readMode", "snapshot_only"));
+        controller.create(FLOW, original);
+        var saved = controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true));
+        assertThat(saved).containsEntry("findings", List.of());
+        assertThat(check(candidate)).containsEntry("findings", List.of());
+        assertThat(previewDsl(candidate)).contains("snapshot_only");
+
+        var changed = new LinkedHashMap<>(candidate);
+        changed.put("settings", Map.of("readMode", "cdc_only"));
+        assertThat(onlyFinding(check(changed))).containsEntry("code", "TS0350018");
+        changed.put("settings", null);
+        assertThat(onlyFinding(check(changed))).containsEntry("code", "TS0350018");
+        changed.put("settings", Map.of());
+        assertThat(onlyFinding(check(changed))).containsEntry("code", "TS0350018");
+        assertThat(controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true))).isEqualTo(saved);
+    }
+
+    @Test
+    void previewRetainsSavedSourceStartPointsOnlyWhenSettingsAreOmitted() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        var original = new LinkedHashMap<>(candidate);
+        String start = "2026-12-14T08:00:00+08:00";
+        original.put("settings", Map.of("readMode", "cdc_only", "sourceStartFrom", Map.of("shop", start)));
+        controller.create(FLOW, original);
+        assertThat(previewDsl(candidate)).contains("cdc_only", start);
+        var cleared = new LinkedHashMap<>(candidate);
+        cleared.put("settings", null);
+        assertThat(previewDsl(cleared)).doesNotContain("cdc_only", start);
+    }
+
+    @Test
+    void savingTheCheckedCandidatePreservesOmittedSettingsAndResetsExplicitNull() {
+        var candidate = draft(aggregateNode(), Map.of("sourceSrs", false), Map.of("onFullLoad", "clear"));
+        var original = new LinkedHashMap<>(candidate);
+        original.put("settings", Map.of("readMode", "snapshot_only"));
+        var created = controller.create(FLOW, original);
+        assertThat(check(candidate)).containsEntry("findings", List.of());
+        var saved = controller.replace(FLOW, created.getHeaders().getETag(), candidate);
+        assertThat(saved.getBody()).containsEntry("settings", original.get("settings"));
+        assertThat(controller.preview(FLOW, Map.of("revision", 2, "configurationCheck", true)))
+                .containsEntry("findings", List.of());
+        var reset = new LinkedHashMap<>(candidate);
+        reset.put("settings", null);
+        controller.replace(FLOW, saved.getHeaders().getETag(), reset);
+        assertThat(onlyFinding(controller.preview(FLOW, Map.of("revision", 3, "configurationCheck", true))))
+                .containsEntry("code", "TS0350018");
+    }
+
+    @Test
+    void legacyReadModePreservesSavedStartPointsInPreviewAndReplacement() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        ((Map<String, Object>) candidate.get("wizard")).put("readMode", "cdc_only");
+        var original = new LinkedHashMap<>(candidate);
+        String start = "2026-12-14T08:00:00+08:00";
+        original.put("settings", Map.of("readMode", "cdc_only", "sourceStartFrom", Map.of("shop", start)));
+        var created = controller.create(FLOW, original);
+        assertThat(previewDsl(candidate)).contains("cdc_only", start);
+        var saved = controller.replace(FLOW, created.getHeaders().getETag(), candidate);
+        assertThat(saved.getBody()).containsEntry("settings", original.get("settings"));
+    }
+
+    @Test
+    void identicalEditsBasedOnDifferentSettingsHaveDifferentFingerprints() {
+        var candidate = draft(aggregateNode(), Map.of("sourceSrs", false), Map.of("onFullLoad", "clear"));
+        var original = new LinkedHashMap<>(candidate);
+        original.put("settings", Map.of("readMode", "snapshot_only"));
+        var created = controller.create(FLOW, original);
+        var before = check(candidate);
+        assertThat(before).containsEntry("findings", List.of());
+        original.put("settings", Map.of("readMode", "cdc_only"));
+        controller.replace(FLOW, created.getHeaders().getETag(), original);
+        var after = controller.preview(FLOW, Map.of("revision", 2, "candidate", candidate, "configurationCheck", true));
+        assertThat(onlyFinding(after)).containsEntry("code", "TS0350018");
+        assertThat(after).containsKey(FINGERPRINT).doesNotContainEntry(FINGERPRINT, before.get(FINGERPRINT));
+    }
+
+    @Test
+    void rejectsSourceOnlyConnectorsAsWriteTargetsBeforePublication() {
+        artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: warehouse
+                connector: aws-rds-mysql
+                """);
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        controller.create(FLOW, candidate);
+        var error = catchThrowableOfType(TapstateException.class, () -> check(candidate));
+        assertThat(error).isNotNull();
+        assertThat(error.code().code()).isEqualTo("TS0010026");
+        assertThat(artifacts.get(FLOW)).isEmpty();
+    }
+
+    @Test
+    void wizardBranchConflictsDisplayTheAuthoredStepName() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines", "writeMode", "append"));
+        var payload = (Map<String, Object>) candidate.get("wizard");
+        var expand = Map.of("id", "expand", "type", "unwind", "fields",
+                Map.of("path", "items", "include_array_index", "ordinal", "element_type", "string"));
+        payload.put("root", Map.of("id", "orders-input", "sourceId", "shop", "table", "orders",
+                "key", List.of("id"), "preTransforms", List.of(expand)));
+        controller.create(FLOW, candidate);
+        var finding = onlyFinding(check(candidate));
+        assertThat(finding).containsEntry("code", "TS0010025");
+        assertThat(subject(finding)).containsEntry("nodeId", "expand").containsEntry("step", "expand");
+        assertThat((String) finding.get("message")).contains("expand").doesNotContain("__pre");
+    }
+
+    @Test
+    void publishingAnInvalidAggregateReturnsTheCodedClientError() {
+        controller.create(FLOW, draft(aggregateNode(), Map.of(), Map.of()));
+        assertAggregateRefusal("TS0500012");
+    }
+
+    private void assertAggregateRefusal(String code) {
+        var error = catchThrowableOfType(TapstateException.class, () -> controller.publish(FLOW,
+                Map.of("revision", 1), new org.springframework.mock.web.MockHttpServletRequest()));
+        var response = new ApiExceptionHandler(MessageCatalog.bundled()).handle(error);
+        assertThat(response.getBody().code()).isEqualTo(code);
+        assertThat(response.getStatusCode().value()).isEqualTo(400);
+        assertThat(artifacts.get(FLOW)).isEmpty();
+    }
+
+    @Test
+    void staleCandidatesCannotPreviewSettingsFromANewerRevision() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        var created = controller.create(FLOW, candidate);
+        var updated = new LinkedHashMap<>(candidate);
+        updated.put("settings", Map.of("readMode", "snapshot_only"));
+        controller.replace(FLOW, created.getHeaders().getETag(), updated);
+        for (boolean checking : List.of(true, false)) {
+            var request = Map.<String, Object>of("revision", 1, "candidate", candidate, "configurationCheck", checking);
+            var failure = catchThrowableOfType(TapstateException.class, () -> controller.preview(FLOW, request));
+            assertThat(failure).as("configurationCheck=%s", checking).isNotNull();
+            assertThat(failure.code()).isEqualTo(PipelineDraftError.REVISION_CONFLICT);
+        }
+        assertThat(controller.preview(FLOW, Map.of("revision", 2, "candidate", candidate)))
+                .containsEntry("revision", 2L).extracting("dsl").asString().contains("snapshot_only");
+    }
+
+    @Test
+    void emptySettingsKeepTheLegacyWizardModeButDropSavedStartPoints() {
+        var candidate = new LinkedHashMap<>(wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines")));
+        var original = new LinkedHashMap<>(candidate);
+        String start = "2026-12-14T08:00:00+08:00";
+        original.put("settings", Map.of("readMode", "cdc_only", "sourceStartFrom", Map.of("shop", start)));
+        controller.create(FLOW, original);
+        ((Map<String, Object>) candidate.get("wizard")).put("readMode", "snapshot_only");
+        candidate.put("settings", null);
+        assertThat(previewDsl(candidate)).contains("snapshot_only").doesNotContain(start);
+        candidate.put("settings", Map.of());
+        assertThat(previewDsl(candidate)).contains("snapshot_only").doesNotContain(start);
+        candidate.put("settings", Map.of("readMode", "cdc_only"));
+        assertThat(previewDsl(candidate)).contains("cdc_only").doesNotContain(start);
+    }
+
+    @Test
+    void rejectsInvalidSourceOverridesBeforeReportingAnUnwindConflict() {
+        var unwind = Map.of("id", "expand", "type", "unwind",
+                "config", Map.of("path", "items", "include_array_index", "ordinal", "element_type", "string"));
+        var candidate = draft(unwind, Map.of(), Map.of("writeMode", "append"));
+        controller.create(FLOW, candidate);
+        var before = drafts.get(FLOW).orElseThrow();
+        var graph = new LinkedHashMap<>((Map<String, Object>) candidate.get("graph"));
+        var edited = new LinkedHashMap<>(candidate);
+        edited.put("graph", graph);
+        for (String field : List.of("callbackToken", "unknownOverride")) {
+            graph.put("sourceNodeConfigs", Map.of("input", Map.of(field, "sensitive-value")));
+            var failure = catchThrowableOfType(TapstateException.class, () -> check(edited));
+            assertThat(failure).isNotNull();
+            assertThat(failure.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+            assertThat(ApiExceptionHandler.statusFor(failure.code()).value()).isEqualTo(400);
+            assertThat(failure.args().toString()).doesNotContain("sensitive-value");
+        }
+        graph.put("sourceNodeConfigs", Map.of("input", Map.of("preImage", false)));
+        assertThat(onlyFinding(check(edited))).containsEntry("code", "TS0010025");
+        assertThat(drafts.get(FLOW)).contains(before);
+    }
+
+    @Test
+    void identifiesTheViewNodeWhenItsOutputIdDiffersFromItsEditorId() {
+        var input = Map.of("id", "input", "type", "source", "sourceId", "shop", "table", "orders");
+        var view = Map.of("id", "view-node", "type", "view", "metadata", Map.of("viewId", "view_out"),
+                "config", Map.of("primaryKey", "region"));
+        var draft = Map.<String, Object>of("pipelineId", FLOW, "mode", "dag", "graph", Map.of(
+                "nodes", List.of(input, aggregateNode(), view),
+                "edges", List.of(Map.of("id", "a", "source", "input", "target", "totals"),
+                        Map.of("id", "b", "source", "totals", "target", "view-node")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+        controller.create(FLOW, draft);
+        var load = onlyFinding(check(draft));
+        assertThat(load).containsEntry("code", "TS0500012");
+        assertThat(subject(load)).containsEntry("target", "view_out").containsEntry("step", "by_region")
+                .containsEntry("path", "on_full_load").containsEntry("nodeId", "view-node");
+    }
+
+    private String previewDsl(Map<String, Object> candidate) {
+        return (String) controller.preview(FLOW, Map.of("revision", 1, "candidate", candidate)).get("dsl");
+    }
+
+    private static Map<String, Object> aggregateNode() {
+        return Map.of("id", "totals", "type", "aggregate", "metadata", Map.of("stepId", "by_region"),
+                "config", totals().get("fields"));
+    }
+
+    @Test
+    void checksSavedAndTransientWizardInputsBeforeADestinationIsChosen() {
+        var unfinished = wizard(List.of(), Map.of());
+        controller.create(FLOW, unfinished);
+        var saved = drafts.get(FLOW).orElseThrow();
+        var report = controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true));
+        assertThat(report).containsEntry("findings", List.of());
+        assertThat((Map<String, String>) report.get("dependencyVersions")).containsOnlyKeys("shop");
+        var partial = wizard(List.of(), Map.of("sourceId", "warehouse"));
+        assertThat(controller.preview(FLOW, Map.of("revision", 1, "candidate", partial))).containsKey("dsl");
+        assertThat(check(partial)).containsEntry("findings", List.of());
+        ((Map<String, Object>) partial.get("wizard")).put("sourceNodeConfigs",
+                Map.of("orders-input", Map.of("preImage", false)));
+        assertThat(check(partial)).containsEntry("findings", List.of());
+        assertThat(previewDsl(partial)).contains("shop").doesNotContain("assistant_validation_");
+        assertThat(drafts.get(FLOW)).contains(saved);
+        assertThat(artifacts.get(FLOW)).isEmpty();
+    }
+
+    @Test
+    void reportsUnsafeAggregateAsAnInvalidDraftJustLikePreview() {
+        var filter = Map.of("id", "active", "type", "filter", "fields", Map.of("expr", "after.active == true"));
+        var invalid = wizard(List.of(filter, totals()), Map.of("sourceId", "warehouse", "table", "totals",
+                "writeMode", "upsert", "onFullLoad", "clear"));
+        controller.create(FLOW, invalid);
+        assertAggregateRefusal("TS0500002");
+        for (boolean checking : List.of(false, true)) {
+            var failure = catchThrowableOfType(TapstateException.class, () -> controller.preview(FLOW,
+                    Map.of("revision", 1, "candidate", invalid, "configurationCheck", checking)));
+            assertThat(ApiExceptionHandler.statusFor(failure.code()).value()).isEqualTo(400);
+            assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+            assertThat(failure.args().get("reason").toString()).contains("TS0500002");
+            assertThat(failure.getCause()).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @Test
+    void locatesWizardTransformAndSourceConflictsAtTheirAuthoredIds() {
+        artifacts.seed("""
+                version: tapstate/v1
+                kind: source
+                id: shop
+                connector: mysql
+                mode: cdc
+                tables: [orders]
+                srs: { enabled: false }
+                """);
+        var draft = wizard(List.of(totals()), Map.of("sourceId", "warehouse", "table", "totals"));
+        controller.create(FLOW, draft);
+        var load = onlyFinding(check(draft));
+        assertThat(load).containsEntry("code", "TS0500012");
+        assertThat(subject(load)).containsEntry("nodeId", "by_region");
+        var input = onlyFinding(check(wizard(List.of(totals()), Map.of())));
+        assertThat(subject(input)).containsEntry("source", "shop").containsEntry("nodeId", "orders-input");
+    }
+
+    @Test
+    void rejectsAnExplicitNullCandidateInBothPreviewModes() {
+        controller.create(FLOW, wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines")));
+        var request = new LinkedHashMap<String, Object>();
+        request.put("revision", 1);
+        request.put("candidate", null);
+        for (boolean checking : List.of(false, true)) {
+            request.put("configurationCheck", checking);
+            var error = catchThrowableOfType(TapstateException.class, () -> controller.preview(FLOW, request));
+            assertThat(error).isNotNull();
+            assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+            assertThat(error.args()).containsEntry("reason", "candidate must be a draft object");
+        }
+    }
+
+    @Test
+    void refusesUnverifiedSourceSettingsOnATransientCandidate() {
+        var original = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        controller.create(FLOW, original);
+        var payload = new LinkedHashMap<>((Map<String, Object>) original.get("wizard"));
+        var candidate = Map.<String, Object>of("pipelineId", FLOW, "mode", "wizard", "wizard", payload);
+        for (String field : List.of("unknownOverride", "callbackToken")) {
+            payload.put("sourceNodeConfigs", Map.of("orders-input", Map.of(field, "private-value")));
+            var failure = catchThrowableOfType(TapstateException.class, () -> check(candidate));
+            assertThat(failure).isNotNull();
+            assertThat(failure.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+            assertThat(failure.args().toString()).doesNotContain("private-value");
+        }
+        payload.put("sourceNodeConfigs", Map.of("orders-input", Map.of("preImage", false)));
+        assertThat(check(candidate)).containsEntry("findings", List.of());
+        assertThat(check(original)).containsEntry("findings", List.of());
+    }
+
+    private Map<String, Object> check(Map<String, Object> candidate) {
+        return controller.preview(FLOW, Map.of("revision", 1, "configurationCheck", true, "candidate", candidate));
+    }
+
+    private static Map<String, Object> wizard(List<?> transforms, Map<String, String> destination) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("root", Map.of("id", "orders-input", "sourceId", "shop", "table", "orders",
+                "key", List.of("id"), "preTransforms", List.of()));
+        payload.put("related", List.of());
+        payload.put("transforms", transforms);
+        if (!destination.isEmpty()) payload.put("output", Map.of("kind", "source", "config", destination));
+        return Map.of("pipelineId", FLOW, "mode", "wizard", "wizard", payload);
+    }
+
+    private static Map<String, Object> totals() {
+        return Map.of("id", "by_region", "type", "aggregate", "fields", Map.of("key", List.of("id"),
+                "groupBy", Map.of("region", "$region"), "fields", Map.of("orders_count", Map.of("count", true))));
+    }
+
+    private static Map<String, Object> draft(Map<String, ?> step, Map<String, ?> metadata, Map<String, ?> target) {
+        var input = Map.of("id", "input", "type", "source", "sourceId", "shop", "table", "orders", "metadata", metadata);
+        var sink = Map.of("id", "sink", "type", "target", "sourceId", "warehouse", "table", "lines", "config", target);
+        return Map.of("pipelineId", FLOW, "mode", "dag", "graph", Map.of(
+                "nodes", List.of(input, step, sink),
+                "edges", List.of(Map.of("id", "in", "source", "input", "target", step.get("id")),
+                        Map.of("id", "out", "source", step.get("id"), "target", "sink")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1)));
+    }
+
+    private static Map<String, Object> onlyFinding(Map<String, Object> report) {
+        var findings = (List<Map<String, Object>>) report.get("findings");
+        assertThat(findings).hasSize(1);
+        return findings.getFirst();
+    }
+
+    private static Map<String, Object> subject(Map<String, Object> finding) {
+        return (Map<String, Object>) finding.get("subject");
+    }
+}
