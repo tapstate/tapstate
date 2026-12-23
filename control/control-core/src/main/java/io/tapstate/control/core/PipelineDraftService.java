@@ -368,7 +368,7 @@ public final class PipelineDraftService {
             throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
         }
         validateNewWizardMarkers(saved.wizard(), candidate.wizard());
-        // An explicit null or empty object resets settings. Omission keeps the saved revision's settings.
+        // Explicit null or {} drops saved settings. Normalization still honors a legacy wizard.readMode.
         var settings = settingsProvided || candidate.settings() != null ? candidate.settings() : saved.settings();
         return new PipelineDraft(id, saved.schemaVersion(), saved.revision(), saved.mode(), candidate.name(),
                 candidate.description(), candidate.graph(), candidate.wizard(), saved.baseArtifactHash(),
@@ -376,20 +376,25 @@ public final class PipelineDraftService {
                 saved.updatedBy(), settings);
     }
 
-    /** Compiles an editor candidate in memory without saving a draft revision. */
+    /** Compiles an in-process proposal whose revision metadata is not a client precondition. */
     public PipelineResource previewCandidate(String pipelineId, PipelineDraft candidate) {
-        return previewCandidate(pipelineId, candidate, false);
+        Objects.requireNonNull(candidate, "candidate");
+        var saved = find(pipelineId).orElseThrow(() -> new TapstateException(
+                PipelineDraftError.NOT_FOUND, Map.of("id", pipelineId), null));
+        return previewTransient(transientDraft(saved, candidate, true));
     }
 
-    public PipelineResource previewCandidate(String pipelineId, PipelineDraft candidate, boolean settingsProvided) {
+    /** Checks the requested revision before inheriting any saved settings for an editor preview. */
+    public PipelineResource previewCandidate(String pipelineId, long revision, PipelineDraft candidate,
+            boolean settingsProvided) {
         Objects.requireNonNull(candidate, "candidate");
-        PipelineDraft current = store.get(Objects.requireNonNull(pipelineId, "pipelineId"))
-                .orElseThrow(() -> new TapstateException(
-                        PipelineDraftError.NOT_FOUND, Map.of("id", pipelineId), null));
-        PipelineDraft transientDraft = transientDraft(current, candidate, settingsProvided);
+        return previewTransient(modelCandidate(pipelineId, revision, candidate, settingsProvided));
+    }
+
+    private PipelineResource previewTransient(PipelineDraft transientDraft) {
         PipelineResource existing = requireMatchingExistingPipeline(transientDraft);
         var preview = compilePreview(transientDraft, existing);
-        var prepared = validateAndPrepare(pipelineId, preview.validationCopy());
+        var prepared = validateAndPrepare(transientDraft.pipelineId(), preview.validationCopy());
         return preview.partial() == null ? prepared : preview.partial();
     }
 

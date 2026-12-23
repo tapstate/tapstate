@@ -119,7 +119,8 @@ class PipelineDraftConfigurationTest {
         var source = onlyFinding(controller.preview(FLOW,
                 Map.of("revision", 1, "configurationCheck", true, "candidate", candidate)));
         assertThat(source).containsEntry("code", "TS0350018");
-        assertThat(subject(source)).containsEntry("source", "shop").containsEntry("node", "shop")
+        assertThat((Map<String, Object>) source.get("params")).containsEntry("node", "shop");
+        assertThat(subject(source)).containsEntry("source", "shop").doesNotContainKey("node")
                 .containsEntry("nodeId", "input")
                 .containsEntry("operator", "aggregate");
     }
@@ -131,7 +132,8 @@ class PipelineDraftConfigurationTest {
         controller.create(FLOW, draft);
         var source = onlyFinding(check(draft));
         assertThat(source).containsEntry("code", "TS0350018");
-        assertThat(subject(source)).containsEntry("source", "shop").containsEntry("node", "orders_input")
+        assertThat((Map<String, Object>) source.get("params")).containsEntry("node", "orders_input");
+        assertThat(subject(source)).containsEntry("source", "shop").doesNotContainKey("node")
                 .containsEntry("nodeId", "input");
     }
 
@@ -167,6 +169,39 @@ class PipelineDraftConfigurationTest {
         var cleared = new LinkedHashMap<>(candidate);
         cleared.put("settings", null);
         assertThat(previewDsl(cleared)).doesNotContain("cdc_only", start);
+    }
+
+    @Test
+    void staleCandidatesCannotPreviewSettingsFromANewerRevision() {
+        var candidate = wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines"));
+        var created = controller.create(FLOW, candidate);
+        var updated = new LinkedHashMap<>(candidate);
+        updated.put("settings", Map.of("readMode", "snapshot_only"));
+        controller.replace(FLOW, created.getHeaders().getETag(), updated);
+        for (boolean checking : List.of(true, false)) {
+            var request = Map.<String, Object>of("revision", 1, "candidate", candidate, "configurationCheck", checking);
+            var failure = catchThrowableOfType(TapstateException.class, () -> controller.preview(FLOW, request));
+            assertThat(failure).as("configurationCheck=%s", checking).isNotNull();
+            assertThat(failure.code()).isEqualTo(PipelineDraftError.REVISION_CONFLICT);
+        }
+        assertThat(controller.preview(FLOW, Map.of("revision", 2, "candidate", candidate)))
+                .containsEntry("revision", 2L).extracting("dsl").asString().contains("snapshot_only");
+    }
+
+    @Test
+    void emptySettingsKeepTheLegacyWizardModeButDropSavedStartPoints() {
+        var candidate = new LinkedHashMap<>(wizard(List.of(), Map.of("sourceId", "warehouse", "table", "lines")));
+        var original = new LinkedHashMap<>(candidate);
+        String start = "2026-12-14T08:00:00+08:00";
+        original.put("settings", Map.of("readMode", "cdc_only", "sourceStartFrom", Map.of("shop", start)));
+        controller.create(FLOW, original);
+        ((Map<String, Object>) candidate.get("wizard")).put("readMode", "snapshot_only");
+        candidate.put("settings", null);
+        assertThat(previewDsl(candidate)).contains("snapshot_only").doesNotContain(start);
+        candidate.put("settings", Map.of());
+        assertThat(previewDsl(candidate)).contains("snapshot_only").doesNotContain(start);
+        candidate.put("settings", Map.of("readMode", "cdc_only"));
+        assertThat(previewDsl(candidate)).contains("cdc_only").doesNotContain(start);
     }
 
     @Test

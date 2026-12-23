@@ -150,7 +150,7 @@ class PipelineDraftController {
             return configurationCheck(id, expected, body.get(CANDIDATE), result);
         }
         PipelineResource artifact = candidate == null ? service().preview(id, expected)
-                : service().previewCandidate(id, candidate, settingsProvided);
+                : service().previewCandidate(id, expected, candidate, settingsProvided);
         return Map.of(PIPELINE_ID, id, REVISION, expected, "artifact", artifact,
                 "dsl", new CanonicalWriter().write(artifact));
     }
@@ -170,8 +170,6 @@ class PipelineDraftController {
         Map<String, Object> subject = new LinkedHashMap<>();
         if (diagnostic.params().containsKey(SOURCE)) {
             subject.put(SOURCE, diagnostic.params().get(SOURCE));
-            // The Source binding is diagnostic context. Only nodeId identifies a unique editor node.
-            subject.put("node", diagnostic.params().get("node"));
             subject.put("operator", diagnostic.params().get("operator"));
         } else if (diagnostic.params().containsKey("policy")) {
             subject.put("step", diagnostic.params().get("step"));
