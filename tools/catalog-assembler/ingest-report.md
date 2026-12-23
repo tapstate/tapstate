@@ -1,7 +1,7 @@
 # Connector catalog ingest report
 
-Spec SHA: `b65aab2`
-Capability SHA: `b65aab2`
+Spec SHA: `e3df029`
+Capability SHA: `e3df029`
 Ingested connectors: 82
 
 ## Unclassified — no resolvable mode (need tapstate.modes)
