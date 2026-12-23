@@ -74,6 +74,11 @@ public interface ValidationControlStore {
     /** Original CONFIG closure and absent report are independently rechecked; no cross-store transaction is claimed. */
     default Mutation expire(Expiration command){throw invalid("control.expirationUnsupported");}
 
+    /** Only the original execution can attest physical release after a reportless FULL retirement. */
+    default Mutation recordReportlessDrain(Status known, java.time.Instant drainedAt) {
+        throw invalid("control.reportlessDrainUnsupported");
+    }
+
     enum Join { JOINED, ALREADY_JOINED, MODE_BUSY, GENERATION_CLOSED }
     enum Mutation { APPLIED, ALREADY_APPLIED, STALE }
     record Status(Run run, ValidationRunState state, boolean retired, java.time.Instant endedAt, StopReason stopReason) {

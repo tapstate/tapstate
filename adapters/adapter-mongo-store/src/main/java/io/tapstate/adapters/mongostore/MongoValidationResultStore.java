@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.List;
 import java.util.ArrayList;
+import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.DRAINED_AT;
 
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
@@ -140,6 +141,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         var initial=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
                 .append("knownAt",command.knownAt().toString());
         if(known.endedAt()!=null)initial.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
+        putDrainEvidence(initial, command.drainedAt());
         if(command.window()!=null)initial.put("window",window(command.window()));
         if(command.failure()!=null)initial.put("failure",failure(command.failure()));
         if(encoded(initial).length>80*1024)throw MongoValidationObservationCodec.limit();
@@ -186,6 +188,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                         && (StopReason.MANUAL.name().equals(retainedReason) || StopReason.PROBLEM_LIMIT.name().equals(retainedReason)))
                     next.put(STOP_REASON, retainedReason);
                 if (!Objects.equals(retainedReason, next.get(STOP_REASON))) throw invalid("report.conflictingStopReason");
+                retainDrainEvidence(next, previous, known);
                 mergeFacts(next,previous);
                 if(previous.equals(next))return Mirror.DUPLICATE;
             }
@@ -198,6 +201,24 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return Mirror.APPLIED;
         });
     }
+    private static void putDrainEvidence(Document terminal, java.time.Instant instant) {
+        if (instant != null) terminal.put(DRAINED_AT, instant.toString());
+    }
+
+    private static void retainDrainEvidence(Document next, Document previous,
+            io.tapstate.spi.store.ValidationControlStore.Status known) {
+        // Admission, terminal state and counting generation already match this retirement.
+        // History can arrive first, but only the original run supplies release evidence.
+        if (!previous.containsKey(DRAINED_AT)) return;
+        try {
+            var retained = drainedAt(previous);
+            ValidationReports.checkDrain(retained, known.state(), known.run().identity().mode());
+            putDrainEvidence(next, retained);
+        } catch (RuntimeException invalid) {
+            throw unreadable("report-drain");
+        }
+    }
+
     @Override public Mirror observe(Observation command){
         Objects.requireNonNull(command);requireCluster(command.report());var next=new Document("formatVersion",1);
         if(command.window()!=null)next.put("window",window(command.window()));
@@ -312,6 +333,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 int order=java.util.Comparator.nullsLast(java.util.Comparator.<java.time.Instant>reverseOrder()).compare(leftEnd,rightEnd);
                 return order!=0?order:left.get("_id",Document.class).getString("runId").compareTo(right.get("_id",Document.class).getString("runId"));
             });
+            prioritizeCurrentDrain(rows, current, pending);
             int retained=0,removed=0;boolean blocked=false;
             for(var row:rows){
                 var terminal=terminal(row);var copy=pending.get(reference(start(row)));
@@ -329,6 +351,26 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             }
             return new Cleanup(removed,Math.min(retained,keep),blocked);
         });
+    }
+
+    // Reserve one existing history slot for the release proof needed by close. Clocks on
+    // different owners can disagree, and a status-only mirror may race the original writer.
+    private static void prioritizeCurrentDrain(List<Document> rows, io.tapstate.spi.store.ValidationTaskStore.Snapshot task,
+            Map<Reference, io.tapstate.spi.store.ValidationControlStore.Status> pending) {
+        var permission = task.full().permission();
+        if (task.closed() || permission == null) return;
+        var current = permission.start();
+        var id = MongoValidationAdmissionStore.reportId(current.run());
+        for (int i = 1; i < rows.size(); i++) {
+            var row = rows.get(i);
+            if (!id.equals(row.get("_id")) || !current.equals(start(row))) continue;
+            var metadata = terminal(row);
+            var known = pending.get(reference(current));
+            if (metadata == null && known == null) return;
+            var state = metadata == null ? known.state() : ValidationRunState.valueOf(metadata.getString(MongoValidationTerminalFields.STATE));
+            if (ValidationReports.supportsDrain(state, current.run().mode())) rows.addFirst(rows.remove(i));
+            return;
+        }
     }
 
     @Override public Publication publish(RootWrite write) {
@@ -617,7 +659,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
-                    generatedRootIds(terminal, specification));
+                    generatedRootIds(terminal, specification), drainedAt(terminal));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
     private static final String GENERATED_ROOT_IDS = "generatedRootIdsV1";
@@ -644,6 +686,11 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 ||!(value.get("seconds") instanceof Long seconds)||!(value.get("nanos") instanceof Integer nanos)||nanos<0||nanos>999999999)throw unreadable("report-terminal-time");
         return java.time.Instant.ofEpochSecond(seconds,nanos);
     }
+    private static java.time.Instant drainedAt(Document terminal) {
+        if (terminal == null || !terminal.containsKey(DRAINED_AT)) return null;
+        return java.time.Instant.parse(terminal.getString(DRAINED_AT));
+    }
+
     private static Document terminal(Document row){
         if(row==null||!row.containsKey("terminalMetadata"))return null;
         if(!(row.get("terminalMetadata") instanceof Document terminal)||!Integer.valueOf(1).equals(terminal.get("formatVersion"))

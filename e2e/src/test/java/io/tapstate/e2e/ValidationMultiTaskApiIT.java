@@ -6,7 +6,19 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.validation.ValidationMode;
+import io.tapstate.core.validation.ValidationRunIdentity;
+import io.tapstate.core.validation.ValidationRunSpec;
+import io.tapstate.core.validation.ValidationRunState;
 import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.ValidationClaims;
+import io.tapstate.spi.store.ValidationControlStore;
+import io.tapstate.spi.store.ValidationReportAdmission;
+import io.tapstate.spi.store.ValidationReports;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.RequiresDocker;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -18,8 +30,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.api.Timeout;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -28,10 +42,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 @RequiresDocker
 class ValidationMultiTaskApiIT {
     private static final String PIPELINE = "validation_multitask_flow";
+    private static final String CLOSE_PATH = "/api/validation:close";
     private static final Duration WAIT = Duration.ofSeconds(25);
 
-    @Test @Timeout(150)
-    void listsMultipleTasksAndClosesScheduledTaskWithStaleRevisionGuard() throws Exception {
+    enum PriorRun { STOPPED, FAILED, REPORTLESS }
+
+    @ParameterizedTest @EnumSource(PriorRun.class) @Timeout(150)
+    void listsMultipleTasksAndClosesScheduledTaskWithStaleRevisionGuard(PriorRun prior) throws Exception {
         RealConnectorGate.require("mongodb");
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String targetName = "validation_mt_tgt_" + suffix;
@@ -92,7 +109,7 @@ class ValidationMultiTaskApiIT {
                 assertThat(activeItems.getFirst().get("latestReport")).isNull();
 
                 String closeCommand = UUID.randomUUID().toString();
-                var staleClose = send(http, endpoint, token, "POST", "/api/validation:close", Map.of(
+                var staleClose = send(http, endpoint, token, "POST", CLOSE_PATH, Map.of(
                         "pipeline", PIPELINE,
                         "task", "count_b",
                         "taskGeneration", savedB.get("taskGeneration"),
@@ -101,25 +118,22 @@ class ValidationMultiTaskApiIT {
                 assertThat(staleClose.statusCode()).as(staleClose.body()).isEqualTo(409);
                 assertThat(parse(staleClose.body())).containsEntry("outcome", "CONFLICT");
 
-                var closed = send(http, endpoint, token, "POST", "/api/validation:close", Map.of(
+                var close = Map.of(
                         "pipeline", PIPELINE,
                         "task", "count_b",
                         "taskGeneration", savedB.get("taskGeneration"),
                         "expectedRevision", "1",
-                        "command", closeCommand));
-                assertThat(closed.statusCode()).isEqualTo(200);
+                        "command", closeCommand);
+                verifyPriorOwnerRelease(storage, prior, () -> send(http, endpoint, token, "POST", CLOSE_PATH, close));
+                var closed = send(http, endpoint, token, "POST", CLOSE_PATH, close);
+                assertThat(closed.statusCode()).as(closed.body()).isEqualTo(200);
                 assertThat(closed.headers().firstValue("Cache-Control")).contains("no-store");
                 assertThat(parse(closed.body()))
                         .containsEntry("outcome", "CLOSED")
                         .containsEntry("closed", true)
                         .containsEntry("revision", "2");
 
-                var alreadyClosed = send(http, endpoint, token, "POST", "/api/validation:close", Map.of(
-                        "pipeline", PIPELINE,
-                        "task", "count_b",
-                        "taskGeneration", savedB.get("taskGeneration"),
-                        "expectedRevision", "1",
-                        "command", closeCommand));
+                var alreadyClosed = send(http, endpoint, token, "POST", CLOSE_PATH, close);
                 assertThat(alreadyClosed.statusCode()).isEqualTo(200);
                 assertThat(parse(alreadyClosed.body())).containsEntry("outcome", "ALREADY_CLOSED");
 
@@ -145,6 +159,81 @@ class ValidationMultiTaskApiIT {
                 }
             }
         }
+    }
+
+    // This boot has no member in the running server. Only persisted evidence can confirm release.
+    private static void verifyPriorOwnerRelease(PreparedNativeStore storage, PriorRun prior,
+            java.util.function.Supplier<HttpResponse<String>> close) {
+        var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                storage.cacheUri(), storage.cacheDatabase(), null);
+        try (var config = MongoConfigurationDomain.openExisting(settings);
+             var cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(5), "validation-prior-owner")) {
+            var scope = config.bindings().cachePreparation().orElseThrow().businessScope();
+            var owner = new WorkloadOwner("prior-node", "prior-boot");
+            var ttl = Duration.ofMinutes(2);
+            var node = cache.workloadClaims(scope).acquire(new WorkloadClaimKey(storage.clusterId(),
+                    WorkloadClaimType.NODE_SESSION, owner.nodeId()), owner, 1, ttl).claim();
+            var access = config.prepareValidationAccess(PIPELINE, scope, cache, WorkloadClaimFence.from(node), () -> {});
+            var claims = access.claims();
+            var claim = claims.acquire(ValidationClaims.key(storage.clusterId(), PIPELINE), owner, 1, ttl).claim();
+            var execution = claims.advanceExecution(claim, 1, Set.of(owner.nodeId())).orElseThrow();
+            var saved = config.validationTasks(() -> {}).read(PIPELINE, "count_b").orElseThrow();
+            var spec = new ValidationRunSpec(saved.comparison(), ValidationMode.FULL, saved.settings().full().method());
+            var identity = new ValidationRunIdentity(ValidationClaims.owner(PIPELINE, execution),
+                    saved.task().taskId(), UUID.randomUUID().toString(), spec.mode(), spec.fingerprint(),
+                    saved.comparison().mappingRevision(), saved.comparison().comparisonRulesVersion());
+            var start = new ValidationReportAdmission.Start(saved.task(), saved.revision(),
+                    saved.full().nextStartSequence(), UUID.randomUUID().toString(), identity);
+            var retired = retireWithoutReaders(access, start, spec, prior);
+            var reports = access.reports();
+            if (prior != PriorRun.REPORTLESS) {
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(retired, Instant.now(), null, null)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+            }
+            var pending = close.get();
+            assertThat(pending.statusCode()).as(pending.body()).isEqualTo(409);
+            assertThat(parse(pending.body())).containsEntry("outcome", "STOPPING")
+                    .containsEntry("closed", false).containsEntry("revision", "2");
+            var drained = Instant.now();
+            if (prior == PriorRun.REPORTLESS) {
+                assertThat(access.control().recordReportlessDrain(retired, drained)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            } else {
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(retired, drained, null, null, Set.of(), drained)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+            }
+        }
+    }
+
+    private static ValidationControlStore.Status retireWithoutReaders(MongoConfigurationDomain.ValidationAccess access,
+            ValidationReportAdmission.Start start, ValidationRunSpec spec, PriorRun prior) {
+        var admission = access.admissions();
+        assertThat(admission.reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+        var control = access.control();
+        var before = control.snapshot(start.run().owner());
+        var run = new ValidationControlStore.Run(start.run(), before.countingGeneration() + (before.closed() ? 1 : 0), start, spec);
+        if (prior == PriorRun.REPORTLESS) {
+            admission.close(start);
+            var stop = new ValidationControlStore.Abandonment(run, ValidationRunState.STOPPED);
+            assertThat(control.abandonClosedStart(stop)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            return control.read(start.run().owner(), run).orElseThrow();
+        }
+        assertThat(admission.open(new ValidationReportAdmission.Open(start, spec))).isEqualTo(ValidationReportAdmission.Birth.CREATED);
+        assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+        assertThat(admission.close(start)).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+        var state = ValidationRunState.STARTING;
+        var terminal = ValidationRunState.FAILED;
+        if (prior == PriorRun.STOPPED) {
+            assertThat(control.transition(new ValidationControlStore.Transition(run, state, ValidationRunState.STOPPING)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            state = ValidationRunState.STOPPING;
+            terminal = ValidationRunState.STOPPED;
+        }
+        assertThat(control.transition(new ValidationControlStore.Transition(run, state, terminal)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), terminal)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        return control.read(start.run().owner(), run).orElseThrow();
     }
 
     private static void prepareValidation(PreparedNativeStore storage) {
