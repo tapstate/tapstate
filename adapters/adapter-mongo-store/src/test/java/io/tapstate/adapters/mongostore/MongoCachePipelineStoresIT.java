@@ -1187,6 +1187,44 @@ class MongoCachePipelineStoresIT {
         });
     }
 
+    @Test void stoppedReadUsesOneCommandAndPrefersTheExactClaimOverRetainedDetails() {
+        withFixture(f -> {
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            assertThat(states.compareAndSwap("orders", 0, "STOPPED", AT)).isInstanceOf(CasOutcome.Applied.class);
+            var retained = observation(PipelineState.STOPPED);
+            f.domain().pipelineObservations(SCOPE, f.fence(), ACTIVE).save(retained, 1);
+            var claims = f.domain().workloadClaims(BUSINESS);
+            assertThat(claims.release(claims.read(KEY).orElseThrow().claim())).isTrue();
+            var next = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+            assertThat(next.acquired()).isTrue();
+            var writer = f.domain().pipelineObservations(SCOPE, WorkloadClaimFence.from(next.claim()), ACTIVE);
+            assertThat(writer.read("orders")).isEmpty();
+
+            var commands = new ArrayList<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    if (event.getCommand().get(name) instanceof org.bson.BsonString collection
+                            && collection.getValue().equals("pipeline_observation")) commands.add(name);
+                }
+            };
+            try (var observed = client(listener)) {
+                var reader = new MongoCachePipelineObservationStore(new MongoCachePipelineAccess(observed,
+                        observed.getDatabase(f.database().getName()), SCOPE, null, ACTIVE));
+                assertThat(reader.read("orders")).contains(retained);
+                assertThat(commands).hasSize(1);
+                commands.clear();
+                var exact = new Observation("orders", PipelineState.STOPPED, Map.of(), Map.of(), Map.of(),
+                        new ObservationFailure("TS0440009", Map.of("pipeline", "orders")), AT, List.of());
+                writer.save(exact, 1);
+                assertThat(reader.read("orders")).contains(exact);
+                assertThat(commands).hasSize(1);
+                assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                        .contains(exact);
+            }
+        });
+    }
+
     @Test void stoppedObservationStaysVisibleAcrossClaimChangesOnReadViewsButNotActiveStopReservation() {
         withFixture(f -> {
             var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
