@@ -115,6 +115,7 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
         @SuppressWarnings("java:S3077")
         volatile ValidationLocalBudget.Reservation planLease;
         volatile boolean workerOutstanding,finished,cleanupExited;
+        private final ValidationMonitor.Reads monitorReads = new ValidationMonitor.Reads();
         private long checkedRoots;
         private boolean differences;
         private final java.util.Set<String> failedMappings = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -150,7 +151,7 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
                 }else{
                     scan=new ValidationFullScan(identity,spec,plan.mappings(),this::require,this::publishRoot,
                             this::publishTableFailure, () -> plan.finishMapping(this::require));
-                    var observation = runs.monitor == null ? null : runs.monitor.open(original, this::require);
+                    var observation = runs.monitor == null ? null : runs.monitor.open(original, this::require, monitorReads);
                     require();scan.run();
                     if (observation != null && scan.complete() && failedMappings.isEmpty() && !differences) {
                         require();
@@ -231,7 +232,9 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
         }
         @Override public Throwable failure(){recordPlanFailure();return failures.get();}
         @Override public void cancel(){
-            cancelled.set(true);var current=scan;if(current!=null)current.cancel();var scalar=counts;if(scalar!=null)scalar.cancel();
+            cancelled.set(true);
+            monitorReads.cancel();
+            var current=scan;if(current!=null)current.cancel();var scalar=counts;if(scalar!=null)scalar.cancel();
             maintain();
         }
         @Override public void maintain(){

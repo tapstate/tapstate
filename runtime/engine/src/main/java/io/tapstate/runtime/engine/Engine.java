@@ -82,6 +82,11 @@ public final class Engine {
     /** Reserved job metadata carrying the submitting caller's immutable complete execution identity. */
     public static final String RUN_IDENTITY_ARGUMENT = io.tapstate.core.lifecycle.ExecutionFailureRecorder.EXECUTION_IDENTITY_ARGUMENT;
     private static final String MONITOR_DEFINITION = "tapstate.monitor-definition";
+
+    public static boolean matchesMonitorDefinition(Job job, String expected) {
+        return expected != null && expected.equals(job.getConfig().getArgument(MONITOR_DEFINITION));
+    }
+
     static final String NODE_METRICS_DEFINITION = "tapstate.node-metrics-definition";
     public static final String OPERATOR_MANIFEST_ARGUMENT = "tapstate.operator-manifest";
 
@@ -390,7 +395,7 @@ public final class Engine {
 
         /** A cached metrics collection must not be mistaken for a new observation. */
         public Optional<Movement> movement(String expectedDefinition) {
-            if (expectedDefinition == null || !expectedDefinition.equals(job.getConfig().getArgument(MONITOR_DEFINITION)))
+            if (!matchesMonitorDefinition(job, expectedDefinition))
                 return Optional.empty();
             if (status() != JobStatus.RUNNING || failureFact().isPresent()) return Optional.empty();
             long id = jobId();

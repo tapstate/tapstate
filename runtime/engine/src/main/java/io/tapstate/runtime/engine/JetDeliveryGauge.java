@@ -71,8 +71,6 @@ final class JetDeliveryGauge implements DeliveryGauge {
     static final String OLDEST_PENDING_CDC = "cdcOldestPendingWriteEventTime";
     private volatile long oldestPendingCdc;
     static final String HAS_PENDING_WRITES = "sinkHasPendingWrites";
-    // An idle writer must report explicitly, even before the first timestamped CDC event.
-    private volatile long hasPendingWrites = -1;
 
     static final String CDC_COUNT = "cdcDeliveryCount";
     static final String CDC_TOTAL_MILLIS = "cdcDeliveryTotalMillis";
@@ -86,8 +84,20 @@ final class JetDeliveryGauge implements DeliveryGauge {
     }
 
     @Override
+    public void acceptingWrites() {
+        pending(1);
+    }
+
+    // The processor is the single writer. Readers must see activity and totals from the same publication.
+    private void pending(long state) {
+        var current = cdcDelivery.get();
+        if (current != null && current.pending() != state)
+            cdcDelivery.set(new CdcSnapshot(current.startMillis(), current.totals(), state));
+    }
+
+    @Override
     public void waiting(Map<String, Long> queuedByStream, Map<String, Long> inFlightByTable) {
-        hasPendingWrites = queuedByStream.isEmpty() && inFlightByTable.isEmpty() ? 0 : 1;
+        pending(queuedByStream.isEmpty() && inFlightByTable.isEmpty() ? 0 : 1);
         waitingReadings(queuedByStream, inFlightByTable, waitingByName.keySet())
                 .forEach((name, rows) -> waitingByName.computeIfAbsent(name, JobStatistic::new).set(rows));
     }
@@ -127,7 +137,7 @@ final class JetDeliveryGauge implements DeliveryGauge {
     @Override
     public void cdcDelivered(CdcDeliveryTotals totals) {
         CdcSnapshot current = cdcDelivery.get();
-        cdcDelivery.set(new CdcSnapshot(current.startMillis(), totals));
+        cdcDelivery.set(new CdcSnapshot(current.startMillis(), totals, current.pending()));
     }
 
     @Override
@@ -141,14 +151,14 @@ final class JetDeliveryGauge implements DeliveryGauge {
         if (snapshot != null) {
             descriptor.withTag(MetricTags.USER, "true");
             context.collect(descriptor, SINCE_METRIC, ProbeLevel.INFO, ProbeUnit.MS, snapshot.startMillis());
-            context.collect(descriptor, HAS_PENDING_WRITES, ProbeLevel.INFO, ProbeUnit.COUNT, hasPendingWrites);
+            context.collect(descriptor, HAS_PENDING_WRITES, ProbeLevel.INFO, ProbeUnit.COUNT, snapshot.pending());
             context.collect(descriptor, OLDEST_PENDING_CDC, ProbeLevel.INFO, ProbeUnit.MS, oldestPendingCdc);
             context.collect(descriptor, CDC_COUNT, ProbeLevel.INFO, ProbeUnit.COUNT, snapshot.totals().count());
             context.collect(descriptor, CDC_TOTAL_MILLIS, ProbeLevel.INFO, ProbeUnit.MS, snapshot.totals().totalMillis());
         }
     }
 
-    private record CdcSnapshot(long startMillis, CdcDeliveryTotals totals) {
+    private record CdcSnapshot(long startMillis, CdcDeliveryTotals totals, long pending) {
     }
 
     @Override
@@ -176,7 +186,7 @@ final class JetDeliveryGauge implements DeliveryGauge {
     public void countingSince(long epochMillis) {
         if (cdcDelivery.get() == null) {
             // Cooperative processors can initialize before Jet binds the thread-local metrics API.
-            cdcDelivery.set(new CdcSnapshot(epochMillis, CdcDeliveryTotals.ZERO));
+            cdcDelivery.set(new CdcSnapshot(epochMillis, CdcDeliveryTotals.ZERO, -1));
         }
     }
 

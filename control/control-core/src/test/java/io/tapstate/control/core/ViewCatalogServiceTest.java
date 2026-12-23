@@ -12,7 +12,7 @@ import static org.assertj.core.api.Assertions.*;
 
 class ViewCatalogServiceTest {
     static final Instant T=Instant.parse("2026-10-29T00:00:00Z");
-    record Fixture(ViewCatalogService service,AtomicInteger reads) { }
+    record Fixture(ViewCatalogService service, AtomicInteger reads, List<ViewDeliveryHistory.Selection> deliveryRequests) { }
     Fixture fixture(Instant now,Observation sample) {
         return fixture(now, sample, null, null);
     }
@@ -85,11 +85,13 @@ class ViewCatalogServiceTest {
                         new io.tapstate.core.dsl.PipelineInputs.Input("src", "orders"))));
             }
         };
+        var requests = new ArrayList<ViewDeliveryHistory.Selection>();
         return new Fixture(new ViewCatalogService(artifacts,new PipelineObservationQueryService(artifacts,observations),browser,outputs,
                 Clock.fixed(now,ZoneOffset.UTC), id -> {
+                    requests.add(id);
                     reads.incrementAndGet();
                     return List.of(new ViewHealth.Delivery(now.toString(), "1", 75.0));
-                }),reads);
+                }), reads, requests);
     }
     @Test void deliveryIsReadOnlyForAnEligibleDirectOutputWithBothConnections() {
         var direct = fixture(T, null, "postgres", "mongodb-atlas");
@@ -105,6 +107,18 @@ class ViewCatalogServiceTest {
             assertThat(other.service().healthTarget("pipeline", view).orElseThrow().delivery()).isEmpty();
             assertThat(other.reads()).hasValue(0);
         }
+    }
+
+    @Test void reusingAPipelineNameCannotReuseThePreviousDeliverySelection() {
+        var first = fixture(T, null, "postgres", "mongodb-atlas");
+        var replacement = fixture(T, null, "mysql", "mongodb-atlas");
+        var sinkChange = fixture(T, null, "postgres", "mongodb");
+        for (var f : List.of(first, replacement, sinkChange)) {
+            assertThat(f.service().healthTarget("pipeline", "pipeline:order_state")).isPresent();
+            assertThat(f.deliveryRequests()).hasSize(1);
+        }
+        assertThat(first.deliveryRequests()).isNotEqualTo(replacement.deliveryRequests())
+                .isNotEqualTo(sinkChange.deliveryRequests());
     }
 
     static MetricPoint point(String table,long seconds,Instant observed) {

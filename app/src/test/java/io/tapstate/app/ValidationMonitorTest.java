@@ -9,6 +9,9 @@ import io.tapstate.spi.store.ValidationReports;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import static org.mockito.Mockito.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
@@ -134,14 +137,51 @@ class ValidationMonitorTest {
         assertThat(f.monitor.open(f.reservation, () -> {
             f.writes = 5;
             f.at.set(NOW.plusSeconds(2));
-        })).isNull();
+        }, f.reads)).isNull();
         f.at.set(NOW);
         var observation = f.open();
         f.at.set(NOW.minusSeconds(1));
         assertThat(observation.finish(1, () -> { throw new AssertionError(); })).isNull();
     }
 
+    @Test void cancellationReleasesBlockedMonitorCallsBeforeAndAfterTheScan() throws Exception {
+        for (boolean finishing : List.of(false, true)) {
+            var f = new MonitorFixture();
+            var observation = finishing ? f.open() : null;
+            var entered = new CountDownLatch(1);
+            var released = new CountDownLatch(1);
+            var stop = new java.util.concurrent.atomic.AtomicBoolean();
+            when(f.engine.captureRun("copy")).thenAnswer(invocation -> {
+                entered.countDown();
+                try {
+                    released.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return Optional.empty();
+            });
+            try (var pool = Executors.newSingleThreadExecutor()) {
+                var check = pool.submit(() -> {
+                    Runnable guard = () -> { if (stop.get()) throw new NativeValidationCancellation("node"); };
+                    Object result = finishing ? observation.finish(4, guard) : f.monitor.open(f.reservation, guard, f.reads);
+                    assertThat(Thread.currentThread().isInterrupted()).as("original check worker").isFalse();
+                    return result;
+                });
+                try {
+                    assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                    stop.set(true);
+                    f.reads.cancel();
+                    assertThat(check.get(2, TimeUnit.SECONDS)).isNull();
+                    assertThat(pool.submit(() -> Thread.currentThread().isInterrupted()).get(2, TimeUnit.SECONDS)).isFalse();
+                } finally {
+                    released.countDown();
+                }
+            }
+        }
+    }
+
     private static final class MonitorFixture {
+        final ValidationMonitor.Reads reads = new ValidationMonitor.Reads();
         final Engine engine = mock(Engine.class);
         final Engine.Run run = mock(Engine.Run.class);
         final ValidationPipelineInitials initials = mock(ValidationPipelineInitials.class);
@@ -185,7 +225,7 @@ class ValidationMonitorTest {
         }
 
         ValidationMonitor.Observation open() {
-            return monitor.open(reservation, () -> at.set(NOW.plusSeconds(2)));
+            return monitor.open(reservation, () -> at.set(NOW.plusSeconds(2)), reads);
         }
     }
 

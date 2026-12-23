@@ -3,7 +3,7 @@ package io.tapstate.app;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.FromRef;
-import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.control.core.ViewDeliveryHistory;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.ServeBlock;
@@ -48,10 +48,39 @@ final class ValidationMonitor {
         var source = snapshot.get(pipeline.sources().getFirst().id()).orElse(null);
         var target = snapshot.get(serve.sync().getFirst().source()).orElse(null);
         if (source == null || target == null) return null;
-        return CanonicalHash.ofText(CanonicalHash.of(pipeline) + CanonicalHash.of(source) + CanonicalHash.of(target));
+        return ViewDeliveryHistory.Selection.of(pipeline, source, target).definition();
     }
 
-    Observation open(NativeValidationOwnerReservations.Reservation original, Runnable guard) {
+    /** One registration per full scan. Cancellation never interrupts the comparison or a reused executor thread. */
+    static final class Reads {
+        private Thread reader;
+        private boolean cancelled;
+
+        synchronized void cancel() {
+            cancelled = true;
+            if (reader != null) reader.interrupt();
+        }
+
+        Sample capture(java.util.function.Supplier<Sample> operation) {
+            synchronized (this) {
+                if (cancelled || Thread.currentThread().isInterrupted()) return null;
+                reader = Thread.currentThread();
+            }
+            try {
+                var result = operation.get();
+                synchronized (this) {
+                    return cancelled ? null : result;
+                }
+            } finally {
+                synchronized (this) {
+                    reader = null;
+                    if (cancelled) Thread.interrupted();
+                }
+            }
+        }
+    }
+
+    Observation open(NativeValidationOwnerReservations.Reservation original, Runnable guard, Reads reads) {
         var spec = original.spec();
         if (spec.mode() != ValidationMode.FULL || spec.method() != ValidationMethod.FULL_COLUMN
                 || spec.task().mappings().size() != 1) return null;
@@ -62,9 +91,9 @@ final class ValidationMonitor {
         if (revision == null) return null;
         var serve = (ServeBlock.Inline) pipeline.serve();
         String output = PipelineDagBuilder.serveVertex(serve.sync().getFirst(), 0);
-        var first = read(pipeline.id(), output, revision);
+        var first = reads.capture(() -> read(pipeline.id(), output, revision));
         if (first == null) return null;
-        var observation = new Observation(pipeline.id(), output, revision, first, clock.instant());
+        var observation = new Observation(pipeline.id(), output, revision, first, clock.instant(), reads);
         return observation.until(observation.from.plus(BEFORE), guard) == null ? null : observation;
     }
 
@@ -120,18 +149,20 @@ final class ValidationMonitor {
         private final String revision;
         private final Sample first;
         private final Instant from;
+        private final Reads reads;
 
-        Observation(String pipeline, String output, String revision, Sample first, Instant from) {
+        Observation(String pipeline, String output, String revision, Sample first, Instant from, Reads reads) {
             this.pipeline = pipeline;
             this.output = output;
             this.revision = revision;
             this.first = first;
             this.from = from;
+            this.reads = reads;
         }
 
         ValidationReports.MonitorWindow finish(long checked, Runnable guard) {
             Instant end = clock.instant();
-            if (end.isBefore(from.plus(BEFORE)) || !first.unchanged(read(pipeline, output, revision))) return null;
+            if (end.isBefore(from.plus(BEFORE)) || !first.unchanged(reads.capture(() -> read(pipeline, output, revision)))) return null;
             var last = until(end.plus(AFTER), guard);
             if (last == null) return null;
             var counts = first.counters();
@@ -146,7 +177,7 @@ final class ValidationMonitor {
             while (System.nanoTime() < deadline && !Thread.currentThread().isInterrupted()) {
                 guard.run();
                 if (System.nanoTime() >= nextCheck && !clock.instant().isBefore(through)) {
-                    var next = read(pipeline, output, revision);
+                    var next = reads.capture(() -> read(pipeline, output, revision));
                     if (!first.unchanged(next)) return null;
                     if (!next.at().isBefore(through)) return next;
                     nextCheck = System.nanoTime() + 500_000_000L;

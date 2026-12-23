@@ -34,7 +34,7 @@ public final class ViewCatalogService {
     private final DataBrowserService browser;
     private final PipelineOutputNames outputs;
     private final Clock clock;
-    private final java.util.function.Function<String,List<ViewHealth.Delivery>> deliveries;
+    private final java.util.function.Function<ViewDeliveryHistory.Selection, List<ViewHealth.Delivery>> deliveries;
 
     public ViewCatalogService(ArtifactQueryService artifacts, PipelineObservationQueryService observations,
             DataBrowserService browser, PipelineOutputNames outputs) {
@@ -48,7 +48,7 @@ public final class ViewCatalogService {
 
     public ViewCatalogService(ArtifactQueryService artifacts, PipelineObservationQueryService observations,
             DataBrowserService browser, PipelineOutputNames outputs, Clock clock,
-            java.util.function.Function<String,List<ViewHealth.Delivery>> deliveries) {
+            java.util.function.Function<ViewDeliveryHistory.Selection, List<ViewHealth.Delivery>> deliveries) {
         this.deliveries = Objects.requireNonNull(deliveries);
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         this.observations = Objects.requireNonNull(observations, "observations");
@@ -97,7 +97,9 @@ public final class ViewCatalogService {
                 && Set.of("mysql", "postgres", "postgresql").contains(input.connector())
                 && description.inputs().getOrDefault(output.identity(), Set.of()).size() == 1;
         return Optional.of(new HealthTarget(new ViewCatalogItem(viewId, output.kind(), location,
-                pipeline.id(), null, null, null, null), output.element(), direct ? deliveries.apply(pipelineId) : List.of()));
+                pipeline.id(), null, null, null, null), output.element(), direct ? deliveries.apply(
+                        ViewDeliveryHistory.Selection.of(pipeline, lookup.apply(pipeline.sources().getFirst().id()).orElseThrow(), store))
+                        : List.of()));
     }
 
     public Catalog catalog() {
