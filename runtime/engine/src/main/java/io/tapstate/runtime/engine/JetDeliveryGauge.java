@@ -70,6 +70,9 @@ final class JetDeliveryGauge implements DeliveryGauge {
     private final Map<String, JobStatistic> waitingByName = new HashMap<>();
     static final String OLDEST_PENDING_CDC = "cdcOldestPendingWriteEventTime";
     private volatile long oldestPendingCdc;
+    static final String HAS_PENDING_WRITES = "sinkHasPendingWrites";
+    // An idle writer must report explicitly, even before the first timestamped CDC event.
+    private volatile long hasPendingWrites = -1;
 
     static final String CDC_COUNT = "cdcDeliveryCount";
     static final String CDC_TOTAL_MILLIS = "cdcDeliveryTotalMillis";
@@ -84,6 +87,7 @@ final class JetDeliveryGauge implements DeliveryGauge {
 
     @Override
     public void waiting(Map<String, Long> queuedByStream, Map<String, Long> inFlightByTable) {
+        hasPendingWrites = queuedByStream.isEmpty() && inFlightByTable.isEmpty() ? 0 : 1;
         waitingReadings(queuedByStream, inFlightByTable, waitingByName.keySet())
                 .forEach((name, rows) -> waitingByName.computeIfAbsent(name, JobStatistic::new).set(rows));
     }
@@ -137,6 +141,7 @@ final class JetDeliveryGauge implements DeliveryGauge {
         if (snapshot != null) {
             descriptor.withTag(MetricTags.USER, "true");
             context.collect(descriptor, SINCE_METRIC, ProbeLevel.INFO, ProbeUnit.MS, snapshot.startMillis());
+            context.collect(descriptor, HAS_PENDING_WRITES, ProbeLevel.INFO, ProbeUnit.COUNT, hasPendingWrites);
             context.collect(descriptor, OLDEST_PENDING_CDC, ProbeLevel.INFO, ProbeUnit.MS, oldestPendingCdc);
             context.collect(descriptor, CDC_COUNT, ProbeLevel.INFO, ProbeUnit.COUNT, snapshot.totals().count());
             context.collect(descriptor, CDC_TOTAL_MILLIS, ProbeLevel.INFO, ProbeUnit.MS, snapshot.totals().totalMillis());

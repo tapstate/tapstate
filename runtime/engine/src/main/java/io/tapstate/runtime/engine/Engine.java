@@ -400,12 +400,8 @@ public final class Engine {
             long execution = sampledExecution(collected);
             if (execution == 0 || execution != current.getAsLong() || !current.equals(JetLiveExecution.current(member, id))
                     || status() != JobStatus.RUNNING) return Optional.empty();
-            long sinkAt = collected.get(JetDeliveryGauge.SINCE_METRIC).stream()
-                    .mapToLong(Measurement::timestamp).min().orElse(0);
-            long through = Math.min(SourceArrivals.oldestCounterSample(collected), sinkAt);
-            if (through <= 0) return Optional.empty();
-            return Optional.of(new Movement(id, execution, Instant.ofEpochMilli(through),
-                    SourceArrivals.reading(collected), deliveryIn(collected)));
+            return movementIn(collected, id, execution,
+                    JetLiveExecution.historyParticipantAddresses(member, id, execution));
         }
 
         /** Captures sealed node readings and the immutable definition from the same execution. */
@@ -1262,6 +1258,31 @@ public final class Engine {
                 highestIn(metrics, JetDeliveryGauge::reachedTableOf),
                 Instant.ofEpochMilli(since.getAsLong()), settledDurationsIn(metrics), cdcDeliveryIn(metrics),
                 includePending ? pendingCdcWriteIn(metrics, Instant.now()) : null, evidence, incrementalBySource);
+    }
+
+    static Optional<Movement> movementIn(JobMetrics collected, long id, long execution, Set<String> participants) {
+        if (outboundZeroAt(collected, com.hazelcast.jet.Util.idToString(execution), participants) == null)
+            return Optional.empty();
+        // Event age can be absent for pending rows. Match the idle flag and counters to each writer's scrape.
+        var starts = collected.get(JetDeliveryGauge.SINCE_METRIC);
+        var writers = new HashSet<CdcWriterScrape>();
+        for (var start : starts) writers.add(CdcWriterScrape.of(start));
+        for (var metric : List.of(JetDeliveryGauge.HAS_PENDING_WRITES, JetDeliveryGauge.CDC_COUNT,
+                JetDeliveryGauge.CDC_TOTAL_MILLIS)) {
+            var missing = new HashSet<>(writers);
+            for (var point : collected.get(metric)) {
+                if (!missing.remove(CdcWriterScrape.of(point)) || point.value() < 0
+                        || (metric.equals(JetDeliveryGauge.HAS_PENDING_WRITES) && point.value() != 0))
+                    return Optional.empty();
+            }
+            if (!missing.isEmpty()) return Optional.empty();
+        }
+        long sinkAt = starts.stream()
+                .mapToLong(Measurement::timestamp).min().orElse(0);
+        long through = Math.min(SourceArrivals.oldestCounterSample(collected), sinkAt);
+        if (through <= 0) return Optional.empty();
+        return Optional.of(new Movement(id, execution, Instant.ofEpochMilli(through),
+                SourceArrivals.reading(collected), deliveryIn(collected)));
     }
 
     static Instant outboundZeroAt(JobMetrics metrics, String execution, Set<String> participants) {
