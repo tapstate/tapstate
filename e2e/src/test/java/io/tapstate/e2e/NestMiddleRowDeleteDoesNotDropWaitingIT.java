@@ -3,6 +3,8 @@ package io.tapstate.e2e;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.runtime.engine.nest.NestElement;
+import io.tapstate.runtime.engine.nest.ResolverState;
 import io.tapstate.testsupport.DockerGate;
 
 import org.bson.Document;
@@ -130,9 +132,9 @@ class NestMiddleRowDeleteDoesNotDropWaitingIT {
                 // The child is still placeable if a newer parent declaration arrives.
                 insertLateLeaf(mysql);
                 await(() -> waitingLeaf(mongo, storage, pipelineId) != null);
-                Document waiting = waitingLeaf(mongo, storage, pipelineId);
+                NestElement waiting = waitingLeaf(mongo, storage, pipelineId);
                 assertThat(waiting).as("the deleted parent's child is in durable waiting").isNotNull();
-                assertThat(waiting.getList("positions", List.class)).as("the waiting child retains its original source position").isNotEmpty();
+                assertThat(waiting.positions()).as("the waiting child retains its original source position").isNotEmpty();
                 assertThat(control.deadLettered(pipelineId)).contains(0L);
 
                 assertThat(control.state(pipelineId))
@@ -297,22 +299,14 @@ class NestMiddleRowDeleteDoesNotDropWaitingIT {
         }
     }
 
-    private static Document waitingLeaf(MongoEndpoints mongo, PreparedNativeStore storage, String pipeline) {
+    private static NestElement waitingLeaf(MongoEndpoints mongo, PreparedNativeStore storage, String pipeline) {
         for (Document row : mongo.documents(EndpointAddress.uri(storage.cacheUri()),
                 SystemCollections.CACHE_NEST_STATE.collectionName())) {
             if (!(row.get("_id") instanceof Document id) || !(id.get("placement") instanceof Document placement)
                     || !(placement.get("scope") instanceof Document scope) || !pipeline.equals(scope.getString("pipelineId"))) continue;
-            if (!(row.get("state") instanceof Document state) || !"resolver".equals(state.getString("kind"))) continue;
-            var payload = state.get("payload", Document.class);
-            if (!payload.getBoolean("deleted")) continue;
-            for (var pending : payload.getList("waiting", Document.class)) {
-                var child = pending.get("child", Document.class);
-                var fields = child.get("row", Document.class);
-                if (fields == null) continue;
-                for (List<?> entry : fields.getList("value", List.class)) {
-                    if ("id".equals(entry.getFirst()) && entry.get(1) instanceof Number idValue
-                            && idValue.longValue() == LATE_LEAF) return child;
-                }
+            if (!(StoredNestState.read(row) instanceof ResolverState state) || !state.deleted()) continue;
+            for (NestElement child : state.waiting()) {
+                if (child.fields().get("id") instanceof Number value && value.longValue() == LATE_LEAF) return child;
             }
         }
         return null;

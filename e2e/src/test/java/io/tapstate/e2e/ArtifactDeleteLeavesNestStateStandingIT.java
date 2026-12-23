@@ -13,10 +13,6 @@ import io.tapstate.runtime.engine.nest.ResolverState;
 import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.runtime.engine.nest.NestElement;
-import java.io.ByteArrayInputStream;
-import java.io.ObjectInputStream;
-import java.io.IOException;
-import org.bson.types.Binary;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -152,29 +148,31 @@ class ArtifactDeleteLeavesNestStateStandingIT {
     private static List<Pending> pendingChildren(MongoDatabase cache, Document filter) {
         var found = new ArrayList<Pending>();
         for (var row : SystemCollections.CACHE_NEST_STATE.on(cache).find(filter)) {
-            try (var input = new ObjectInputStream(new ByteArrayInputStream(row.get("state", Binary.class).getData()))) {
-                Object decoded = input.readObject();
-                List<NestElement> children;
-                Map<String, ChainPosition> held;
-                if (decoded instanceof RootAssembly root && !root.rootPresent()) {
-                    held = Map.copyOf(root.lowestHeldByChain());
-                    // This is an isolated decoded copy; the persisted/live assembly is never mutated.
-                    children = root.detachEverything();
-                } else if (decoded instanceof ResolverState state && state.parentKey() == null) {
-                    held = Map.copyOf(state.lowestHeldByChain());
-                    children = state.waiting();
-                } else continue;
-                for (var child : children) {
-                    var fields = child.fields();
-                    if (fields != null && "waiting-sku".equals(fields.get("sku"))
-                            && fields.get("id") instanceof Number id && id.intValue() == 2
-                            && fields.get("order_id") instanceof Number parent && parent.intValue() == 2) {
-                        assertThat(held).isNotEmpty();
-                        found.add(new Pending(row.get("_id", Document.class), child, held));
-                    }
+            Object decoded = StoredNestState.read(row);
+            List<NestElement> children;
+            Map<String, ChainPosition> held;
+            if (decoded instanceof RootAssembly root && !root.rootPresent()) {
+                held = Map.copyOf(root.lowestHeldByChain());
+                // Detaching children changes only the decoded copy of the assembly.
+                children = root.detachEverything();
+            } else if (decoded instanceof ResolverState state && state.parentKey() == null) {
+                held = Map.copyOf(state.lowestHeldByChain());
+                children = state.waiting();
+            } else continue;
+            for (var child : children) {
+                var fields = child.fields();
+                if (fields != null && fields.get("id") instanceof Number id && id.intValue() == 2
+                        && fields.get("order_id") instanceof Number parent && parent.intValue() == 2) {
+                    assertThat(fields).doesNotContainKey("sku");
+                    var replica = SystemCollections.SRS_REPLICA_CONTROL.on(cache)
+                            .find(new Document("_id.sourceId", "children").append("_id.table", "order_items"))
+                            .into(new ArrayList<>());
+                    assertThat(replica).hasSize(1);
+                    assertThat(cache.getCollection(replica.getFirst().getString("collection"))
+                            .countDocuments(new Document("id", 2).append("order_id", 2).append("sku", "waiting-sku"))).isOne();
+                    assertThat(held).isNotEmpty();
+                    found.add(new Pending(row.get("_id", Document.class), child, held));
                 }
-            } catch (IOException | ClassNotFoundException unreadable) {
-                throw new AssertionError("cannot decode the real native Nest fixture state", unreadable);
             }
         }
         return List.copyOf(found);

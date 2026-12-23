@@ -17,6 +17,7 @@ import com.hazelcast.function.SupplierEx;
 import com.hazelcast.instance.impl.HazelcastInstanceProxy;
 import com.hazelcast.jet.Job;
 import com.hazelcast.jet.core.DAG;
+import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.Watermark;
 import com.hazelcast.jet.impl.JetServiceBackend;
@@ -25,6 +26,7 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.SourceKeyMovePreflight;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.NodeParallelism;
 import io.tapstate.core.model.FieldRule;
@@ -48,6 +50,7 @@ import io.tapstate.runtime.engine.SinkAck;
 import io.tapstate.runtime.engine.SinkTarget;
 import io.tapstate.runtime.srs.SnapshotBuffer;
 import io.tapstate.runtime.srs.SourceBoundStamp;
+import io.tapstate.runtime.srs.SourceChangeGuard;
 import io.tapstate.runtime.srs.SourcePlacement;
 import io.tapstate.runtime.srs.SrsSourceProcessor;
 import io.tapstate.spi.sink.SinkWriter;
@@ -1399,7 +1402,36 @@ class SourceKeyMovePreflightTest {
             String ring = "source-preflight." + UUID.randomUUID();
             first.getUserContext().put(SnapshotBuffer.USER_CONTEXT_KEY, buffer);
             return new SourceFeed(buffer, ring, SrsSourceProcessor.directMetaSupplier("flow", ring, stream, 1, stamp,
-                    SourcePlacement.on(first.getCluster().getLocalMember().getAddress()), 32, guard(input, stream, keys)));
+                    SourcePlacement.on(first.getCluster().getLocalMember().getAddress()), 32,
+                    new StartTogether(guard(input, stream, keys))));
+        }
+    }
+
+    private record StartTogether(ScopedKeyMoveGuard guard) implements SourceChangeGuard.Factory {
+        @Override public SourceChangeGuard open(Processor.Context context) {
+            return open(context, null);
+        }
+
+        @Override public SourceChangeGuard open(Processor.Context context, SourceKeyMovePreflight.Check preflight) {
+            var delegate = guard.open(context, preflight);
+            long jobId = context.jobId();
+            return new SourceChangeGuard() {
+                private boolean started;
+
+                @Override public void poll() {
+                    // A preloaded batch can fail preflight and cancel the peer before its start operation arrives.
+                    if (!started) {
+                        await().pollDelay(0, TimeUnit.MILLISECONDS).pollInterval(10, TimeUnit.MILLISECONDS)
+                                .atMost(10, TimeUnit.SECONDS)
+                                .until(() -> executionStarted(first, jobId) && executionStarted(second, jobId));
+                        started = true;
+                    }
+                    delegate.poll();
+                }
+
+                @Override public void beforeBatch(Iterable<Envelope> rows) { delegate.beforeBatch(rows); }
+                @Override public boolean needsUpdateEvidence() { return delegate.needsUpdateEvidence(); }
+            };
         }
     }
 
