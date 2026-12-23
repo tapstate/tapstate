@@ -356,6 +356,10 @@ class PipelineDraftConfigurationTest {
         var partial = wizard(List.of(), Map.of("sourceId", "warehouse"));
         assertThat(controller.preview(FLOW, Map.of("revision", 1, "candidate", partial))).containsKey("dsl");
         assertThat(check(partial)).containsEntry("findings", List.of());
+        ((Map<String, Object>) partial.get("wizard")).put("sourceNodeConfigs",
+                Map.of("orders-input", Map.of("preImage", false)));
+        assertThat(check(partial)).containsEntry("findings", List.of());
+        assertThat(previewDsl(partial)).contains("shop").doesNotContain("assistant_validation_");
         assertThat(drafts.get(FLOW)).contains(saved);
         assertThat(artifacts.get(FLOW)).isEmpty();
     }

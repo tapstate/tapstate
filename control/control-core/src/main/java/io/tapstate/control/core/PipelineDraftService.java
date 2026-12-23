@@ -447,8 +447,9 @@ public final class PipelineDraftService {
 
     private static PipelineResource withTemporaryValidationView(
             PipelineResource candidate, PipelineDraft draft) {
+        // A wizard without compiled steps has only the root input. Use its compiled binding.
         String upstream = candidate.transforms() == null || candidate.transforms().isEmpty()
-                ? draft.wizard().root().sourceId() + "." + draft.wizard().root().table()
+                ? candidate.sources().getFirst().binding() + "." + draft.wizard().root().table()
                 : candidate.transforms().getLast().id();
         boolean hasAggregate = candidate.transforms() != null && candidate.transforms().stream()
                 .anyMatch(step -> step instanceof Step.Inline inline
