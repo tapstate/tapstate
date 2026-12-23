@@ -907,6 +907,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         boolean ownedChildSnapshotWrites = childSnapshotWaves && sending.foldingAllowed()
                 && hasDirectOwnedSnapshotShape() && containsOnlyReads(inbox);
         boolean ownedRootWaves = relations == null && rootReadAhead && hasDirectOwnedSnapshotShape();
+        int checkedChanges = 0;
         Map<String, Map<Object, Map<String, Object>>> leafReferences = null;
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
@@ -1002,8 +1003,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 }
                 if (snapshotWaves && !snapshotRootsHaveHistory && touched.isEmpty() && processFreshSnapshotWave(inbox)) {
                     if (!flush()) return;
-                } else if (!processArrival(edge, item, inbox, touched, ownedChildSnapshotWrites, batchSnapshotSettlement)) {
-                    return;
+                } else {
+                    if (touched.isEmpty() && replicaSnapshotRows != null && !edge.pathId().isEmpty()
+                            && !edge.isCascade() && !edge.carriesDepartures() && sending.foldingAllowed()
+                            && item instanceof Envelope change && change.position() != null
+                            && (change.op() == Op.UPDATE || change.op() == Op.INSERT)) {
+                        checkedChanges = awaitChanges(edge, inbox, change);
+                    }
+                    if (!processArrival(edge, item, inbox, touched, ownedChildSnapshotWrites,
+                            batchSnapshotSettlement, checkedChanges > 0)) return;
+                    if (checkedChanges > 0) checkedChanges--;
                 }
             }
         } catch (RuntimeException failure) {
@@ -1096,11 +1105,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private boolean processArrival(NestInbound edge, Object item, Inbox inbox, Map<Object, Touched> touched,
-            boolean ownedSnapshot, boolean batchSnapshotSettlement) {
+            boolean ownedSnapshot, boolean batchSnapshotSettlement, boolean checked) {
         if (item instanceof Tuple2<?, ?> mail && mail.f0() instanceof RootMoveAcks.Ticket ticket) {
             handleRootHandover(edge, mail.f1(), ticket, touched);
         } else {
-            handle(edge, item, touched);
+            handle(edge, item, touched, checked);
         }
         inbox.remove();
         // Append settles each version; folding keeps at most one bounded drain of distinct roots.
@@ -1535,7 +1544,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (pendingSnapshots.size() >= 2 || pendingSnapshots.stream().anyMatch(batch -> batch.keys().contains(key))) {
                 drainSnapshotWrites();
             }
-            handle(edge, event, wave);
+            // A prepared snapshot wave has one root source and one snapshot position.
+            boolean sameSnapshot = consumed > 0 && event.op() == Op.READ && first.position() != null
+                    && first.src().equals(event.src()) && first.position().equals(event.position());
+            handle(edge, event, wave, sameSnapshot);
             var document = wave.get(key);
             for (var element : tree.elements()) {
                 document.assembly.checkLocalOwner(localKeys.get(element.ref().pathId()), element, null);
@@ -1857,7 +1869,46 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         return finishPreparedInput();
     }
 
+    private void awaitReplica(NestInbound edge, Envelope event) {
+        if (relations != null) relations.await(edge.alias(), event);
+        if (edge.pathId().isEmpty()) return;
+        if (event.op() != Op.READ && !edge.carriesDepartures()) {
+            for (var branch : snapshotBranches) {
+                if (branch.lookup() == null && branch.edge().pathId().equals(edge.pathId())) {
+                    replicaSnapshotRows.await(branch.ordinal(), event);
+                }
+            }
+        }
+        if (event.op() != Op.READ && coveredSnapshotOrdinals.contains(edge.ordinal())) {
+            replicaSnapshotRows.await(edge.ordinal(), event);
+        }
+    }
+
+    // The replica's applied position is continuous. Preflight only the prefix that this
+    // drain can actually consume, never carrying proof across a flush or an epoch.
+    private int awaitChanges(NestInbound edge, Inbox inbox, Envelope first) {
+        int count = 0;
+        long bytes = 0;
+        Envelope last = first;
+        for (Object item : inbox) {
+            if (!(item instanceof Envelope event) || event.op() != first.op() || !first.src().equals(event.src())
+                    || event.position() == null || event.position().order().epoch() != first.position().order().epoch()
+                    || event.position().order().seq() < last.position().order().seq()) break;
+            long size = PayloadBytes.of(event);
+            if (count > 0 && size > NestSnapshotBatch.MAX_BYTES - bytes) break;
+            last = event;
+            bytes += size;
+            if (++count == RootWrites.KEYS) break;
+        }
+        awaitReplica(edge, last);
+        return count;
+    }
+
     private void handle(NestInbound edge, Object item, Map<Object, Touched> touched) {
+        handle(edge, item, touched, false);
+    }
+
+    private void handle(NestInbound edge, Object item, Map<Object, Touched> touched, boolean checked) {
         // Asked of the item rather than of the edge, because two edges bring it. One is the edge from the
         // vertex filing the rows this document itself points at; the other is an ordinary cascade, carrying
         // word that a row some level beneath points at was edited, climbing with that level's own changes.
@@ -1924,23 +1975,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         boolean rootDeparture = item instanceof Tuple2<?, ?>;
         Envelope event = item instanceof Tuple2<?, ?> departure ? (Envelope) departure.f1() : (Envelope) item;
-        if (relations != null) relations.await(edge.alias(), event);
+        if (!checked) awaitReplica(edge, event);
         NestKeys.requireBeforeImageWhereKeysAreTracked(edge, event, vertex.trackedColumns(edge));
         Map<String, Object> row = NestKeys.rowOf(event);
         SourceOrder order = NestKeys.orderOf(event);
         if (edge.pathId().isEmpty()) {
             handleRoot(edge, rootDeparture || edge.carriesDepartures(), event, row, order, touched);
             return;
-        }
-        if (event.op() != Op.READ && !edge.carriesDepartures()) {
-            for (var branch : snapshotBranches) {
-                if (branch.lookup() == null && branch.edge().pathId().equals(edge.pathId())) {
-                    replicaSnapshotRows.await(branch.ordinal(), event);
-                }
-            }
-        }
-        if (event.op() != Op.READ && coveredSnapshotOrdinals.contains(edge.ordinal())) {
-            replicaSnapshotRows.await(edge.ordinal(), event);
         }
         ElementRef ref = new ElementRef(edge.pathId(), null,
                 NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName()), null);

@@ -40,6 +40,54 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"count", "bytes", "epoch"})
+    void aReplicaBatchChecksItsLastPositionBeforeAnyRootCanLeave(String boundary) throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var checked = new ArrayList<Long>();
+            var out = new TestOutbox(64);
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc")
+                    .withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+                        @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                        @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
+                        @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                            throw new AssertionError("no discovery for a known parent");
+                        }
+                        @Override public void await(int ordinal, Envelope event) {
+                            checked.add(event.position().order().seq());
+                            if (event.position().order().seq() == 19) throw new IllegalStateException("failed replica");
+                        }
+                    });
+            processor.init(out, new TestProcessorContext());
+            var changes = new TestInbox();
+            for (int seq = 1; seq <= 19; seq++) {
+                String key = "A" + seq;
+                feed(processor, 0, Envelope.insert(seq, "customer", row("customer_id", key), null)
+                        .withOrder(NestFixtures.at(1)));
+                var policy = row("customer_id", key, "policy_id", key, "policy_no", 1, "cost", seq);
+                if (boundary.equals("bytes") && seq >= 17) {
+                    policy = new java.util.LinkedHashMap<>(policy);
+                    policy.put("wide", "x".repeat(2304 * 1024));
+                }
+                var order = new SourceOrder(boundary.equals("epoch") && seq > 17 ? 2 : 1, seq);
+                changes.add(Envelope.insert(seq, "policy", policy, null).withOrder(order));
+            }
+            out.queue(0).clear();
+            cold.writes.clear();
+            assertThatThrownBy(() -> processor.process(1, changes)).hasMessageContaining("failed replica");
+            if (boundary.equals("count")) {
+                assertThat(checked).containsExactly(16L, 19L);
+                assertThat(changes.size()).isEqualTo(3);
+            } else {
+                assertThat(checked).containsExactly(16L, 17L, 18L, 19L);
+                assertThat(changes.size()).isOne();
+            }
+            assertThat(out.queue(0)).hasSize(16);
+            for (int seq = 17; seq <= 19; seq++)
+                assertThat(store.load(List.of("A" + seq)).elements()).isZero();
+        });
+    }
+
     @Test void oneLineUpdateReadsOnlyTheMissingRootAndSiblingAfterRestart() throws Exception {
         var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
                 embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
