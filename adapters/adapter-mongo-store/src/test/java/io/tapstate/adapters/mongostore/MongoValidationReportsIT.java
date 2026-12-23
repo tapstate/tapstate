@@ -103,6 +103,79 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void stoppedDrainEvidenceSurvivesHistoryReplayOnlyForTheSameRetirement() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var original = open(f, create.task(), "stopped");
+            var known = retire(original, ValidationRunState.STOPPED);
+            var ref = reference(original.reservation().start());
+            var reports = original.reservation().access().reports();
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, known.endedAt());
+            var history = new ValidationReports.TerminalMirror(known, known.endedAt(), window, null);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().drainedAt()).isNull();
+
+            var drained = known.endedAt().plusNanos(123);
+            var different = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt().plusSeconds(1));
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    different, drained, null, null, Set.of(), drained)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.args()).containsEntry("field", "report.conflictingTerminalTime"));
+            assertThat(reports.find(ref).orElseThrow().drainedAt()).isNull();
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, drained, null, null, Set.of(), drained)))
+                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, drained, null, null, Set.of(), drained.plusSeconds(1))))
+                    .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var saved = f.configuration.validationReports(() -> {}).find(ref).orElseThrow();
+            assertThat(saved.drainedAt()).isEqualTo(drained);
+            assertThat(saved.window()).isEqualTo(window);
+            assertThat(saved.terminalKnownAt()).isEqualTo(known.endedAt());
+
+            SystemCollections.VALIDATION_REPORTS.on(f.configDb).updateOne(
+                    new Document("_id", MongoValidationAdmissionStore.reportId(original.run().identity())),
+                    new Document("$set", new Document("terminalMetadata.drainedAt", "invalid")));
+            assertThatThrownBy(() -> reports.find(ref)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
+    @Test void replayRejectsDrainEvidenceOnAnIneligibleTerminal() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create(f.denseComparison("flow", 1));
+            f.tasks.create(create);
+            var original = open(f, create.task(), "completed");
+            var known = retire(original, ValidationRunState.COMPLETED);
+            rejectDrainEvidence(known);
+            var reports = original.reservation().access().reports();
+            var history = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+
+            var incremental = f.reserve(f.read(create.task()), "incremental", ValidationMode.INCREMENTAL);
+            var spec = new ValidationRunSpec(create.comparison(), ValidationMode.INCREMENTAL, ValidationMethod.FULL_COLUMN);
+            var run = new ValidationControlStore.Run(incremental.start().run(), 1, incremental.start(), spec);
+            rejectDrainEvidence(new ValidationControlStore.Status(run, ValidationRunState.STOPPED, true, Instant.EPOCH));
+            rejectDrainEvidence(new ValidationControlStore.Status(run, ValidationRunState.FAILED, true, Instant.EPOCH));
+
+            SystemCollections.VALIDATION_REPORTS.on(f.configDb).updateOne(
+                    new Document("_id", MongoValidationAdmissionStore.reportId(original.run().identity())),
+                    new Document("$set", new Document("terminalMetadata.drainedAt", Instant.EPOCH.toString())));
+            assertThatThrownBy(() -> reports.mirror(history))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.args()).containsEntry("field", "report-drain"));
+        }
+    }
+
+    private static void rejectDrainEvidence(ValidationControlStore.Status known) {
+        assertThatThrownBy(() -> new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null, Set.of(), Instant.EPOCH))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.args()).containsEntry("field", "report.drainedAt"));
+        assertThatThrownBy(() -> new ValidationReports.Snapshot(known.run().admission(), known.run().snapshot(), true,
+                known.state(), Instant.EPOCH, known.endedAt(), null, null, 0, 0, List.of(), List.of(), null, Set.of(), Instant.EPOCH))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.args()).containsEntry("field", "report.drainedAt"));
+    }
+
     @Test void aLegacyMirrorRetainsTheConfirmedManualStopOnlyForTheSameTerminal() throws Exception {
         try (var f = new MongoValidationTaskStoreIT.Fixture()) {
             var create = f.create("flow");
@@ -199,13 +272,13 @@ class MongoValidationReportsIT {
             assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
             assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
             var proof = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 2, 0);
-            var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), proof);
+            var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), null, proof);
             assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
             assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
             assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
             var conflicting = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 5, 0);
             assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
-                    status, known, window, null, Set.of(), conflicting)))
+                    status, known, window, null, Set.of(), null, conflicting)))
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                             failure -> assertThat(failure.args()).containsEntry("field", "report.conflictingConfirmation"));
             assertThat(reports.find(ref).orElseThrow().confirmation()).isEqualTo(proof);
@@ -458,6 +531,44 @@ class MongoValidationReportsIT {
             assertThatThrownBy(()->reports.find(reference(start))).isInstanceOf(io.tapstate.core.common.TapstateException.class).hasMessageContaining(IoError.DOCUMENT_UNREADABLE.code());
         }
     }
+    @Test void currentFullReleaseSurvivesRetentionAcrossClockSkewAndTies() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create("flow");
+            var settings = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT, 1, null, false, 1),
+                    proposal.settings().incremental());
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(), settings, proposal.commandId());
+            f.tasks.create(create);
+            var reports = f.configuration.validationReports(() -> {});
+            var keepOne = new ValidationReports.Retention(create.task(), ValidationMode.FULL, 1);
+            var later = Instant.EPOCH.plusSeconds(10);
+            var first = retireAt(f, open(f, create.task(), "a"), ValidationRunState.STOPPED, later);
+            reports.mirror(new ValidationReports.TerminalMirror(first, later, null, null, Set.of(), later));
+            var failed = retireAt(f, open(f, create.task(), "b"), ValidationRunState.FAILED, Instant.EPOCH);
+            reports.mirror(new ValidationReports.TerminalMirror(failed, later, null, null, Set.of(), later));
+            assertThat(reports.retain(keepOne).removed()).isOne();
+            var failedRef = reference(failed.run().admission());
+            assertThat(reports.find(failedRef)).get().extracting(ValidationReports.Snapshot::drainedAt).isEqualTo(later);
+            assertThat(reports.find(reference(first.run().admission()))).isEmpty();
+
+            var stopped = retireAt(f, open(f, create.task(), "c"), ValidationRunState.STOPPED, Instant.EPOCH);
+            var pending = new ValidationReports.Retention(create.task(), ValidationMode.FULL, 1, List.of(stopped));
+            assertThat(reports.retain(pending).removed()).isOne();
+            assertThat(reports.find(failedRef)).isEmpty();
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(stopped, later, null, null, Set.of(), later)))
+                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(reference(stopped.run().admission())).orElseThrow().drainedAt()).isEqualTo(later);
+        }
+    }
+
+    private static ValidationControlStore.Status retireAt(MongoValidationTaskStoreIT.Fixture f, Run original,
+            ValidationRunState terminal, Instant end) {
+        retire(original, terminal);
+        var run = original.run();
+        SystemCollections.VALIDATION_RUNS.on(f.cacheDb).updateOne(new Document("_id", MongoValidationControlStore.runId(run)),
+                new Document("$set", new Document("endedAt", end.toString())));
+        return original.reservation().access().control().read(run.identity().owner(), run).orElseThrow();
+    }
+
     @Test void retentionUsesOriginalTerminalTimeAcrossPendingAndDelayedMirrors(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create("flow");var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT,1,null,false,1),proposal.settings().incremental());

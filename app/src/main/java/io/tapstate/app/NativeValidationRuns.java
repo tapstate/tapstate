@@ -112,7 +112,10 @@ final class NativeValidationRuns implements AutoCloseable {
         // Publishes actor handles or snapshots; inFlight, lifecycle and quota guards protect mutation.
         @SuppressWarnings("java:S3077")
         volatile ValidationControlStore.Status terminalKnown;
-        java.time.Instant terminalKnownAt,readingStarted,readingFinished;
+        java.time.Instant terminalKnownAt;
+        java.time.Instant readingStarted;
+        java.time.Instant readingFinished;
+        java.time.Instant drainedAt;
         boolean reportSettled,retirementReleased,expired;
         // Publishes actor handles or snapshots; inFlight, lifecycle and quota guards protect mutation.
         @SuppressWarnings("java:S3077")
@@ -193,10 +196,23 @@ final class NativeValidationRuns implements AutoCloseable {
         private void prepareMirror(){
             if(readingStarted!=null&&readingFinished==null){var finished=clock.instant();if(!finished.isBefore(readingStarted))readingFinished=finished;}
             if(execution instanceof ValidationJobExecution job)job.releaseFactories();
-            if(mirrorWaiting.compareAndSet(false,true))allocation.allReleased().whenComplete((ignored,failed)->{
-                if(failed==null){mirrorReady=true;dispatch();}
-                else reportFailure=NativeValidationReportFailure.capture(failed,reportRedactor);
-            });
+            if (mirrorWaiting.compareAndSet(false, true)) {
+                allocation.allReleased().whenComplete((ignored, failure) -> onAllocationReleased(failure));
+            }
+        }
+        private void onAllocationReleased(Throwable failure) {
+            if (failure != null) {
+                reportFailure = NativeValidationReportFailure.capture(failure, reportRedactor);
+                // A failed release cannot attest to drain. Let the next control tick retry without recursion.
+                mirrorWaiting.set(false);
+                return;
+            }
+            // A history mirror can precede physical release. Only the original run can attest to it.
+            if (ValidationReports.supportsDrain(observed.state(), original.identity().mode())) {
+                drainedAt = clock.instant();
+            }
+            mirrorReady = true;
+            dispatch();
         }
         private void disposeClosedContext(){
             // This is local context disposal, never a new durable retirement or a completed mirror claim.
@@ -212,7 +228,10 @@ final class NativeValidationRuns implements AutoCloseable {
         private void mirror(ValidationRunLifecycle.Status state){
             var start=original.admission();
             var reference=new ValidationReports.Reference(start.task().pipelineId(),start.task().taskId(),original.identity().mode(),original.identity().runId(),start.task().generation(),start.sequence());
-            if(reports.find(reference).isEmpty()){settleReport();return;}
+            if (reports.find(reference).isEmpty()) {
+                settleWithoutReport();
+                return;
+            }
             if(terminalKnown==null){
                 var known=reservation.retainedTerminal(original).orElseThrow(()->invalid("runs.terminalUnknown"));
                 if(!known.retired()||known.state()!=state.state())throw invalid("runs.terminalUnknown");
@@ -220,9 +239,13 @@ final class NativeValidationRuns implements AutoCloseable {
             }
             var window=readingStarted==null?null:new ValidationReportMetadata.Window(readingStarted,readingFinished);
             var answer=reports.mirror(new ValidationReports.TerminalMirror(terminalKnown,terminalKnownAt,window,
-                    NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor),reservation.generatedRootIds));
+                    NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor),reservation.generatedRootIds,drainedAt));
             if(answer==ValidationReports.Mirror.CLOSED_OR_EXPIRED){settleReport();return;}
             if(!state.drained())return;
+            retainHistory(start);
+            settleReport();
+        }
+        private void retainHistory(ValidationReportAdmission.Start start) {
             var saved=reservation.retainedTask().orElse(null);
             if(saved!=null&&saved.task().equals(start.task())&&!saved.closed()){
                 var pending=new ArrayList<ValidationControlStore.Status>();
@@ -232,6 +255,13 @@ final class NativeValidationRuns implements AutoCloseable {
                 }
                 int keep=original.identity().mode()==ValidationMode.FULL?saved.settings().full().historyLimit():saved.settings().incremental().historyLimit();
                 reports.retain(new ValidationReports.Retention(start.task(),original.identity().mode(),keep,pending));
+            }
+        }
+        private void settleWithoutReport() {
+            // Expired reports and refused admissions are not evidence of a reportless execution.
+            if (drainedAt != null && terminalKnown != null && !lifecycle.reportBorn()
+                    && !lifecycle.admissionRejected() && reservation.originalOwnerAvailable()) {
+                reservation.access().control().recordReportlessDrain(terminalKnown, drainedAt);
             }
             settleReport();
         }
