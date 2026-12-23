@@ -3,7 +3,7 @@
 import argparse
 import fcntl
 import json
-from datetime import datetime
+from datetime import date, datetime
 import os
 import re
 from pathlib import Path
@@ -12,9 +12,11 @@ import tempfile
 from urllib.parse import urlencode
 
 import nightly_basic_card as basic_card
+import nightly_batch_control as batch
+import nightly_chain as chain
 import nightly_delivery as delivery
 from nightly_notification_intent import (
-    confirm_group_readback, group_reservation, message_plan, reserved_group_message,
+    confirm_group_readback, exhausted_group_message, group_reservation, message_plan, reserved_group_message,
 )
 
 
@@ -46,10 +48,29 @@ def recent_runs(repo, branch, since):
     return sorted(runs)
 
 
-def validated_intents(repo, run_id, branch, errors=None):
+def validated_intents(repo, run_id, branch, errors=None, *, basic_slot=None):
     own_errors = errors is None
     errors = [] if own_errors else errors
     run = github_run(repo, run_id)
+    head_repository = run.get('head_repository') or {}
+    repository = {'full_name': repo, 'default_branch': branch, 'id': head_repository.get('id')}
+    aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
+               'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
+    if (chain.owned(run, repository, batch.HEALTH) and run.get('event') == 'schedule'
+            and run.get('id') == run_id and head_repository.get('full_name') == repo):
+        # An exact date is independent of the historical tag listing and other dates.
+        slots = [basic_slot] if basic_slot is not None else sorted(batch.recorded_slots(repo, batch.EXHAUSTED))
+        for slot in slots:
+            try:
+                message = exhausted_group_message(repo, slot, aliases, readback_run=run_id)
+            except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+                errors.append(f'{slot} basic: {type(error).__name__}')
+                continue
+            if message is not None:
+                yield message
+        if own_errors and errors:
+            raise ValueError('Nightly lane evidence requires attention: ' + ', '.join(errors))
+        return
     if (run.get('path', '').split('@', 1)[0] != BATCH_WORKFLOW
             or run.get('head_branch') != branch or run.get('event') != 'workflow_dispatch'
             or run.get('run_attempt') != 1
@@ -57,6 +78,16 @@ def validated_intents(repo, run_id, branch, errors=None):
         raise ValueError('Delivery source is not the first attempt of a default-branch Nightly batch')
     if re.fullmatch(r'Nightly Test Batch \(both\) @ [a-f0-9]{40} \| Auto [a-f0-9-]{36}',
                     run.get('display_title', '')):
+        return
+    planned = re.fullmatch(
+        r'Nightly Test Batch \((both|basic|feature)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
+        run.get('display_title', ''))
+    if basic_slot is not None:
+        if not planned or planned[3] != basic_slot or planned[1] not in ('both', 'basic'):
+            raise ValueError('The Basic date does not match the selected daily batch')
+        scope, sha, slot, generation = planned.groups()
+        event = {'repository': repository, 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
+        yield from message_plan(repo, event, run_id, sha, 'basic', aliases, group_readback=True)
         return
     listing = invoke(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100'])
     if listing['total_count'] > len(listing['artifacts']):
@@ -95,12 +126,6 @@ def validated_intents(repo, run_id, branch, errors=None):
                     errors.append(f'{run_id} {lane}: {type(error).__name__}')
                 continue
             yield from messages
-    planned = re.fullmatch(
-        r'Nightly Test Batch \((both|basic|feature)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
-        run.get('display_title', ''))
-    repository = {'full_name': repo, 'default_branch': branch, 'id': run['head_repository']['id']}
-    aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
-               'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
     if planned:
         scope, sha, slot, generation = planned.groups()
         event = {'repository': repository, 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
@@ -306,28 +331,35 @@ def main():
     parser.add_argument('--lark', default='lark-cli')
     parser.add_argument('--as-identity', choices=('user', 'bot'), default='user')
     parser.add_argument('--group-chat')
+    parser.add_argument('--basic-slot', type=date.fromisoformat, help='Confirm one Basic report date (YYYY-MM-DD)')
     parser.add_argument('--owner-open-id')
     parser.add_argument('--owner-chat')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--send', action='store_true')
     action.add_argument('--confirm-basic-receipt', action='store_true',
-                        help='Verify one Basic inbox message and settle its existing GitHub reservation')
+                        help='Verify each Basic inbox message for the run and settle its existing GitHub reservation')
     args = parser.parse_args()
     if (args.send or args.confirm_basic_receipt) and args.ledger is None:
         parser.error('Delivery and reconciliation require a persistent --ledger')
     if args.confirm_basic_receipt and args.run is None:
         parser.error('--confirm-basic-receipt requires one explicit --run')
+    if args.basic_slot is not None and not args.confirm_basic_receipt:
+        parser.error('--basic-slot requires --confirm-basic-receipt')
     if args.since is not None and args.since.utcoffset() is None:
         parser.error('--since requires a UTC offset')
     runs = [args.run] if args.run is not None else recent_runs(args.repo, args.branch, args.since)
     errors = []
     for run in runs:
         try:
-            messages = list(validated_intents(args.repo, run, args.branch, errors))
+            if args.basic_slot is None:
+                messages = list(validated_intents(args.repo, run, args.branch, errors))
+            else:
+                messages = list(validated_intents(args.repo, run, args.branch, errors,
+                                                  basic_slot=args.basic_slot.isoformat()))
             if args.confirm_basic_receipt:
                 group = [message for message in messages if message['lane'] == 'basic']
-                if len(group) != 1:
-                    raise ValueError('Cannot establish one scheduled Basic report for the selected run')
+                if not group or len({message['batch_id'] for message in group}) != len(group):
+                    raise ValueError('Cannot establish unique scheduled Basic reports for the selected run')
                 dispatch(args, group)
             elif args.send:
                 dispatch(args, messages)

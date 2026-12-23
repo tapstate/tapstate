@@ -564,6 +564,41 @@ class BatchRecoveryTest(unittest.TestCase):
                          records[f'{batch_control.EXHAUSTED}/{self.slot}'])
         self.assertNotIn(f'{batch_control.COMPLETED}/{self.slot}', records)
 
+    def test_basic_exhaustion_records_last_admitted_run_or_the_coordinator(self):
+        marker = f'{batch_control.EXHAUSTED}/{self.slot}'
+        for owners, last_status, expected_run in (
+            ([11, 12, 0], 'completed', 12),
+            ([0, 0, 0], 'completed', 99),
+            ([11, 12, 13], 'in_progress', None),
+        ):
+            with self.subTest(owners=owners, status=last_status):
+                records = {}
+                for generation, run_id in enumerate(owners, 1):
+                    records[batch_control.plan_name(self.slot, generation)] = (
+                        {'health_run': 2, 'scope': 'both'}, self.sha)
+                    records[batch_control.owner_name(self.slot, generation)] = ({'run': run_id}, self.sha)
+
+                def read(_, route):
+                    run_id = int(route.split('/')[2])
+                    status = last_status if run_id == owners[-1] else 'completed'
+                    return dict(self.run_payload('both', owners.index(run_id) + 1, status=status), id=run_id)
+
+                jobs = [{'name': 'source', 'status': 'completed', 'conclusion': 'success'},
+                        {'name': 'maven-inputs / prepare-inputs', 'status': 'completed', 'conclusion': 'failure'}]
+                with patch.object(batch_control, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(batch_control, 'publish',
+                                     side_effect=lambda _, key, value, sha: records.setdefault(key, (value, sha))), \
+                        patch.object(batch_control, 'jobs', return_value=jobs), \
+                        patch.object(chain, 'api', side_effect=read), patch.object(chain, 'write_api') as dispatch:
+                    if expected_run is None:
+                        self.assertFalse(batch_control.reconcile_slot('o/r', self.repo, self.due, 99))
+                        self.assertNotIn(marker, records)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'without executing basic, feature'):
+                            batch_control.reconcile_slot('o/r', self.repo, self.due, 99)
+                        self.assertEqual(expected_run, records[marker][0]['basic_report_run'])
+                dispatch.assert_not_called()
+
     def test_basic_handoff_can_run_with_read_only_contents(self):
         upstream = {'id': 10, 'daily_slot': self.slot, 'tested_sha': self.sha}
         last = ({'run': 21, 'basic': 10}, self.sha)
