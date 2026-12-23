@@ -41,24 +41,50 @@ public interface ValidationReports {
                     || differentRoots < 0 || checkedRoots < differentRoots) throw invalid("report.confirmation");
         }
         public boolean applies(ValidationRunSpec spec, ValidationRunState state, ValidationReportMetadata.Window window) {
+            return directFullColumn(spec, state, window, from, through);
+        }
+    }
+
+    private static boolean directFullColumn(ValidationRunSpec spec, ValidationRunState state,
+            ValidationReportMetadata.Window window, Instant from, Instant through) {
             return state == ValidationRunState.COMPLETED && spec.mode() == ValidationMode.FULL
                     && spec.method() == ValidationMethod.FULL_COLUMN && spec.task().mappings().size() == 1
                     && spec.task().mappings().getFirst().operator() == null
                     && spec.task().mappings().getFirst().outputKind() == ValidationTaskSpec.OutputKind.SYNC
                     && window != null && window.finishedAt() != null
                     && !from.isBefore(window.startedAt()) && !through.isAfter(window.finishedAt());
+    }
+    /** Unchanged live pipeline counters around a clean scan. Never a database snapshot assertion. */
+    record MonitorWindow(Instant from, Instant through, long checkedRoots, long sourceReads, long targetWrites,
+                         long jobId, long executionId) {
+        public MonitorWindow {
+            if (from == null || through == null || !through.isAfter(from) || checkedRoots < 0
+                    || sourceReads < 0 || targetWrites < 0 || jobId == 0 || executionId == 0)
+                throw invalid("report.monitorWindow");
+        }
+        public boolean applies(ValidationRunSpec spec, ValidationRunState state, ValidationReportMetadata.Window window) {
+            return directFullColumn(spec, state, window, from, through);
         }
     }
+
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
             long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
-            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation){
+            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow){
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason,Set<String> generatedRootIds,
+                Instant drainedAt){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,
+                    counts,tableFailures,stopReason,generatedRootIds,drainedAt,null,null);
+        }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
                 List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason,Set<String> generatedRootIds){
             this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,
-                    counts,tableFailures,stopReason,generatedRootIds,null,null);
+                    counts,tableFailures,stopReason,generatedRootIds,null,null,null);
         }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
@@ -79,6 +105,9 @@ public interface ValidationReports {
             this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,List.of());
         }
         public Snapshot{
+            if (monitorWindow != null && (confirmation != null || !monitorWindow.applies(specification,terminal,window)
+                    || rootCount != 0 || !tableFailures.isEmpty() || failure != null || stopReason != null || !counts.isEmpty()))
+                throw invalid("report.monitorScope");
             if (confirmation != null && (!confirmation.applies(specification,terminal,window)
                     || confirmation.differentRoots() != rootCount || !tableFailures.isEmpty() || failure != null
                     || stopReason != null || !counts.isEmpty())) throw invalid("report.confirmationScope");
@@ -109,14 +138,14 @@ public interface ValidationReports {
      * released. Never populate it from external input, history replay or an observed terminal status.
      */
     record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
-                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation){
+                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow){
         public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                               ValidationReportMetadata.Failure failure, Set<String> generatedRootIds) {
-            this(known,knownAt,window,failure,generatedRootIds,null,null);
+            this(known,knownAt,window,failure,generatedRootIds,null,null,null);
         }
         public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                               ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt) {
-            this(known,knownAt,window,failure,generatedRootIds,drainedAt,null);
+            this(known,knownAt,window,failure,generatedRootIds,drainedAt,null,null);
         }
         public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                               ValidationReportMetadata.Failure failure) {

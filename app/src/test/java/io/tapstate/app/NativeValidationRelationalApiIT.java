@@ -152,10 +152,26 @@ class NativeValidationRelationalApiIT {
                     var cleanRun = Map.of("context", task.get("context"), "pipeline", "balance_flow",
                             "task", "balance", "taskGeneration", task.get("taskGeneration"), "revision", task.get("revision"),
                             "sequence", "1", "command", UUID.randomUUID().toString());
-                    assertThat(run(http, write, read, cleanRun))
+                    if (checkDelivery) {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1))
+                                .untilAsserted(() -> assertThat((List<Map>) get(http, read, health).get("cdcDelivery")).isNotEmpty());
+                    }
+                    assertThat(run(http, write, read, cleanRun, Duration.ofSeconds(45)))
                             .containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+                    if (checkDelivery) {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(500))
+                                .untilAsserted(() -> assertThat(((List<Map>) get(http, read, health).get("history"))
+                                        .getFirst().get("monitorWindow")).isNotNull());
+                    }
                     var previous = (List<Map>) get(http, read, health).get("history");
                     assertThat(previous.getFirst().get("confirmation")).isNull();
+                    if (checkDelivery) {
+                        var monitor = (Map) previous.getFirst().get("monitorWindow");
+                        assertThat(monitor).as("Live monitor window for %s", previous.getFirst()).isNotNull()
+                                .containsEntry("checkedRoots", "2").containsEntry("sourceReads", "2").containsEntry("targetWrites", "2");
+                        assertThat(java.time.Instant.parse((String) monitor.get("through")))
+                                .isAfterOrEqualTo(java.time.Instant.parse((String) monitor.get("from")).plusSeconds(7));
+                    }
                     assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
                             new Document("c_balance", new Decimal128(new BigDecimal("-11.00"))))).getModifiedCount()).isEqualTo(1);
                     var driftRun = new LinkedHashMap<>(cleanRun);
@@ -164,6 +180,7 @@ class NativeValidationRelationalApiIT {
                     var report = run(http, write, read, driftRun);
                     assertThat(report).containsEntry("result", "COMPLETE_WITH_OBSERVATIONS").containsEntry("rootCount", "1");
                     var observations = (List<Map>) get(http, read, health).get("history");
+                    assertThat(observations.getFirst().get("monitorWindow")).isNull();
                     assertThat(observations.get(1)).isEqualTo(previous.getFirst());
                     var reference = (Map<?, ?>) report.get("reference");
                     String rootsPath = taskPath + "/reports/" + reference.get("run") + "/roots";
@@ -186,8 +203,6 @@ class NativeValidationRelationalApiIT {
                             new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
                     if (!checkDelivery) verifyStoppedKeyCorrespondence(http, write, read, collection, input);
                     else {
-                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1))
-                                .untilAsserted(() -> assertThat((List<Map>) get(http, read, health).get("cdcDelivery")).isNotEmpty());
                         var changed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
                                 "--password=" + PASSWORD, DB, "-e", "UPDATE bmsql_customer SET c_balance=12.00 WHERE c_id=1");
                         assertThat(changed.getExitCode()).isZero();

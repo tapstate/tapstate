@@ -183,6 +183,18 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                         : previous.containsKey(STOP_REASON) || known.run().snapshot().task().hasOperatorBindings();
                 if (includeReason) next.put(STOP_REASON, known.stopReason().name());
             }
+            var monitored = command.monitorWindow();
+            if (previous != null && previous.containsKey(MONITOR_WINDOW)) {
+                if (monitored != null && !monitored.equals(monitorWindow(previous))) throw invalid("report.conflictingMonitorWindow");
+                next.put(MONITOR_WINDOW, previous.get(MONITOR_WINDOW));
+            } else if (monitored != null) {
+                if (!monitored.applies(known.run().snapshot(), known.state(), command.window()) || command.failure() != null)
+                    throw invalid("report.invalidMonitorWindow");
+                next.put(MONITOR_WINDOW, new Document("from", monitored.from().toString())
+                        .append("through", monitored.through().toString()).append("checked", monitored.checkedRoots())
+                        .append("reads", monitored.sourceReads()).append("writes", monitored.targetWrites())
+                        .append("job", monitored.jobId()).append("execution", monitored.executionId()));
+            }
             var proof = command.confirmation();
             if (previous != null && previous.containsKey(CONFIRMATION)) {
                 if (proof != null && !proof.equals(confirmation(previous))) throw invalid("report.conflictingConfirmation");
@@ -231,7 +243,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(previous==null)mergeFacts(next,observation(report));
             if(encoded(next).length>80*1024)throw MongoValidationObservationCodec.limit();
             var replacement=new Document(report);replacement.remove("observationMetadata");replacement.put("terminalMetadata",next);requireReportCapacity(replacement);
-            if (next.containsKey(CONFIRMATION)) snapshot(replacement);
+            if (next.containsKey(CONFIRMATION) || next.containsKey(MONITOR_WINDOW)) snapshot(replacement);
             if(reports.updateOne(session,original(expected,report).append("closed",true),new Document("$set",new Document("terminalMetadata",next))
                     .append("$unset",new Document("observationMetadata",""))).getMatchedCount()!=1)
                 throw unreadable("terminal-mirror-fence");
@@ -696,9 +708,18 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
-                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal));
+                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
+    private static final String MONITOR_WINDOW = "monitorWindowV1";
+    private static MonitorWindow monitorWindow(Document terminal) {
+        if (terminal == null || !terminal.containsKey(MONITOR_WINDOW)) return null;
+        var window = terminal.get(MONITOR_WINDOW, Document.class);
+        if (window == null || window.size() != 7) throw unreadable("report-monitor-window");
+        return new MonitorWindow(java.time.Instant.parse(window.getString("from")), java.time.Instant.parse(window.getString("through")),
+                window.getLong("checked"), window.getLong("reads"), window.getLong("writes"), window.getLong("job"), window.getLong("execution"));
+    }
+
     private static final String CONFIRMATION = "directStableWindowV1";
     private static Confirmation confirmation(Document terminal) {
         if (terminal == null || !terminal.containsKey(CONFIRMATION)) return null;

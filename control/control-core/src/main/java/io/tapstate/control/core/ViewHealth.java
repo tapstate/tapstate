@@ -17,10 +17,12 @@ public final class ViewHealth {
     public record Delivery(String at, String samples, Double averageMillis) {}
     public record Confirmation(String from, String through, String checkedRoots, String differentRoots) {}
 
+    public record MonitorWindow(String from, String through, String checkedRoots, String sourceReads, String targetWrites) {}
+
     public record Run(ValidationReportService.Reference reference, String method, String revision,
                       String terminal, String stopReason, ValidationReportService.Window window,
                       String scope, String mapping, String sourceCount, String targetCount,
-                      String retainedObservations, Confirmation confirmation) {}
+                      String retainedObservations, Confirmation confirmation, MonitorWindow monitorWindow) {}
 
     static Result read(ViewCatalogService.HealthTarget target, ValidationTaskStore tasks,
                        ValidationReports reports, String selected) {
@@ -86,12 +88,15 @@ public final class ViewHealth {
         // A retained count is an observation index size, never a confirmed discrepancy count.
         boolean scoped = mapping != null && spec.method() != ValidationMethod.COUNT && spec.task().mappings().size() == 1;
         var proof = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.confirmation() : null;
+        var observed = binding.state() == ViewHealthReportScope.State.OBSERVATIONS ? row.monitorWindow() : null;
         return new Run(ValidationReportService.reference(row.reference()), spec.method().name(),
                 Long.toString(spec.task().mappingRevision()), row.terminal() == null ? null : row.terminal().name(),
                 row.stopReason() == null ? null : row.stopReason().name(), ValidationReportService.window(row.window()),
                 binding.state().name(), mapping, count == null ? null : Long.toString(count.sourceCount()),
                 count == null ? null : Long.toString(count.targetCount()), scoped ? Long.toString(row.rootCount()) : null,
                 proof == null ? null : new Confirmation(proof.from().toString(), proof.through().toString(),
-                        Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots())));
+                        Long.toString(proof.checkedRoots()), Long.toString(proof.differentRoots())),
+                observed == null ? null : new MonitorWindow(observed.from().toString(), observed.through().toString(),
+                        Long.toString(observed.checkedRoots()), Long.toString(observed.sourceReads()), Long.toString(observed.targetWrites())));
     }
 }

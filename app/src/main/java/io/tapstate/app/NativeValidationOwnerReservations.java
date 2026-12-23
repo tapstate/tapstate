@@ -791,6 +791,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         }
         // Only original mapping identifiers, bounded by the saved task's mapping count.
         final Set<String> generatedRootIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        volatile ValidationReports.MonitorWindow monitorWindow;
         private boolean directFull;
         private boolean manualOperator;
         boolean manualDirectFull() { requireReserved(); return directFull; }

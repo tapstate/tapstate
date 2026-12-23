@@ -9,6 +9,9 @@ import java.util.Map;
 /** Reads only per-job source-input statistics, independent of a physical capture owner's lifetime. */
 final class SourceArrivals {
     private static final String ROWS = "sourceRowsIn.", BYTES = "sourceBytesIn.", SINCE = "sourceCountingSince";
+    static long oldestCounterSample(JobMetrics metrics) {
+        return metrics.get(SINCE).stream().mapToLong(point -> point.timestamp()).min().orElse(0);
+    }
     static CaptureReading reading(JobMetrics metrics) {
         var since = metrics.get(SINCE).stream().mapToLong(value -> value.value()).max();
         if (since.isEmpty()) return CaptureReading.NONE;

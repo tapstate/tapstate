@@ -20,6 +20,7 @@ final class NativeValidationRuns implements AutoCloseable {
     private final AtomicInteger rotation=new AtomicInteger();
     private volatile boolean closed;
     private final java.time.Clock clock;
+    final ValidationMonitor monitor;
     private final io.tapstate.core.logging.SecretRedactor redactor;
     ValidationReportMetadata.Failure tableDiagnosis(TapstateException failure) {
         return NativeValidationReportFailure.capture(failure, redactor);
@@ -31,6 +32,12 @@ final class NativeValidationRuns implements AutoCloseable {
     }
     NativeValidationRuns(NativeValidationOwnerReservations owners,ValidationMemberResources.Member resources,
             ValidationMemberResources process,ValidationOwnerTimers timers,java.time.Clock clock,io.tapstate.core.logging.SecretRedactor redactor){
+        this(owners,resources,process,timers,clock,redactor,null);
+    }
+    NativeValidationRuns(NativeValidationOwnerReservations owners,ValidationMemberResources.Member resources,
+            ValidationMemberResources process,ValidationOwnerTimers timers,java.time.Clock clock,
+            io.tapstate.core.logging.SecretRedactor redactor, ValidationMonitor monitor){
+        this.monitor=monitor;
         this.clock=Objects.requireNonNull(clock);this.redactor=Objects.requireNonNull(redactor);
         this.owners=Objects.requireNonNull(owners);this.resources=Objects.requireNonNull(resources);this.process=Objects.requireNonNull(process);
         polling=process.controlTicks(this::tick);
@@ -238,8 +245,12 @@ final class NativeValidationRuns implements AutoCloseable {
                 terminalKnown=known;terminalKnownAt=clock.instant();
             }
             var window=readingStarted==null?null:new ValidationReportMetadata.Window(readingStarted,readingFinished);
+            var failure=NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor);
+            var evidence=reservation.monitorWindow;
+            if (failure != null || evidence != null && !evidence.applies(original.snapshot(),terminalKnown.state(),window))
+                evidence=null;
             var answer=reports.mirror(new ValidationReports.TerminalMirror(terminalKnown,terminalKnownAt,window,
-                    NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor),reservation.generatedRootIds,drainedAt));
+                    failure,reservation.generatedRootIds,drainedAt,null,evidence));
             if(answer==ValidationReports.Mirror.CLOSED_OR_EXPIRED){settleReport();return;}
             if(!state.drained())return;
             retainHistory(start);

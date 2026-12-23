@@ -115,6 +115,8 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
         @SuppressWarnings("java:S3077")
         volatile ValidationLocalBudget.Reservation planLease;
         volatile boolean workerOutstanding,finished,cleanupExited;
+        private long checkedRoots;
+        private boolean differences;
         private final java.util.Set<String> failedMappings = java.util.concurrent.ConcurrentHashMap.newKeySet();
         Work(ValidationRunIdentity identity,ValidationRunSpec spec,ValidationMemberResources.Run allocation) {
             this.identity=identity;this.spec=spec;this.allocation=allocation;
@@ -148,7 +150,12 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
                 }else{
                     scan=new ValidationFullScan(identity,spec,plan.mappings(),this::require,this::publishRoot,
                             this::publishTableFailure, () -> plan.finishMapping(this::require));
+                    var observation = runs.monitor == null ? null : runs.monitor.open(original, this::require);
                     require();scan.run();
+                    if (observation != null && scan.complete() && failedMappings.isEmpty() && !differences) {
+                        require();
+                        original.monitorWindow = observation.finish(checkedRoots, this::require);
+                    }
                 }
             }
             catch(RuntimeException|Error failed){recordReadFailure(failed);}
@@ -179,7 +186,9 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
             failedMappings.add(mapping);
         }
         void publishRoot(ValidationRootCheck check){
+            checkedRoots++;
             if(check.observedAgreement())return;
+            differences=true;
             var write=new ValidationResultStore.RootWrite(new ValidationResultStore.Report(identity,original.request.startSequence()),check,spec.task().hasOperatorBindings()?spec:null);
             while(true){
                 require();var admitted=runs.publishRoot(write);
