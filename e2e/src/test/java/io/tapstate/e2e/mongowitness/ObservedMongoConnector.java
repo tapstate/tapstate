@@ -8,6 +8,9 @@ import io.tapdata.pdk.apis.context.TapConnectionContext;
 import io.tapdata.pdk.apis.entity.ConnectionOptions;
 import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+import io.tapstate.core.logging.PipelineAttribution;
+
+import org.slf4j.MDC;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -147,15 +150,22 @@ public final class ObservedMongoConnector implements TapConnector {
         if (stream != null) {
             functions.supportStreamRead((context, tables, offset, size, consumer) -> {
                 Path tail = witness.resolveSibling(witness.getFileName() + ".tail");
-                String start = "START " + (Files.exists(witness.resolveSibling(witness.getFileName() + ".observe-start-second"))
-                        ? sourceStartSecond(offset) : offset);
-                appendTailObservation(tail, start);
+                Path pipeline = witness.resolveSibling(witness.getFileName() + ".tail-pipeline");
+                boolean observe = !Files.exists(pipeline)
+                        || Files.readString(pipeline).equals(MDC.get(PipelineAttribution.MDC_KEY));
+                if (observe) {
+                    String start = "START " + (Files.exists(witness.resolveSibling(witness.getFileName() + ".observe-start-second"))
+                            ? sourceStartSecond(offset) : offset);
+                    appendTailObservation(tail, start);
+                }
                 try {
                     // An opt-in fixture barrier pins cursor selection before source backlog forwarding.
                     awaitTailRelease(witness.resolveSibling(witness.getFileName() + ".hold-tail"));
                     stream.streamRead(context, tables, offset, size, consumer);
                 } finally {
-                    appendTailObservation(tail, "END");
+                    if (observe) {
+                        appendTailObservation(tail, "END");
+                    }
                 }
             });
         }
