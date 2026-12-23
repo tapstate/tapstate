@@ -23,6 +23,41 @@ class SrsReplicaRowsTest {
     private static final long SEQUENCE = 18;
 
     @Test
+    void retainedCompositeUpdateOnlyCarriesAssignedFieldsAndTheWholePhysicalKey() {
+        var rows = new SrsReplicaRows(TARGET, List.of("patient", "hospital"), ID, PRESERVED);
+        var key = Map.<String, Object>of("patient", "P1", "hospital", "H7");
+        var event = Envelope.update(8, "hospitals", key, Map.of("note", "corrected"), null);
+        var evidence = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.ASSIGNMENTS, SrsReplicaRows.KeyChange.UNKNOWN, null);
+        var change = rows.replay(event, evidence).getFirst();
+        assertThat(change.before()).isEqualTo(Map.of(ID, key));
+        assertThat(change.after()).isEqualTo(Map.of(ID, key, "note", "corrected"));
+        assertThat(change.removed()).isEmpty();
+    }
+
+    @Test void aNullSelectedComponentCanBeAddressedButAnAbsentComponentCannot() {
+        var rows = keyed("external");
+        var before = java.util.Collections.<String, Object>singletonMap("external", null);
+        var event = Envelope.update(8, "orders", before, Map.of("note", "new"), null);
+        var evidence = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.ASSIGNMENTS, SrsReplicaRows.KeyChange.UNKNOWN, null);
+        var write = rows.replay(event, evidence).getFirst();
+        assertThat(write.before()).containsOnlyKeys(ID).containsEntry(ID, null);
+        assertThat(write.after()).containsEntry(ID, null).containsEntry("note", "new");
+        var previous = new LinkedHashMap<>(before);
+        previous.put("other", "preserved");
+        var known = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.UNKNOWN,
+                SrsReplicaRows.Image.ASSIGNMENTS, SrsReplicaRows.KeyChange.UNKNOWN,
+                new SrsReplicaRows.Predecessor(GENERATION, SEQUENCE - 1, previous));
+        var move = rows.replay(Envelope.update(8, "orders", before, Map.of("external", 5), null), known);
+        assertThat(move).extracting(Envelope::op).containsExactly(Op.DELETE, Op.INSERT);
+        assertThat(move.getFirst().before()).containsEntry(ID, null);
+        assertThat(move.getLast().after()).containsEntry(ID, 5).containsEntry("other", "preserved");
+        assertFailure(() -> rows.replay(Envelope.update(8, "orders", Map.of(), event.after(), null), evidence),
+                SrsReplicaRows.Reason.UPDATE_KEY_UNPROVEN);
+    }
+
+    @Test
     void selectedLookupAcceptsANullSingleColumnIdentity() {
         var rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
         var source = java.util.Collections.<String, Object>singletonMap(ID, null);
@@ -64,8 +99,10 @@ class SrsReplicaRowsTest {
         assertThat(rows.acceptsSelectedDelta(event, delta)).isTrue();
         var keys = rows.selectedDeltaKeys(event, delta);
         var writes = rows.replaySelectedDelta(event, delta, keys, predecessor, true, GENERATION, SEQUENCE);
-        assertThat(writes).singleElement().satisfies(write ->
-                assertThat(rows.restore(write.after())).containsEntry("name", "bea").containsEntry("id", 2));
+        assertThat(writes).singleElement().satisfies(write -> {
+            assertThat(write.after()).containsOnlyKeys(ID, "name");
+            assertThat(rows.restore(rows.applyPatch(predecessor, write))).containsEntry("name", "bea").containsEntry("id", 2);
+        });
         assertThatThrownBy(() -> rows.replaySelectedDelta(event, delta, keys, null, false, GENERATION, SEQUENCE))
                 .isInstanceOf(SrsReplicaRows.Failure.class);
     }
@@ -173,7 +210,9 @@ class SrsReplicaRowsTest {
         assertThat(keys).isEqualTo(new SrsReplicaRows.SelectedDeltaKeys(7, 7));
         var changes = rows.replaySelectedDelta(event, delta, keys, previous, true, GENERATION, SEQUENCE);
         assertThat(changes).extracting(Envelope::op).containsExactly(Op.UPDATE);
-        var restored = rows.restore(changes.getFirst().after());
+        assertThat(changes.getFirst().after()).containsOnlyKeys(ID, "address.postcode");
+        assertThat(changes.getFirst().removed()).containsExactlyInAnyOrder("missing.field", "unused");
+        var restored = rows.restore(rows.applyPatch(previous, changes.getFirst()));
         assertThat(restored).containsAllEntriesOf(original).doesNotContainKeys("missing", "unused");
         assertThat(((Map<?, ?>) restored.get("address")).containsKey("postcode")).isTrue();
         assertThat(((Map<?, ?>) restored.get("address")).get("postcode")).isNull();
@@ -257,14 +296,16 @@ class SrsReplicaRowsTest {
     }
 
     @Test
-    void aStableKeyNeedsOneUpsertAndACompleteImageCanRemoveAnOmittedField() {
+    void aStableKeyNeverInfersRemovalFromAnOmission() {
         SrsReplicaRows rows = keyed("order");
         Envelope event = Envelope.update(8, "orders", Map.of("order", 7, "retired", true),
                 Map.of("order", 7L, "amount", 20), null);
         List<Envelope> writes = rows.replay(event, complete());
         assertThat(writes).hasSize(1);
-        assertThat(writes.getFirst().after()).containsEntry(ID, 7L).doesNotContainKey("retired");
-        assertThat(writes.getFirst().removed()).containsExactly("retired");
+        assertThat(writes.getFirst().after()).isEqualTo(Map.of(ID, 7, "amount", 20));
+        assertThat(writes.getFirst().removed()).isEmpty();
+        var previous = rows.snapshot(Envelope.read(7, "orders", event.before(), null)).after();
+        assertThat(rows.applyPatch(previous, writes.getFirst())).containsEntry("retired", true);
     }
 
     @Test
@@ -278,7 +319,8 @@ class SrsReplicaRowsTest {
         var predecessor = new SrsReplicaRows.Predecessor(GENERATION, SEQUENCE - 1, previous);
         var proof = delta(predecessor);
         Envelope write = rows.replay(Envelope.update(8, "orders", null, patch, null), proof).getFirst();
-        assertThat(write.after()).containsEntry("untouched", "keep").containsEntry("nullable", null)
+        assertThat(write.after()).doesNotContainKeys("untouched", "order");
+        assertThat(rows.applyPatch(previous, write)).containsEntry("untouched", "keep").containsEntry("nullable", null)
                 .containsEntry("nested", Map.of("new", 2));
         assertThat(write.removed()).isEmpty();
         var completeBefore = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.COMPLETE,
@@ -413,18 +455,19 @@ class SrsReplicaRowsTest {
         var assignments = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.COMPLETE,
                 SrsReplicaRows.Image.ASSIGNMENTS, SrsReplicaRows.KeyChange.UNCHANGED, null);
         var writes = rows.replay(event, assignments);
-        assertThat(writes).singleElement().satisfies(write -> assertThat(rows.restore(write.after()))
+        var previous = rows.snapshot(Envelope.read(0, "orders", before, null)).after();
+        assertThat(writes).singleElement().satisfies(write -> assertThat(rows.restore(rows.applyPatch(previous, write)))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(ID, "source-row", "order", 7, "keep", true, "name", "new")));
         var contradictory = Envelope.update(1, "orders", before, Map.of("order", 8), null);
         var complete = new SrsReplicaRows.Evidence(GENERATION, SEQUENCE, SrsReplicaRows.Image.COMPLETE,
                 SrsReplicaRows.Image.COMPLETE, SrsReplicaRows.KeyChange.UNCHANGED, null);
         assertFailure(() -> rows.replay(contradictory, complete), SrsReplicaRows.Reason.UPDATE_KEY_UNPROVEN);
-        assertFailure(() -> rows.replay(Envelope.update(1, "orders", before, Map.of("name", "new"), null), assignments),
-                SrsReplicaRows.Reason.UPDATE_AFTER_INCOMPLETE);
+        assertThat(rows.replay(Envelope.update(1, "orders", before, Map.of("name", "new"), null), assignments))
+                .isEqualTo(writes);
         var removedIdentity = rows.replay(Envelope.update(1, "orders", before, Map.of("order", 7), null), complete);
         assertThat(removedIdentity).singleElement().satisfies(write -> {
-            assertThat(write.removed()).contains(PRESERVED, "keep");
-            assertThat(rows.restore(write.after())).doesNotContainKey(ID);
+            assertThat(write.removed()).isEmpty();
+            assertThat(rows.restore(rows.applyPatch(previous, write))).isEqualTo(before);
         });
     }
 

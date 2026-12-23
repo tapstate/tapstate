@@ -96,6 +96,7 @@
       "entry": "Verify the original mapping, generation and target ACK. Continue from the first unconfirmed sequence if contents and replay are valid. Otherwise clear the original collection through PDK after old writes have ended, then rescan and replay.",
       "prerequisites": [
         "The full identity, short name and writer authority must be provable before access.",
+        "For keyed updates, require a proven old identity, event assignments and the existing row in the fenced batch. Preserve absent columns and apply only explicit removals. A key move requires the complete result and a free destination. A proven later deletion within the original scan catch-up boundary can supersede a missing update before publication.",
         "Rebuilding requires the source table and a continuous retained replay range that covers the scan boundary.",
         "Do not clear or allocate a replacement when original ownership or a late write is unresolved."
       ]
@@ -1650,7 +1651,7 @@
     },
     "srs-replica-rows": {
       "atomicDomain": "CACHE",
-      "fencing": "An authorized Jet replica writer uses PDK. The PDK commit and durable CACHE acknowledgement are separate. Advance the continuous ACK only after all writes for the batch or key move are confirmed. Serve reads only for the effective generation and sufficient applied position."
+      "fencing": "An authorized Jet replica writer uses PDK. Stable-key updates use non-inserting field updates against the physical identity, with ordered batch-local presence checks. Check the remaining updated identities inside the existing CACHE acknowledgement transaction because connector mutation counts alone do not establish a match. The PDK commit and durable CACHE acknowledgement are separate. Advance the continuous ACK only after all writes for the batch or key move are confirmed. Serve reads only for the effective generation and sufficient applied position."
     },
     "srs-replica-control": {
       "atomicDomain": "CACHE",
@@ -2084,7 +2085,7 @@
     {
       "id": "mongo.cache.srs_replica_rows",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -2103,6 +2104,9 @@
       "growth": "One collection per replica named with sr_ and 26 lowercase Base32 characters. Capacity scales with complete rows, row identities and indexes for declared lookups. Rebuild reuses the same collection.",
       "evidence": [
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaRowsTest.java",
+        "app/src/test/java/io/tapstate/app/NativeSrsReplicaCoordinatorTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/SrsReplicaRuntimeQualificationIT.java",
         "e2e/src/test/java/io/tapstate/e2e/NestRollupFieldsCdcIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"

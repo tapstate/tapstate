@@ -5,10 +5,11 @@ import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.runtime.srs.CaptureError;
-import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsEventModelVerifier;
 import io.tapstate.runtime.srs.SrsItem;
+import io.tapstate.runtime.srs.SrsReplicaBatch;
 import io.tapstate.runtime.srs.SrsReplicaJob;
 import io.tapstate.runtime.srs.SrsReplicaRows;
 import io.tapstate.runtime.srs.SrsReplicaTableRun;
@@ -21,20 +22,20 @@ import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
 import io.tapstate.spi.store.SrsReplicaId;
 import io.tapstate.spi.store.SrsStores;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -43,12 +44,6 @@ final class NativeSrsReplicaTable {
     record PhysicalTarget(TargetTable model, SrsReplicaRows rows) { }
     record ReplicaSource(String miningChain, String stream, CaptureConfig capture) { }
     record ReplicaSink(String connector, Map<String, Object> settings, Function<String, PhysicalTarget> model) { }
-
-    /** The delayed inputs are verified against the admitted source model and current generation. */
-    @FunctionalInterface
-    interface ReplayEvidence {
-        SrsReplicaRows.Evidence forEvent(SrsItem event, long generation, long sequence);
-    }
 
     private final HazelcastInstance member;
     private final SrsStores srs;
@@ -84,7 +79,7 @@ final class NativeSrsReplicaTable {
      * Opening a recovered writer never allocates a replacement mapping.
      */
     Supplier<SrsReplicaTableRun> factory(SrsReplicaControl owned, ReplicaSource input, ReplicaSink output,
-            SrsEventModelVerifier eventModels, ReplayEvidence evidence, Runnable requireExistingTarget, int batchSize) {
+            SrsEventModelVerifier eventModels, Runnable requireExistingTarget, int batchSize) {
         return () -> {
             var held = controls.load(owned.id()).orElseThrow(() -> unavailable(input));
             if (!held.equals(owned) || held.writer() == null || held.replayAnchor() == null
@@ -95,6 +90,7 @@ final class NativeSrsReplicaTable {
             requireCheckpoint(held.id(), input);
             var physical = output.model().apply(held.collection());
             if (!held.collection().equals(physical.model().name())) throw unavailable(input);
+            boolean fixedColumns = source.declaresFixedColumns(input.capture());
             var targets = Map.of(held.collection(), physical.model());
             if (held.phase() == SrsReplicaControl.Phase.BUILDING && held.generation() == 1) {
                 target.prepare(config(output, physical.model(), OnFullLoad.APPEND, true), targets);
@@ -111,86 +107,49 @@ final class NativeSrsReplicaTable {
                     () -> source.snapshotOnly(input.capture().forStreams(List.of(input.stream()))),
                     () -> target.prepare(config(output, physical.model(), OnFullLoad.CLEAR, true), targets),
                     () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, physical.rows()::snapshot,
-                    (current, batch) -> replayBatch(current, input, physical.rows(), evidence, batch), batchSize);
+                    (current, batch) -> replayBatch(current, input, physical.rows(), fixedColumns, batch), batchSize);
         };
     }
 
-    private List<List<Envelope>> replayBatch(SrsReplicaControl current, ReplicaSource input, SrsReplicaRows rows,
-            ReplayEvidence evidence, List<SrsReplicaTableRun.ReplayEvent> events) {
-        String identity = rows.identityField();
-        var requested = events.stream().map(SrsReplicaTableRun.ReplayEvent::item)
-                .filter(item -> rows.acceptsDelta(item.rowDelta()) && item.after() != null && item.after().containsKey(identity))
-                .map(item -> item.after().get(identity)).distinct().toList();
-        var present = new HashSet<String>();
-        if (!requested.isEmpty()) {
-            controls.precedingKeys(current, requested).forEach(key -> present.add(batchKey(key)));
-        }
-        // Selected keys use the same indexed batch read for predecessors and collision checks.
-        var selected = new HashMap<Long, SrsReplicaRows.SelectedDeltaKeys>();
-        var selectedIds = new LinkedHashMap<String, Object>();
-        if (requested.isEmpty()) for (var event : events) {
-            var item = event.item();
-            if (item.rowDelta() == null) continue;
-            var row = replayRow(input, item);
-            if (!rows.acceptsSelectedDelta(row, item.rowDelta())) continue;
-            try {
-                var keys = rows.selectedDeltaKeys(row, item.rowDelta());
-                selected.put(event.sequence(), keys);
-                selectedIds.put(batchKey(keys.previous()), keys.previous());
-                selectedIds.put(batchKey(keys.next()), keys.next());
-            } catch (SrsReplicaRows.Failure invalid) {
-                throw invalid.diagnostic(current.id(), event.sequence());
+    List<List<Envelope>> replayBatch(SrsReplicaControl current, ReplicaSource input, SrsReplicaRows rows,
+            boolean fixedColumns, List<SrsReplicaTableRun.ReplayEvent> events) {
+        var columns = new HashMap<ModelRange, Set<String>>();
+        if (fixedColumns) {
+            // Immutable model validity is an interval. Check both endpoints for each original
+            // capture fence without issuing a model query for every row in a large batch.
+            var ranges = new HashMap<ModelRange, java.util.LongSummaryStatistics>();
+            for (var event : events) {
+                var item = event.item();
+                if (item.op() == Op.UPDATE && item.rowDelta() == null) {
+                    ranges.computeIfAbsent(modelRange(current, input, item), ignored -> new java.util.LongSummaryStatistics())
+                            .accept(event.sequence());
+                }
             }
+            String ring = SrsRingbuffer.ringName(input.miningChain(), input.stream());
+            ranges.forEach((range, positions) -> {
+                var model = srs.models().requireEvent(range.key(), ring, positions.getMin(), range.fence());
+                if (positions.getMin() != positions.getMax()) {
+                    srs.models().requireEvent(range.key(), ring, positions.getMax(), range.fence());
+                }
+                var names = model.table().fields().stream().map(SourceField::name).collect(java.util.stream.Collectors.toSet());
+                if (names.containsAll(rows.keyFields())) columns.put(range, names);
+            });
         }
-        var preceding = new HashMap<String, Map<String, Object>>();
-        if (!selectedIds.isEmpty()) {
-            controls.precedingRows(current, new ArrayList<>(selectedIds.values()))
-                    .forEach(row -> preceding.put(batchKey(row.get(identity)), row));
-        }
-        var resolved = new ArrayList<List<Envelope>>(events.size());
-        for (var event : events) {
+        return new SrsReplicaBatch(controls, current, rows, srs.log()).project(events, event -> {
             var item = event.item();
-            var row = replayRow(input, item);
-            try {
-                if (rows.acceptsDelta(item.rowDelta())) {
-                    Object key = item.after() == null ? null : item.after().get(identity);
-                    resolved.add(List.of(rows.replayDelta(row, item.rowDelta(), present.contains(batchKey(key)))));
-                    continue;
-                }
-                var keys = selected.get(event.sequence());
-                var writes = keys == null
-                        ? rows.replay(row, evidence.forEvent(item, current.generation(), event.sequence()))
-                        : rows.replaySelectedDelta(row, item.rowDelta(), keys, preceding.get(batchKey(keys.previous())),
-                                preceding.containsKey(batchKey(keys.next())), current.generation(), event.sequence());
-                if (!selected.isEmpty()) {
-                    for (var write : writes) {
-                        if (write.op() == io.tapstate.core.event.Op.DELETE) preceding.remove(batchKey(write.before().get(identity)));
-                        else preceding.put(batchKey(write.after().get(identity)), write.after());
-                    }
-                }
-                if (!requested.isEmpty()) {
-                    for (var write : writes) {
-                        if (write.op() == io.tapstate.core.event.Op.DELETE) {
-                            present.remove(batchKey(write.before().get(identity)));
-                        } else {
-                            present.add(batchKey(write.after().get(identity)));
-                        }
-                    }
-                }
-                resolved.add(writes);
-            } catch (SrsReplicaRows.Failure invalid) {
-                throw invalid.diagnostic(current.id(), event.sequence());
-            }
-        }
-        return resolved;
+            var fields = columns.isEmpty() || item.rowDelta() != null || item.op() != Op.UPDATE
+                    ? Set.<String>of() : columns.getOrDefault(modelRange(current, input, item), Set.of());
+            return NativeSrsReplicaCoordinator.evidence(item, current.generation(), event.sequence(), fields);
+        });
     }
 
-    private static Envelope replayRow(ReplicaSource input, SrsItem item) {
-        return new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
-    }
+    private record ModelRange(SrsModelKey key, WorkloadClaimFence fence) { }
 
-    private static String batchKey(Object id) {
-        return HexFormat.of().formatHex(RowKeyV1.encode(java.util.Collections.singletonMap("key", id)));
+    private static ModelRange modelRange(SrsReplicaControl control, ReplicaSource input, SrsItem item) {
+        if (item.epoch() < 1 || item.epoch() == Long.MAX_VALUE || item.schemaVer() == Long.MAX_VALUE)
+            throw unavailable(input);
+        return new ModelRange(new SrsModelKey(input.miningChain(), input.stream(), control.id().scope().cacheIncarnation(),
+                item.epoch(), item.schemaVer()), item.captureFence());
     }
 
     /** Read the existing source checkpoint, including its durable per-table position, in the original binding. */

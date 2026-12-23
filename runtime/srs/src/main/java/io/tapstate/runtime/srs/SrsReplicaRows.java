@@ -163,19 +163,46 @@ public final class SrsReplicaRows {
         if (!acceptsDelta(delta) || event.op() != Op.UPDATE) throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
         Object key = identity(event.after(), Reason.UPDATE_KEY_UNPROVEN);
         if (!predecessorExists) throw failure(Reason.PREDECESSOR_UNAVAILABLE);
+        return exactPatch(event, delta, key);
+    }
+
+    private Envelope exactPatch(Envelope event, RowDelta delta, Object key) {
         var assignment = new LinkedHashMap<String, Object>();
-        assignment.put(identityField, key);
+        var removed = new LinkedHashSet<String>();
         for (String field : delta.assignments()) {
             if (!event.after().containsKey(field)) {
                 throw new Failure(Reason.UPDATE_AFTER_INCOMPLETE, List.of(field), null);
             }
-            assignment.put(field, event.after().get(field));
+            assignment.put(checkedPath(field), event.after().get(field));
         }
-        return new Envelope(Op.UPDATE, event.ts(), target, Collections.singletonMap(identityField, key), assignment, null,
-                event.positions(), new LinkedHashSet<>(delta.removals()));
+        for (String field : delta.removals()) removed.add(checkedPath(field));
+        return patch(event, key, assignment, removed);
     }
 
-    public record SelectedDeltaKeys(Object previous, Object next) { }
+    private String checkedPath(String path) {
+        if (!directIdentity && root(path).equals(preservedField)) {
+            throw new Failure(Reason.FIELD_COLLISION, List.of(path), null);
+        }
+        return lookupField(path);
+    }
+
+    private Envelope patch(Envelope event, Object key, Map<String, Object> assignment, Set<String> removed) {
+        assignment.put(identityField, key);
+        return new Envelope(Op.UPDATE, event.ts(), target, Collections.singletonMap(identityField, key),
+                assignment, event.schema(), event.positions(), removed);
+    }
+
+    /** Advance the local predecessor for another change to the same key in this batch. */
+    public Map<String, Object> applyPatch(Map<String, Object> previous, Envelope patch) {
+        var next = new LinkedHashMap<>(previous);
+        patch.after().forEach((path, value) -> applyPath(next, path, value, false, keyFields));
+        patch.removed().forEach(path -> applyPath(next, path, null, true, keyFields));
+        return next;
+    }
+
+    public record SelectedDeltaKeys(Object previous, Object next) {
+        public boolean moved() { return !sameIdentity(previous, next); }
+    }
 
     public boolean acceptsSelectedDelta(Envelope event, RowDelta delta) {
         return delta != null && !delta.completeImages() && !directIdentity && !keyless()
@@ -206,6 +233,7 @@ public final class SrsReplicaRows {
         applyDelta(after, event, delta, null, keyFields);
         if (!sameIdentity(identity(after, Reason.UPDATE_AFTER_INCOMPLETE), keys.next()))
             throw failure(Reason.UPDATE_KEY_UNPROVEN);
+        if (!keys.moved()) return List.of(exactPatch(event, delta, keys.previous()));
         return replay(new Envelope(Op.UPDATE, event.ts(), event.src(), before, after, event.schema(), event.positions()),
                 Evidence.complete(generation, sequence));
     }
@@ -292,22 +320,50 @@ public final class SrsReplicaRows {
             requireComplete(event.before(), evidence.before(), Reason.KEYLESS_BEFORE_INCOMPLETE);
             requireComplete(event.after(), evidence.after(), Reason.KEYLESS_AFTER_INCOMPLETE);
         }
-        Object oldIdentity = oldIdentity(event, evidence);
-        Map<String, Object> after = after(event, evidence, oldIdentity);
-        Object newIdentity = identity(after, Reason.UPDATE_AFTER_INCOMPLETE);
-        if (evidence.keyChange() == KeyChange.UNCHANGED && !sameIdentity(oldIdentity, newIdentity)) {
-            throw failure(Reason.UPDATE_KEY_UNPROVEN);
+        var keys = updateKeys(event, evidence);
+        if (keyless()) {
+            var next = upsert(event, event.after(), keys.next(), removedFields(event.before(), event.after()));
+            if (keys.moved()) return List.of(remove(event, keys.previous()), next);
+            return List.of(patch(event, keys.next(), new LinkedHashMap<>(next.after()), next.removed()));
         }
-        Map<String, Object> prior = evidence.before() == Image.COMPLETE ? event.before()
-                : evidence.predecessor() == null ? null : verifiedPredecessor(evidence, oldIdentity);
-        Set<String> removed = removedFields(prior, after);
-        Envelope next = upsert(event, after, newIdentity, removed);
-        if (!sameIdentity(oldIdentity, newIdentity)) return List.of(remove(event, oldIdentity), next);
-        // Preserve an ordered UPDATE on the PDK write path, including repeated updates in one batch.
-        var key = new LinkedHashMap<String, Object>();
-        key.put(identityField, oldIdentity);
-        return List.of(new Envelope(Op.UPDATE, next.ts(), next.src(), key, next.after(), next.schema(),
-                next.positions(), next.removed()));
+        if (keys.moved()) {
+            Map<String, Object> after = event.after();
+            if (evidence.after() == Image.ASSIGNMENTS) {
+                var merged = new LinkedHashMap<>(verifiedPredecessor(evidence, keys.previous()));
+                merged.putAll(after);
+                after = merged;
+            }
+            return List.of(remove(event, keys.previous()), upsert(event, after, keys.next(), Set.of()));
+        }
+        if (evidence.predecessor() != null) verifiedPredecessor(evidence, keys.previous());
+        var fields = new LinkedHashMap<String, Object>();
+        event.after().forEach((field, value) -> {
+            if (!keyFields.contains(field)) fields.put(checkedPath(field), value);
+        });
+        return List.of(patch(event, keys.previous(), fields, Set.of()));
+    }
+
+    /** An absent key component in an assignment keeps its old value. Never infer an old key from a new one. */
+    public SelectedDeltaKeys updateKeys(Envelope event, Evidence evidence) {
+        Object previous = oldIdentity(event, evidence);
+        if (event.after() == null || event.after().isEmpty()) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
+        if (evidence.after() == Image.UNKNOWN) throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        Map<String, Object> next = event.after();
+        if (evidence.after() == Image.ASSIGNMENTS) {
+            var selected = new LinkedHashMap<String, Object>();
+            for (String field : keyFields) {
+                // oldIdentity already proved either the complete old key or a stable new key.
+                // A present null is a legitimate selected-key component, distinct from absence.
+                selected.put(field, next.containsKey(field) ? next.get(field) : event.before().get(field));
+            }
+            next = selected;
+            if (evidence.before() != Image.COMPLETE && evidence.keyChange() == KeyChange.UNCHANGED) {
+                verifiedPredecessor(evidence, previous);
+            }
+        }
+        var keys = new SelectedDeltaKeys(previous, identity(next, Reason.UPDATE_AFTER_INCOMPLETE));
+        if (evidence.keyChange() == KeyChange.UNCHANGED && keys.moved()) throw failure(Reason.UPDATE_KEY_UNPROVEN);
+        return keys;
     }
 
     private Object oldIdentity(Envelope event, Evidence evidence) {
@@ -317,20 +373,6 @@ public final class SrsReplicaRows {
             return identity(event.after(), Reason.UPDATE_KEY_UNPROVEN);
         }
         throw failure(evidence.keyChange() == KeyChange.CHANGED ? Reason.UPDATE_OLD_KEY_MISSING : Reason.UPDATE_KEY_UNPROVEN);
-    }
-
-    private Map<String, Object> after(Envelope event, Evidence evidence, Object oldIdentity) {
-        if (event.after() == null) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
-        if (evidence.after() == Image.COMPLETE) return event.after();
-        if (evidence.after() != Image.ASSIGNMENTS || keyless() || evidence.keyChange() != KeyChange.UNCHANGED) {
-            throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
-        }
-        if (!hasKey(event.after())) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
-        Map<String, Object> predecessor = evidence.before() == Image.COMPLETE && event.before() != null
-                ? event.before() : verifiedPredecessor(evidence, oldIdentity);
-        Map<String, Object> merged = new LinkedHashMap<>(predecessor);
-        merged.putAll(event.after());
-        return immutable(merged);
     }
 
     private Map<String, Object> verifiedPredecessor(Evidence evidence, Object oldIdentity) {
@@ -386,7 +428,7 @@ public final class SrsReplicaRows {
 
     private boolean keyless() { return keyFields.isEmpty(); }
 
-    private Failure failure(Reason reason) { return new Failure(reason, keyFields, null); }
+    Failure failure(Reason reason) { return new Failure(reason, keyFields, null); }
 
     private void requireComplete(Map<String, Object> row, Image image, Reason reason) {
         if (row == null || image != Image.COMPLETE) throw failure(reason);

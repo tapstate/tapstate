@@ -1,7 +1,9 @@
 package io.tapstate.runtime.srs;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.store.IoError;
@@ -119,7 +121,19 @@ public final class SrsReplicaWriter {
     private SrsReplicaControl acknowledge(CompletionReceipt receipt) {
         var pending = receipt.pending();
         var confirmed = pending.confirmWrite(owner, pending.pendingWrite());
-        if (!store.replace(pending, confirmed)) throw fenced();
+        var updated = new java.util.LinkedHashMap<Bytes, Object>();
+        for (var group : receipt.groups()) {
+            for (var row : group) {
+                // Projected UPDATE and DELETE filters contain the sole physical identity.
+                if (row.op() != Op.UPDATE && row.op() != Op.DELETE) continue;
+                Object key = row.before().values().iterator().next();
+                if (row.op() == Op.DELETE) updated.remove(SrsReplicaBatch.key(key));
+                else updated.put(SrsReplicaBatch.key(key), key);
+            }
+        }
+        boolean committed = updated.isEmpty() ? store.replace(pending, confirmed)
+                : store.confirmUpdates(pending, new java.util.ArrayList<>(updated.values()));
+        if (!committed) throw fenced();
         completed.compareAndSet(receipt, null);
         return confirmed;
     }

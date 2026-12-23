@@ -14,6 +14,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 class SharedUpdateEvidenceTest {
     private static final String PIN = "34def7fca33fdf80f9d7e5561b2a2d9b7a2733fd06da9974359bbb77066ca0e2";
 
+    @Test void onlyDeclaredFixedColumnsCanUseUnmarkedAssignments() {
+        var spec = """
+                {"properties":{"tags":["Database"]},"configOptions":{"capabilities":[]}}
+                """;
+        assertThat(PdkCapturePort.fixedColumns(spec)).isTrue();
+        assertThat(PdkCapturePort.fixedColumns(null)).isFalse();
+        assertThat(PdkCapturePort.fixedColumns("{}")).isFalse();
+        assertThat(PdkCapturePort.fixedColumns(spec.replace("Database", "File"))).isFalse();
+        assertThat(PdkCapturePort.fixedColumns(spec.replace("Database", "Database\",\"schema-free"))).isFalse();
+        assertThat(PdkCapturePort.fixedColumns(spec.replace("[]", "[{\"id\":\"dynamic_schema\"}]"))).isFalse();
+    }
+
     @Test void onlyAnAttestedLogImageWithAnUnchangedDiscoveredKeyCanSupplyAssignments() {
         var schema = PdkRowSchema.of(new TapTable("customers")
                 .add(new TapField("id", "int").isPrimaryKey(true).primaryKeyPos(1))

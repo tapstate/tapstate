@@ -226,7 +226,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                         if (!controls.replace(original, owned)) throw ThreeLayerStorePort.refused();
                     }
                     return openOwned(controls, owned, nativeTable.factory(owned, input, output,
-                            (event, sequence) -> requireSource.run(), NativeSrsReplicaCoordinator::evidence, active, 128));
+                            (event, sequence) -> requireSource.run(), active, 128));
                 });
             } catch (RuntimeException unavailable) {
                 LOG.debug("Replica for Source {} table {} is unavailable", source.id(), id.table(), unavailable);
@@ -327,14 +327,23 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 && homes.values().stream().noneMatch(home -> jobs.get(home) == previous)) previous.job().cancel();
     }
 
-    private static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence) {
+    static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence,
+            Set<String> declaredColumns) {
         if (event.rowDelta() != null && event.rowDelta().completeImages()) {
             return SrsReplicaRows.Evidence.complete(generation, sequence);
         }
-        // An insert has a complete new row. The generic CDC envelope alone proves neither an
-        // event-specific update image nor that a chosen business key is immutable.
-        return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN,
-                event.op() == Op.INSERT ? SrsReplicaRows.Image.COMPLETE : SrsReplicaRows.Image.UNKNOWN,
+        var after = SrsReplicaRows.Image.UNKNOWN;
+        if (event.op() == Op.INSERT) {
+            after = SrsReplicaRows.Image.COMPLETE;
+        } else if (event.op() == Op.UPDATE && event.rowDelta() == null && event.after() != null
+                && !declaredColumns.isEmpty() && declaredColumns.containsAll(event.after().keySet())
+                && event.after().keySet().stream().noneMatch(name -> name.isBlank() || name.contains(".")
+                        || name.contains("$") || name.indexOf(0) >= 0)) {
+            // Only physical columns in the event's fixed model are assignments. This says nothing
+            // about image completeness or the old values required by other consumers.
+            after = SrsReplicaRows.Image.ASSIGNMENTS;
+        }
+        return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN, after,
                 SrsReplicaRows.KeyChange.UNKNOWN, null);
     }
 

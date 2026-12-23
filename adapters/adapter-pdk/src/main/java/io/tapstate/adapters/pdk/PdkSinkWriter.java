@@ -244,6 +244,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
 
     private boolean replicaWriteEvidence;
     private PdkValueConversions replicaConversions;
+    private Map<String, String> replicaAlternatives;
 
     PdkSinkWriter withReplicaWriteEvidence() {
         replicaWriteEvidence = connector.verifiedMongoArtifact();
@@ -1018,7 +1019,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         // A connector may report the batch in several flushes, one callback each; accumulate.
         // The frozen PDK API stores alternatives by the current thread name.
-        writeAlternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
+        var alternatives = writeAlternatives;
+        if (replicaConversions != null && rows.stream().anyMatch(TapUpdateRecordEvent.class::isInstance)) {
+            if (replicaAlternatives == null) replicaAlternatives = connector.replicaAlternatives();
+            alternatives = replicaAlternatives;
+        }
+        alternatives.forEach(connector.context().getConnectorCapabilities()::alternative);
         connector.requireActive();
         var outcome = new BatchOutcome();
         try {
