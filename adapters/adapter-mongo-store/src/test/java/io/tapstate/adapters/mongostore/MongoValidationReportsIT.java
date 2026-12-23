@@ -481,6 +481,44 @@ class MongoValidationReportsIT {
             assertThatThrownBy(()->reports.find(reference(start))).isInstanceOf(io.tapstate.core.common.TapstateException.class).hasMessageContaining(IoError.DOCUMENT_UNREADABLE.code());
         }
     }
+    @Test void currentFullReleaseSurvivesRetentionAcrossClockSkewAndTies() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create("flow");
+            var settings = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT, 1, null, false, 1),
+                    proposal.settings().incremental());
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(), settings, proposal.commandId());
+            f.tasks.create(create);
+            var reports = f.configuration.validationReports(() -> {});
+            var keepOne = new ValidationReports.Retention(create.task(), ValidationMode.FULL, 1);
+            var later = Instant.EPOCH.plusSeconds(10);
+            var first = retireAt(f, open(f, create.task(), "a"), ValidationRunState.STOPPED, later);
+            reports.mirror(new ValidationReports.TerminalMirror(first, later, null, null, Set.of(), later));
+            var failed = retireAt(f, open(f, create.task(), "b"), ValidationRunState.FAILED, Instant.EPOCH);
+            reports.mirror(new ValidationReports.TerminalMirror(failed, later, null, null, Set.of(), later));
+            assertThat(reports.retain(keepOne).removed()).isOne();
+            var failedRef = reference(failed.run().admission());
+            assertThat(reports.find(failedRef)).get().extracting(ValidationReports.Snapshot::drainedAt).isEqualTo(later);
+            assertThat(reports.find(reference(first.run().admission()))).isEmpty();
+
+            var stopped = retireAt(f, open(f, create.task(), "c"), ValidationRunState.STOPPED, Instant.EPOCH);
+            var pending = new ValidationReports.Retention(create.task(), ValidationMode.FULL, 1, List.of(stopped));
+            assertThat(reports.retain(pending).removed()).isOne();
+            assertThat(reports.find(failedRef)).isEmpty();
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(stopped, later, null, null, Set.of(), later)))
+                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(reference(stopped.run().admission())).orElseThrow().drainedAt()).isEqualTo(later);
+        }
+    }
+
+    private static ValidationControlStore.Status retireAt(MongoValidationTaskStoreIT.Fixture f, Run original,
+            ValidationRunState terminal, Instant end) {
+        retire(original, terminal);
+        var run = original.run();
+        SystemCollections.VALIDATION_RUNS.on(f.cacheDb).updateOne(new Document("_id", MongoValidationControlStore.runId(run)),
+                new Document("$set", new Document("endedAt", end.toString())));
+        return original.reservation().access().control().read(run.identity().owner(), run).orElseThrow();
+    }
+
     @Test void retentionUsesOriginalTerminalTimeAcrossPendingAndDelayedMirrors(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create("flow");var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT,1,null,false,1),proposal.settings().incremental());

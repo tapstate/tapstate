@@ -5824,7 +5824,7 @@
     {
       "id": "mongo.config.validation_reports",
       "resourceVersion": 3,
-      "proposalVersion": 16,
+      "proposalVersion": 17,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
@@ -5842,7 +5842,7 @@
       ],
       "recovery": "validation-report-product-codes",
       "consistency": "validation-config-r3",
-      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget. The single optional drain instant is included in that same budget.",
+      "growth": "One bounded report per actual run, with pending-history mirrors counted in the same per-task/per-mode retention (default 10, range 1..100). Admission identity <=8 KiB per report. Actual total bytes and active/unknown records remain accounted; cleanup cannot reopen birth rights. At most one failure per mapping ordinal, up to 1024, with a bounded error code, side, and reason of at most 256 UTF-8 bytes. Failures count toward the existing header and report byte caps. The initial report row is limited to 512 KiB, the retained header to 2 MiB and each complete report to 64 MiB, including root results. The optional validation alert floor is one positive Int64 on the exact original run report, written once under the original admission identity and retained until the existing report retention removes that run. A replay never creates the report. Reports without this optional fact remain readable. The additional fact is bounded inside the existing report header and total size limits. Generated identifier evidence is at most 128 bytes for 1024 original mappings within the existing 80 KiB terminal metadata budget. The single optional drain instant is included in that same budget. Within the configured limit, reserve a place for the current open task's exact STOPPED or FAILED FULL report, including a pending terminal mirror, until superseded or closed. Other entries retain their end-time and run-ID ordering.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/NativeValidationCommandsIT.java",
         "app/src/test/java/io/tapstate/app/NativeValidationOwnerReservationsIT.java",

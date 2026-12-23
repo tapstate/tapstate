@@ -333,6 +333,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 int order=java.util.Comparator.nullsLast(java.util.Comparator.<java.time.Instant>reverseOrder()).compare(leftEnd,rightEnd);
                 return order!=0?order:left.get("_id",Document.class).getString("runId").compareTo(right.get("_id",Document.class).getString("runId"));
             });
+            prioritizeCurrentDrain(rows, current, pending);
             int retained=0,removed=0;boolean blocked=false;
             for(var row:rows){
                 var terminal=terminal(row);var copy=pending.get(reference(start(row)));
@@ -350,6 +351,26 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             }
             return new Cleanup(removed,Math.min(retained,keep),blocked);
         });
+    }
+
+    // Reserve one existing history slot for the release proof needed by close. Clocks on
+    // different owners can disagree, and a status-only mirror may race the original writer.
+    private static void prioritizeCurrentDrain(List<Document> rows, io.tapstate.spi.store.ValidationTaskStore.Snapshot task,
+            Map<Reference, io.tapstate.spi.store.ValidationControlStore.Status> pending) {
+        var permission = task.full().permission();
+        if (task.closed() || permission == null) return;
+        var current = permission.start();
+        var id = MongoValidationAdmissionStore.reportId(current.run());
+        for (int i = 1; i < rows.size(); i++) {
+            var row = rows.get(i);
+            if (!id.equals(row.get("_id")) || !current.equals(start(row))) continue;
+            var metadata = terminal(row);
+            var known = pending.get(reference(current));
+            if (metadata == null && known == null) return;
+            var state = metadata == null ? known.state() : ValidationRunState.valueOf(metadata.getString("state"));
+            if (ValidationReports.supportsDrain(state, current.run().mode())) rows.addFirst(rows.remove(i));
+            return;
+        }
     }
 
     @Override public Publication publish(RootWrite write) {
