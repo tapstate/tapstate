@@ -849,8 +849,12 @@ class MongoConfigurationArtifactStoreIT {
             SystemCollections.SCHEMA_MIGRATIONS.on(database).updateOne(new Document("_id", "config"),
                     new Document("$set", new Document("installedVersion", MongoConfigurationDomain.SCHEMA_VERSION + 1)));
             assertThatThrownBy(() -> MongoConfigurationDomain.open(settings(uri), "cluster-a"))
-                    .isInstanceOfSatisfying(TapstateException.class,
-                            error -> assertThat(error.code()).isEqualTo(MigrationError.DATA_NEWER_THAN_BINARY));
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(MigrationError.DATA_NEWER_THAN_BINARY);
+                        int supported = MongoConfigurationDomain.SCHEMA_VERSION;
+                        assertThat(error.args()).isEqualTo(Map.of("installed", String.valueOf(supported + 1),
+                                "supported", String.valueOf(supported)));
+                    });
             assertThat(database.listCollectionNames().into(new java.util.ArrayList<>()))
                     .doesNotContain("system_meta", "workload_claims", "operator_state", "srs_meta");
         });
