@@ -44,36 +44,51 @@ class NativeValidationRelationalApiIT {
     @Test
     @Timeout(180)
     void mysqlCustomerBalanceCanBeValidatedAfterCopyToAtlas() throws Exception {
-        customerBalance(false);
+        customerBalance(false, false);
     }
 
     @Test @Timeout(240)
     void runningCopyReportsOnlyObservedDeliveryIntervals() throws Exception {
-        customerBalance(true);
+        customerBalance(true, false);
     }
 
-    private void customerBalance(boolean checkDelivery) throws Exception {
+    @Test @Timeout(240)
+    void postgresRunningCopyUsesTheSameMonitorWindow() throws Exception {
+        customerBalance(true, true);
+    }
+
+    private void customerBalance(boolean checkDelivery, boolean postgres) throws Exception {
+        String kind = postgres ? "postgres" : "mysql";
         String table = "bmsql_customer";
         String ddl = "CREATE TABLE bmsql_customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, "
                 + "c_id INT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_no BIGINT NOT NULL, "
                 + "PRIMARY KEY (c_w_id,c_d_id,c_id), UNIQUE KEY business_key (c_w_id,c_no))";
         var seeds = Files.createDirectory(work.resolve("seeds"));
-        for (var connector : List.of("mysql", "mongodb-atlas")) {
+        for (var connector : List.of(kind, "mongodb-atlas")) {
             Files.copy(artifact(connector), seeds.resolve(connector + "-connector.jar"));
         }
-        try (var mysql = new GenericContainer<>("mysql:8.0").withExposedPorts(3306)
-                .withEnv("MYSQL_ROOT_PASSWORD", PASSWORD).withEnv("MYSQL_DATABASE", DB)
-                .withCommand("--innodb-buffer-pool-size=64M", "--max-connections=20")
-                .waitingFor(Wait.forLogMessage(".*mysqld: ready for connections\\..*port: 3306.*\\n", 1))
-                .withStartupTimeout(Duration.ofSeconds(75))) {
-            mysql.start();
-            var seed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
-                    "--password=" + PASSWORD, DB, "-e", ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00,41),(1,1,2,-10.00,42)");
-            assertThat(seed.getExitCode()).as(seed.getStderr()).isZero();
-            var inputSettings = Map.<String, Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
-                    "database", DB, "username", "root", "password", PASSWORD, "timezone", "+00:00",
-                    "oldVersionTimezone", false, "addtionalString", "useSSL=false&allowPublicKeyRetrieval=true");
-            var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "customer_balance", "admin", PASSWORD);
+        try (var sql = new GenericContainer<>(postgres ? "postgres:16" : "mysql:8.0")
+                .withExposedPorts(postgres ? 5432 : 3306).withStartupTimeout(Duration.ofSeconds(75))) {
+            if (postgres) {
+                sql.withEnv("POSTGRES_PASSWORD", PASSWORD).withEnv("POSTGRES_DB", DB)
+                        .withCommand("postgres", "-c", "wal_level=logical")
+                        .waitingFor(Wait.forLogMessage(".*database system is ready to accept connections.*\n", 2));
+                ddl = ddl.replace("UNIQUE KEY business_key", "CONSTRAINT business_key UNIQUE")
+                        + "; ALTER TABLE bmsql_customer REPLICA IDENTITY FULL";
+            } else {
+                sql.withEnv("MYSQL_ROOT_PASSWORD", PASSWORD).withEnv("MYSQL_DATABASE", DB)
+                        .withCommand("--innodb-buffer-pool-size=64M", "--max-connections=20")
+                        .waitingFor(Wait.forLogMessage(".*mysqld: ready for connections\\..*port: 3306.*\n", 1));
+            }
+            sql.start();
+            balanceSql(sql, postgres, ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00,41),(1,1,2,-10.00,42)");
+            var inputSettings = postgres
+                    ? Map.<String, Object>of("host", sql.getHost(), "port", sql.getMappedPort(5432),
+                            "database", DB, "user", "postgres", "password", PASSWORD, "schema", "public")
+                    : Map.<String, Object>of("host", sql.getHost(), "port", sql.getMappedPort(3306),
+                            "database", DB, "username", "root", "password", PASSWORD, "timezone", "+00:00",
+                            "oldVersionTimezone", false, "addtionalString", "useSSL=false&allowPublicKeyRetrieval=true");
+            var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, postgres ? "pg_customer_balance" : "customer_balance", "admin", PASSWORD);
             try (var raw = MongoClients.create(storage.configurationUri())) {
                 prepareValidationStorage(storage, "customer-balance-fixture");
                 var collection = raw.getDatabase(storage.masterDatabase()).getCollection(table);
@@ -88,8 +103,8 @@ class NativeValidationRelationalApiIT {
                     NativeAppStorage.awaitBusiness(app);
                     var child = NativeAppStorage.business(app);
                     var artifacts = child.getBean(ArtifactStore.class);
-                    assertThat(artifacts.create(new SourceResource("input", null, "mysql", inputSettings,
-                            SourceMode.SNAPSHOT, List.of(TableRef.literal(table)), null, null))).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(artifacts.create(new SourceResource("input", null, kind, inputSettings,
+                            postgres ? SourceMode.CDC : SourceMode.SNAPSHOT, List.of(TableRef.literal(table)), null, null))).isEqualTo(ArtifactMutation.CREATED);
                     assertThat(artifacts.create(new SourceResource("target", null, "mongodb-atlas",
                             Map.of("uri", storage.masterUri(), "database", storage.masterDatabase(), "isUri", true),
                             null, null, null, null))).isEqualTo(ArtifactMutation.CREATED);
@@ -102,7 +117,7 @@ class NativeValidationRelationalApiIT {
                     var http = RestClient.create("http://127.0.0.1:" + ((WebServerApplicationContext) app).getWebServer().getPort());
                     http.post().uri("/api/connections:discover-schema").header("Authorization", "Bearer " + write)
                             .contentType(MediaType.APPLICATION_JSON).body(Map.of(
-                                    "id", "input", "connectorId", "mysql", "settings", inputSettings))
+                                    "id", "input", "connectorId", kind, "settings", inputSettings))
                             .retrieve().toBodilessEntity();
                     http.post().uri("/api/pipelines/balance_flow:start").header("Authorization", "Bearer " + write)
                             .retrieve().toBodilessEntity();
@@ -136,7 +151,7 @@ class NativeValidationRelationalApiIT {
                                 .exchange((request, response) -> response.getStatusCode().value());
                         var connectors = child.getBean(io.tapstate.adapters.pdk.ConnectorProvisioner.class);
                         throw new AssertionError("Expected FULL_COLUMN evaluation of the copied customer balance. Runtime: "
-                                + get(http, read, "/version") + "; MySQL SHA-256 " + connectors.resolve("mysql").contentHash()
+                                + get(http, read, "/version") + "; " + kind + " SHA-256 " + connectors.resolve(kind).contentHash()
                                 + "; Atlas SHA-256 " + connectors.resolve("mongodb-atlas").contentHash() + "; DDL: " + ddl
                                 + "; BSON: " + collection.find().first().toJson() + "; live models: " + models
                                 + "; evaluate HTTP " + refused.getStatusCode().value() + ": " + refused.getResponseBodyAsString()
@@ -203,9 +218,7 @@ class NativeValidationRelationalApiIT {
                             new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
                     if (!checkDelivery) verifyStoppedKeyCorrespondence(http, write, read, collection, input);
                     else {
-                        var changed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
-                                "--password=" + PASSWORD, DB, "-e", "UPDATE bmsql_customer SET c_balance=12.00 WHERE c_id=1");
-                        assertThat(changed.getExitCode()).isZero();
+                        balanceSql(sql, postgres, "UPDATE bmsql_customer SET c_balance=12.00 WHERE c_id=1");
                         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(45)).pollInterval(Duration.ofSeconds(1))
                                 .untilAsserted(() -> {
                                     assertThat(collection.countDocuments(new Document("c_balance", new Decimal128(new BigDecimal("12.00"))))).isOne();
@@ -224,6 +237,13 @@ class NativeValidationRelationalApiIT {
                 }
             }
         }
+    }
+
+    private static void balanceSql(GenericContainer<?> sql, boolean postgres, String statement) throws Exception {
+        var result = postgres ? sql.execInContainer("psql", "-U", "postgres", "-d", DB, "-v", "ON_ERROR_STOP=1", "-c", statement)
+                : sql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
+                        "--password=" + PASSWORD, DB, "-e", statement);
+        assertThat(result.getExitCode()).as(result.getStderr()).isZero();
     }
 
     private static void stopCopy(RestClient http, String write, String read) {
