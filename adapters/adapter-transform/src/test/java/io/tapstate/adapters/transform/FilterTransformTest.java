@@ -346,9 +346,24 @@ class FilterTransformTest {
         var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "inactive"), null)
                 .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));
         assertThat(StatelessTransforms.filter("has(after._id) && after._id == 7").transform(row)).isEmpty();
-        var mixed = StatelessTransforms.filter("after._id == 2 && has(after.status) && after.status == 'active'");
+        var excluded = StatelessTransforms.filter(
+                "has(after._id) && after._id == 7 && has(after.status) && after.status == 'active'");
+        assertThat(excluded.transform(row)).isEmpty();
+        var reversed = StatelessTransforms.filter("has(after.status) && after.status == 'active' && after._id == 7");
+        assertThat(reversed.transform(row)).isEmpty();
+        var mixed = StatelessTransforms.filter(
+                "has(after._id) && after._id == 2 && has(after.status) && after.status == 'active'");
         assertThatThrownBy(() -> mixed.transform(row)).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.args()).containsEntry("fields", "status"));
+    }
+
+    @Test
+    void anUnknownFieldCannotBeAssumedAbsentWhenTheStableKeyDoesNotMatch() {
+        var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "inactive"), null)
+                .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));
+        var filter = StatelessTransforms.filter("after._id == 7 || !has(after.status)");
+        assertThatThrownBy(() -> filter.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(TransformError.FILTER_RETRACTION_MISSING_BEFORE));
     }
 
     @Test

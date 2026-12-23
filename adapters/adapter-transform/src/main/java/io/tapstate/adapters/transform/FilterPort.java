@@ -17,10 +17,13 @@ final class FilterPort implements RowFilter {
 
     private final RowExpressionProgram predicate;
     private final RowExpressions.RowInputs inputs;
+    private final RowExpressionProgram partial;
 
     FilterPort(String expr) {
         this.predicate = RowExpressionProgram.predicate(expr);
         this.inputs = RowExpressions.rowInputs(expr);
+        this.partial = inputs.supportsImageReplay() && inputs.columns().size() > 1
+                ? RowExpressionProgram.partialPredicate(expr) : null;
     }
 
     @Override
@@ -47,11 +50,14 @@ final class FilterPort implements RowFilter {
     private void requireNonMatchWithoutImage(Envelope event) {
         String key = event.rowDelta().stableKey();
         boolean knownKey = event.after() != null && ConvertedValue.unwrap(event.after().get(key)) != null;
-        // Rebinding after cannot change a decision that only depends on the unchanged key.
-        if (knownKey && inputs.supportsImageReplay() && inputs.columns().size() == 1
-                && inputs.columns().contains(key)) return;
-        if (predicate.excludesUnknownRow(event)) return;
         var missing = inputs.columns().stream().filter(field -> !knownKey || !field.equals(key)).toList();
+        if (knownKey && inputs.supportsImageReplay() && inputs.columns().contains(key)) {
+            // Only the stable key can be reused. A false conjunct can settle the entire
+            // predicate, but has() on any other field must remain unknown.
+            if (missing.isEmpty() || (partial != null && partial.excludesWithKnownKey(event, key, missing))) return;
+        } else if (predicate.excludesUnknownRow(event)) {
+            return;
+        }
         throw TransformErrors.filterRetractionMissingBefore(missing.isEmpty() ? "after" : String.join(", ", missing));
     }
 
