@@ -14,7 +14,7 @@ class ControlOperationsTest {
     void registersExactlyTheL1OperationSet() {
         assertThat(registry.ids())
                 .containsExactlyInAnyOrder(
-                        "validation.evaluate", "validation.save", "validation.get", "validation.schedule-preview",
+                        "validation.evaluate", "validation.save", "validation.list", "validation.get", "validation.close", "validation.schedule-preview",
                         "validation.start", "validation.progress", "validation.stop", "validation.history",
                         "validation.report", "validation.roots", "validation.root", "validation.schedule-disable",
                         "alert.rule-preview", "alert.route-preview", "alert.catalog", "alert.resources", "alert.center", "alert.detail", "alert.deliveries", "alert.health", "alert.configuration.list", "alert.configuration.save", "alert.configuration.retire", "alert.preview", "alert.test", "alert.test-result", "alert.retry",
@@ -341,7 +341,7 @@ class ControlOperationsTest {
                         "system.pdk-version",
                         "connector-center.list", "connector-center.refresh", "connector-center.download",
                         "connector-center.operation", "connector-center.upload",
-                        "validation.evaluate", "validation.save", "validation.get", "validation.schedule-preview",
+                        "validation.evaluate", "validation.save", "validation.list", "validation.get", "validation.close", "validation.schedule-preview",
                         "validation.start", "validation.progress", "validation.stop", "validation.history",
                         "validation.report", "validation.roots", "validation.root", "validation.schedule-disable",
                         "alert.rule-preview", "alert.route-preview", "alert.catalog", "alert.resources", "alert.center", "alert.detail", "alert.deliveries", "alert.health", "alert.configuration.list", "alert.configuration.save", "alert.configuration.retire", "alert.preview", "alert.test", "alert.test-result", "alert.retry",
@@ -409,18 +409,18 @@ class ControlOperationsTest {
     }
     @Test
     void directFullValidationKeepsItsWriteAuditAndReadOnlyQueryBoundaries() {
-        for (String id : List.of("validation.save", "validation.start", "validation.stop", "validation.schedule-disable")) {
+        for (String id : List.of("validation.save", "validation.close", "validation.start", "validation.stop", "validation.schedule-disable")) {
             assertThat(registry.resolve(id).scope()).as(id).isEqualTo(Scope.WRITE);
             assertThat(registry.resolve(id).audited()).as(id).isTrue();
         }
         assertThat(registry.resolve("validation.evaluate").scope()).isEqualTo(Scope.WRITE);
         assertThat(registry.resolve("validation.evaluate").audited()).isFalse();
-        for (String id : List.of("validation.get", "validation.schedule-preview", "validation.progress", "validation.history",
+        for (String id : List.of("validation.list", "validation.get", "validation.schedule-preview", "validation.progress", "validation.history",
                 "validation.report", "validation.roots", "validation.root")) {
             assertThat(registry.resolve(id).scope()).as(id).isEqualTo(Scope.READ);
             assertThat(registry.resolve(id).audited()).as(id).isFalse();
         }
-        for (String id : List.of("validation.evaluate", "validation.save", "validation.get", "validation.schedule-preview",
+        for (String id : List.of("validation.evaluate", "validation.save", "validation.list", "validation.get", "validation.close", "validation.schedule-preview",
                 "validation.start", "validation.progress", "validation.stop", "validation.history", "validation.report",
                 "validation.roots", "validation.root", "validation.schedule-disable")) {
             assertThat(registry.resolve(id).exposure()).as(id).containsEntry(Frontend.REST, Maturity.CURRENT)

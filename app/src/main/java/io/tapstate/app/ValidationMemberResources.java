@@ -29,6 +29,16 @@ final class ValidationMemberResources implements AutoCloseable {
     ValidationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget metadata){this.metadata=Objects.requireNonNull(metadata); }
     private final Map<Key, State> members = new HashMap<>();
     private final Set<Probe> probes=new HashSet<>();
+    private final Set<Run> outstandingRuns = ConcurrentHashMap.newKeySet();
+
+    // A business context can disappear while its native readers or processors are still exiting.
+    boolean hasOutstandingRun(ValidationOwnerRouter.Command command) {
+        var owner = command.owner();
+        var request = command.request();
+        return outstandingRuns.stream().map(run -> run.budget.identity()).anyMatch(identity ->
+                identity.owner().equals(owner) && identity.taskId().equals(request.task())
+                && identity.runId().equals(request.run()) && identity.mode().name().equals(request.mode()));
+    }
     private ValidationLocalBudget.Amount reserved = new ValidationLocalBudget.Amount(0, 0, 0, 0);
     private int processors, processorCapacity = Integer.MAX_VALUE;
     private final ExecutorService queries = pool("validation-query", 16, 64);
@@ -460,6 +470,8 @@ final class ValidationMemberResources implements AutoCloseable {
         private boolean retired;
         private Run(ValidationLocalBudget.Run budget, Unbound reservation) {
             this.budget = budget; this.reservation = reservation;
+            outstandingRuns.add(this);
+            fullyReleased.thenRun(() -> outstandingRuns.remove(this));
             budget.released().whenComplete((ignored, failure) -> {
                 reservation.returnData();
                 if (failure == null) released.complete(null); else released.completeExceptionally(failure);
