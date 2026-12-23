@@ -1,5 +1,8 @@
 package io.tapstate.app;
 
+import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoTimeoutException;
+import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import org.junit.jupiter.api.Test;
@@ -7,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Map;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
@@ -210,6 +214,110 @@ class MigrateCommandCloudConfigTest {
             assertThat(result.out()).doesNotContain("Validation alerts:");
             assertThat(result.err()).isNotBlank();
             configuration.verifyNoInteractions();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"--status", "--dry-run"})
+    void offlineInspectionTargetsTheInstalledStore(String mode, @org.junit.jupiter.api.io.TempDir Path work) {
+        var files = InstallationFiles.initialize(work.resolve("installation"));
+        files.saveConnection("mongodb://mongo:27017/tapstate_config?replicaSet=rs0", null);
+        var hash = OnPremInstallation.configurationHash(OnPremInstallation.connection(files));
+        files.locked(() -> {
+            files.saveStage(files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED, hash));
+            return null;
+        });
+
+        // Stop at the driver boundary so a fallback never contacts a developer's local store.
+        try (var clients = mockStatic(MongoClients.class)) {
+            clients.when(() -> MongoClients.create(any(MongoClientSettings.class)))
+                    .thenThrow(new MongoTimeoutException("offline fixture"));
+            var result = run("migrate", mode, "--tapstate.installation.directory=" + files.directory());
+
+            assertThat(result.exitCode()).isOne();
+            assertThat(result.err()).as("offline inspection target for %s", mode)
+                    .contains("Cannot reach the store at mongo:27017.");
+        }
+    }
+
+    @Test
+    void directoryInspectionUsesRetainedTrustAndTimeoutAndRefusesChangedBinding(@org.junit.jupiter.api.io.TempDir Path work) {
+        var files = InstallationFiles.initialize(work.resolve("installation"));
+        String uri = "mongodb://mongo:27017/config?tls=true";
+        files.saveConnection(uri, "retained-ca");
+        var stage = files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED,
+                OnPremInstallation.configurationHash(OnPremInstallation.connection(files)));
+        files.saveStage(stage);
+        String directory = "--tapstate.installation.directory=" + files.directory();
+        var settings = new MongoConnectionSettings(uri, files.caFile().toString(), java.time.Duration.ofSeconds(7));
+        try (var config = mockStatic(MongoConfigurationDomain.class); var clients = mockStatic(MongoClients.class)) {
+            var behind = new MongoConfigurationDomain.SchemaVersions(5, 6);
+            config.when(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()))
+                    .thenReturn(behind, behind, new MongoConfigurationDomain.SchemaVersions(6, 6));
+            var status = run("migrate", directory, "--tapstate.store.mongo.server-selection-timeout=7s");
+            assertThat(status.exitCode()).as(status.err()).isZero();
+            assertThat(status.out()).contains("installed: 5", "pending:   none (manual CONFIG activations excluded)");
+            var dryRun = run("migrate", "--dry-run", directory, "--tapstate.store.mongo.uri=",
+                    "--tapstate.store.mongo.server-selection-timeout=7s");
+            assertThat(dryRun.exitCode()).as(dryRun.err()).isZero();
+            assertThat(dryRun.out()).contains("installed: 5", "supported: 6",
+                    "would run: none (manual CONFIG activations excluded)");
+            var current = run("migrate", "--status", directory, "--tapstate.store.mongo.server-selection-timeout=7s");
+            assertThat(current.exitCode()).as(current.err()).isZero();
+            assertThat(current.out().lines()).containsExactly("installed: 6", "supported: 6", "pending:   none");
+            config.verify(() -> MongoConfigurationDomain.inspectSchema(settings, stage.scope().clusterId()),
+                    org.mockito.Mockito.times(3));
+
+            var incomplete = InstallationFiles.initialize(work.resolve("incomplete"));
+            assertThat(run("migrate", "--status", "--tapstate.installation.directory=" + incomplete.directory())
+                    .exitCode()).isOne();
+            files.saveStage(stage.withHandoff(stage.handoff(), "0".repeat(64)));
+            assertThat(run("migrate", "--dry-run", directory).exitCode()).isOne();
+            assertThat(run("migrate", "--status", directory).exitCode()).isOne();
+            assertThat(run("migrate", "--status", directory + "-missing").exitCode()).isOne();
+            assertThat(run("migrate", "--list", directory).exitCode()).isZero();
+            config.verifyNoMoreInteractions();
+            clients.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void explicitUriSkipsInstallationSelection(@org.junit.jupiter.api.io.TempDir Path work) {
+        var files = InstallationFiles.initialize(work.resolve("installation"));
+        String directory = "--tapstate.installation.directory=" + files.directory();
+        String uri = "mongodb://mongo:27017/config";
+        String matching = "--tapstate.store.mongo.uri=" + uri;
+        try (var config = mockStatic(MongoConfigurationDomain.class); var clients = mockStatic(MongoClients.class)) {
+            clients.when(() -> MongoClients.create(any(MongoClientSettings.class)))
+                    .thenThrow(new MongoTimeoutException("offline fixture"));
+            assertThat(run("migrate", "--status", directory, matching).err()).contains("mongo:27017");
+            files.saveConnection(uri, null);
+            var stage = files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED,
+                    OnPremInstallation.configurationHash(OnPremInstallation.connection(files)));
+            files.saveStage(stage);
+            assertThat(run("migrate", "--dry-run", directory, matching).err()).contains("mongo:27017");
+            assertThat(run("migrate", "--status", directory, "--tapstate.store.mongo.uri=mongodb://other.invalid/config")
+                    .err()).contains("Cannot reach the store at other.invalid.");
+            files.saveStage(stage.withHandoff(stage.handoff(), "0".repeat(64)));
+            assertThat(run("migrate", "--status", directory, matching).err()).contains("mongo:27017");
+            config.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void explicitAndCloudUrisStillOverrideAnInheritedDirectory() {
+        try (var clients = mockStatic(MongoClients.class)) {
+            clients.when(() -> MongoClients.create(any(MongoClientSettings.class)))
+                    .thenThrow(new MongoTimeoutException("offline fixture"));
+            var explicit = localInstall("/unused/fixture");
+            explicit.getPropertySources().addFirst(new SystemEnvironmentPropertySource("explicit-uri",
+                    Map.of("TAPSTATE_STORE_MONGO_URI", "mongodb://legacy.invalid:27018/store")));
+            assertThat(run(explicit, "migrate", "--status").err()).contains("legacy.invalid:27018");
+            assertThat(run(localInstall("/unused/fixture"), "migrate", "--dry-run",
+                    "--tapstate.cloud.base-url=https://cloud.example", "--tapstate.cloud.token=fixture",
+                    "--tapstate.cloud.cluster-id=migrate-cluster", "--tapstate.cloud.atlas-uri=mongodb://atlas.invalid:27019/meta")
+                    .err()).contains("atlas.invalid:27019");
+            assertThat(run("migrate").err()).contains("localhost:27017");
         }
     }
 

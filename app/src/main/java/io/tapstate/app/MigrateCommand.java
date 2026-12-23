@@ -120,7 +120,7 @@ final class MigrateCommand {
                     case COMPONENT_IDENTITY -> recorded ? "CONFIG component identity recorded." : "CONFIG component identity requires no update.";
                 });
             } else {
-                report(args, properties, cloud, out);
+                report(args, properties, cloud, context.getEnvironment(), out);
             }
             return 0;
         } catch (TapstateException e) {
@@ -152,9 +152,7 @@ final class MigrateCommand {
         }
         String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
         if (directory == null || directory.isBlank()) throw InstallationFiles.refused();
-        InstallationFiles files;
-        try { files = new InstallationFiles(Path.of(directory)); }
-        catch (java.nio.file.InvalidPathException invalid) { throw InstallationFiles.refused(); }
+        var files = installationFiles(directory);
         // Inspecting the installation files requires only reads; an explicit preparation uses the original installation lock.
         if (operation == null) return installedValidationAlerts(files, properties, null);
         return files.locked(() -> installedValidationAlerts(files, properties, operation));
@@ -162,9 +160,7 @@ final class MigrateCommand {
 
     private static MongoConfigurationDomain.ValidationSuccessHandoffStatus installedValidationAlerts(InstallationFiles files,
             MongoProperties properties, UUID operation) {
-        var stage = files.stage();
-        if (!OnPremInstallation.configurationHash(OnPremInstallation.connection(files)).equals(stage.configurationHash()))
-            throw InstallationFiles.refused();
+        var stage = verifiedStage(files);
         return validationAlerts(OnPremInstallation.settings(files, properties), stage.scope().clusterId(),
                 stage.scope().installationId(), StorageBinding.Mode.OP, operation);
     }
@@ -179,13 +175,9 @@ final class MigrateCommand {
             ConfigurableEnvironment environment, Maintenance mode) {
         String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
         if (!cloud.cloud() && directory != null && !directory.isBlank()) {
-            InstallationFiles files;
-            try { files = new InstallationFiles(Path.of(directory)); }
-            catch (java.nio.file.InvalidPathException invalid) { throw InstallationFiles.refused(); }
+            var files = installationFiles(directory);
             return files.locked(() -> {
-                var stage = files.stage();
-                if (!OnPremInstallation.configurationHash(OnPremInstallation.connection(files)).equals(stage.configurationHash()))
-                    throw InstallationFiles.refused();
+                var stage = verifiedStage(files);
                 return prepareConfiguration(OnPremInstallation.settings(files, properties), stage.scope().clusterId(), mode);
             });
         }
@@ -203,14 +195,46 @@ final class MigrateCommand {
         };
     }
 
-    private static void report(
-            String[] args, MongoProperties properties, CloudRuntimeSettings cloud, PrintStream out) {
+    private static InstallationFiles installationFiles(String directory) {
+        try { return new InstallationFiles(Path.of(directory)); }
+        catch (java.nio.file.InvalidPathException invalid) { throw InstallationFiles.refused(); }
+    }
+
+    private static InstallationFiles inspectionFiles(ConfigurableEnvironment environment) {
+        // An explicit URI selects the legacy schema even if it points at the installed CONFIG database.
+        String explicit = environment.getProperty("tapstate.store.mongo.uri");
+        if (explicit != null && !explicit.isBlank()) return null;
+        String directory = environment.getProperty(OnPremInstallation.DIRECTORY_PROPERTY);
+        return directory == null || directory.isBlank() ? null : installationFiles(directory);
+    }
+
+    private static InstallationFiles.Stage verifiedStage(InstallationFiles files) {
+        var stage = files.stage();
+        if (!OnPremInstallation.configurationHash(OnPremInstallation.connection(files)).equals(stage.configurationHash()))
+            throw InstallationFiles.refused();
+        return stage;
+    }
+
+    private static void report(String[] args, MongoProperties properties, CloudRuntimeSettings cloud,
+            ConfigurableEnvironment environment, PrintStream out) {
         List<String> given = Arrays.asList(args);
         if (given.contains(LIST)) {
             // Answerable without a store at all, and deliberately so: at release time this is what one
             // build carries, asked of a build rather than of an installation.
             printChangeSets(out, "carries", MigrationRunner.changeSets().stream()
                     .map(changeSet -> changeSet.version() + " " + changeSet.changeSetName()).toList());
+            return;
+        }
+        var files = cloud.cloud() ? null : inspectionFiles(environment);
+        if (files != null) {
+            var stage = verifiedStage(files);
+            var versions = MongoConfigurationDomain.inspectSchema(
+                    OnPremInstallation.settings(files, properties), stage.scope().clusterId());
+            out.println("installed: " + versions.installed());
+            out.println("supported: " + versions.supported());
+            String automatic = versions.installed() < versions.supported()
+                    ? "none (manual CONFIG activations excluded)" : "none";
+            printChangeSets(out, given.contains(DRY_RUN) ? "would run" : "pending", List.of(automatic));
             return;
         }
         try (MongoConnection connection = new MongoConnection(new MongoConnectionSettings(

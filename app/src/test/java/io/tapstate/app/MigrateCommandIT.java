@@ -4,6 +4,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.core.alerting.AlarmKey;
 import io.tapstate.core.alerting.AlertChannelPolicy.Deployment;
@@ -11,6 +12,7 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
@@ -126,6 +128,84 @@ class MigrateCommandIT {
         assertThat(output.exitCode).isEqualTo(1);
         assertThat(output.err).contains("Cannot reach the store");
         assertThat(output.err).doesNotContain("com.mongodb");
+    }
+
+    @Test
+    void directoryInspectsOnlyTheInstalledConfigWithoutAdvancingIt(@org.junit.jupiter.api.io.TempDir Path work) {
+        String database = "migrate_installed";
+        drop(database);
+        var files = InstallationFiles.initialize(work.resolve("installation"));
+        var scope = files.stage().scope();
+        files.saveConnection(uri(database), null);
+        var hash = OnPremInstallation.configurationHash(OnPremInstallation.connection(files));
+        files.saveStage(files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED, hash));
+        var settings = new MongoConnectionSettings(uri(database), null, Duration.ofSeconds(5));
+        try (var config = MongoConfigurationBootstrap.prepare(settings, scope.clusterId(), scope.installationId(),
+                scope.operationId(), scope.generation())) {
+            assertThat(config.clusterId()).isEqualTo(scope.clusterId());
+        }
+        var markers = client().getDatabase(database).getCollection("schema_migrations");
+        markers.updateOne(new Document("_id", "config"), new Document("$set", new Document("installedVersion", 4)));
+        try (var config = MongoConfigurationDomain.open(settings, scope.clusterId())) {
+            assertThat(config.schemaVersion()).isEqualTo(4);
+        }
+
+        var before = snapshot(database);
+        String directory = "--tapstate.installation.directory=" + files.directory();
+        for (String mode : List.of("--status", "--dry-run", "")) {
+            var result = mode.isEmpty() ? run("migrate", directory) : run("migrate", mode, directory);
+            assertThat(result.exitCode()).as(result.err()).isZero();
+            assertThat(result.out().lines().toList()).containsExactly("installed: 4", "supported: 6",
+                    (mode.equals("--dry-run") ? "would run: none" : "pending:   none")
+                            + " (manual CONFIG activations excluded)");
+            assertThat(snapshot(database)).isEqualTo(before);
+        }
+
+        var other = new StorageSetupScope("another-cluster", scope.installationId(), scope.operationId(), scope.generation());
+        files.saveStage(files.stage().withScope(other));
+        var refused = run("migrate", "--status", directory);
+        assertThat(refused.exitCode()).isOne();
+        assertThat(refused.out()).isEmpty();
+        assertThat(refused.err()).isNotBlank().doesNotContain("localhost");
+        assertThat(snapshot(database)).isEqualTo(before);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "migrate_explicit", "migrate_other"})
+    void explicitUriRetainsLegacyInspectionWithAnInheritedDirectory(String installedDatabase,
+            @org.junit.jupiter.api.io.TempDir Path work) {
+        String database = "migrate_explicit";
+        Path directory = work;
+        if (!installedDatabase.isEmpty()) {
+            var files = InstallationFiles.initialize(work.resolve("installation"));
+            files.saveConnection(uri(installedDatabase), null);
+            var hash = OnPremInstallation.configurationHash(OnPremInstallation.connection(files));
+            files.saveStage(files.stage().withHandoff(InstallationFiles.Handoff.RESTARTED, hash));
+            directory = files.directory();
+        }
+        drop(database);
+        client().getDatabase(database).getCollection("system_meta")
+                .insertOne(new Document("_id", "schema").append("installedVersion", 12));
+        var before = snapshot(database);
+        for (String mode : List.of("--status", "--dry-run")) {
+            var result = run("migrate", mode, "--tapstate.installation.directory=" + directory, uriArgument(database));
+            assertThat(result.exitCode()).as(result.err()).isZero();
+            assertThat(result.out().lines().toList()).containsExactly("installed: 12", "supported: 12",
+                    mode.equals("--dry-run") ? "would run: none" : "pending:   none");
+            assertThat(snapshot(database)).isEqualTo(before);
+        }
+    }
+
+    private record CollectionSnapshot(List<Document> indexes, List<Document> documents) { }
+
+    private static Map<String, CollectionSnapshot> snapshot(String database) {
+        var result = new java.util.TreeMap<String, CollectionSnapshot>();
+        for (var name : collectionNames(database)) {
+            var collection = client().getDatabase(database).getCollection(name);
+            result.put(name, new CollectionSnapshot(collection.listIndexes().into(new ArrayList<>()),
+                    collection.find().sort(new Document("_id", 1)).into(new ArrayList<>())));
+        }
+        return result;
     }
 
     @Test
