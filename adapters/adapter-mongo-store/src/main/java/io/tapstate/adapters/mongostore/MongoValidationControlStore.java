@@ -28,6 +28,7 @@ import java.util.function.Function;
 /** CACHE-only validation control. Normal operations require an original jointly prepared claim/control. */
 final class MongoValidationControlStore implements ValidationControlStore,ValidationRunHistory {
     static final int MAX_ACTIVE_RUNS = 128;
+    private static final String REPORTLESS_DRAINED_AT = "reportlessDrainedAt";
     private static final String HANDOFF_REQUIRED = "successHandoffRequired";
     static final long MAX_RETAINED_RUNS = 4096;
     private static final int MAX_CONTROL_BYTES = 1024 * 1024;
@@ -204,8 +205,54 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         if (!authority.clusterId().equals(original.identity().owner().clusterId()) || !authority.pipelineId().equals(original.identity().owner().pipelineId())) throw fenced();
         return transaction(authority, false, session -> {
             control(session, authority.pipelineId()); var row = row(session, original);
-            return row == null ? Optional.empty() : Optional.of(new Status(decodeRun(row), state(row), row.getBoolean("retired"), endedAt(row),stopReason(row)));
+            return row == null ? Optional.empty() : Optional.of(status(row, decodeRun(row)));
         });
+    }
+
+    private static Status status(Document row, Run run) {
+        return new Status(run, state(row), row.getBoolean("retired"), endedAt(row), stopReason(row));
+    }
+
+    @Override public Mutation recordReportlessDrain(Status known, java.time.Instant drainedAt) {
+        Objects.requireNonNull(drainedAt);
+        var original = known.run();
+        if (validation == null || !eligibleForDrain(known) || !validation.closedWithoutReport(original.admission()))
+            return Mutation.STALE;
+        return transaction(original.identity().owner(), false, session -> {
+            var stored = row(session, original);
+            if (stored == null || !status(stored, original).equals(known)) return Mutation.STALE;
+            if (hasReportlessDrain(stored)) return Mutation.ALREADY_APPLIED;
+            var value = drainedAt.toString();
+            bounded(new Document(stored).append(REPORTLESS_DRAINED_AT, value), 512 * 1024);
+            updateRun(session, original, stored, new Document(REPORTLESS_DRAINED_AT, value));
+            return Mutation.APPLIED;
+        });
+    }
+
+    private static boolean eligibleForDrain(Status known) {
+        return known.retired() && known.endedAt() != null && known.run().snapshot() != null
+                && ValidationReports.supportsDrain(known.state(), known.run().identity().mode());
+    }
+
+    @Override public boolean reportlessDrained(WorkloadClaimFence node, ValidationReportAdmission.Start start) {
+        return readHistory(node, start.task().pipelineId(), session -> {
+            var stored = rows.find(session, new Document("_id", runId(start.run()))).first();
+            if (stored == null || !hasReportlessDrain(stored)) return false;
+            var run = decodeRun(stored);
+            requireRow(stored, run);
+            return start.equals(run.admission()) && eligibleForDrain(status(stored, run));
+        });
+    }
+
+    private static boolean hasReportlessDrain(Document row) {
+        if (!row.containsKey(REPORTLESS_DRAINED_AT)) return false;
+        if (!(row.get(REPORTLESS_DRAINED_AT) instanceof String value)) throw unreadable(REPORTLESS_DRAINED_AT);
+        try {
+            java.time.Instant.parse(value);
+            return true;
+        } catch (java.time.DateTimeException invalid) {
+            throw unreadable(REPORTLESS_DRAINED_AT);
+        }
     }
 
     // A single bounded snapshot can prove an entirely settled history. Mixed specs,
@@ -503,7 +550,8 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
 
     @Override public Mutation expire(Expiration command){
         Objects.requireNonNull(command);var known=command.original();var original=known.run();
-        if(validation==null||!validation.closedWithoutReport(original.admission()))return Mutation.STALE;
+        // Recheck the current permission here even if a retention scan used an older snapshot.
+        if (validation == null || !validation.closedWithoutReport(original.admission(), true)) return Mutation.STALE;
         boolean full = original.identity().mode() == ValidationMode.FULL;
         var evidence = full ? new MongoReadBudget(java.time.Duration.ofSeconds(5)).transaction(client, session -> {
             requireActive.run();

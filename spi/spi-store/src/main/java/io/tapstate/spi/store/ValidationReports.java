@@ -108,9 +108,12 @@ public interface ValidationReports {
             checkDrain(drainedAt, known.state(), known.run().identity().mode());
         }
     }
+    static boolean supportsDrain(ValidationRunState state, ValidationMode mode) {
+        return mode == ValidationMode.FULL && (state == ValidationRunState.STOPPED || state == ValidationRunState.FAILED);
+    }
     /** Validate both new and retained evidence before it can be applied to a terminal report. */
     static void checkDrain(Instant drainedAt, ValidationRunState terminal, ValidationMode mode) {
-        if (drainedAt != null && (terminal != ValidationRunState.STOPPED || mode != ValidationMode.FULL))
+        if (drainedAt != null && !supportsDrain(terminal, mode))
             throw invalid("report.drainedAt");
     }
     /** Original in-progress observation facts; this carries no terminal claim or publication reopening. */

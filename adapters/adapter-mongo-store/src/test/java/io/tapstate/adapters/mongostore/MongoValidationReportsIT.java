@@ -126,7 +126,6 @@ class MongoValidationReportsIT {
             var original = open(f, create.task(), "completed");
             var known = retire(original, ValidationRunState.COMPLETED);
             rejectDrainEvidence(known);
-            rejectDrainEvidence(new ValidationControlStore.Status(known.run(), ValidationRunState.FAILED, true, known.endedAt()));
             var reports = original.reservation().access().reports();
             var history = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null);
             assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
@@ -135,6 +134,7 @@ class MongoValidationReportsIT {
             var spec = new ValidationRunSpec(create.comparison(), ValidationMode.INCREMENTAL, ValidationMethod.FULL_COLUMN);
             var run = new ValidationControlStore.Run(incremental.start().run(), 1, incremental.start(), spec);
             rejectDrainEvidence(new ValidationControlStore.Status(run, ValidationRunState.STOPPED, true, Instant.EPOCH));
+            rejectDrainEvidence(new ValidationControlStore.Status(run, ValidationRunState.FAILED, true, Instant.EPOCH));
 
             SystemCollections.VALIDATION_REPORTS.on(f.configDb).updateOne(
                     new Document("_id", MongoValidationAdmissionStore.reportId(original.run().identity())),

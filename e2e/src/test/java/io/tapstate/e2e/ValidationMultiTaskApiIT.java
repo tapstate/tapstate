@@ -32,7 +32,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.api.Timeout;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,8 +45,10 @@ class ValidationMultiTaskApiIT {
     private static final String CLOSE_PATH = "/api/validation:close";
     private static final Duration WAIT = Duration.ofSeconds(25);
 
-    @Test @Timeout(150)
-    void listsMultipleTasksAndClosesScheduledTaskWithStaleRevisionGuard() throws Exception {
+    enum PriorRun { STOPPED, FAILED, REPORTLESS }
+
+    @ParameterizedTest @EnumSource(PriorRun.class) @Timeout(150)
+    void listsMultipleTasksAndClosesScheduledTaskWithStaleRevisionGuard(PriorRun prior) throws Exception {
         RealConnectorGate.require("mongodb");
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String targetName = "validation_mt_tgt_" + suffix;
@@ -121,7 +124,7 @@ class ValidationMultiTaskApiIT {
                         "taskGeneration", savedB.get("taskGeneration"),
                         "expectedRevision", "1",
                         "command", closeCommand);
-                verifyPriorOwnerStop(storage, () -> send(http, endpoint, token, "POST", CLOSE_PATH, close));
+                verifyPriorOwnerRelease(storage, prior, () -> send(http, endpoint, token, "POST", CLOSE_PATH, close));
                 var closed = send(http, endpoint, token, "POST", CLOSE_PATH, close);
                 assertThat(closed.statusCode()).as(closed.body()).isEqualTo(200);
                 assertThat(closed.headers().firstValue("Cache-Control")).contains("no-store");
@@ -158,8 +161,8 @@ class ValidationMultiTaskApiIT {
         }
     }
 
-    // This boot has no member in the running server. Only its persisted report can confirm release.
-    private static void verifyPriorOwnerStop(PreparedNativeStore storage,
+    // This boot has no member in the running server. Only persisted evidence can confirm release.
+    private static void verifyPriorOwnerRelease(PreparedNativeStore storage, PriorRun prior,
             java.util.function.Supplier<HttpResponse<String>> close) {
         var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
         var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
@@ -182,35 +185,53 @@ class ValidationMultiTaskApiIT {
                     saved.comparison().mappingRevision(), saved.comparison().comparisonRulesVersion());
             var start = new ValidationReportAdmission.Start(saved.task(), saved.revision(),
                     saved.full().nextStartSequence(), UUID.randomUUID().toString(), identity);
-            var stopped = retireWithoutReaders(access, start, spec);
+            var retired = retireWithoutReaders(access, start, spec, prior);
             var reports = access.reports();
-            assertThat(reports.mirror(new ValidationReports.TerminalMirror(stopped, Instant.now(), null, null)))
-                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            if (prior != PriorRun.REPORTLESS) {
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(retired, Instant.now(), null, null)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+            }
             var pending = close.get();
             assertThat(pending.statusCode()).as(pending.body()).isEqualTo(409);
             assertThat(parse(pending.body())).containsEntry("outcome", "STOPPING")
                     .containsEntry("closed", false).containsEntry("revision", "2");
             var drained = Instant.now();
-            assertThat(reports.mirror(new ValidationReports.TerminalMirror(stopped, drained, null, null, Set.of(), drained)))
-                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            if (prior == PriorRun.REPORTLESS) {
+                assertThat(access.control().recordReportlessDrain(retired, drained)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            } else {
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(retired, drained, null, null, Set.of(), drained)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+            }
         }
     }
 
     private static ValidationControlStore.Status retireWithoutReaders(MongoConfigurationDomain.ValidationAccess access,
-            ValidationReportAdmission.Start start, ValidationRunSpec spec) {
+            ValidationReportAdmission.Start start, ValidationRunSpec spec, PriorRun prior) {
         var admission = access.admissions();
         assertThat(admission.reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
-        assertThat(admission.open(new ValidationReportAdmission.Open(start, spec))).isEqualTo(ValidationReportAdmission.Birth.CREATED);
         var control = access.control();
         var before = control.snapshot(start.run().owner());
         var run = new ValidationControlStore.Run(start.run(), before.countingGeneration() + (before.closed() ? 1 : 0), start, spec);
+        if (prior == PriorRun.REPORTLESS) {
+            admission.close(start);
+            var stop = new ValidationControlStore.Abandonment(run, ValidationRunState.STOPPED);
+            assertThat(control.abandonClosedStart(stop)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            return control.read(start.run().owner(), run).orElseThrow();
+        }
+        assertThat(admission.open(new ValidationReportAdmission.Open(start, spec))).isEqualTo(ValidationReportAdmission.Birth.CREATED);
         assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
         assertThat(admission.close(start)).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
-        assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STARTING, ValidationRunState.STOPPING)))
+        var state = ValidationRunState.STARTING;
+        var terminal = ValidationRunState.FAILED;
+        if (prior == PriorRun.STOPPED) {
+            assertThat(control.transition(new ValidationControlStore.Transition(run, state, ValidationRunState.STOPPING)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            state = ValidationRunState.STOPPING;
+            terminal = ValidationRunState.STOPPED;
+        }
+        assertThat(control.transition(new ValidationControlStore.Transition(run, state, terminal)))
                 .isEqualTo(ValidationControlStore.Mutation.APPLIED);
-        assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STOPPING, ValidationRunState.STOPPED)))
-                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
-        assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.STOPPED)))
+        assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), terminal)))
                 .isEqualTo(ValidationControlStore.Mutation.APPLIED);
         return control.read(start.run().owner(), run).orElseThrow();
     }

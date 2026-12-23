@@ -208,7 +208,7 @@ final class NativeValidationRuns implements AutoCloseable {
                 return;
             }
             // A history mirror can precede physical release. Only the original run can attest to it.
-            if (original.identity().mode() == ValidationMode.FULL && observed.state() == ValidationRunState.STOPPED) {
+            if (ValidationReports.supportsDrain(observed.state(), original.identity().mode())) {
                 drainedAt = clock.instant();
             }
             mirrorReady = true;
@@ -228,7 +228,10 @@ final class NativeValidationRuns implements AutoCloseable {
         private void mirror(ValidationRunLifecycle.Status state){
             var start=original.admission();
             var reference=new ValidationReports.Reference(start.task().pipelineId(),start.task().taskId(),original.identity().mode(),original.identity().runId(),start.task().generation(),start.sequence());
-            if(reports.find(reference).isEmpty()){settleReport();return;}
+            if (reports.find(reference).isEmpty()) {
+                settleWithoutReport();
+                return;
+            }
             if(terminalKnown==null){
                 var known=reservation.retainedTerminal(original).orElseThrow(()->invalid("runs.terminalUnknown"));
                 if(!known.retired()||known.state()!=state.state())throw invalid("runs.terminalUnknown");
@@ -248,6 +251,14 @@ final class NativeValidationRuns implements AutoCloseable {
                 }
                 int keep=original.identity().mode()==ValidationMode.FULL?saved.settings().full().historyLimit():saved.settings().incremental().historyLimit();
                 reports.retain(new ValidationReports.Retention(start.task(),original.identity().mode(),keep,pending));
+            }
+            settleReport();
+        }
+        private void settleWithoutReport() {
+            // Expired reports and refused admissions are not evidence of a reportless execution.
+            if (drainedAt != null && terminalKnown != null && !lifecycle.reportBorn()
+                    && !lifecycle.admissionRejected() && reservation.originalOwnerAvailable()) {
+                reservation.access().control().recordReportlessDrain(terminalKnown, drainedAt);
             }
             settleReport();
         }

@@ -204,11 +204,15 @@ final class MongoValidationPreparations {
                     .settle(session, original, scope, evidence));
         }
 
-        boolean closedWithoutReport(io.tapstate.spi.store.ValidationReportAdmission.Start start){
+        boolean closedWithoutReport(io.tapstate.spi.store.ValidationReportAdmission.Start start) {
+            return closedWithoutReport(start, false);
+        }
+        boolean closedWithoutReport(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean expiring) {
             if(start==null||!pipelineId().equals(start.task().pipelineId())||!owner().clusterId.equals(start.task().clusterId()))throw fenced();
             var owner=owner();var store=new MongoValidationAdmissionStore(owner.client,owner.database,owner.clusterId,owner.active,this);
             return store.transaction(session->{
-                store.requireOriginalInTransaction(session,start,true);
+                var task = store.requireOriginalInTransaction(session, start, true);
+                if (expiring && MongoValidationAdmissionStore.protectsCurrentFull(task, start)) return false;
                 return SystemCollections.VALIDATION_REPORTS.on(owner.database).find(session,new Document("_id",MongoValidationAdmissionStore.reportId(start.run())))
                         .projection(new Document("_id",1)).first()==null;
             });

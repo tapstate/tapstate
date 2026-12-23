@@ -864,6 +864,11 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return requireOriginalTask(task(session, start), start, closed);
     }
 
+    static boolean protectsCurrentFull(Document task, Start start) {
+        return start.run().mode() == ValidationMode.FULL && !Boolean.TRUE.equals(task.get("closed"))
+                && matching(mode(task, ValidationMode.FULL), start) != null;
+    }
+
     private static Document requireOriginalTask(Document task, Start start, boolean closed) {
         if (task == null) throw unreadable("original-task");
         var selected = mode(task, start.run().mode()); var held = permission(selected);
