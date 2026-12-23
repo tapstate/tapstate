@@ -27,6 +27,12 @@ def result(lane, run, batch_id, sha, conclusion):
             'run_id': run, 'attempt': 1, 'tested_sha': sha, 'conclusion': conclusion}
 
 
+def daily_context(repo, slot, sha, health_run):
+    return {'repository': repo, 'tested_sha': sha, 'batch_id': slot, 'attempt': 1,
+            'purpose': 'daily', 'scope': 'both',
+            'origin': {'verified': True, 'run_id': health_run, 'kind': 'scheduled_health'}}
+
+
 def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_readback=False, counts_path=None, reconcile=False, deadline=None, admitted=None):
     inputs = event.get('inputs') or {}
     if inputs.get('automation-key'):
@@ -36,6 +42,11 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_
     if inputs.get('daily-slot'):
         if route not in batch.LANES:
             return []
+        if route == 'basic' and group_readback:
+            message = exhausted_group_message(repo, inputs['daily-slot'], destinations,
+                                              readback_run=run_id, expected_sha=tested_sha)
+            if message is not None:
+                return [message]
         if admitted is not None:
             terminal = admitted
         elif route == 'basic' and not group_readback:
@@ -50,9 +61,7 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_
         named = batch.record(repo, batch.plan_name(slot, inputs['generation']))
         if named is None or named[1] != tested_sha:
             raise ValueError('Notification has no matching dispatch intent')
-        context = {'repository': repo, 'tested_sha': tested_sha, 'batch_id': slot, 'attempt': 1,
-                   'purpose': 'daily', 'scope': 'both',
-                   'origin': {'verified': True, 'run_id': named[0]['health_run'], 'kind': 'scheduled_health'}}
+        context = daily_context(repo, slot, tested_sha, named[0]['health_run'])
         conclusion = terminal['suite_conclusion'] or 'unknown'
         messages = delivery.plan(context, {route: result(route, run_id, slot, tested_sha, conclusion)}, destinations)
         if route == 'basic' and group_readback:
@@ -123,6 +132,31 @@ def reserved_group_message(message, saved, *, repo=None):
             or reservation['text_sha256'] != replay['text_sha256']):
         raise ValueError('Basic report reservation does not match the admitted attempt')
     return replay
+
+
+def exhausted_group_message(repo, slot, destinations, *, readback_run=None, expected_sha=None):
+    saved = batch.record(repo, f'{batch.EXHAUSTED}/{slot}')
+    if saved is None or 'basic_report_run' not in saved[0]:
+        return None
+    exhausted, sha = saved
+    run_id = exhausted['basic_report_run']
+    if readback_run is not None and (run_id != readback_run or expected_sha not in (None, sha)):
+        return None
+    generation = exhausted['last_generation']
+    if (generation != batch.MAX_BATCH_GENERATIONS or 'basic' not in exhausted['unexecuted']
+            or 'basic' in exhausted['aggregates']):
+        raise ValueError('Basic failure report requires verified exhaustion without Basic test entry')
+    plan = batch.record(repo, batch.plan_name(slot, generation))
+    if plan is None or plan[1] != sha or plan[0]['scope'] not in ('both', 'basic'):
+        raise ValueError('Basic failure report does not match the admitted daily source')
+    context = daily_context(repo, slot, sha, plan[0]['health_run'])
+    outcome = result('basic', run_id, slot, sha, 'failure')
+    message, = delivery.plan(context, {'basic': outcome}, destinations)
+    reserved = reserved_group_message(message, group_reservation(repo, message), repo=repo)
+    if reserved is not None or readback_run is not None:
+        return reserved
+    terminal = {'exhausted_generations': generation}
+    return with_group_card(message, basic_card.card(repo, outcome, terminal, {}, {}))
 
 
 def retained_counts(repo, message, terminal, scope, deadline):
@@ -282,15 +316,20 @@ def reconcile_group(repo, event, webhook, destinations, now):
         try:
             deadline = monotonic() + 45
             with chain.read_deadline(deadline):
-                observed = batch.track_batch(repo, event['repository'], slot, retain_basic_jobs=True)
-                if observed is None or observed['status'] != 'completed':
-                    continue
-                generation = observed['display_title'].rsplit('/', 1)[1]
-                request = dict(event, inputs={'daily-slot': slot, 'generation': generation, 'scope': observed['scope']})
-                messages = message_plan(repo, request, observed['id'], observed['tested_sha'],
-                                        'basic', destinations, reconcile=True, deadline=deadline, admitted=observed)
+                exhausted = exhausted_group_message(repo, slot, destinations)
+                if exhausted is not None:
+                    messages = [exhausted]
+                else:
+                    observed = batch.track_batch(repo, event['repository'], slot, retain_basic_jobs=True)
+                    if observed is None or observed['status'] != 'completed':
+                        continue
+                    generation = observed['display_title'].rsplit('/', 1)[1]
+                    request = dict(event, inputs={'daily-slot': slot, 'generation': generation,
+                                                  'scope': observed['scope']})
+                    messages = message_plan(repo, request, observed['id'], observed['tested_sha'],
+                                            'basic', destinations, reconcile=True, deadline=deadline, admitted=observed)
             for message in messages:
-                send_group(repo, message, observed['tested_sha'], webhook)
+                send_group(repo, message, message['results']['basic']['tested_sha'], webhook)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'::warning::Nightly {slot} Basic group delivery deferred: {type(error).__name__}')
             errors.append(slot)

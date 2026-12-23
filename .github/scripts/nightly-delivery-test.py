@@ -452,14 +452,16 @@ class BasicGroupCardTest(DeliveryFixture):
         return {'run_started_at': '2026-12-03T17:20:00Z', 'updated_at': '2026-12-03T17:45:00Z',
                 'jobs': jobs, 'attempt_status': 'in_progress'}
 
-    def test_incomplete_evidence_suppresses_numeric_rows(self):
+    def test_incomplete_evidence_keeps_verified_rows_and_names_missing_shards(self):
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), {'connector': Counter(passed=8)}, {'reactor-regression'})
-        headline, timing, link = card['body']['elements']
+        card = basic_card.card('o/r', result, self.terminal(), {'connector': Counter(passed=8)},
+                               {'reactor-regression': ['e2e-5', 'app-1']})
+        headline, table, timing, link = card['body']['elements']
         self.assertEqual('red', card['header']['template'])
-        self.assertIn(basic_card.UNAVAILABLE, headline['content'])
-        self.assertNotIn('**8**', headline['content'])
-        self.assertTrue(timing['content'].endswith(basic_card.REGRESSION_PARTIAL))
+        self.assertIn(basic_card.PARTIAL, headline['content'])
+        self.assertIn('**8**', headline['content'])
+        self.assertEqual(['-', '-', '8'], [row['passed'] for row in table['rows']])
+        self.assertTrue(timing['content'].endswith(f'{basic_card.REGRESSION_PARTIAL} (app-1, e2e-5)'))
         self.assertTrue(link['content'].endswith('/actions/runs/3/attempts/1)'))
 
     def test_reconciliation_defers_without_projection_until_exact_report_finishes(self):
@@ -602,7 +604,8 @@ class BasicGroupCardTest(DeliveryFixture):
 
     def test_missing_reports_after_basic_starts_do_not_publish_zero_counts(self):
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), {}, {'reactor-regression', 'connector'})
+        card = basic_card.card('o/r', result, self.terminal(), {},
+                               {'reactor-regression': ['app-1'], 'connector': ['shard-1']})
         self.assertIn(basic_card.UNAVAILABLE, card['body']['elements'][0]['content'])
         self.assertNotIn('table', {item['tag'] for item in card['body']['elements']})
 
@@ -626,6 +629,52 @@ class BasicGroupCardTest(DeliveryFixture):
             self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'basic', self.destinations))
         read_jobs.assert_called_once_with('o/r', 'actions/runs/3/attempts/1/jobs', 'jobs', float('inf'))
         prepare.assert_not_called()
+
+    def test_exhausted_report_uses_its_own_reservation_and_never_backfills_legacy_tags(self):
+        slot, sha = self.context['batch_id'], self.context['tested_sha']
+        exhausted_name = f'{notifier.batch.EXHAUSTED}/{slot}'
+        exhausted = {'last_generation': 3, 'unexecuted': ['basic', 'feature'], 'aggregates': {}}
+        records = {exhausted_name: (exhausted, sha),
+                   notifier.batch.plan_name(slot, 3): ({'scope': 'both', 'health_run': 6}, sha)}
+
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish',
+                             side_effect=lambda _, key, body, source: records.setdefault(key, (body, source))), \
+                patch.object(notifier, 'urlopen', return_value=io.StringIO('{"code":0}')) as send:
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations))
+            exhausted['basic_report_run'] = 9
+            message = notifier.exhausted_group_message('o/r', slot, self.destinations)
+            self.assertEqual(9, message['results']['basic']['run_id'])
+            self.assertEqual(self.planned()[0]['key'], message['key'])
+            self.assertIn(basic_card.NOT_STARTED.format(generations=3), message['text'])
+            self.assertTrue(all(element['tag'] != 'table' for element in message['card']['body']['elements']))
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=9))
+            notifier.send_group('o/r', message, sha, 'https://example.test/webhook')
+            send.assert_called_once()
+            self.assertEqual(message, notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=9))
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=8))
+            self.assertIsNone(notifier.exhausted_group_message('o/r', slot, self.destinations, readback_run=9,
+                                                              expected_sha='b' * 40))
+            exhausted['aggregates']['basic'] = 'success'
+            with self.assertRaisesRegex(ValueError, 'verified exhaustion'):
+                notifier.exhausted_group_message('o/r', slot, self.destinations)
+
+    def test_health_run_can_confirm_a_report_when_no_batch_acquired_ownership(self):
+        slot, sha = self.context['batch_id'], self.context['tested_sha']
+        run = {'id': 6, 'path': notifier.batch.HEALTH, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'schedule'}
+        records = {f'{notifier.batch.EXHAUSTED}/{slot}': (
+            {'last_generation': 3, 'unexecuted': ['basic', 'feature'], 'aggregates': {}, 'basic_report_run': 6}, sha),
+            notifier.batch.plan_name(slot, 3): ({'scope': 'both', 'health_run': 5}, sha)}
+        aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'}}
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'recorded_slots', return_value={slot}), \
+                patch.object(consumer, 'github_run', return_value=run):
+            self.assertEqual([], list(consumer.validated_intents('o/r', 6, 'main')))
+            message = notifier.exhausted_group_message('o/r', slot, aliases)
+            records[f"nightly-control/delivery/{message['key']}"] = (
+                {'run_id': 6, 'text_sha256': message['text_sha256'], 'card': message['card']}, sha)
+            self.assertEqual([message], list(consumer.validated_intents('o/r', 6, 'main')))
 
     def test_interrupted_basic_uses_its_own_completion_without_feature_or_skipped_jobs(self):
         self.results['basic']['conclusion'] = 'cancelled'
@@ -777,6 +826,30 @@ class BasicCountProjectionTest(unittest.TestCase):
             self.assertEqual([first, second],
                              counts.artifacts('o/r', 3, monotonic() + 5))
         self.assertEqual(3, read.call_count)
+
+    def test_projection_keeps_verified_counts_and_lists_unknown_and_zero_case_shards(self):
+        def evidence(artifact):
+            return {'artifact_id': artifact, 'digest': 'sha256:' + 'a' * 64}
+
+        def record(shard, artifact, job, passed):
+            return dict(evidence(artifact), family='reactor-regression', shard=shard, job_id=job,
+                        invocation_id='1' * 32, reports=1, zero_classes=int(passed == 0),
+                        zero_reports=int(passed == 0),
+                        counts={'integration': dict(passed=passed, failure=0, error=0, skipped=0)})
+
+        projection = {'schema': 1, 'scope': self.scope, 'source': evidence(1), 'plans': {
+            'reactor-regression': dict(evidence(2), plan_sha256=self.cohort, shards=['e2e-1', 'e2e-2']),
+            'connector': dict(evidence(3), plan_sha256=self.cohort, shards=['shard-3']),
+        }, 'records': [
+            dict(record('e2e-1', 10, 11, 4), reports=2, zero_classes=1, zero_reports=1),
+            record('e2e-2', 20, 22, 0),
+            {'family': 'connector', 'shard': 'shard-3', 'job_id': 33, 'unknown': 'Producer did not succeed'},
+        ]}
+        jobs = [{'name': f'basic / reactor-regression / test-shards (e2e-{shard})',
+                 'id': job, 'status': 'completed', 'conclusion': 'success'} for shard, job in ((1, 11), (2, 22))]
+        verified, missing = counts.projection_counts(projection, self.scope, jobs)
+        self.assertEqual({'integration': Counter(passed=4, failed=0, skipped=0)}, verified)
+        self.assertEqual({'connector': ['shard-3'], 'reactor-regression': ['e2e-1', 'e2e-2']}, missing)
 
 
 if __name__ == '__main__':

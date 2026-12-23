@@ -12,9 +12,11 @@ import tempfile
 from urllib.parse import urlencode
 
 import nightly_basic_card as basic_card
+import nightly_batch_control as batch
+import nightly_chain as chain
 import nightly_delivery as delivery
 from nightly_notification_intent import (
-    confirm_group_readback, group_reservation, message_plan, reserved_group_message,
+    confirm_group_readback, exhausted_group_message, group_reservation, message_plan, reserved_group_message,
 )
 
 
@@ -50,6 +52,18 @@ def validated_intents(repo, run_id, branch, errors=None):
     own_errors = errors is None
     errors = [] if own_errors else errors
     run = github_run(repo, run_id)
+    head_repository = run.get('head_repository') or {}
+    repository = {'full_name': repo, 'default_branch': branch, 'id': head_repository.get('id')}
+    aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
+               'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
+    if (chain.owned(run, repository, batch.HEALTH) and run.get('event') == 'schedule'
+            and run.get('id') == run_id and head_repository.get('full_name') == repo):
+        # When no batch acquired ownership, the alert links to its scheduled coordinator.
+        for slot in sorted(batch.recorded_slots(repo, batch.EXHAUSTED)):
+            message = exhausted_group_message(repo, slot, aliases, readback_run=run_id)
+            if message is not None:
+                yield message
+        return
     if (run.get('path', '').split('@', 1)[0] != BATCH_WORKFLOW
             or run.get('head_branch') != branch or run.get('event') != 'workflow_dispatch'
             or run.get('run_attempt') != 1
@@ -98,9 +112,6 @@ def validated_intents(repo, run_id, branch, errors=None):
     planned = re.fullmatch(
         r'Nightly Test Batch \((both|basic|feature)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
         run.get('display_title', ''))
-    repository = {'full_name': repo, 'default_branch': branch, 'id': run['head_repository']['id']}
-    aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
-               'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
     if planned:
         scope, sha, slot, generation = planned.groups()
         event = {'repository': repository, 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
