@@ -49,6 +49,8 @@ class DirectTailResumesAfterAPauseIT {
         String targetUri = SharedMongo.replicaSetUrl(suffix + "_tgt");
         Path witness = temporary.resolve("mongo-writes");
         Path tail = temporary.resolve("mongo-writes.tail");
+        // Source discovery can also open an MCP capture on this connector. Observe this pipeline's own tail.
+        Files.writeString(temporary.resolve("mongo-writes.tail-pipeline"), suffix);
         byte[] connector = ObservedMongoConnectorJar.build(ConnectorJars.bytesFor("mongodb"), witness);
         EndpointAddress target = EndpointAddress.uri(targetUri);
         try (PreparedNativeStore storage = PreparedNativeStore.create();

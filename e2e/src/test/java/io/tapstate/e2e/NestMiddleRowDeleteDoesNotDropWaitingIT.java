@@ -8,7 +8,6 @@ import io.tapstate.runtime.engine.nest.ResolverState;
 import io.tapstate.testsupport.DockerGate;
 
 import org.bson.Document;
-import org.bson.types.Binary;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -16,8 +15,6 @@ import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.sql.Connection;
-import java.io.ByteArrayInputStream;
-import java.io.ObjectInputStream;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
@@ -307,14 +304,9 @@ class NestMiddleRowDeleteDoesNotDropWaitingIT {
                 SystemCollections.CACHE_NEST_STATE.collectionName())) {
             if (!(row.get("_id") instanceof Document id) || !(id.get("placement") instanceof Document placement)
                     || !(placement.get("scope") instanceof Document scope) || !pipeline.equals(scope.getString("pipelineId"))) continue;
-            Binary bytes = row.get("state", Binary.class);
-            try (var input = new ObjectInputStream(new ByteArrayInputStream(bytes.getData()))) {
-                if (!(input.readObject() instanceof ResolverState state) || !state.deleted()) continue;
-                for (NestElement child : state.waiting()) {
-                    if (child.fields().get("id") instanceof Number value && value.longValue() == LATE_LEAF) return child;
-                }
-            } catch (java.io.IOException | ClassNotFoundException invalid) {
-                throw new AssertionError("the native waiting state could not be read", invalid);
+            if (!(StoredNestState.read(row) instanceof ResolverState state) || !state.deleted()) continue;
+            for (NestElement child : state.waiting()) {
+                if (child.fields().get("id") instanceof Number value && value.longValue() == LATE_LEAF) return child;
             }
         }
         return null;
