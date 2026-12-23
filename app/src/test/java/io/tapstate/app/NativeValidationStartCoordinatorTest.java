@@ -189,6 +189,7 @@ class NativeValidationStartCoordinatorTest {
         }finally{release.countDown();}
     }
     @Test @Timeout(30) void aScheduledAttemptBorrowsItsResponseFrameAndReturnsItsAdmissionResult()throws Exception{
+        var due=java.time.Instant.now();var activationDue=new AtomicReference<java.time.Instant>();
         var attempted=new CountDownLatch(1);var reservation=new AtomicReference<ValidationOwnerRouter.Outcome>();
         try(var routing=new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5),1);var process=new ValidationMemberResources()){
             var resources=process.bind("cluster","a","boot-a",2,()->{});
@@ -203,13 +204,15 @@ class NativeValidationStartCoordinatorTest {
                         reservation.set(ValidationOwnerRouter.Outcome.CAPACITY);return ValidationOwnerRouter.Result.capacity();
                     }finally{attempted.countDown();}
                 });
-                routing.commands.put(node,command->new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,true,false,false,false,null));
+                routing.commands.put(node,command->{activationDue.set(command.scheduledDue());return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,true,false,false,false,null);});
             }
             try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration(),routing.left,resources,process,()->{});
                     var first=resources.admitMetadata();var second=resources.admitMetadata()){
-                try(var response=coordinator.startScheduled(operation(coordinator.context()),java.time.Instant.now().plusSeconds(30))){
+                try(var response=coordinator.startScheduled(operation(coordinator.context()),due.plusSeconds(30))){
                     assertThat(attempted.await(3,TimeUnit.SECONDS)).isTrue();
                     assertThat(reservation.get()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+                    assertThat(routing.manualCounts).hasValue(1);
+                    assertThat(activationDue).hasValue(due);
                     assertThat(response.value().outcome()).isEqualTo(ValidationOperation.Outcome.ACCEPTED);
                 }
             }

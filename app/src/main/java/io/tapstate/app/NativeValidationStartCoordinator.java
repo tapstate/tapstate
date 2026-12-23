@@ -450,7 +450,10 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 if(verb!=Verb.START)return;
                 if(!checked.eligible()){publish(entry,checked.refusal());return;}
                 synchronized(entries){if(closed||entry.reservationAttempted)return;entry.reservationAttempted=true;}
-                var start = entry.latest == null ? checked.manualStart() : ManualStart.NONE;
+                // Count reservations can share the bounded owner path. ACTIVATE still carries the
+                // original due time so CONFIG checks the schedule and watermark transactionally.
+                var start = checked.manualStart();
+                if (entry.latest != null && start != ManualStart.COUNT) start = ManualStart.NONE;
                 var request = request(entry.original);
                 var attempt = entry.latest != null || start == ManualStart.COUNT
                         ? router.reserveAttempt(request, start, preparationTimeoutNanos)
