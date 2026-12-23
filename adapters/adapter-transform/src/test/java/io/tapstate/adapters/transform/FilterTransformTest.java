@@ -367,6 +367,46 @@ class FilterTransformTest {
     }
 
     @Test
+    void missingBeforeCannotProveThatAnEarlierRowWasExcluded() {
+        var delta = new RowDelta("_id", List.of("status"), List.of());
+        var after = Map.<String, Object>of("_id", 2L, "status", "inactive");
+        var row = Envelope.update(1L, "orders", Map.of(), after, null).withRowDelta(delta);
+        var filter = StatelessTransforms.filter("has(before.status) && after.status == 'active'");
+        assertThatThrownBy(() -> filter.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(TransformError.FILTER_RETRACTION_MISSING_BEFORE));
+        var keyed = StatelessTransforms.filter("after._id == 2 && has(before.status) && after.status == 'active'");
+        assertThatThrownBy(() -> keyed.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(TransformError.FILTER_RETRACTION_MISSING_BEFORE));
+        var prior = Map.<String, Object>of("_id", 2L, "status", "active");
+        var complete = Envelope.update(1L, "orders", prior, after, null).withRowDelta(delta);
+        assertThat(filter.transform(complete)).extracting(Envelope::op).containsExactly(Op.DELETE);
+    }
+
+    @Test
+    void stableKeyRangesUseTheSameComparisonAsTheCurrentRow() {
+        var delta = new RowDelta("_id", List.of("status"), List.of());
+        var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2L, "status", "inactive"), null)
+                .withRowDelta(delta);
+        var filter = StatelessTransforms.filter("has(after._id) && after._id > 7 && has(after.status)");
+        assertThat(filter.transform(row)).isEmpty();
+        var decimal = Envelope.update(1L, "orders", Map.of(),
+                Map.of("_id", new BigDecimal("2.1"), "status", "inactive"), null).withRowDelta(delta);
+        assertThat(filter.transform(decimal)).isEmpty();
+        var included = StatelessTransforms.filter("after._id > 1 && after.status == 'active'");
+        assertThatThrownBy(() -> included.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(TransformError.FILTER_RETRACTION_MISSING_BEFORE));
+    }
+
+    @Test
+    void aLocalAfterBindingCannotBeMistakenForTheMissingDocument() {
+        var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2L, "status", "inactive"), null)
+                .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));
+        var filter = StatelessTransforms.filter(
+                "after._id == 2 && has(after.status) && [{'keep': false}].exists(after, after.keep)");
+        assertThat(filter.transform(row)).isEmpty();
+    }
+
+    @Test
     void missingImagesDoNotBlockKeptUpdatesOrOperationGuards() {
         var row = Envelope.update(1L, "orders", Map.of(), Map.of("_id", 2, "status", "active"), null)
                 .withRowDelta(new RowDelta("_id", List.of("status"), List.of()));

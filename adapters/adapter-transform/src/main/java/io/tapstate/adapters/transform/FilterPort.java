@@ -22,7 +22,7 @@ final class FilterPort implements RowFilter {
     FilterPort(String expr) {
         this.predicate = RowExpressionProgram.predicate(expr);
         this.inputs = RowExpressions.rowInputs(expr);
-        this.partial = inputs.supportsImageReplay() && inputs.columns().size() > 1
+        this.partial = inputs.supportsImageReplay() && !inputs.columns().isEmpty()
                 ? RowExpressionProgram.partialPredicate(expr) : null;
     }
 
@@ -51,13 +51,9 @@ final class FilterPort implements RowFilter {
         String key = event.rowDelta().stableKey();
         boolean knownKey = event.after() != null && ConvertedValue.unwrap(event.after().get(key)) != null;
         var missing = inputs.columns().stream().filter(field -> !knownKey || !field.equals(key)).toList();
-        if (knownKey && inputs.supportsImageReplay() && inputs.columns().contains(key)) {
-            // Only the stable key can be reused. A false conjunct can settle the entire
-            // predicate, but has() on any other field must remain unknown.
-            if (missing.isEmpty() || (partial != null && partial.excludesWithKnownKey(event, key, missing))) return;
-        } else if (predicate.excludesUnknownRow(event)) {
-            return;
-        }
+        boolean reuseKey = knownKey && partial != null && inputs.columns().contains(key);
+        var evaluator = reuseKey ? partial : predicate;
+        if (evaluator.excludesUnknownRow(event, reuseKey ? key : null, missing)) return;
         throw TransformErrors.filterRetractionMissingBefore(missing.isEmpty() ? "after" : String.join(", ", missing));
     }
 

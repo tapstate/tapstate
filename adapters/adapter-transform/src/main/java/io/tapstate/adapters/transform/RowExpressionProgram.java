@@ -4,16 +4,13 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.NullValue;
 import com.google.protobuf.Timestamp;
 import dev.cel.common.CelAbstractSyntaxTree;
-import dev.cel.common.CelOptions;
 import dev.cel.runtime.CelAttribute;
-import dev.cel.runtime.CelAttributePattern;
 import dev.cel.runtime.CelEvaluationException;
 import dev.cel.runtime.CelFunctionBinding;
 import dev.cel.runtime.CelLateFunctionBindings;
 import dev.cel.runtime.CelRuntime;
 import dev.cel.runtime.CelRuntimeFactory;
 import dev.cel.runtime.CelUnknownSet;
-import dev.cel.runtime.UnknownContext;
 import io.tapstate.core.dsl.DecimalComparisonFunctions;
 import io.tapstate.core.dsl.RowClock;
 import io.tapstate.core.dsl.RowExpressions;
@@ -143,6 +140,8 @@ final class RowExpressionProgram {
         return value == null ? "null" : value.getClass().getName();
     }
 
+    private static final String PARTIAL_ROW = "@after.";
+
     private final CelRuntime.Program program;
     // The expression's own late-bound decimal comparisons, resolved beside the clock on each evaluation.
     private final List<CelFunctionBinding> functions;
@@ -169,19 +168,8 @@ final class RowExpressionProgram {
         return of(RowExpressions.predicateAst(expr), expr, clock);
     }
 
-    // Partial evaluation uses a separate runtime so ordinary expressions keep their original
-    // bindings. advanceEvaluation has no late-binding argument. Install the decimal overloads
-    // on this program, and use it only for predicates that can replay a row without a clock.
     static RowExpressionProgram partialPredicate(String expr) {
-        var prepared = DecimalComparisonFunctions.forRuntime(RowExpressions.predicateAst(expr));
-        var runtime = RUNTIME.toRuntimeBuilder()
-                .setOptions(CelOptions.DEFAULT.toBuilder().enableUnknownTracking(true).build())
-                .addFunctionBindings(prepared.bindings()).build();
-        try {
-            return new RowExpressionProgram(runtime.createProgram(prepared.ast()), List.of(), expr, Clock.systemUTC());
-        } catch (CelEvaluationException e) {
-            throw new IllegalStateException("partial predicate could not be built", e);
-        }
+        return of(RowExpressions.partialPredicateAst(expr, PARTIAL_ROW), expr, Clock.systemUTC());
     }
 
     /** Compiles a computed-value expression (any type) into an evaluable program. */
@@ -212,41 +200,33 @@ final class RowExpressionProgram {
 
     /** Evaluates a row image as {@code after}, keeping the original event's other bindings. */
     Object eval(Envelope event, Map<String, Object> after) {
-        return evalBound(event, bind(after));
+        return evalBound(bindings(event, bind(after), bind(event.before())));
     }
 
-    // An unknown map keeps has(after.field) unknown. CEL can still prove a non-match,
-    // for example when either side of a conjunction excludes updates by operation.
-    boolean excludesUnknownRow(Envelope event) {
-        return Boolean.FALSE.equals(evalBound(event, CelUnknownSet.create(CelAttribute.create("after"))));
-    }
-
-    boolean excludesWithKnownKey(Envelope event, String key, List<String> missing) {
-        var vars = bindings(event, bind(Map.of(key, event.after().get(key))));
-        var unknowns = missing.stream()
-                .map(field -> CelAttributePattern.create("after").qualify(CelAttribute.Qualifier.ofString(field)))
-                .toList();
-        try {
-            var context = UnknownContext.create(name -> Optional.ofNullable(vars.get(name)), unknowns);
-            return Boolean.FALSE.equals(program.advanceEvaluation(context));
-        } catch (CelEvaluationException e) {
-            throw TransformErrors.expressionFailed(expr, e);
+    // Use the ordinary evaluator so standard overloads still precede late decimal bindings.
+    // An unavailable document must not make has(before.field) or has(after.field) false.
+    boolean excludesUnknownRow(Envelope event, String knownKey, List<String> missing) {
+        var unknown = CelUnknownSet.create(CelAttribute.create("after"));
+        var vars = bindings(event, unknown, CelUnknownSet.create(CelAttribute.create("before")));
+        if (knownKey != null) {
+            vars.put(PARTIAL_ROW + knownKey, bind(Map.of(knownKey, event.after().get(knownKey))));
+            for (String field : missing) vars.put(PARTIAL_ROW + field, unknown);
         }
+        return Boolean.FALSE.equals(evalBound(vars));
     }
 
-    private static Map<String, Object> bindings(Envelope event, Object after) {
+    private static Map<String, Object> bindings(Envelope event, Object after, Object before) {
         Map<String, Object> vars = new HashMap<>(8);
         vars.put("op", event.op().symbol());
         vars.put("ts", event.ts());
         vars.put("src", event.src());
-        vars.put("before", bind(event.before()));
+        vars.put("before", before);
         vars.put("after", after);
         vars.put("schema", bind(event.schema()));
         return vars;
     }
 
-    private Object evalBound(Envelope event, Object after) {
-        var vars = bindings(event, after);
+    private Object evalBound(Map<String, Object> vars) {
         try {
             return unbound(program.eval(name -> Optional.ofNullable(vars.get(name)),
                     clockAt(clock.instant(), functions)));

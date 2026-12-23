@@ -9,6 +9,7 @@ import dev.cel.common.CelOverloadDecl;
 import dev.cel.common.CelValidationException;
 import dev.cel.common.CelValidationResult;
 import dev.cel.common.ast.CelExpr;
+import dev.cel.common.ast.CelReference;
 import dev.cel.common.navigation.CelNavigableAst;
 import dev.cel.common.navigation.CelNavigableExpr;
 import dev.cel.common.types.CelType;
@@ -670,6 +671,26 @@ public final class RowExpressions {
      */
     public static CelAbstractSyntaxTree predicateAst(String expr) {
         return ast(PREDICATE, expr);
+    }
+
+    /**
+     * Give each direct after.field select its own row binding for partial Filter evaluation.
+     * The selector, including a presence test, must see an unknown map for an unknown field.
+     * Only the checked variable references change. Keep the original overloads and local scopes.
+     */
+    public static CelAbstractSyntaxTree partialPredicateAst(String expr, String bindingPrefix) {
+        var ast = predicateAst(expr);
+        var references = new LinkedHashMap<>(ast.getReferenceMap());
+        for (var node : CelNavigableAst.fromAst(ast).getRoot().allNodes().toList()) {
+            if (node.getKind() != CelExpr.ExprKind.Kind.IDENT || !AFTER.equals(node.expr().ident().name())
+                    || isComprehensionVariable(node, AFTER)) continue;
+            var parent = node.parent().orElse(null);
+            if (parent != null && parent.getKind() == CelExpr.ExprKind.Kind.SELECT) {
+                var field = parent.expr().select().field();
+                references.put(node.expr().id(), CelReference.newBuilder().setName(bindingPrefix + field).build());
+            }
+        }
+        return CelAbstractSyntaxTree.newCheckedAst(ast.getExpr(), ast.getSource(), references, ast.getTypeMap());
     }
 
     /** Compiles a computed value to a checked AST for evaluation; bare-throws like {@link #predicateAst}. */
