@@ -271,8 +271,35 @@ class CloudProductOutcomesTest {
             assertThat(requests.get(1).at("/payload/attempt_id").asText()).isEqualTo(first.attemptId().toString());
             assertThat(requests.get(3).at("/payload/attempt_id").asText()).isEqualTo(retry.attemptId().toString());
             assertThat(requests.get(3).at("/payload/duration_ms").asLong()).isEqualTo(1000);
+            for (int i : List.of(0, 1, 2, 3)) assertThat(requests.get(i).at("/payload/startup_outcome_schema").asText()).isEqualTo("v1");
+            assertThat(requests.get(4).at("/payload/startup_outcome_schema").isMissingNode()).isTrue();
             assertThat(requests.get(1).at("/payload/analytics_actor_id").isMissingNode()).isTrue();
             assertThat(requests.get(3).at("/payload/analytics_actor_id").isMissingNode()).isTrue();
+        } finally { server.stop(0); }
+    }
+
+    @Test void upgradingTheEmitterDoesNotMarkHistoricalAttemptsAsHavingStartupResults() throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = recordingProductServer(requests);
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var original = io.tapstate.spi.store.PipelineRunAttempt.started(at, null);
+        var legacy = new io.tapstate.spi.store.PipelineRunAttempt(original.operationId(), original.attemptId(),
+                0, at, false, original.dimensions(), null, false);
+        try {
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.fixed(at, ZoneOffset.UTC))) {
+                var receipts = outcomes.pipelineReceipts();
+                var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "orders", 1);
+                receipts.start(scope, legacy, () -> CloudProductOutcomes.taskAttempt(legacy, Map.of(), null));
+                receipts.startedRunning(scope, legacy, at);
+                receipts.terminal(scope, "pipeline_run_failed", 1, at, () -> Map.of("failure_phase", "unknown"));
+            }
+            assertThat(requests).hasSize(3).allSatisfy(e ->
+                    assertThat(e.at("/payload/startup_outcome_schema").isMissingNode()).isTrue());
+            assertThat(CloudProductOutcomes.startResult(original, Map.of(), at.minusSeconds(1)))
+                    .doesNotContainKey("duration_ms");
+            assertThatThrownBy(() -> CloudProductOutcomes.startResult(null, Map.of(), at))
+                    .isInstanceOf(NullPointerException.class).hasMessageContaining("accepted attempt");
         } finally { server.stop(0); }
     }
 
@@ -590,7 +617,7 @@ class CloudProductOutcomesTest {
         } finally { server.stop(0); }
     }
 
-    @Test void attachesConsentedActorIdToConnectionPipelineCreationAndTaskAttempts() throws Exception {
+    @Test void keepsRequestConsentOutOfPersistedRunAttempts() throws Exception {
         var received = new LinkedBlockingQueue<JsonNode>();
         var json = new ObjectMapper();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -618,7 +645,7 @@ class CloudProductOutcomesTest {
             var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(at, null,
                     new io.tapstate.spi.store.PipelineRunAttempt.Dimensions("mongodb", "mongodb", "view"), actorId);
             assertThat(CloudProductOutcomes.taskAttempt(attempt, Map.of(), null))
-                    .containsEntry("analytics_actor_id", actorId);
+                    .doesNotContainKey("analytics_actor_id");
             var unconsentedAttempt = io.tapstate.spi.store.PipelineRunAttempt.started(at, null,
                     io.tapstate.spi.store.PipelineRunAttempt.Dimensions.EMPTY, null);
             assertThat(CloudProductOutcomes.taskAttempt(unconsentedAttempt, Map.of(), null))

@@ -43,4 +43,37 @@ class MongoPipelineRunAttemptTest {
         assertThat(MongoPipelineRunAttempt.decode(new Document(MongoPipelineRunAttempt.FIELD, unconsentedDoc)))
                 .isEqualTo(unconsented);
     }
+
+    @Test void terminalProofStaysWithItsAttemptAndHandlesOlderCheckpoints() {
+        var attempt = PipelineRunAttempt.started(AT, null);
+        var retry = PipelineRunAttempt.started(AT.plusSeconds(4), attempt);
+        var actual = AT.plusSeconds(1);
+        var known = new Document(MongoPipelineRunAttempt.START_PROOF, new Document("attemptId", attempt.attemptId().toString())
+                .append("observedMillis", actual.toEpochMilli()));
+        var terminal = new Document();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, known, attempt, false, AT.plusSeconds(3));
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
+                .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "running", actual));
+        terminal = new Document();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, known, retry, false, AT.plusSeconds(5));
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(retry, "x", terminal))
+                .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(retry, "x", "starting", null));
+
+        var serialized = MongoPipelineRunAttempt.document(retry);
+        serialized.remove("tracksStartup");
+        var legacy = MongoPipelineRunAttempt.decode(new Document(MongoPipelineRunAttempt.FIELD, serialized));
+        assertThat(legacy.tracksStartup()).isFalse();
+        terminal = new Document();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), legacy, false, AT);
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, terminal).failurePhase()).isEqualTo("unknown");
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, null).failurePhase()).isEqualTo("unknown");
+        var corrupt = new Document("failurePhase", "other").append("startedRunningMillis", "bad");
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, corrupt).startedRunningAt()).isNull();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), legacy, true, AT.plusSeconds(6));
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, terminal).startedRunningAt()).isEqualTo(AT.plusSeconds(6));
+        assertThat(MongoPipelineRunAttempt.confirmedAt(known, null)).isNull();
+        known.get(MongoPipelineRunAttempt.START_PROOF, Document.class).remove("observedMillis");
+        assertThat(MongoPipelineRunAttempt.confirmedAt(known, attempt)).isNull();
+    }
+
 }

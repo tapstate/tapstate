@@ -55,6 +55,9 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         }
     }
     private static final int MAX_RETAINED = 2048;
+    private static final String UNKNOWN = "unknown";
+    private static final String STARTING = "starting";
+    private static final String FAILURE_PHASE = "failure_phase";
 
     private final MongoCacheDomain cache;
     private final CacheBusinessScope scope;
@@ -130,7 +133,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         outcomes.rejectedStart(intent.scope(), attempt, at, () -> {
             var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(code));
             parameters.put("failure_stage", "execution_start");
-            parameters.put("failure_phase", "starting");
+            parameters.put(FAILURE_PHASE, STARTING);
             return CloudProductOutcomes.startResult(attempt, parameters, at);
         });
     }
@@ -141,22 +144,22 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
         var attempt = intent.runAttempt();
         if (attempt == null || attempt.stoppedAfterFailure()) {
-            if (failedAt != null) parameters.put("failure_phase", "unknown");
+            if (failedAt != null) parameters.put(FAILURE_PHASE, UNKNOWN);
             return Map.copyOf(parameters);
         }
         if (failedAt == null) {
             // Bounded completion itself proves startup. The collector will suppress this if already observed.
             outcomes.startedRunning(intent.scope(), attempt, checkpoint.touchTime());
-            outcomes.activate(intent.scope(), checkpoint.touchTime(), () -> activationParameters(intent));
+            outcomes.activate(intent.scope(), checkpoint.touchTime());
         } else {
             // Obtain the phase attached atomically to this exact terminal checkpoint, never from a later intent.
-            var recorded = cache.pipelineTerminalAnalytics(intent.scope(), checkpoint, active)
+            var evidence = cache.pipelineTerminalAnalytics(intent.scope(), checkpoint, active)
                     .filter(value -> attempt.equals(value.attempt()));
-            String phase = recorded.map(MongoCacheDomain.PipelineTerminalAnalytics::failurePhase).orElse("unknown");
-            parameters.put("failure_phase", phase);
-            recorded.map(MongoCacheDomain.PipelineTerminalAnalytics::startedRunningAt)
+            String phase = evidence.map(MongoCacheDomain.PipelineTerminalAnalytics::failurePhase).orElse(UNKNOWN);
+            parameters.put(FAILURE_PHASE, phase);
+            evidence.map(MongoCacheDomain.PipelineTerminalAnalytics::startedRunningAt)
                     .ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
-            if (phase.equals("starting")) return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
+            if (phase.equals(STARTING)) return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
         }
         return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
     }
@@ -177,8 +180,8 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             } else if (attempt != null && failedAt == null) {
                 outcomes.startedRunning(pipeline, attempt, checkpoint.touchTime());
             }
-            if (failedAt != null) parameters.put("failure_phase", terminal.failurePhase());
-            if (attempt != null && "starting".equals(terminal.failurePhase()) && failedAt != null)
+            if (failedAt != null) parameters.put(FAILURE_PHASE, terminal.failurePhase());
+            if (attempt != null && STARTING.equals(terminal.failurePhase()) && failedAt != null)
                 return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
             return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
         } catch (RuntimeException unavailable) {
@@ -191,7 +194,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     private static Map<String, Object> unknownPhase(CheckpointDoc checkpoint) {
-        return StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? Map.of("failure_phase", "unknown") : Map.of();
+        return StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? Map.of(FAILURE_PHASE, UNKNOWN) : Map.of();
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
@@ -330,7 +333,25 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             prepared = true;
         }
         var store = cache.pipelineRunProgress(intent.scope(), claim, active);
-        long capturedStart = originalStart > 0 ? originalStart : binding == null ? 0 : binding.startRevision();
+        long start = resolveStart(store, current, originalStart, binding, anchor);
+        if (start == 0) return false;
+        // If the asynchronous startup write was dropped or failed, a subsequent fact can retry it.
+        // The binding is only taken from the exact original claim and the transaction proves that claim.
+        // A terminal observation records the prepared timestamps without reopening the execution or clearing its failure stage.
+        var seed = NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3);
+        var mode = binding == null || terminal ? execution : Execution.BIND;
+        UnaryOperator<PipelineRunProgress> transition = binding == null ? change
+                : previous -> change.apply(binding.applyTo(previous, terminal));
+        if (!writeProgress(intent, store, activatedAt, start, seed, mode, transition)) return false;
+        if (binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
+        if (outcomes != null && activatedAt != null) outcomes.activate(intent.scope(), activatedAt);
+        return true;
+    }
+
+    private static long resolveStart(io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore store,
+            PipelineIntentStore.ExecutionBindings current, long originalStart, Binding binding, long anchor) {
+        long capturedStart = originalStart;
+        if (capturedStart <= 0) capturedStart = binding == null ? 0 : binding.startRevision();
         long start = capturedStart > 0 ? capturedStart : anchor;
         if (capturedStart == 0 && current.bindings().handoff() == null) {
             // An execution can open a real connector without retaining an artifact handoff.
@@ -341,39 +362,20 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             }
         }
         if (start <= 0 || start > current.intentRevision()
-                || current.bindings().handoff() != null && anchor != start) return false;
-        // If the asynchronous startup write was dropped or failed, a subsequent fact can retry it.
-        // The binding is only taken from the exact original claim and the transaction proves that claim.
-        // A terminal observation records the prepared timestamps without reopening the execution or clearing its failure stage.
-        var seed = NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3);
-        var mode = binding == null || terminal ? execution : Execution.BIND;
-        UnaryOperator<PipelineRunProgress> transition = binding == null ? change
-                : previous -> change.apply(binding.applyTo(previous, terminal));
-        var attempt = intent.runAttempt();
-        boolean written;
-        if (outcomes != null && activatedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
-            var first = store.confirmStartup(start, seed, mode, transition, attempt, activatedAt);
-            written = first.isPresent();
-            first.ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
-        } else {
-            written = store.update(start, seed, mode, transition);
-        }
-        if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
-        if (written && outcomes != null && activatedAt != null) {
-            var parameters = activationParameters(intent);
-            if (parameters.isEmpty()) {
-                outcomes.activate(intent.scope(), activatedAt);
-            } else {
-                outcomes.activate(intent.scope(), activatedAt, () -> parameters);
-            }
-        }
-        return written;
+                || current.bindings().handoff() != null && anchor != start) return 0;
+        return start;
     }
 
-    private static Map<String, Object> activationParameters(PipelineIntentSnapshot intent) {
+    private boolean writeProgress(PipelineIntentSnapshot intent, io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore store,
+            Instant activatedAt, long start, PipelineRunProgress seed, Execution mode, UnaryOperator<PipelineRunProgress> transition) {
         var attempt = intent.runAttempt();
-        return attempt != null && attempt.analyticsActorId() != null
-                ? Map.of("analytics_actor_id", attempt.analyticsActorId()) : Map.of();
+
+        if (outcomes != null && activatedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
+            var first = store.confirmStartup(start, seed, mode, transition, attempt, activatedAt);
+            first.ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
+            return first.isPresent();
+        }
+        return store.update(start, seed, mode, transition);
     }
 
     private void offer(Object key, boolean remember, int retries, BooleanSupplier operation) {

@@ -241,6 +241,39 @@ class NativePipelineRunProgressPublisherTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void onlyACommittedEngineFactReportsSuccessForAnAcceptedAttempt(boolean committed) throws Exception {
+        var at = Instant.parse("2026-12-01T10:08:00Z");
+        var original = at.minusSeconds(3);
+        var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(at.minusSeconds(8), null);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(scope, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)), attempt);
+        var claim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "orders"),
+                new WorkloadOwner("node", "boot"), 1, 2, 3);
+        var intents = mock(PipelineIntentStore.class);
+        when(intents.executionBindings(scope)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(
+                new ConnectorRunBindings(scope, 0, List.of(), null), intent.intentRevision())));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var cache = mock(MongoCacheDomain.class);
+        var store = mock(MongoCachePipelineRunProgressStore.class);
+        when(cache.pipelineRunProgress(eq(scope), eq(claim), any())).thenReturn(store);
+        var checked = new CountDownLatch(1);
+        when(store.confirmStartup(eq(4L), any(), eq(Execution.REQUIRE_BOUND), any(), eq(attempt), eq(at))).thenAnswer(call -> {
+            checked.countDown();
+            return committed ? Optional.of(original) : Optional.empty();
+        });
+        var receipts = mock(PipelineOutcomeReceipts.class);
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), intents, () -> {}, member, mock()).withOutcomes(receipts)) {
+            publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.ENGINE_RUNNING,
+                    PipelineRunProgressEvents.Edge.REACHED, at, 4));
+            assertThat(checked.await(5, TimeUnit.SECONDS)).isTrue();
+            if (committed) verify(receipts, timeout(5000)).startedRunning(scope, attempt, original);
+        }
+        if (!committed) org.mockito.Mockito.verifyNoInteractions(receipts);
+    }
+
+    @ParameterizedTest
     @EnumSource(value = PipelineState.class, names = {"COMPLETED", "FAILED"})
     void observationsKeepCompletionAndFailureDistinct(PipelineState state) throws Exception {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);

@@ -227,6 +227,52 @@ class PipelineOutcomeReceiptsTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "false,starting", "true,starting", "false,running", "true,running",
+            "false,unknown", "true,unknown", "false,completed", "true,completed"})
+    void terminalAndRestartUseTheSameAttemptAndNeverInventStartup(boolean replay, String phase) {
+        var at = Instant.parse("2026-12-01T00:00:10Z");
+        var runningAt = at.minusSeconds(2);
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(8), null, PipelineRunAttempt.Dimensions.EMPTY,
+                "67f123456789abcdef012345");
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var desired = new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64));
+        var intent = new PipelineIntentSnapshot(scope, 4, desired, attempt);
+        var completed = phase.equals("completed");
+        var checkpoint = new CheckpointDoc("orders", StateJson.of(completed ? PipelineState.COMPLETED : PipelineState.FAILED), 8, at);
+        var cache = mock(MongoCacheDomain.class);
+        var persisted = new MongoCacheDomain.PipelineTerminalAnalytics(attempt, null, completed ? "running" : phase,
+                phase.equals("running") ? runningAt : null);
+        when(cache.pipelineTerminalAnalytics(eq(scope), eq(checkpoint), any())).thenReturn(Optional.of(persisted));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var state = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<BiConsumer<CheckpointDoc, ObservationFailure>> written = ArgumentCaptor.captor();
+        ArgumentCaptor<Consumer<CheckpointDoc>> read = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> emitted = ArgumentCaptor.captor();
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC)))) {
+            publisher.observeTransitions(intent, state);
+            verify(state).observeCheckpoints(written.capture(), read.capture());
+            if (replay) read.getValue().accept(checkpoint);
+            else written.getValue().accept(checkpoint, null);
+            verify(sender).pipeline(eq(completed ? "pipeline_run_completed" : "pipeline_run_failed"),
+                    eq(scope), eq(8L), eq(at), emitted.capture(), any());
+            var fields = emitted.getValue().get();
+            assertThat(fields).containsEntry("attempt_id", attempt.attemptId().toString());
+            if (completed) assertThat(fields).doesNotContainKey("failure_phase");
+            else assertThat(fields).containsEntry("failure_phase", phase);
+            assertThat(fields).doesNotContainKey("analytics_actor_id");
+            if (completed || phase.equals("running")) {
+                verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(completed ? at : runningAt), any(), any());
+            } else {
+                verify(sender, never()).task(eq("pipeline_start_success"), any(), any(), any(), any());
+            }
+        }
+    }
+
     @Test void aRetryWithAnEarlierClockStillReportsItsOwnStartAndCapturedCategories() {
         var at = Instant.now();
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
@@ -412,15 +458,14 @@ class PipelineOutcomeReceiptsTest {
         assertThat(CloudProductOutcomes.taskFailureDimensions("SQL or secret timeout text")).isEmpty();
     }
 
-    @Test void activationPassesConsentedActorIdWhenPresentOnAttempt() {
+    @Test void activationCarriesNoPersistedIdentity() {
         var at = Instant.now();
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
         var sender = mock(CloudProductOutcomes.class);
         var receipts = new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC));
-        String actorId = "67f123456789abcdef012345";
-        receipts.activate(scope, at, () -> Map.of("analytics_actor_id", actorId));
+        receipts.activate(scope, at);
         ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
         verify(sender).pipeline(eq("pipeline_activated"), eq(scope), eq(0L), eq(at), parameters.capture(), any());
-        assertThat(parameters.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of("analytics_actor_id", actorId));
+        assertThat(parameters.getValue().get()).isEmpty();
     }
 }

@@ -26,12 +26,8 @@ final class PipelineOutcomeReceipts {
     }
 
     void activate(PipelineIntentScope scope, Instant at) {
-        activate(scope, at, Map::of);
-    }
-
-    void activate(PipelineIntentScope scope, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.activate(at, parameters);
+        if (history != null) history.activate(at);
     }
 
     void terminal(PipelineIntentScope scope, String event, long epoch, Instant at) {
@@ -110,8 +106,8 @@ final class PipelineOutcomeReceipts {
 
         History(PipelineIntentScope scope) { this.scope = scope; }
 
-        synchronized void activate(Instant at, Supplier<Map<String, Object>> parameters) {
-            if (activation == null) activation = new Occurrence("pipeline_activated", 0, at, parameters);
+        synchronized void activate(Instant at) {
+            if (activation == null) activation = new Occurrence("pipeline_activated", 0, at, Map::of);
             offer(activation, clock.instant());
         }
 

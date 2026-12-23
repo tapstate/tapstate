@@ -299,14 +299,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) return new CasOutcome.Fenced(epoch);
             var values = new Document("stateJson", nextStateJson).append("touchMillis", touchTime.toEpochMilli());
-            if (resume != null) {
-                if (resume.acceptedEpoch() != epoch + 1 || !resume.original().equals(access.originalClaim())
-                        || !StateJson.of(PipelineState.PAUSED).equals(current.get("stateJson"))
-                        || !pipelineId.equals(resume.intent().pipelineId())) throw MongoCachePipelineAccess.fenced();
-                values.append(MongoPendingPipelineResume.FIELD, MongoPendingPipelineResume.encode(resume));
-            } else if (current.get(MongoPendingPipelineResume.FIELD) != null) {
-                values.append(MongoPendingPipelineResume.FIELD, null);
-            }
+            recordResume(pipelineId, current, epoch, values, resume);
             if (failure != null) {
                 values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
             } else if (current.get(MongoTerminalFailure.FIELD) != null) {
@@ -315,23 +308,35 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             var previous = MongoStateStore.leaseRecovery(current);
             boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
             boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
-            if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
-                var confirmed = MongoPipelineRunAttempt.confirmedAt(current, runAttempt);
-                // Completion is proof the bounded job ran, even if its transient RUNNING edge was missed.
-                if (confirmed == null && completed) confirmed = touchTime;
-                var terminal = MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim())
-                        .append("failurePhase", confirmed != null ? "running" : runAttempt.tracksStartup() ? "starting" : "unknown");
-                if (confirmed != null) terminal.append("startedRunningMillis", confirmed.toEpochMilli());
-                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, terminal);
-            } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
-                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
-            }
+            recordTerminal(current, values, epoch, touchTime, failed, completed);
             if (previous != null && !failed) values.append("leaseRecovery", null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
         });
+    }
+
+    private void recordResume(String pipelineId, Document current, long epoch, Document values,
+            io.tapstate.spi.store.PendingPipelineResume resume) {
+        if (resume != null) {
+            if (resume.acceptedEpoch() != epoch + 1 || !resume.original().equals(access.originalClaim())
+                    || !StateJson.of(PipelineState.PAUSED).equals(current.get("stateJson"))
+                    || !pipelineId.equals(resume.intent().pipelineId())) throw MongoCachePipelineAccess.fenced();
+            values.append(MongoPendingPipelineResume.FIELD, MongoPendingPipelineResume.encode(resume));
+        } else if (current.get(MongoPendingPipelineResume.FIELD) != null) {
+            values.append(MongoPendingPipelineResume.FIELD, null);
+        }
+    }
+
+    private void recordTerminal(Document current, Document values, long epoch, Instant touchTime, boolean failed, boolean completed) {
+        if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
+            var terminal = MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim());
+            MongoPipelineRunAttempt.writeTerminalProof(terminal, current, runAttempt, completed, touchTime);
+            values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, terminal);
+        } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
+            values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
+        }
     }
 
     @Override public boolean acknowledgeResume(String pipelineId, io.tapstate.spi.store.PendingPipelineResume resume) {

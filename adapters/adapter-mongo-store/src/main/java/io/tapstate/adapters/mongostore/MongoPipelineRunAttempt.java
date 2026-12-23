@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 final class MongoPipelineRunAttempt {
+    private static final String ATTEMPT_ID = "attemptId";
     static final String FIELD = "runAnalytics";
     static final String TERMINAL_FIELD = "terminalRunAnalytics";
     private static final Pattern CATEGORY = Pattern.compile("[a-z0-9_-]{1,32}");
@@ -18,7 +19,7 @@ final class MongoPipelineRunAttempt {
 
     static Document document(PipelineRunAttempt attempt) {
         var doc = new Document("operationId", attempt.operationId().toString())
-                .append("attemptId", attempt.attemptId().toString())
+                .append(ATTEMPT_ID, attempt.attemptId().toString())
                 .append("retryCount", attempt.retryCount())
                 .append("startedAt", attempt.startedAt().toEpochMilli())
                 .append("stoppedAfterFailure", attempt.stoppedAfterFailure())
@@ -56,7 +57,7 @@ final class MongoPipelineRunAttempt {
         if (!(row.get(FIELD) instanceof Document attempt)) return null;
         try {
             String operation = attempt.getString("operationId");
-            String execution = attempt.getString("attemptId");
+            String execution = attempt.getString(ATTEMPT_ID);
             if (operation == null || operation.length() != 36 || execution == null || execution.length() != 36) return null;
             UUID operationId = UUID.fromString(operation);
             UUID attemptId = UUID.fromString(execution);
@@ -84,9 +85,31 @@ final class MongoPipelineRunAttempt {
     static final String START_PROOF = "analyticsEngineRunning";
     static Instant confirmedAt(Document state, PipelineRunAttempt attempt) {
         if (attempt == null || !(state.get(START_PROOF) instanceof Document proof)
-                || !attempt.attemptId().toString().equals(proof.get("attemptId"))
+                || !attempt.attemptId().toString().equals(proof.get(ATTEMPT_ID))
                 || !(proof.get("observedMillis") instanceof Long millis)) return null;
         return Instant.ofEpochMilli(millis);
+    }
+
+    static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed, Instant at) {
+        var confirmed = confirmedAt(current, attempt);
+        // A completed bounded job ran, even when no RUNNING sample survived.
+        if (confirmed == null && completed) confirmed = at;
+        terminal.append("failurePhase", startupPhase(confirmed, attempt));
+        if (confirmed != null) terminal.append("startedRunningMillis", confirmed.toEpochMilli());
+    }
+
+    private static String startupPhase(Instant confirmed, PipelineRunAttempt attempt) {
+        if (confirmed != null) return "running";
+        return attempt.tracksStartup() ? "starting" : "unknown";
+    }
+
+    static MongoCacheDomain.PipelineTerminalAnalytics terminalEvidence(PipelineRunAttempt attempt,
+            String errorCode, Document terminal) {
+        String phase = terminal != null && terminal.get("failurePhase") instanceof String p
+                && (p.equals("running") || p.equals("starting")) ? p : "unknown";
+        var runningAt = terminal != null && terminal.get("startedRunningMillis") instanceof Long millis
+                ? java.time.Instant.ofEpochMilli(millis) : null;
+        return new MongoCacheDomain.PipelineTerminalAnalytics(attempt, errorCode, phase, runningAt);
     }
 
     static Document terminal(PipelineRunAttempt attempt, long epoch, WorkloadClaimFence claim) {

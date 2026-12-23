@@ -49,6 +49,11 @@ import java.util.stream.Collectors;
 
 /** Internal occurrence keys are used by the control plane's existing event-center unique index. */
 final class CloudProductOutcomes implements AutoCloseable {
+    private static final String STARTUP_SCHEMA = "startup_outcome_schema";
+    private static final String START_FAILED = "pipeline_start_failed";
+    private static final String DURATION = "duration_ms";
+    private static final String ATTEMPT_ID = "attempt_id";
+    private static final String ACTOR = "analytics_actor_id";
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(CloudProductOutcomes.class);
     private static final int CHECKPOINT_ATTEMPTS = 2;
     private static final int ONE_SHOT_ATTEMPTS = CHECKPOINT_ATTEMPTS + 1;
@@ -135,7 +140,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                 if (ProductErrorModule.isRegistered(code)) parameters.put("error_code", code);
                 parameters.put("failure_stage", "connection_check");
                 parameters.put("error_category", confirmedTimeout ? "timeout" : "connection_check");
-                parameters.put("duration_ms", attempt.durationMs());
+                parameters.put(DURATION, attempt.durationMs());
                 submit("data_source_connection_failed", attempt.id, occurredAt, parameters, null);
             }
         };
@@ -246,7 +251,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                 if (ProductErrorModule.isRegistered(code.code())) parameters.put("error_code", code.code());
                 parameters.put("failure_stage", phase.name().toLowerCase(Locale.ROOT));
                 parameters.put("error_category", phase == Phase.REQUEST_VALIDATION ? "configuration" : "creation");
-                parameters.put("duration_ms", attempt.durationMs());
+                parameters.put(DURATION, attempt.durationMs());
                 submit("pipeline_create_failed", attempt.id, clock.instant(), parameters, null);
             }
         };
@@ -270,9 +275,9 @@ final class CloudProductOutcomes implements AutoCloseable {
         Map<String, Object> parameters(Map<String, Object> dimensions) {
             var params = new LinkedHashMap<>(dimensions);
             params.put("operation_id", operationId);
-            params.put("attempt_id", id);
+            params.put(ATTEMPT_ID, id);
             params.put("retry_count", retryCount);
-            if (actorId != null) params.put("analytics_actor_id", actorId);
+            if (actorId != null) params.put(ACTOR, actorId);
             return params;
         }
 
@@ -292,13 +297,11 @@ final class CloudProductOutcomes implements AutoCloseable {
         if (planned.pipelineType() != null) params.put("pipeline_type", planned.pipelineType());
         params.putAll(dimensions);
         params.put("operation_id", attempt.operationId().toString());
-        params.put("attempt_id", attempt.attemptId().toString());
+        params.put(ATTEMPT_ID, attempt.attemptId().toString());
         params.put("retry_count", attempt.retryCount());
-        if (attempt.analyticsActorId() != null) {
-            params.put("analytics_actor_id", attempt.analyticsActorId());
-        }
+        // A persisted attempt can be replayed after its user's consent was revoked.
         if (failureAt != null) {
-            params.put("duration_ms", failureAt.isBefore(attempt.startedAt()) ? 0L
+            params.put(DURATION, failureAt.isBefore(attempt.startedAt()) ? 0L
                     : Duration.between(attempt.startedAt(), failureAt).toMillis());
         }
         return Map.copyOf(params);
@@ -306,15 +309,25 @@ final class CloudProductOutcomes implements AutoCloseable {
 
     // A delayed start result cannot establish the current identity grant.
     static Map<String, Object> startResult(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant at) {
+        java.util.Objects.requireNonNull(attempt, "start result requires its accepted attempt");
         var parameters = new LinkedHashMap<>(taskAttempt(attempt, dimensions, at));
-        parameters.remove("analytics_actor_id");
-        if (at.isBefore(attempt.startedAt())) parameters.remove("duration_ms");
-        return Map.copyOf(parameters);
+        if (at.isBefore(attempt.startedAt())) parameters.remove(DURATION);
+        return startupParameters(attempt, parameters);
     }
 
     void task(String event, PipelineRunAttempt attempt, Instant at,
             Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
-        submit(event, attempt.attemptId().toString(), at, parameters, receipt);
+        Supplier<Map<String, Object>> payload = "pipeline_run_start".equals(event)
+                ? () -> startupParameters(attempt, parameters.get()) : parameters;
+        submit(event, attempt.attemptId().toString(), at, payload, receipt);
+    }
+
+    private static Map<String, Object> startupParameters(PipelineRunAttempt attempt, Map<String, Object> parameters) {
+        // The bit was persisted at the original Start. Replaying an older attempt does not upgrade its schema.
+        var marked = new LinkedHashMap<>(parameters);
+        if (attempt.tracksStartup()) marked.put(STARTUP_SCHEMA, "v1");
+        else marked.remove(STARTUP_SCHEMA);
+        return Map.copyOf(marked);
     }
 
     void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at,
@@ -338,14 +351,14 @@ final class CloudProductOutcomes implements AutoCloseable {
                     var payload = parameters.get();
                     // Resolve the checkpoint's classification on the sender, never on the scheduler thread.
                     String wireEvent = "pipeline_run_failed".equals(event) && "starting".equals(payload.get("failure_phase"))
-                            ? "pipeline_start_failed" : event;
-                    var wireOccurrence = "pipeline_start_failed".equals(wireEvent)
-                            ? payload.getOrDefault("attempt_id", occurrence).toString() : occurrence;
+                            ? START_FAILED : event;
+                    var wireOccurrence = START_FAILED.equals(wireEvent)
+                            ? payload.getOrDefault(ATTEMPT_ID, occurrence).toString() : occurrence;
                     // Keep the opaque occurrence ID stable for unchanged events emitted by mixed runtime versions.
                     String keyNamespace = switch (wireEvent) {
                         case "pipeline_run_start" -> "task_run_start";
                         case "pipeline_run_completed" -> "task_run_success";
-                        case "pipeline_run_failed", "pipeline_start_failed" -> "task_run_failed";
+                        case "pipeline_run_failed", START_FAILED -> "task_run_failed";
                         default -> wireEvent;
                     };
                     String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + keyNamespace + "/" + wireOccurrence)

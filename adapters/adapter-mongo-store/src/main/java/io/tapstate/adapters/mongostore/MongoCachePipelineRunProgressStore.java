@@ -75,27 +75,36 @@ public final class MongoCachePipelineRunProgressStore {
             if (unchanged && attempt == null) return true;
             var checkpoint = access.state(session, true);
             access.proveClaim(session, true);
-            if (attempt != null) {
-                var state = io.tapstate.core.lifecycle.StateJson.parse(checkpoint.getString("stateJson"));
-                // Do not turn a stale progress callback into a successful start after a terminal write.
-                if (state != io.tapstate.core.lifecycle.PipelineState.RUNNING) return false;
-                var first = MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt);
-                if (first == null) {
-                    var proof = new Document("attemptId", attempt.attemptId().toString())
-                            .append("observedMillis", observedAt.toEpochMilli());
-                    access.updateState(session, checkpoint, new Document(MongoPipelineRunAttempt.START_PROOF, proof), false);
-                    first = Instant.ofEpochMilli(observedAt.toEpochMilli());
-                }
-                confirmed.set(first);
-            }
+            if (attempt != null && !recordStartup(session, checkpoint, attempt, observedAt, confirmed)) return false;
             if (unchanged) return true;
-            var replacement = encode(next).append("_id", id).append("scope", preparation)
-                    .append("startRevision", startRevision).append("execution", nextBinding);
-            if (saved == null) rows().insertOne(session, replacement);
-            else if (rows().replaceOne(session, new Document("_id", id), replacement).getMatchedCount() != 1)
-                throw MongoCachePipelineAccess.claimFenced();
+            saveProgress(session, saved, id, preparation, startRevision, next, nextBinding);
             return true;
         });
+    }
+
+    private boolean recordStartup(ClientSession session, Document checkpoint, io.tapstate.spi.store.PipelineRunAttempt attempt,
+            Instant observedAt, java.util.concurrent.atomic.AtomicReference<Instant> confirmed) {
+        var state = io.tapstate.core.lifecycle.StateJson.parse(checkpoint.getString("stateJson"));
+        // Do not turn a stale progress callback into a successful start after a terminal write.
+        if (state != io.tapstate.core.lifecycle.PipelineState.RUNNING) return false;
+        var first = MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt);
+        if (first == null) {
+            var proof = new Document("attemptId", attempt.attemptId().toString())
+                    .append("observedMillis", observedAt.toEpochMilli());
+            access.updateState(session, checkpoint, new Document(MongoPipelineRunAttempt.START_PROOF, proof), false);
+            first = Instant.ofEpochMilli(observedAt.toEpochMilli());
+        }
+        confirmed.set(first);
+        return true;
+    }
+
+    private void saveProgress(ClientSession session, Document saved, Document id, Document preparation, long startRevision,
+            PipelineRunProgress next, Document nextBinding) {
+        var replacement = encode(next).append("_id", id).append("scope", preparation)
+                .append("startRevision", startRevision).append("execution", nextBinding);
+        if (saved == null) rows().insertOne(session, replacement);
+        else if (rows().replaceOne(session, new Document("_id", id), replacement).getMatchedCount() != 1)
+            throw MongoCachePipelineAccess.claimFenced();
     }
 
     static long deleteOriginal(MongoDatabase database, ClientSession session, PipelineIntentScope scope) {
