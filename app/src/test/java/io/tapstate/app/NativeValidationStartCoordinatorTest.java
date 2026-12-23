@@ -481,8 +481,10 @@ class NativeValidationStartCoordinatorTest {
                 routing.commands.put(node,command->{if(command.action()==ValidationOwnerRouter.Action.ACTIVATE)activations.incrementAndGet();
                     return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,false,false,false,false,null);});
             }
-            try(var a=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,aResources,process,()->{});
-                    var b=new NativeValidationStartCoordinator(routing.b,configuration,routing.right,bResources,process,()->{})){
+            try(var a=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,aResources,process,()->{},
+                    Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(150));
+                    var b=new NativeValidationStartCoordinator(routing.b,configuration,routing.right,bResources,process,()->{},
+                            Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.right::ownerLease, Duration.ofMillis(150))){
                 var op=operation(a.context());
                 try{
                     try(var response=b.start(op)){assertThat(response.value().original()).isEqualTo(op);}
