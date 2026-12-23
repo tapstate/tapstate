@@ -1202,6 +1202,42 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void mapsWizardBranchStepsAndRelatedInputsWithoutGuessingSharedSources() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var policy = wizard.related().getFirst();
+        var related = new PipelineDraft.Related(policy.id(), policy.parentId(), "insurance", policy.table(),
+                policy.relation(), List.of(new PipelineDraft.Transform("noop", "map", Map.of()),
+                        new PipelineDraft.Transform("expand", "unwind", Map.of("path", "lines",
+                                "include_array_index", "ordinal"))));
+        var draft = withWizard(template, wizard.root(), List.of(related), List.of(), wizard.output());
+        var step = compiler.compile(draft).transforms().getFirst().id();
+        assertThat(PipelineDraftCompiler.authoringNode(draft, null,
+                new ValidationDiagnostic("TS0010025", Map.of("step", step)))).isEqualTo("expand");
+        assertThat(PipelineDraftCompiler.authoringNode(draft, null,
+                new ValidationDiagnostic("TS0350019", Map.of("node", "insurance")))).isEqualTo("policy");
+        assertThat(PipelineDraftCompiler.authoringNode(template, null,
+                new ValidationDiagnostic("TS0350019", Map.of("node", "crm")))).isNull();
+    }
+
+    @Test
+    void sharedSourceDiagnosticDoesNotGuessWhichTableNodeNeedsAttention() {
+        var customers = new PipelineDraft.Node("customer-input", "source", "shop", "customers", Map.of(), Map.of());
+        var orders = new PipelineDraft.Node("order-input", "source", "shop", "orders", Map.of(), Map.of());
+        var viewport = new PipelineDraft.Viewport(0, 0, 1);
+        var diagnostic = new ValidationDiagnostic("TS0350019",
+                Map.of("source", "shop", "node", "shop", "operator", "aggregate"));
+        var shared = dagDraft(new PipelineDraft.Graph(List.of(customers, orders), List.of(), viewport));
+        assertThat(PipelineDraftCompiler.graphSourceBindings(shared, shared.graph(), null))
+                .containsOnlyKeys("customer-input", "order-input")
+                .allSatisfy((id, source) -> assertThat(source.binding()).isEqualTo("shop"));
+        assertThat(PipelineDraftCompiler.authoringNode(shared, null, diagnostic)).isNull();
+
+        var single = dagDraft(new PipelineDraft.Graph(List.of(orders), List.of(), viewport));
+        assertThat(PipelineDraftCompiler.authoringNode(single, null, diagnostic)).isEqualTo("order-input");
+    }
+
+    @Test
     void preservesExplicitReadModesForEachGraphSourceBinding() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("direct", "source", "crm", "orders", Map.of(),
