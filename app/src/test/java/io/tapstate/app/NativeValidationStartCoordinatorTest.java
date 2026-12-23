@@ -188,6 +188,50 @@ class NativeValidationStartCoordinatorTest {
             }
         }finally{release.countDown();}
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(30)
+    void expiredScheduledStartOnlyCancelsAnAlreadyReservedOwner(boolean reserved) {
+        var deadline = java.time.Instant.parse("2026-11-19T00:01:30Z");
+        var now = new AtomicReference<>(reserved ? deadline : deadline.plusSeconds(1));
+        var clock = mock(java.time.Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var commands = new CopyOnWriteArrayList<ValidationOwnerRouter.Command>();
+        try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5), 1);
+                var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "a", "boot-a", 2, () -> {});
+            for (var node : List.of("a", "b")) {
+                routing.behaviors.put(node, request -> {
+                    now.set(deadline.plusSeconds(1));
+                    return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.ACCEPTED,
+                            new ValidationOwner("cluster", "flow", node, "boot-" + node, 3, 4, 1), null);
+                });
+                routing.commands.put(node, command -> {
+                    commands.add(command);
+                    return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED, command,
+                            "STOPPED", false, false, false, true, true, null);
+                });
+            }
+            try (var coordinator = new NativeValidationStartCoordinator(routing.a, configuration(), routing.left,
+                    member, process, () -> {}, Duration.ofSeconds(5), clock)) {
+                var op = operation(coordinator.context());
+                try (var response = coordinator.startScheduled(op, deadline)) {
+                    assertThat(NativeValidationStartCoordinator.skippedLate(response)).isTrue();
+                    assertThat(response.value().reason()).isEqualTo(ValidationError.EXECUTION_CANCELLED.code());
+                }
+                assertThat(routing.manualCounts).hasValue(reserved ? 1 : 0);
+                if (reserved) {
+                    assertThat(commands).singleElement().satisfies(command -> {
+                        assertThat(command.action()).isEqualTo(ValidationOwnerRouter.Action.CANCEL_UNUSED);
+                        assertThat(command.request().command()).isEqualTo(op.command());
+                    });
+                } else {
+                    assertThat(commands).isEmpty();
+                }
+            }
+        }
+    }
+
     @Test @Timeout(30) void aScheduledAttemptBorrowsItsResponseFrameAndReturnsItsAdmissionResult()throws Exception{
         var due=java.time.Instant.now();var activationDue=new AtomicReference<java.time.Instant>();
         var attempted=new CountDownLatch(1);var reservation=new AtomicReference<ValidationOwnerRouter.Outcome>();

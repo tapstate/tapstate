@@ -31,7 +31,9 @@ final class NativeValidationScheduler implements AutoCloseable {
     private final java.util.function.LongSupplier nanoTime;
     private final NativeValidationAlertFacts alertFacts;
     private final Map<Key,Entry> entries=new LinkedHashMap<>();private final AtomicBoolean discovering=new AtomicBoolean();
-    private ScheduledFuture<?> polling;private ThreadPoolExecutor starts, preparations;
+    private ScheduledFuture<?> polling;
+    private ThreadPoolExecutor starts;
+    private ThreadPoolExecutor preparations;
     private NativeValidationStartCoordinator coordinator;private MemoryValidationSchedules.Writer writer;private ValidationScheduleObservations.Origin origin;
     private String pipeline,afterPipeline,afterTask;private volatile boolean closed;private boolean started;private Instant highWater;private volatile long nextDiscovery;
     private Long scanRevision, completedRevision;
@@ -117,7 +119,9 @@ final class NativeValidationScheduler implements AutoCloseable {
         nextDiscovery=nanoTime.getAsLong()+TimeUnit.SECONDS.toNanos(1);
     }
     private void ensureRegistry(){
-        if(starts!=null)return;require();var reserved=resources.reserve(new ValidationLocalBudget.Amount(8L*1024*1024,2,0,0),0);
+        if (starts != null) return;
+        require();
+        var reserved = resources.reserve(new ValidationLocalBudget.Amount(8L * 1024 * 1024, 2, 0, 0), 0);
         MemoryValidationSchedules.Writer created=null;
         try{
             coordinator=coordinators.get();var entry=coordinator.context();origin=new ValidationScheduleObservations.Origin(entry.node(),entry.boot(),entry.member(),entry.incarnation());
@@ -159,14 +163,7 @@ final class NativeValidationScheduler implements AutoCloseable {
                 return;
             }
             var operation = fire(due);
-            if (operation == null) return;
-            try {
-                preparations.execute(() -> runStage(due, operation));
-                handedOff = true;
-            } catch (RejectedExecutionException full) {
-                publish(due.entry(), due, ValidationScheduleObservations.State.FAILED,
-                        ValidationError.VALUE_LIMIT_EXCEEDED.code(), null);
-            }
+            handedOff = operation != null && enqueuePreparation(due, operation);
         } catch (TapstateException failed) {
             publish(due.entry().task, due.entry().revision, due.entry().next, due.at(),
                     ValidationScheduleObservations.State.FAILED, failed.code().code(), due.command(), null, 0, failed);
@@ -177,6 +174,16 @@ final class NativeValidationScheduler implements AutoCloseable {
         } finally {
             // The accepted preparation owns pending until its result is published.
             if (!handedOff) synchronized (this) { due.entry().pending = false; }
+        }
+    }
+    private boolean enqueuePreparation(Due due, ValidationOperation operation) {
+        try {
+            preparations.execute(() -> runStage(due, operation));
+            return true;
+        } catch (RejectedExecutionException full) {
+            publish(due.entry(), due, ValidationScheduleObservations.State.FAILED,
+                    ValidationError.VALUE_LIMIT_EXCEEDED.code(), null);
+            return false;
         }
     }
     private ValidationOperation fire(Due due) {

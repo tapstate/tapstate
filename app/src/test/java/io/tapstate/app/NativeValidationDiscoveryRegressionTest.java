@@ -3,10 +3,12 @@ package io.tapstate.app;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.probe.ValidationOperation;
+import io.tapstate.spi.store.ValidationScheduleObservations;
 import io.tapstate.spi.store.ValidationTaskStore;
 import io.tapstate.spi.store.ValidationReportAdmission;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
@@ -51,6 +53,109 @@ class NativeValidationDiscoveryRegressionTest {
 
             assertThat(entryCount(scheduler)).isEqualTo(128);
         }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {6, 31})
+    @org.junit.jupiter.api.Timeout(20)
+    void triggeredCountsKeepTheirDeadlineAndReleaseBothWorkers(int elapsed) throws Exception {
+        var due = Instant.parse("2026-11-19T00:01:00Z");
+        var now = new java.util.concurrent.atomic.AtomicReference<>(due.minusSeconds(1));
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var first = task("first", true);
+        var second = task("second", true);
+        var duplicate = task("duplicate", true);
+        var busy = task("busy", true);
+        var refused = task("refused", true);
+        var discovery = mock(ValidationTaskStore.class);
+        var current = mock(ValidationTaskStore.class);
+        var config = mock(MongoConfigurationDomain.class);
+        when(config.pollingValidationTasks(any())).thenReturn(discovery);
+        when(config.validationTasks(any())).thenReturn(current);
+        when(discovery.pipelines(null, 1)).thenReturn(List.of("flow"));
+        String after = null;
+        var saved = List.of(first, second, duplicate, busy, refused);
+        for (var snapshot : saved) {
+            var id = snapshot.task().taskId();
+            when(discovery.taskIds("flow", after, 1)).thenReturn(List.of(id));
+            when(discovery.read("flow", id)).thenReturn(Optional.of(snapshot));
+            when(current.read("flow", id)).thenReturn(Optional.of(snapshot));
+            after = id;
+        }
+        var failure = new io.tapstate.core.common.TapstateException(
+                ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "validation.metadataFrames"), null);
+        when(current.read("flow", "refused")).thenThrow(failure);
+        var coordinator = mock(NativeValidationStartCoordinator.class);
+        var context = new ValidationOperation.Context("cluster", "node", "boot", UUID.randomUUID(), UUID.randomUUID());
+        when(coordinator.context()).thenReturn(context);
+        when(coordinator.permissionOwnerLease(busy)).thenReturn(ValidationOperation.OwnerLease.LIVE);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var attempts = new CopyOnWriteArrayList<String>();
+        when(coordinator.startScheduled(any(), eq(due.plusSeconds(30)))).thenAnswer(call -> {
+            ValidationOperation op = call.getArgument(0);
+            attempts.add(op.task());
+            entered.countDown();
+            if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("preparation blocked");
+            var response = mock(ValidationOperation.Response.class);
+            when(response.value()).thenReturn(new ValidationOperation.Status(op, null, ValidationOperation.Outcome.BUSY,
+                    null, false, false, false, false, ValidationOperation.Drain.UNKNOWN, null, List.of()));
+            return response;
+        });
+        var facts = new MemoryValidationSchedules();
+        var view = facts.view(new ValidationScheduleObservations.Origin("node", "boot", context.member(), context.incarnation()));
+        try (var process = new ValidationMemberResources();
+                var member = process.bind("cluster", "node", "boot", 4, () -> {})) {
+            try (var scheduler = new NativeValidationScheduler(config, member, process, () -> coordinator,
+                    facts, clock, new ValidationScheduleCalculator(), () -> {})) {
+                for (int i = 0; i < saved.size(); i++) scan(scheduler);
+                // A peer acquired these permissions after discovery, before the trigger read.
+                markBorn(duplicate, due);
+                markBorn(busy, due.minusSeconds(60));
+                now.set(due);
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(scheduler, "sendDue");
+                try {
+                    assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                    // A refusal behind the queued count proves the trigger worker made progress.
+                    awaitState(view, refused, ValidationScheduleObservations.State.FAILED);
+                    assertThat(view.read(refused.task(), 1).orElseThrow().reason()).isEqualTo(failure.code().code());
+                    awaitState(view, busy, ValidationScheduleObservations.State.SKIPPED_BUSY);
+                    assertThat(view.read(duplicate.task(), 1).orElseThrow().lastDue()).isNull();
+                    assertThat(member.snapshot().metadataFrames()).isZero();
+                    assertThat(member.snapshot().processReserved().workers()).isEqualTo(2);
+                } finally {
+                    now.set(due.plusSeconds(elapsed));
+                    release.countDown();
+                }
+                awaitState(view, second, elapsed > 30 ? ValidationScheduleObservations.State.SKIPPED_LATE
+                        : ValidationScheduleObservations.State.SKIPPED_BUSY);
+                assertThat(view.read(second.task(), 1).orElseThrow().lastDue()).isEqualTo(due);
+                awaitState(view, first, ValidationScheduleObservations.State.SKIPPED_BUSY);
+            } finally {
+                release.countDown();
+            }
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> member.snapshot().processReserved().isEmpty());
+            assertThat(attempts).isEqualTo(elapsed > 30 ? List.of("first") : List.of("first", "second"));
+        }
+    }
+
+    private static void markBorn(ValidationTaskStore.Snapshot saved, Instant previous) {
+        var start = mock(ValidationReportAdmission.Start.class);
+        var command = NativeValidationScheduler.command(saved.task(), 1, previous);
+        when(start.sequence()).thenReturn(1L);
+        when(start.commandId()).thenReturn(command.toString());
+        var permission = new ValidationTaskStore.Permission(start, ValidationTaskStore.Phase.BORN);
+        var watermark = new ValidationTaskStore.ScheduledAdmission(1, previous, command, 1L);
+        var mode = new ValidationTaskStore.Mode(2, permission, watermark);
+        when(saved.full()).thenReturn(mode);
+    }
+
+    private static void awaitState(ValidationScheduleObservations view, ValidationTaskStore.Snapshot saved,
+                                   ValidationScheduleObservations.State expected) {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(view.read(saved.task(), 1).orElseThrow().state()).isEqualTo(expected));
     }
 
     private static NativeValidationScheduler scheduler(TreeMap<String, ValidationTaskStore.Snapshot> ids, Runnable beforeStart) {

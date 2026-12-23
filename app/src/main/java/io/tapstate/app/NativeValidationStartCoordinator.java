@@ -475,7 +475,10 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     private boolean reserveOwner(Entry entry, Verb verb, Lookup checked) {
         if(verb!=Verb.START)return false;
         if(!checked.eligible()){publish(entry,checked.refusal());return false;}
-        synchronized(entries){if(closed||entry.reservationAttempted)return false;entry.reservationAttempted=true;}
+        synchronized (entries) {
+            if (closed || entry.reservationAttempted) return false;
+            entry.reservationAttempted = true;
+        }
         // Count reservations can share the bounded owner path. ACTIVATE still carries the
         // original due time so CONFIG checks the schedule and watermark transactionally.
         var start = checked.manualStart();
