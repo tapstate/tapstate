@@ -1190,7 +1190,9 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return pipelineTerminalAnalytics(scope, expected, active).map(PipelineTerminalAnalytics::errorCode);
     }
 
-    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) {}
+    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode, String failurePhase, java.time.Instant startedRunningAt) {
+        public PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) { this(attempt, errorCode, "unknown", null); }
+    }
 
     public Optional<PipelineTerminalAnalytics> pipelineTerminalAnalytics(PipelineIntentScope scope,
             CheckpointDoc expected, Runnable active) {

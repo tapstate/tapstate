@@ -304,6 +304,14 @@ final class CloudProductOutcomes implements AutoCloseable {
         return Map.copyOf(params);
     }
 
+    // A delayed start result cannot establish the current identity grant.
+    static Map<String, Object> startResult(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant at) {
+        var parameters = new LinkedHashMap<>(taskAttempt(attempt, dimensions, at));
+        parameters.remove("analytics_actor_id");
+        if (at.isBefore(attempt.startedAt())) parameters.remove("duration_ms");
+        return Map.copyOf(parameters);
+    }
+
     void task(String event, PipelineRunAttempt attempt, Instant at,
             Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
         submit(event, attempt.attemptId().toString(), at, parameters, receipt);
@@ -323,14 +331,27 @@ final class CloudProductOutcomes implements AutoCloseable {
     private void submit(String event, String occurrence, Instant at, Supplier<Map<String, Object>> parameters,
             Consumer<Delivery> receipt) {
         if (!transportAllowed) return;
-        String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + event + "/" + occurrence)
-                .getBytes(StandardCharsets.UTF_8)).toString();
         try {
             sender.execute(() -> {
                 Delivery delivery = Delivery.RETRYABLE;
                 try {
-                    var body = new ClusterEventRequest().type("cluster.product." + event)
-                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(parameters.get());
+                    var payload = parameters.get();
+                    // Resolve the checkpoint's classification on the sender, never on the scheduler thread.
+                    String wireEvent = "pipeline_run_failed".equals(event) && "starting".equals(payload.get("failure_phase"))
+                            ? "pipeline_start_failed" : event;
+                    var wireOccurrence = "pipeline_start_failed".equals(wireEvent)
+                            ? payload.getOrDefault("attempt_id", occurrence).toString() : occurrence;
+                    // Keep the opaque occurrence ID stable for unchanged events emitted by mixed runtime versions.
+                    String keyNamespace = switch (wireEvent) {
+                        case "pipeline_run_start" -> "task_run_start";
+                        case "pipeline_run_completed" -> "task_run_success";
+                        case "pipeline_run_failed", "pipeline_start_failed" -> "task_run_failed";
+                        default -> wireEvent;
+                    };
+                    String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + keyNamespace + "/" + wireOccurrence)
+                            .getBytes(StandardCharsets.UTF_8)).toString();
+                    var body = new ClusterEventRequest().type("cluster.product." + wireEvent)
+                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(payload);
                     delivery = deliver(body, receipt != null);
                     if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {

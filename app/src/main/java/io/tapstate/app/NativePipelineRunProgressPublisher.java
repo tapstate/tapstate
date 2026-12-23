@@ -102,7 +102,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
-        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint, Map::of));
+        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint, () -> unknownPhase(checkpoint)));
     }
 
     @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
@@ -130,7 +130,8 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         outcomes.rejectedStart(intent.scope(), attempt, at, () -> {
             var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(code));
             parameters.put("failure_stage", "execution_start");
-            return CloudProductOutcomes.taskAttempt(attempt, parameters, at);
+            parameters.put("failure_phase", "starting");
+            return CloudProductOutcomes.startResult(attempt, parameters, at);
         });
     }
 
@@ -139,34 +140,64 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         if (failure != null) parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
         var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
         var attempt = intent.runAttempt();
-        return CloudProductOutcomes.taskAttempt(attempt == null || attempt.stoppedAfterFailure() ? null : attempt,
-                Map.copyOf(parameters), failedAt);
+        if (attempt == null || attempt.stoppedAfterFailure()) {
+            if (failedAt != null) parameters.put("failure_phase", "unknown");
+            return Map.copyOf(parameters);
+        }
+        if (failedAt == null) {
+            // Bounded completion itself proves startup. The collector will suppress this if already observed.
+            outcomes.startedRunning(intent.scope(), attempt, checkpoint.touchTime());
+            outcomes.activate(intent.scope(), checkpoint.touchTime(), () -> activationParameters(intent));
+        } else {
+            // Obtain the phase attached atomically to this exact terminal checkpoint, never from a later intent.
+            var recorded = cache.pipelineTerminalAnalytics(intent.scope(), checkpoint, active)
+                    .filter(value -> attempt.equals(value.attempt()));
+            String phase = recorded.map(MongoCacheDomain.PipelineTerminalAnalytics::failurePhase).orElse("unknown");
+            parameters.put("failure_phase", phase);
+            recorded.map(MongoCacheDomain.PipelineTerminalAnalytics::startedRunningAt)
+                    .ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
+            if (phase.equals("starting")) return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
+        }
+        return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
     }
 
     private Map<String, Object> replayedFailureParameters(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
         try {
             var persisted = cache.pipelineTerminalAnalytics(pipeline, checkpoint, active);
-            if (persisted.isEmpty()) return Map.of();
+            if (persisted.isEmpty()) return unknownPhase(checkpoint);
             var terminal = persisted.orElseThrow();
             var attempt = terminal.attempt();
             if (attempt != null) {
                 outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, Map.of(), null));
             }
             var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
-            return CloudProductOutcomes.taskAttempt(attempt, CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()), failedAt);
+            var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()));
+            if (attempt != null && terminal.startedRunningAt() != null) {
+                outcomes.startedRunning(pipeline, attempt, terminal.startedRunningAt());
+            } else if (attempt != null && failedAt == null) {
+                outcomes.startedRunning(pipeline, attempt, checkpoint.touchTime());
+            }
+            if (failedAt != null) parameters.put("failure_phase", terminal.failurePhase());
+            if (attempt != null && "starting".equals(terminal.failurePhase()) && failedAt != null)
+                return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
+            return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not verify the persisted task error code for analytics");
             if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
                 throw unavailable;
             }
-            return Map.of();
+            return unknownPhase(checkpoint);
         }
+    }
+
+    private static Map<String, Object> unknownPhase(CheckpointDoc checkpoint) {
+        return StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? Map.of("failure_phase", "unknown") : Map.of();
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
         switch (StateJson.parse(checkpoint.stateJson())) {
-            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime(), parameters);
-            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
+            case COMPLETED -> outcomes.terminal(pipeline, "pipeline_run_completed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
+            case FAILED -> outcomes.terminal(pipeline, "pipeline_run_failed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
             default -> { }
         }
     }
@@ -314,9 +345,19 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         // If the asynchronous startup write was dropped or failed, a subsequent fact can retry it.
         // The binding is only taken from the exact original claim and the transaction proves that claim.
         // A terminal observation records the prepared timestamps without reopening the execution or clearing its failure stage.
-        boolean written = store.update(start, NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3),
-                binding == null || terminal ? execution : Execution.BIND,
-                binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
+        var seed = NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3);
+        var mode = binding == null || terminal ? execution : Execution.BIND;
+        UnaryOperator<PipelineRunProgress> transition = binding == null ? change
+                : previous -> change.apply(binding.applyTo(previous, terminal));
+        var attempt = intent.runAttempt();
+        boolean written;
+        if (outcomes != null && activatedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
+            var first = store.confirmStartup(start, seed, mode, transition, attempt, activatedAt);
+            written = first.isPresent();
+            first.ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
+        } else {
+            written = store.update(start, seed, mode, transition);
+        }
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
         if (written && outcomes != null && activatedAt != null) {
             var parameters = activationParameters(intent);

@@ -8,7 +8,12 @@ import java.util.regex.Pattern;
 
 /** Telemetry correlation and optional consented actor identity for one accepted Pipeline Start. */
 public record PipelineRunAttempt(UUID operationId, UUID attemptId, int retryCount, Instant startedAt,
-        boolean stoppedAfterFailure, Dimensions dimensions, String analyticsActorId) {
+        boolean stoppedAfterFailure, Dimensions dimensions, String analyticsActorId, boolean tracksStartup) {
+    public PipelineRunAttempt(UUID operationId, UUID attemptId, int retryCount, Instant startedAt,
+            boolean stoppedAfterFailure, Dimensions dimensions, String analyticsActorId) {
+        this(operationId, attemptId, retryCount, startedAt, stoppedAfterFailure, dimensions, analyticsActorId, true);
+    }
+
     private static final Pattern OBJECT_ID = Pattern.compile("[0-9a-f]{24}");
 
     public record Dimensions(String sourceType, String connectorType, String pipelineType) {
@@ -52,7 +57,7 @@ public record PipelineRunAttempt(UUID operationId, UUID attemptId, int retryCoun
     }
 
     public PipelineRunAttempt afterFailedStop() {
-        return new PipelineRunAttempt(operationId, attemptId, retryCount, startedAt, true, dimensions, analyticsActorId);
+        return new PipelineRunAttempt(operationId, attemptId, retryCount, startedAt, true, dimensions, analyticsActorId, tracksStartup);
     }
 
     public static String sanitizeActorId(String value) {

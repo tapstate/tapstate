@@ -123,15 +123,15 @@ class CloudProductOutcomesTest {
             var scope = new PipelineIntentScope(settings.getClusterId(), 1, "cache", "private-pipeline", 1);
             var receipts = outcomes.pipelineReceipts();
             receipts.activate(scope, time);
-            receipts.terminal(scope, "task_run_success", 2, time);
-            receipts.terminal(scope, "task_run_failed", 3, time);
-            receipts.terminal(scope, "task_run_success", 4, time);
+            receipts.terminal(scope, "pipeline_run_completed", 2, time);
+            receipts.terminal(scope, "pipeline_run_failed", 3, time);
+            receipts.terminal(scope, "pipeline_run_completed", 4, time);
             var keys = new java.util.HashSet<String>();
             String previous = null;
             String previousEvent = null;
             for (String event : List.of("data_source_connection_success", "data_source_connection_success",
-                    "data_source_connection_failed", "data_source_connection_failed", "pipeline_created", "pipeline_activated", "task_run_success",
-                    "task_run_failed", "task_run_success")) {
+                    "data_source_connection_failed", "data_source_connection_failed", "pipeline_created", "pipeline_activated", "pipeline_run_completed",
+                    "pipeline_run_failed", "pipeline_run_completed")) {
                 String wire = received.poll(12, TimeUnit.SECONDS);
                 assertThat(wire).isNotNull().doesNotContain("private-", "test-token", settings.getClusterId());
                 var body = json.readTree(wire);
@@ -240,6 +240,39 @@ class CloudProductOutcomesTest {
             assertThat(failed.path("failure_stage").asText()).isEqualTo("artifact_write");
             assertThat(failed.path("duration_ms").asLong(-1)).isNotNegative();
             assertThat(succeeded.path("pipeline_type").asText()).isEqualTo("view");
+        } finally { server.stop(0); }
+    }
+
+    @Test void wireSeparatesStartFailureFromPostStartFailureAndRedactsDelayedStartIdentity() throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = recordingProductServer(requests);
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var first = io.tapstate.spi.store.PipelineRunAttempt.started(now.minusSeconds(1), null,
+                io.tapstate.spi.store.PipelineRunAttempt.Dimensions.EMPTY, "67f123456789abcdef012345");
+        var retry = io.tapstate.spi.store.PipelineRunAttempt.started(now, first,
+                first.dimensions(), first.analyticsActorId());
+        try {
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 16, Clock.fixed(now, ZoneOffset.UTC))) {
+                var receipts = outcomes.pipelineReceipts();
+                var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "private-pipeline", 1);
+                receipts.start(scope, first, () -> CloudProductOutcomes.taskAttempt(first, Map.of(), null));
+                receipts.terminal(scope, "pipeline_run_failed", 1, now,
+                        () -> CloudProductOutcomes.startResult(first, Map.of("failure_phase", "starting"), now));
+                receipts.start(scope, retry, () -> CloudProductOutcomes.taskAttempt(retry, Map.of(), null));
+                receipts.startedRunning(scope, retry, now.plusSeconds(1));
+                receipts.startedRunning(scope, retry, now.plusSeconds(2));
+                receipts.terminal(scope, "pipeline_run_failed", 2, now.plusSeconds(2),
+                        () -> CloudProductOutcomes.taskAttempt(retry, Map.of("failure_phase", "running"), now.plusSeconds(2)));
+            }
+            assertThat(requests).extracting(x -> x.path("type").asText()).containsExactly(
+                    "cluster.product.pipeline_run_start", "cluster.product.pipeline_start_failed",
+                    "cluster.product.pipeline_run_start", "cluster.product.pipeline_start_success", "cluster.product.pipeline_run_failed");
+            assertThat(requests.get(1).at("/payload/attempt_id").asText()).isEqualTo(first.attemptId().toString());
+            assertThat(requests.get(3).at("/payload/attempt_id").asText()).isEqualTo(retry.attemptId().toString());
+            assertThat(requests.get(3).at("/payload/duration_ms").asLong()).isEqualTo(1000);
+            assertThat(requests.get(1).at("/payload/analytics_actor_id").isMissingNode()).isTrue();
+            assertThat(requests.get(3).at("/payload/analytics_actor_id").isMissingNode()).isTrue();
         } finally { server.stop(0); }
     }
 

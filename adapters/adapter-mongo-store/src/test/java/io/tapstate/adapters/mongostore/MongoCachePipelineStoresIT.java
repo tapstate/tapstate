@@ -518,6 +518,36 @@ class MongoCachePipelineStoresIT {
         });
     }
 
+    @Test void startupProofIsStableForOneAttemptAndCannotArriveAfterItsFailure() {
+        withFixture(f -> {
+            var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(AT.minusSeconds(5), null);
+            var claims = f.domain().workloadClaims(BUSINESS);
+            var fence = WorkloadClaimFence.from(claims.advanceExecution(claims.read(KEY).orElseThrow().claim(),
+                    1, Set.of("node-a")).orElseThrow());
+            var state = f.domain().pipelineStates(SCOPE, fence, ACTIVE, attempt);
+            assertThat(state.compareAndSwap("orders", 0, "RUNNING", AT)).isInstanceOf(CasOutcome.Applied.class);
+            f.domain().preparePipelineRunProgress(BUSINESS, ACTIVE);
+            var progress = f.domain().pipelineRunProgress(SCOPE, fence, ACTIVE);
+            var seed = io.tapstate.core.lifecycle.PipelineRunProgress.empty("test-start");
+            var bind = MongoCachePipelineRunProgressStore.Execution.BIND;
+            var bound = MongoCachePipelineRunProgressStore.Execution.REQUIRE_BOUND;
+            assertThat(progress.update(4, seed, bind, x -> x)).isTrue();
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT)).contains(AT);
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(1))).contains(AT);
+            var failure = new ObservationFailure("test.failed", Map.of());
+            assertThat(state.fail("orders", 1, AT.plusSeconds(2), failure)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE))
+                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure.code(), "running", AT));
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(3))).isEmpty();
+
+            var retry = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(4), attempt);
+            var next = f.domain().pipelineStates(SCOPE, fence, ACTIVE, retry);
+            assertThat(next.fail("orders", 2, AT.plusSeconds(5), failure)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, next.read("orders").orElseThrow(), ACTIVE))
+                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(retry, failure.code(), "starting", null));
+        });
+    }
+
     @Test void aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution() {
         withFixture(f -> {
             var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(AT.minusSeconds(5), null);
@@ -542,7 +572,7 @@ class MongoCachePipelineStoresIT {
             assertThat(observations.read("orders")).contains(measured);
             assertThat(f.domain().pipelineTerminalFailureCode(SCOPE, failed, ACTIVE)).contains(cause.code());
             assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, failed, ACTIVE))
-                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, cause.code()));
+                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, cause.code(), "starting", null));
             assertCode(() -> original.fail("orders", 1, AT, stale), IoError.WORKLOAD_CLAIM_FENCED);
 
             // An older writer advances the checkpoint without clearing the new optional field.

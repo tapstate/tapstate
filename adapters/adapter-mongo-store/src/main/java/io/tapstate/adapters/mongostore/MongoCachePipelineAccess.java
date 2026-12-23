@@ -127,8 +127,14 @@ final class MongoCachePipelineAccess {
             var claim = requirePreparedClaim(session, true);
             var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
             var failure = actual == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
-            return attempt == null && failure == null ? Optional.empty()
-                    : Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure == null ? null : failure.code()));
+            if (attempt == null && failure == null) return Optional.empty();
+            var terminal = attempt == null ? null : state.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class);
+            String phase = terminal != null && terminal.get("failurePhase") instanceof String p
+                    && (p.equals("running") || p.equals("starting")) ? p : "unknown";
+            var runningAt = terminal != null && terminal.get("startedRunningMillis") instanceof Long millis
+                    ? java.time.Instant.ofEpochMilli(millis) : null;
+            return Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt,
+                    failure == null ? null : failure.code(), phase, runningAt));
         });
     }
 

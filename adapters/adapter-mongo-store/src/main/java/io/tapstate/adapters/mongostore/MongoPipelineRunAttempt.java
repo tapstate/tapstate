@@ -22,6 +22,7 @@ final class MongoPipelineRunAttempt {
                 .append("retryCount", attempt.retryCount())
                 .append("startedAt", attempt.startedAt().toEpochMilli())
                 .append("stoppedAfterFailure", attempt.stoppedAfterFailure())
+                .append("tracksStartup", attempt.tracksStartup())
                 .append("sourceType", attempt.dimensions().sourceType())
                 .append("connectorType", attempt.dimensions().connectorType())
                 .append("pipelineType", attempt.dimensions().pipelineType());
@@ -66,7 +67,7 @@ final class MongoPipelineRunAttempt {
                     Instant.ofEpochMilli(startedAt), attempt.getBoolean("stoppedAfterFailure"),
                     new PipelineRunAttempt.Dimensions(category(attempt.get("sourceType")), category(attempt.get("connectorType")),
                             category(attempt.get("pipelineType"))),
-                    actorId(attempt.get("analyticsActorId")));
+                    actorId(attempt.get("analyticsActorId")), Boolean.TRUE.equals(attempt.get("tracksStartup")));
         } catch (IllegalArgumentException | NullPointerException | ClassCastException malformed) {
             return null;
         }
@@ -79,6 +80,15 @@ final class MongoPipelineRunAttempt {
     private static String category(Object stored) {
         return stored instanceof String value && value.length() <= 32 && CATEGORY.matcher(value).matches() ? value : null;
     }
+    // Only the scoped progress writer may set this fact. It belongs to an attempt, not a pipeline lifetime.
+    static final String START_PROOF = "analyticsEngineRunning";
+    static Instant confirmedAt(Document state, PipelineRunAttempt attempt) {
+        if (attempt == null || !(state.get(START_PROOF) instanceof Document proof)
+                || !attempt.attemptId().toString().equals(proof.get("attemptId"))
+                || !(proof.get("observedMillis") instanceof Long millis)) return null;
+        return Instant.ofEpochMilli(millis);
+    }
+
     static Document terminal(PipelineRunAttempt attempt, long epoch, WorkloadClaimFence claim) {
         return new Document(FIELD, document(attempt)).append("epoch", epoch)
                 .append("claimGeneration", claim.claimGeneration()).append("executionGeneration", claim.executionGeneration());

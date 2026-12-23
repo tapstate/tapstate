@@ -45,12 +45,18 @@ final class PipelineOutcomeReceipts {
 
     void start(PipelineIntentScope scope, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.task("task_run_start", attempt, attempt.startedAt(), parameters);
+        if (history != null) history.task("pipeline_run_start", attempt, attempt.startedAt(), parameters);
+    }
+
+    void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at) {
+        var history = history(scope);
+        if (history != null) history.task("pipeline_start_success", attempt, at,
+                () -> CloudProductOutcomes.startResult(attempt, Map.of(), at));
     }
 
     void rejectedStart(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.task("task_run_failed", attempt, at, parameters);
+        if (history != null) history.task("pipeline_start_failed", attempt, at, parameters);
     }
 
     void retain(Set<String> pipelineIds) {

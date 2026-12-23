@@ -316,8 +316,13 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
             boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
             if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
-                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD,
-                        MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim()));
+                var confirmed = MongoPipelineRunAttempt.confirmedAt(current, runAttempt);
+                // Completion is proof the bounded job ran, even if its transient RUNNING edge was missed.
+                if (confirmed == null && completed) confirmed = touchTime;
+                var terminal = MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim())
+                        .append("failurePhase", confirmed != null ? "running" : runAttempt.tracksStartup() ? "starting" : "unknown");
+                if (confirmed != null) terminal.append("startedRunningMillis", confirmed.toEpochMilli());
+                values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, terminal);
             } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
                 values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
             }
