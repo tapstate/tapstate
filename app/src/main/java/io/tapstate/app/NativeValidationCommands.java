@@ -7,6 +7,7 @@ import static io.tapstate.app.ValidationOwnerRouter.*;
 
 /** Member-local command assembly. Original reservations are required; status/stop never reconstruct execution. */
 final class NativeValidationCommands implements Commands {
+    static final String RELEASED = "validation.resources-released";
     private final NativeValidationOwnerReservations owners;
     private final NativeValidationRuns runs;
     private final HazelcastInstance member;
@@ -33,13 +34,18 @@ final class NativeValidationCommands implements Commands {
         if(start==null){
             var pending=owners.pending(command.request(),command.owner(),command.action()==Action.STOP).orElse(null);
             if(pending!=null)return pending(command,pending);
-            return commandUnavailable(command,Outcome.REJECTED,null);
+            return missingOriginal(command);
         }
         if(command.action()==Action.STOP)runs.stop(start.run());
         var status=runs.read(start.run());
         String code=NativeValidationReportFailure.code(status.failure());
         return new CommandReply(Outcome.ACCEPTED,command,status.state().name(),status.admitted(),status.waiting(),status.controlUnknown(),status.retired(),status.drained(),code,runs.tables(start.run()),
                 status.retired() && status.state()==io.tapstate.core.validation.ValidationRunState.STOPPED ? runs.stopReason(start.run()) : null);
+    }
+    private CommandReply missingOriginal(Command command) {
+        // Only an owner that has checked its process-wide allocations can attest to release.
+        boolean released = command.action() == Action.STATUS && !process.hasOutstandingRun(command);
+        return commandUnavailable(command, Outcome.REJECTED, released ? RELEASED : null);
     }
     private static CommandReply pending(Command command,NativeValidationOwnerReservations.Pending value){
         return new CommandReply(Outcome.ACCEPTED,command,value.terminal()==null?(value.stopped()?"STOPPED":"STARTING"):value.terminal().name(),

@@ -108,6 +108,7 @@ public interface ValidationReports {
         public Cleanup{if(removed<0||retained<0)throw invalid("report.cleanup");}
     }
     Page<Summary> history(String pipelineId,String taskId,ValidationMode mode,Paging page);
+    default Map<String,Summary> latestSummaries(String pipelineId,java.util.Collection<String> taskIds,ValidationMode mode){return Map.of();}
     Optional<Snapshot> find(Reference reference);
     Page<RootSummary> roots(Reference reference,Paging page);
     Optional<RootDetail> root(Reference reference,String rootHash);
