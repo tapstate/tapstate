@@ -15,9 +15,17 @@ import java.util.concurrent.TimeUnit;
 import static org.mockito.Mockito.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ValidationMonitorTest {
+    private final ValidationMemberResources resources = new ValidationMemberResources();
+
+    @AfterEach void closeWorkers() {
+        resources.close();
+        resources.awaitStopped(System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+    }
+
     private static final Instant NOW = Instant.parse("2026-01-01T10:00:00Z");
 
     @Test void unchangedTotalsAreSpecificToBothDirectionsAndOneExecution() {
@@ -153,11 +161,7 @@ class ValidationMonitorTest {
             var stop = new java.util.concurrent.atomic.AtomicBoolean();
             when(f.engine.captureRun("copy")).thenAnswer(invocation -> {
                 entered.countDown();
-                try {
-                    released.await();
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
+                awaitInvocation(released);
                 return Optional.empty();
             });
             try (var pool = Executors.newSingleThreadExecutor()) {
@@ -180,8 +184,71 @@ class ValidationMonitorTest {
         }
     }
 
-    private static final class MonitorFixture {
-        final ValidationMonitor.Reads reads = new ValidationMonitor.Reads();
+    @Test void stalledCallsHaveNoBacklogAndDoNotConsumeCheckOrCleanupWorkers() throws Exception {
+        var release = new CountDownLatch(1);
+        var exited = new CountDownLatch(4);
+        try (var checks = Executors.newSingleThreadExecutor()) {
+            try {
+                for (int i = 0; i < 4; i++) {
+                    var reads = new ValidationMonitor.Reads(resources::executeMonitor);
+                    var entered = new CountDownLatch(1);
+                    var result = checks.submit(() -> reads.capture(() -> {
+                        entered.countDown();
+                        awaitInvocation(release);
+                        exited.countDown();
+                        return null;
+                    }));
+                    assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                    reads.cancel();
+                    assertThat(result.get(2, TimeUnit.SECONDS)).isNull();
+                    assertThat(reads.capture(() -> { throw new AssertionError(); })).isNull();
+                }
+                var extra = new ValidationMonitor.Reads(resources::executeMonitor);
+                var refused = checks.submit(() -> extra.capture(() -> { throw new AssertionError("unexpected extra read"); }));
+                assertThat(refused.get(2, TimeUnit.SECONDS)).isNull();
+                assertThat(exited.getCount()).isEqualTo(4);
+                resources.cleanup(() -> {}).toCompletableFuture().get(2, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+                assertThat(exited.await(3, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test void evenWithoutCancellationAnUnresponsiveInvocationCannotHoldTheCheck() throws Exception {
+        var release = new CountDownLatch(1);
+        var entered = new CountDownLatch(1);
+        var reads = new ValidationMonitor.Reads(resources::executeMonitor);
+        try (var checks = Executors.newSingleThreadExecutor()) {
+            var result = checks.submit(() -> reads.capture(() -> {
+                entered.countDown();
+                awaitInvocation(release);
+                return sample(1, 1, 1, NOW);
+            }));
+            try {
+                assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(result.get(10, TimeUnit.SECONDS)).isNull();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    // A member invocation restores interrupts only after the response arrives.
+    private static void awaitInvocation(CountDownLatch released) {
+        boolean interrupted = false;
+        while (released.getCount() != 0) {
+            try {
+                released.await();
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    private final class MonitorFixture {
+        final ValidationMonitor.Reads reads = new ValidationMonitor.Reads(resources::executeMonitor);
         final Engine engine = mock(Engine.class);
         final Engine.Run run = mock(Engine.Run.class);
         final ValidationPipelineInitials initials = mock(ValidationPipelineInitials.class);

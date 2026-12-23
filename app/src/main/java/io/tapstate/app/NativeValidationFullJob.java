@@ -115,7 +115,7 @@ final class NativeValidationFullJob implements ValidationRunLifecycle.Activation
         @SuppressWarnings("java:S3077")
         volatile ValidationLocalBudget.Reservation planLease;
         volatile boolean workerOutstanding,finished,cleanupExited;
-        private final ValidationMonitor.Reads monitorReads = new ValidationMonitor.Reads();
+        private final ValidationMonitor.Reads monitorReads = new ValidationMonitor.Reads(process::executeMonitor);
         private long checkedRoots;
         private boolean differences;
         private final java.util.Set<String> failedMappings = java.util.concurrent.ConcurrentHashMap.newKeySet();

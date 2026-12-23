@@ -18,6 +18,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 
 /** Optional pipeline evidence. No validation read depends on monitor availability. */
@@ -51,31 +58,39 @@ final class ValidationMonitor {
         return ViewDeliveryHistory.Selection.of(pipeline, source, target).definition();
     }
 
-    /** One registration per full scan. Cancellation never interrupts the comparison or a reused executor thread. */
+    /** Only the optional sample may outlive cancellation. It owns no validation reader or budget lease. */
     static final class Reads {
-        private Thread reader;
+        private final Executor executor;
+        private FutureTask<Sample> active;
         private boolean cancelled;
+
+        Reads(Executor executor) { this.executor = executor; }
 
         synchronized void cancel() {
             cancelled = true;
-            if (reader != null) reader.interrupt();
+            if (active != null) active.cancel(true);
         }
 
         Sample capture(java.util.function.Supplier<Sample> operation) {
+            var task = new FutureTask<>(operation::get);
             synchronized (this) {
                 if (cancelled || Thread.currentThread().isInterrupted()) return null;
-                reader = Thread.currentThread();
+                active = task;
             }
             try {
-                var result = operation.get();
-                synchronized (this) {
-                    return cancelled ? null : result;
-                }
+                executor.execute(task);
+                return task.get(SCRAPE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (CancellationException | TimeoutException | RejectedExecutionException unavailable) {
+                return null;
+            } catch (ExecutionException failed) {
+                if (failed.getCause() instanceof Error fatal) throw fatal;
+                return null;
             } finally {
-                synchronized (this) {
-                    reader = null;
-                    if (cancelled) Thread.interrupted();
-                }
+                task.cancel(true);
+                synchronized (this) { active = null; }
             }
         }
     }
@@ -91,7 +106,8 @@ final class ValidationMonitor {
         if (revision == null) return null;
         var serve = (ServeBlock.Inline) pipeline.serve();
         String output = PipelineDagBuilder.serveVertex(serve.sync().getFirst(), 0);
-        var first = reads.capture(() -> read(pipeline.id(), output, revision));
+        String pipelineId = pipeline.id();
+        var first = reads.capture(() -> read(pipelineId, output, revision));
         if (first == null) return null;
         var observation = new Observation(pipeline.id(), output, revision, first, clock.instant(), reads);
         return observation.until(observation.from.plus(BEFORE), guard) == null ? null : observation;
