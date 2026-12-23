@@ -4244,6 +4244,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ValidationMultiTaskApiIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Real-connector REST witness covering multi-task validation listing, stale revision conflict, schedule disable on close, and includeClosed filtering."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ViewEventAgeIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aStoppedPublisherCannotLeaveTheLastSampleDisplayedAsCurrent"
