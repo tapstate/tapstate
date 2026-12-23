@@ -865,7 +865,7 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     }
 
     static boolean protectsCurrentFull(Document task, Start start) {
-        return start.run().mode() == ValidationMode.FULL && !Boolean.TRUE.equals(task.get("closed"))
+        return start.run().mode() == ValidationMode.FULL && !Boolean.TRUE.equals(task.get(MongoValidationTerminalFields.CLOSED))
                 && matching(mode(task, ValidationMode.FULL), start) != null;
     }
 

@@ -24,11 +24,12 @@ import org.bson.io.BasicOutputBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Function;
+import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.REPORTLESS_DRAINED_AT;
+import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.RETIRED;
 
 /** CACHE-only validation control. Normal operations require an original jointly prepared claim/control. */
 final class MongoValidationControlStore implements ValidationControlStore,ValidationRunHistory {
     static final int MAX_ACTIVE_RUNS = 128;
-    private static final String REPORTLESS_DRAINED_AT = "reportlessDrainedAt";
     private static final String HANDOFF_REQUIRED = "successHandoffRequired";
     static final long MAX_RETAINED_RUNS = 4096;
     private static final int MAX_CONTROL_BYTES = 1024 * 1024;
@@ -210,7 +211,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
     }
 
     private static Status status(Document row, Run run) {
-        return new Status(run, state(row), row.getBoolean("retired"), endedAt(row), stopReason(row));
+        return new Status(run, state(row), row.getBoolean(RETIRED), endedAt(row), stopReason(row));
     }
 
     @Override public Mutation recordReportlessDrain(Status known, java.time.Instant drainedAt) {
@@ -562,11 +563,20 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             if (evidence.terminal() != known.state() || !Objects.equals(evidence.endedAt(), known.endedAt())) return Mutation.STALE;
             validation.settleSuccessHandoff(original.admission(), scope, evidence);
         }
-        var result=transaction(command.authority(),false,session->{
+        var result = expireRetirement(command, full && evidence.terminal() == null);
+        if (!validation.closedWithoutReport(original.admission())) throw fenced();
+        return result;
+    }
+
+    private Mutation expireRetirement(Expiration command, boolean missingEvidence) {
+        var known = command.original();
+        var original = known.run();
+        return transaction(command.authority(), false, session -> {
             var control=control(session,command.authority().pipelineId());var row=row(session,original,false);
             if(row==null)return Mutation.ALREADY_APPLIED;
-            if (full && evidence.terminal() == null) return Mutation.STALE;
-            if(!Boolean.TRUE.equals(row.getBoolean("retired"))||state(row)!=known.state()||!Objects.equals(endedAt(row),known.endedAt()))return Mutation.STALE;
+            if (missingEvidence) return Mutation.STALE;
+            if (!row.getBoolean(RETIRED) || state(row) != known.state() || !Objects.equals(endedAt(row), known.endedAt()))
+                return Mutation.STALE;
             if(slots(control).containsValue(runId(original)))throw unreadable("expired-run-slot");
             long retained=control.getLong("retainedRuns");if(retained<1)throw unreadable("retained-run-count");
             var exact=new Document("_id",runId(original)).append("identity",row.get("identity")).append("admission",row.get("admission"))
@@ -574,7 +584,6 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             if(rows.deleteOne(session,exact).getDeletedCount()!=1)throw unreadable("expired-run-fence");
             control.put("retainedRuns",retained-1);writeControl(session,control);return Mutation.APPLIED;
         });
-        if(!validation.closedWithoutReport(original.admission()))throw fenced();return result;
     }
 
     @Override public Mutation terminateLostOwner(LostOwner command) {

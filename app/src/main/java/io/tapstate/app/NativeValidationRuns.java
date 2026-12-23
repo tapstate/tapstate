@@ -242,6 +242,10 @@ final class NativeValidationRuns implements AutoCloseable {
                     NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor),reservation.generatedRootIds,drainedAt));
             if(answer==ValidationReports.Mirror.CLOSED_OR_EXPIRED){settleReport();return;}
             if(!state.drained())return;
+            retainHistory(start);
+            settleReport();
+        }
+        private void retainHistory(ValidationReportAdmission.Start start) {
             var saved=reservation.retainedTask().orElse(null);
             if(saved!=null&&saved.task().equals(start.task())&&!saved.closed()){
                 var pending=new ArrayList<ValidationControlStore.Status>();
@@ -252,7 +256,6 @@ final class NativeValidationRuns implements AutoCloseable {
                 int keep=original.identity().mode()==ValidationMode.FULL?saved.settings().full().historyLimit():saved.settings().incremental().historyLimit();
                 reports.retain(new ValidationReports.Retention(start.task(),original.identity().mode(),keep,pending));
             }
-            settleReport();
         }
         private void settleWithoutReport() {
             // Expired reports and refused admissions are not evidence of a reportless execution.

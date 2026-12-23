@@ -106,6 +106,7 @@ class MongoValidationRunHistoryIT {
             rows.updateOne(id, new Document("$set", new Document("retired", "true")));
             assertUnreadableReceipt(history, node, start);
             rows.updateOne(id, new Document("$set", new Document("retired", true)));
+            verifyReceiptFence(history, node, control, known, rows, id, now);
             var next = f.reserve(f.read(create.task()), "next");
             assertThat(history.reportlessDrained(node, start)).isTrue();
             assertThat(history.reportlessDrained(node, next.start())).isFalse();
@@ -114,6 +115,24 @@ class MongoValidationRunHistoryIT {
             assertThat(next.access().control().expire(successor)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
             assertThat(history.reportlessDrained(node, start)).isFalse();
         }
+    }
+
+    private static void verifyReceiptFence(ValidationRunHistory history, WorkloadClaimFence node,
+            ValidationControlStore control, ValidationControlStore.Status known,
+            com.mongodb.client.MongoCollection<Document> rows, Document id, Instant now) {
+        var start = known.run().admission();
+        var other = new ValidationReportAdmission.Start(start.task(), start.configurationRevision(), start.sequence(),
+                UUID.randomUUID().toString(), start.run());
+        assertThat(history.reportlessDrained(node, other)).isFalse();
+        var pending = new ValidationControlStore.Status(known.run(), known.state(), false, known.endedAt());
+        var legacy = new ValidationControlStore.Status(known.run(), known.state(), true);
+        assertThat(control.recordReportlessDrain(pending, now)).isEqualTo(ValidationControlStore.Mutation.STALE);
+        assertThat(control.recordReportlessDrain(legacy, now)).isEqualTo(ValidationControlStore.Mutation.STALE);
+        for (Object corrupt : List.of(1L, "invalid")) {
+            rows.updateOne(id, new Document("$set", new Document("reportlessDrainedAt", corrupt)));
+            assertUnreadableReceipt(history, node, start);
+        }
+        rows.updateOne(id, new Document("$set", new Document("reportlessDrainedAt", now.toString())));
     }
 
     private static void assertUnreadableReceipt(ValidationRunHistory history, WorkloadClaimFence node,

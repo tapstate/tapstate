@@ -24,11 +24,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.List;
 import java.util.ArrayList;
+import static io.tapstate.adapters.mongostore.MongoValidationTerminalFields.DRAINED_AT;
 
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
     private static final String STOP_REASON = "stopReason";
-    private static final String DRAINED_AT = "drainedAt";
     private static final String REPORT_TASK = "report.task";
     private static final String REPORT_BSON_SIZE = "report-bson-size";
     static final long MAX_REPORT_BYTES = 64L * 1024 * 1024;
@@ -367,7 +367,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             var metadata = terminal(row);
             var known = pending.get(reference(current));
             if (metadata == null && known == null) return;
-            var state = metadata == null ? known.state() : ValidationRunState.valueOf(metadata.getString("state"));
+            var state = metadata == null ? known.state() : ValidationRunState.valueOf(metadata.getString(MongoValidationTerminalFields.STATE));
             if (ValidationReports.supportsDrain(state, current.run().mode())) rows.addFirst(rows.remove(i));
             return;
         }
