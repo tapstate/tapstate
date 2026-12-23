@@ -56,19 +56,24 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     NativeValidationStartCoordinator(HazelcastInstance member,MongoConfigurationDomain configuration,ValidationOwnerRouter router,
             ValidationMemberResources.Member resources,ValidationMemberResources process,Runnable active,Duration ioTimeout,
             java.time.Clock clock,java.util.function.Function<ValidationOwner, OwnerLease> observeOwner){
-        this(member, configuration, router, resources, process, active, ioTimeout, clock, observeOwner,
-                NativeValidationScheduler.ADMISSION_WINDOW);
+        this(member, configuration, router, resources, process, active,
+                new StartPolicy(ioTimeout, clock, observeOwner, NativeValidationScheduler.ADMISSION_WINDOW));
     }
+
+    record StartPolicy(Duration ioTimeout, java.time.Clock clock,
+            java.util.function.Function<ValidationOwner, OwnerLease> observeOwner, Duration preparationTimeout) {}
+
     NativeValidationStartCoordinator(HazelcastInstance member, MongoConfigurationDomain configuration,
             ValidationOwnerRouter router, ValidationMemberResources.Member resources, ValidationMemberResources process,
-            Runnable active, Duration ioTimeout, java.time.Clock clock,
-            java.util.function.Function<ValidationOwner, OwnerLease> observeOwner, Duration preparationTimeout) {
-        this.observeOwner=Objects.requireNonNull(observeOwner);
+            Runnable active, StartPolicy policy) {
+        this.observeOwner = Objects.requireNonNull(policy.observeOwner());
+        var ioTimeout = policy.ioTimeout();
+        var preparationTimeout = policy.preparationTimeout();
         if (preparationTimeout.isNegative() || preparationTimeout.isZero()
                 || preparationTimeout.compareTo(NativeValidationScheduler.ADMISSION_WINDOW) > 0)
             throw invalid("entry.preparationTimeout");
         preparationTimeoutNanos = preparationTimeout.toNanos();
-        this.clock=Objects.requireNonNull(clock);
+        this.clock=Objects.requireNonNull(policy.clock());
         if(ioTimeout==null||ioTimeout.isZero()||ioTimeout.isNegative()||ioTimeout.compareTo(Duration.ofSeconds(30))>0)throw invalid("entry.ioTimeout");
         ioTimeoutNanos=ioTimeout.toNanos();
         this.member=Objects.requireNonNull(member);this.configuration=Objects.requireNonNull(configuration);this.router=Objects.requireNonNull(router);
@@ -426,67 +431,89 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     private void advance(Entry entry,Verb verb,ResponseScope scheduled){
         try{
             require();entry.body.require();
-            if(expired(entry)){
-                if (scheduled != null && entry.owner == null) scheduled.skippedLate = true;
-                publish(entry,entry.owner==null?status(entry.original,Outcome.REJECTED,ValidationError.EXECUTION_CANCELLED.code()):
-                        project(entry.original,router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,request(entry.original),entry.owner),entry.receiver)));
+            if (expired(entry)) {
+                expireBeforeLookup(entry, scheduled);
                 return;
             }
-            var checked=lookup(entry.original);
-            if(checked.known()!=null){
-                final Verb action;
-                synchronized(entries){
-                    if(closed)return;
-                    var owner=checked.known().start().run().owner();
-                    if(entry.owner!=null&&!entry.owner.equals(owner))throw invalid("entry.originalOwnerChanged");
-                    entry.owner=owner;action=entry.stop?Verb.STOP:verb;
-                }
-                require();entry.body.require();publish(entry,original(entry.original,action,checked.known()));return;
+            var checked = lookup(entry.original);
+            if (checked.known() != null) {
+                advanceKnown(entry, verb, checked.known());
+                return;
             }
             synchronized(entries){
                 if(entry.stop&&!entry.reservationAttempted){entry.observed=status(entry.original,Outcome.REJECTED,ValidationError.EXECUTION_CANCELLED.code());return;}
             }
-            if(entry.owner==null){
-                if(verb!=Verb.START)return;
-                if(!checked.eligible()){publish(entry,checked.refusal());return;}
-                synchronized(entries){if(closed||entry.reservationAttempted)return;entry.reservationAttempted=true;}
-                // Count reservations can share the bounded owner path. ACTIVATE still carries the
-                // original due time so CONFIG checks the schedule and watermark transactionally.
-                var start = checked.manualStart();
-                if (entry.latest != null && start != ManualStart.COUNT) start = ManualStart.NONE;
-                var request = request(entry.original);
-                var attempt = entry.latest != null || start == ManualStart.COUNT
-                        ? router.reserveAttempt(request, start, preparationTimeoutNanos)
-                        : router.reserveAttempt(request, start);
-                var reply = attempt.reply();
-                synchronized(entries){
-                    if(attempt.dispatched())entry.receiver=attempt.receiver();
-                    // These router outcomes positively exclude a retained original allocation.
-                    entry.unsubmitted=!attempt.dispatched()||reply.outcome()==ValidationOwnerRouter.Outcome.CAPACITY
-                            ||reply.outcome()==ValidationOwnerRouter.Outcome.REDIRECT;
-                }
-                require();entry.body.require();
-                if(reply.outcome()!=ValidationOwnerRouter.Outcome.ACCEPTED){publish(entry,status(entry.original,outcome(reply.outcome()),reply.reasonCode()));return;}
-                var receiver=reply.receiver();
-                synchronized(entries){entry.owner=new ValidationOwner(context.cluster(),entry.original.pipeline(),receiver.node(),receiver.boot(),
-                        reply.claimGeneration(),reply.executionGeneration(),reply.topologyRevision());}
-            }
-            require();entry.body.require();
-            if (expired(entry)) {
-                router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,
-                        request(entry.original), entry.owner), entry.receiver);
-                if (scheduled != null) scheduled.skippedLate = true;
-                publish(entry, status(entry.original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code()));
-                return;
-            }
-            boolean stop;synchronized(entries){if(closed)return;stop=entry.stop;}
-            var command=ValidationOwnerRouter.Command.of(stop?ValidationOwnerRouter.Action.STOP:verb==Verb.READ?ValidationOwnerRouter.Action.STATUS:ValidationOwnerRouter.Action.ACTIVATE,request(entry.original),entry.owner);
-            if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minus(NativeValidationScheduler.ADMISSION_WINDOW));
-            publish(entry,project(entry.original,router.command(command,entry.receiver)));
+            if (entry.owner == null && !reserveOwner(entry, verb, checked)) return;
+            commandOwner(entry, verb, scheduled);
         }catch(TapstateException refused){publish(entry,status(entry.original,Outcome.UNKNOWN,refused.code().code()));}
         catch(RuntimeException|Error defect){publish(entry,status(entry.original,Outcome.UNKNOWN,null));throw defect;}
         finally{synchronized(entries){entry.inFlight=false;entry.body=null;}}
     }
+
+    private void expireBeforeLookup(Entry entry, ResponseScope scheduled) {
+        if (entry.owner == null) {
+            if (scheduled != null) scheduled.skippedLate = true;
+            publish(entry, status(entry.original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code()));
+            return;
+        }
+        var cancel = ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,
+                request(entry.original), entry.owner);
+        publish(entry, project(entry.original, router.command(cancel, entry.receiver)));
+    }
+
+    private void advanceKnown(Entry entry, Verb verb, Known known) {
+        final Verb action;
+        synchronized(entries){
+            if(closed)return;
+            var owner=known.start().run().owner();
+            if(entry.owner!=null&&!entry.owner.equals(owner))throw invalid("entry.originalOwnerChanged");
+            entry.owner=owner;action=entry.stop?Verb.STOP:verb;
+        }
+        require();entry.body.require();publish(entry,original(entry.original,action,known));
+    }
+
+    private boolean reserveOwner(Entry entry, Verb verb, Lookup checked) {
+        if(verb!=Verb.START)return false;
+        if(!checked.eligible()){publish(entry,checked.refusal());return false;}
+        synchronized(entries){if(closed||entry.reservationAttempted)return false;entry.reservationAttempted=true;}
+        // Count reservations can share the bounded owner path. ACTIVATE still carries the
+        // original due time so CONFIG checks the schedule and watermark transactionally.
+        var start = checked.manualStart();
+        if (entry.latest != null && start != ManualStart.COUNT) start = ManualStart.NONE;
+        var request = request(entry.original);
+        var attempt = entry.latest != null || start == ManualStart.COUNT
+                ? router.reserveAttempt(request, start, preparationTimeoutNanos)
+                : router.reserveAttempt(request, start);
+        var reply = attempt.reply();
+        synchronized(entries){
+            if(attempt.dispatched())entry.receiver=attempt.receiver();
+            // These router outcomes positively exclude a retained original allocation.
+            entry.unsubmitted=!attempt.dispatched()||reply.outcome()==ValidationOwnerRouter.Outcome.CAPACITY
+                    ||reply.outcome()==ValidationOwnerRouter.Outcome.REDIRECT;
+        }
+        require();entry.body.require();
+        if(reply.outcome()!=ValidationOwnerRouter.Outcome.ACCEPTED){publish(entry,status(entry.original,outcome(reply.outcome()),reply.reasonCode()));return false;}
+        var receiver=reply.receiver();
+        synchronized(entries){entry.owner=new ValidationOwner(context.cluster(),entry.original.pipeline(),receiver.node(),receiver.boot(),
+                reply.claimGeneration(),reply.executionGeneration(),reply.topologyRevision());}
+        return true;
+    }
+
+    private void commandOwner(Entry entry, Verb verb, ResponseScope scheduled) {
+        require();entry.body.require();
+        if (expired(entry)) {
+            router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,
+                    request(entry.original), entry.owner), entry.receiver);
+            if (scheduled != null) scheduled.skippedLate = true;
+            publish(entry, status(entry.original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code()));
+            return;
+        }
+        boolean stop;synchronized(entries){if(closed)return;stop=entry.stop;}
+        var command=ValidationOwnerRouter.Command.of(stop?ValidationOwnerRouter.Action.STOP:verb==Verb.READ?ValidationOwnerRouter.Action.STATUS:ValidationOwnerRouter.Action.ACTIVATE,request(entry.original),entry.owner);
+        if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minus(NativeValidationScheduler.ADMISSION_WINDOW));
+        publish(entry,project(entry.original,router.command(command,entry.receiver)));
+    }
+
     private boolean expired(Entry entry){return !entry.stop&&entry.latest!=null&&clock.instant().isAfter(entry.latest);}
     private void publish(Entry entry,Status result){synchronized(entries){entry.observed=compact(result);entry.completed|=completed(result);}}
     private static boolean completed(Status result){return result.outcome()==Outcome.ACCEPTED&&result.admitted()&&result.retired()

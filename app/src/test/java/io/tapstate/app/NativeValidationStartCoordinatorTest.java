@@ -349,7 +349,7 @@ class NativeValidationStartCoordinatorTest {
                 return Optional.of(snapshot("flow","task"));
             });
             try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{},
-                    Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(100))){
+                    new NativeValidationStartCoordinator.StartPolicy(Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(100)))){
                 var op=operation(coordinator.context());var answer=caller.submit(()->{
                     try(var response=coordinator.startScheduled(op,java.time.Instant.now().plusSeconds(30))){return response.value();}
                 });
@@ -485,9 +485,9 @@ class NativeValidationStartCoordinatorTest {
                     return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,false,false,false,false,null);});
             }
             try(var a=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,aResources,process,()->{},
-                    Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(150));
+                    new NativeValidationStartCoordinator.StartPolicy(Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(150)));
                     var b=new NativeValidationStartCoordinator(routing.b,configuration,routing.right,bResources,process,()->{},
-                            Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.right::ownerLease, Duration.ofMillis(150))){
+                            new NativeValidationStartCoordinator.StartPolicy(Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.right::ownerLease, Duration.ofMillis(150)))){
                 var op=operation(a.context());
                 try{
                     try(var response=b.start(op)){assertThat(response.value().original()).isEqualTo(op);}

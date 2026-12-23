@@ -354,9 +354,9 @@ class ValidationAdmissionKeepsPipelineObservationIT {
             var task = Await.answered("the original scheduled count to obtain admission", Duration.ofSeconds(35), () ->
                     Optional.of(request(http, endpoint, token, path, null))
                             .filter(row -> "2".equals(row.get("nextStartSequence"))));
-            var observation = (Map<?, ?>) task.get("scheduleObservation");
-            assertThat(observation.get("state")).isEqualTo("START_REQUESTED");
-            assertThat(observation.get("sequence")).isEqualTo("1");
+            @SuppressWarnings("unchecked")
+            var observation = (Map<String, Object>) task.get("scheduleObservation");
+            assertThat(observation).containsEntry("state", "START_REQUESTED").containsEntry("sequence", "1");
             Await.answered("the original permission to create its report", WAIT, () ->
                     Optional.of(request(http, endpoint, token, path, null))
                             .filter(row -> row.get("permission") instanceof Map<?, ?> permission
