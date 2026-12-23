@@ -2023,8 +2023,21 @@ public final class PipelineDraftCompiler {
         }
         if (!(diagnostic.params().get("step") instanceof String step)) return null;
         if (draft.graph() == null) return wizardStepNode(draft.wizard(), step);
+        String view = policyViewNode(draft.graph(), diagnostic);
+        if (view != null) return view;
         return draft.graph().nodes().stream()
                 .filter(node -> isGraphTransform(node) && graphStepId(node).equals(step))
+                .map(PipelineDraft.Node::id).findFirst().orElse(null);
+    }
+
+    private static String policyViewNode(PipelineDraft.Graph graph, ValidationDiagnostic diagnostic) {
+        if (!diagnostic.params().containsKey("policy")
+                || !(diagnostic.params().get("target") instanceof String target)) return null;
+        // A view can publish a different ID. Keep the aggregate anchor if a sync target shares the name.
+        if (graph.nodes().stream().anyMatch(node -> NODE_TYPE_TARGET.equals(node.type()) && target.equals(node.id()))) {
+            return null;
+        }
+        return graph.nodes().stream().filter(node -> "view".equals(node.type()) && target.equals(graphViewId(node)))
                 .map(PipelineDraft.Node::id).findFirst().orElse(null);
     }
 

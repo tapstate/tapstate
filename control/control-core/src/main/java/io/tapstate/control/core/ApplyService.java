@@ -937,28 +937,26 @@ public final class ApplyService {
                 .forEach(candidate::add);
         List<Resource> inputs = validationResources(candidate, List.of(pipeline), ValidationScope.ONLINE_SOURCE);
         Map<String, String> versions = new LinkedHashMap<>();
+        Map<String, SourceResource> sources = new LinkedHashMap<>();
+        Map<String, Resource> definitions = new LinkedHashMap<>();
         for (Resource resource : inputs) {
+            definitions.put(resource.id(), resource);
+            if (resource instanceof SourceResource source) sources.put(source.id(), source);
             if (!resource.id().equals(pipeline.id())) versions.put(resource.id(), storedHash(resource));
         }
+        // Refuse malformed overrides even if the workspace also has a reportable configuration conflict.
+        for (SourceRef ref : pipeline.sources()) {
+            if (!ref.nodeConfig().isEmpty()) {
+                SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
+            }
+        }
         try {
-            var workspace = Workspace.of(inputs);
-            Map<String, SourceResource> sources = new LinkedHashMap<>();
-            Map<String, Resource> definitions = new LinkedHashMap<>();
-            for (Resource resource : workspace.resources()) {
-                definitions.put(resource.id(), resource);
-                if (resource instanceof SourceResource source) sources.put(source.id(), source);
-            }
-            for (SourceRef ref : pipeline.sources()) {
-                if (!ref.nodeConfig().isEmpty()) {
-                    SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
-                }
-            }
+            Workspace.of(inputs);
             var effective = withOwnSrsSwitches(pipeline, sources, previous);
             SharedReplicaInputs.requireSharedReading(effective, definitions);
             return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
         } catch (TapstateException refusal) {
             String code = refusal.code().code();
-            if (refusal.code() == ControlError.MALFORMED_REQUEST) throw refusal;
             if (!DRAFT_CONFIGURATION_CONFLICTS.contains(code)) {
                 throw PipelineDraftService.invalidDefinition(pipeline.id(), refusal);
             }

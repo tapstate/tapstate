@@ -144,12 +144,13 @@ class PipelineDraftController {
         long expected = body == null ? currentRevision(id) : number(body.get(REVISION), REVISION);
         PipelineDraft candidate = body != null && body.containsKey(CANDIDATE)
                 ? parseCandidate(id, expected, body.get(CANDIDATE)) : null;
+        boolean settingsProvided = candidate != null && hasSettings(body.get(CANDIDATE));
         if (body != null && Boolean.TRUE.equals(body.get("configurationCheck"))) {
-            var result = service().checkConfiguration(id, expected, candidate);
+            var result = service().checkConfiguration(id, expected, candidate, settingsProvided);
             return configurationCheck(id, expected, body.get(CANDIDATE), result);
         }
         PipelineResource artifact = candidate == null ? service().preview(id, expected)
-                : service().previewCandidate(id, candidate);
+                : service().previewCandidate(id, candidate, settingsProvided);
         return Map.of(PIPELINE_ID, id, REVISION, expected, "artifact", artifact,
                 "dsl", new CanonicalWriter().write(artifact));
     }
@@ -169,6 +170,7 @@ class PipelineDraftController {
         Map<String, Object> subject = new LinkedHashMap<>();
         if (diagnostic.params().containsKey(SOURCE)) {
             subject.put(SOURCE, diagnostic.params().get(SOURCE));
+            // The Source binding is diagnostic context. Only nodeId identifies a unique editor node.
             subject.put("node", diagnostic.params().get("node"));
             subject.put("operator", diagnostic.params().get("operator"));
         } else if (diagnostic.params().containsKey("policy")) {
@@ -206,7 +208,7 @@ class PipelineDraftController {
         }
         boolean unsaved = body.get(CANDIDATE) != null;
         var candidate = unsaved ? parseCandidate(id, revision, body.get(CANDIDATE)) : null;
-        var draft = service().modelCandidate(id, revision, candidate);
+        var draft = service().modelCandidate(id, revision, candidate, hasSettings(body.get(CANDIDATE)));
         String fingerprint = draftFingerprint(id, revision, body.get(CANDIDATE));
         return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
     }
@@ -216,6 +218,10 @@ class PipelineDraftController {
         var identity = candidate == null ? Map.of(PIPELINE_ID, id, REVISION, revision) : candidate;
         return CanonicalHash.ofText(json.writer()
                 .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
+    }
+
+    private static boolean hasSettings(Object candidate) {
+        return candidate instanceof Map<?, ?> raw && raw.containsKey("settings");
     }
 
     private PipelineDraft parseCandidate(String id, long revision, Object value) {
