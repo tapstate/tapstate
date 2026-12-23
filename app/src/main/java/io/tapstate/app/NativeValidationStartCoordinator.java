@@ -34,6 +34,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     private final java.util.function.Function<ValidationOwner, OwnerLease> observeOwner;
     private final ValidationMemberResources.Member resources;
     private final Runnable active;private final long ioTimeoutNanos;private final java.time.Clock clock;
+    private final long preparationTimeoutNanos;
     private final Context context;
     private final ValidationMemberResources.Unbound registryBudget;
     private final ScheduledFuture<?> stops;
@@ -55,7 +56,18 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     NativeValidationStartCoordinator(HazelcastInstance member,MongoConfigurationDomain configuration,ValidationOwnerRouter router,
             ValidationMemberResources.Member resources,ValidationMemberResources process,Runnable active,Duration ioTimeout,
             java.time.Clock clock,java.util.function.Function<ValidationOwner, OwnerLease> observeOwner){
+        this(member, configuration, router, resources, process, active, ioTimeout, clock, observeOwner,
+                NativeValidationScheduler.ADMISSION_WINDOW);
+    }
+    NativeValidationStartCoordinator(HazelcastInstance member, MongoConfigurationDomain configuration,
+            ValidationOwnerRouter router, ValidationMemberResources.Member resources, ValidationMemberResources process,
+            Runnable active, Duration ioTimeout, java.time.Clock clock,
+            java.util.function.Function<ValidationOwner, OwnerLease> observeOwner, Duration preparationTimeout) {
         this.observeOwner=Objects.requireNonNull(observeOwner);
+        if (preparationTimeout.isNegative() || preparationTimeout.isZero()
+                || preparationTimeout.compareTo(NativeValidationScheduler.ADMISSION_WINDOW) > 0)
+            throw invalid("entry.preparationTimeout");
+        preparationTimeoutNanos = preparationTimeout.toNanos();
         this.clock=Objects.requireNonNull(clock);
         if(ioTimeout==null||ioTimeout.isZero()||ioTimeout.isNegative()||ioTimeout.compareTo(Duration.ofSeconds(30))>0)throw invalid("entry.ioTimeout");
         ioTimeoutNanos=ioTimeout.toNanos();
@@ -348,7 +360,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
             }
             advance(entry,Verb.START,scope);
             synchronized(entries){return entry.observed;}
-        });}catch(TapstateException refused){return scheduledRefusal(original,Outcome.UNKNOWN,refused.code().code());}
+        }, preparationTimeoutNanos);}catch(TapstateException refused){return scheduledRefusal(original,Outcome.UNKNOWN,refused.code().code());}
     }
     private Status scheduledRefusal(ValidationOperation original,Outcome outcome,String reason){
         synchronized(entries){
@@ -435,7 +447,12 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 if(verb!=Verb.START)return;
                 if(!checked.eligible()){publish(entry,checked.refusal());return;}
                 synchronized(entries){if(closed||entry.reservationAttempted)return;entry.reservationAttempted=true;}
-                var attempt=router.reserveAttempt(request(entry.original), entry.latest == null ? checked.manualStart() : ManualStart.NONE);var reply=attempt.reply();
+                var start = entry.latest == null ? checked.manualStart() : ManualStart.NONE;
+                var request = request(entry.original);
+                var attempt = entry.latest != null || start == ManualStart.COUNT
+                        ? router.reserveAttempt(request, start, preparationTimeoutNanos)
+                        : router.reserveAttempt(request, start);
+                var reply = attempt.reply();
                 synchronized(entries){
                     if(attempt.dispatched())entry.receiver=attempt.receiver();
                     // These router outcomes positively exclude a retained original allocation.
@@ -458,7 +475,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
             }
             boolean stop;synchronized(entries){if(closed)return;stop=entry.stop;}
             var command=ValidationOwnerRouter.Command.of(stop?ValidationOwnerRouter.Action.STOP:verb==Verb.READ?ValidationOwnerRouter.Action.STATUS:ValidationOwnerRouter.Action.ACTIVATE,request(entry.original),entry.owner);
-            if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minus(NativeValidationScheduler.LATENESS));
+            if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minus(NativeValidationScheduler.ADMISSION_WINDOW));
             publish(entry,project(entry.original,router.command(command,entry.receiver)));
         }catch(TapstateException refused){publish(entry,status(entry.original,Outcome.UNKNOWN,refused.code().code()));}
         catch(RuntimeException|Error defect){publish(entry,status(entry.original,Outcome.UNKNOWN,null));throw defect;}

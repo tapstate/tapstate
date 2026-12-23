@@ -222,7 +222,13 @@ final class ValidationOwnerRouter implements AutoCloseable {
     }
 
     Attempt reserveAttempt(Request request, ManualStart start) {
-        Objects.requireNonNull(request); var before = roster(); long deadline = nanoTime.getAsLong() + timeoutNanos;
+        return reserveAttempt(request, start, timeoutNanos);
+    }
+
+    // A remote reservation includes native metadata preparation. Keep ordinary command,
+    // stop and receipt RPCs on their shorter routing timeout.
+    Attempt reserveAttempt(Request request, ManualStart start, long preparationTimeoutNanos) {
+        Objects.requireNonNull(request); var before = roster(); long deadline = nanoTime.getAsLong() + preparationTimeoutNanos;
         var tried = new HashSet<Identity>();
         Attempt lastCapacity = null;
         try {

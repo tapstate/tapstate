@@ -345,7 +345,8 @@ class NativeValidationStartCoordinatorTest {
                     while(release.getCount()!=0)try{release.await();}catch(InterruptedException interrupted){/* Physical native completion owns the frame. */}}
                 return Optional.of(snapshot("flow","task"));
             });
-            try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{},Duration.ofMillis(100))){
+            try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{},
+                    Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(100))){
                 var op=operation(coordinator.context());var answer=caller.submit(()->{
                     try(var response=coordinator.startScheduled(op,java.time.Instant.now().plusSeconds(30))){return response.value();}
                 });

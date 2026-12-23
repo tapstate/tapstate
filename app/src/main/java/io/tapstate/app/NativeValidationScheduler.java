@@ -15,7 +15,10 @@ import java.util.function.Supplier;
 /** Future FULL occurrences only. Discovery, observation loss and process restart never resume an old run. */
 final class NativeValidationScheduler implements AutoCloseable {
     private static final int MAX_TASKS=128;
-    static final Duration LATENESS=Duration.ofSeconds(5);
+    // Only an on-time occurrence may enter preparation. Its admission deadline remains
+    // anchored to the planned instant, even across owner routing and transaction retries.
+    private static final Duration LATENESS = Duration.ofSeconds(5);
+    static final Duration ADMISSION_WINDOW = Duration.ofSeconds(30);
     private record Key(String pipeline,String task){}
     private static final class Entry {
         final ValidationReportAdmission.Task task;final long revision;final ValidationSchedule schedule;Instant next;boolean pending;
@@ -158,7 +161,7 @@ final class NativeValidationScheduler implements AutoCloseable {
             }
             require();if(late(due)){publish(due.entry(),due,ValidationScheduleObservations.State.SKIPPED_LATE,null,null);return;}
             var task=due.entry().task;var operation=new ValidationOperation(coordinator.context(),task.pipelineId(),task.taskId(),task.generation(),due.entry().revision,sequence,due.command());
-            try(var result=coordinator.startScheduled(operation,due.at().plus(LATENESS))){
+            try(var result=coordinator.startScheduled(operation,due.at().plus(ADMISSION_WINDOW))){
                 if (NativeValidationStartCoordinator.skippedLate(result)) {
                     publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_LATE, null, null);
                     return;

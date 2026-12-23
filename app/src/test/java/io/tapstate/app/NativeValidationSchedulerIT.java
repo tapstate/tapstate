@@ -26,8 +26,11 @@ class NativeValidationSchedulerIT {
         final AtomicReference<Instant> now=new AtomicReference<>(Instant.parse("2026-10-29T00:00:01Z"));
         @Override public ZoneId getZone(){return ZoneOffset.UTC;}@Override public Clock withZone(ZoneId zone){return this;}@Override public Instant instant(){return now.get();}
     }
-    @Test @Timeout(90)
-    void ownerPreparationFinishingAfterTheWindowSkipsWithoutAFailureAlert() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"0,6,true", "5,30,true", "0,31,false", "6,6,false"})
+    @Timeout(90)
+    void scheduledTriggerAndOwnerPreparationHaveSeparateWindows(int trigger, int prepared, boolean admitted)
+            throws Exception {
         var time = new Time();
         var due = time.instant().plusSeconds(60);
         var redactor = new io.tapstate.core.logging.SecretRedactor();
@@ -50,16 +53,29 @@ class NativeValidationSchedulerIT {
             assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
                     new ValidationTaskStore.Settings(full, saved.settings().incremental()), UUID.randomUUID())))
                     .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var attempted = new AtomicBoolean();
             f.startup = (inputs, spec) -> {
-                time.now.set(due.plusSeconds(6));
-                return NativeValidationOwnerReservations.StartupGate.ready();
+                attempted.set(true);
+                time.now.set(due.plusSeconds(prepared));
+                return new NativeValidationOwnerReservations.StartupGate(true,
+                        () -> ValidationRunLifecycle.Readiness.WAITING_FOR_INITIAL_LOAD);
             };
             scheduler.start();
             await(() -> fact(facts, coordinator, f.task, 2).filter(value -> due.equals(value.nextDue())).isPresent());
-            time.now.set(due);
+            time.now.set(due.plusSeconds(trigger));
             await(() -> fact(facts, coordinator, f.task, 2).filter(value -> due.equals(value.lastDue())).isPresent()
-                    && f.resources.snapshot().metadataFrames() == 0);
-            assertThat(time.instant()).isEqualTo(due.plusSeconds(6));
+                    && (admitted || f.resources.snapshot().metadataFrames() == 0));
+            assertThat(attempted.get()).isEqualTo(trigger <= 5);
+            assertThat(time.instant()).isEqualTo(due.plusSeconds(prepared));
+            if (admitted) {
+                assertThat(fact(facts, coordinator, f.task, 2).orElseThrow().state())
+                        .isEqualTo(ValidationScheduleObservations.State.START_REQUESTED);
+                await(() -> f.tasks.read("flow", "task").orElseThrow().full().permission() != null);
+                var mode = f.tasks.read("flow", "task").orElseThrow().full();
+                assertThat(mode.scheduledAdmission().lastDue()).isEqualTo(due);
+                assertThat(mode.nextStartSequence()).isEqualTo(2);
+                return;
+            }
             await(() -> alerts.snapshot().complete());
             assertThat(alerts.snapshot().failures()).isEmpty();
             assertThat(fact(facts, coordinator, f.task, 2).orElseThrow().state())
@@ -237,7 +253,7 @@ class NativeValidationSchedulerIT {
     private void verifyTwoMembers(boolean delayedPeer)throws Exception{verifyTwoMembers(delayedPeer,false);}
     @Test @Timeout(120)
     void scheduledActivationDeliveredAfterTheWindowCannotObtainItsFirstPermission() throws Exception {
-        verifyTwoMembers(true, false, Duration.ofSeconds(6));
+        verifyTwoMembers(true, false, Duration.ofSeconds(31));
     }
     private void verifyTwoMembers(boolean delayedPeer,boolean skewed)throws Exception{
         verifyTwoMembers(delayedPeer, skewed, Duration.ZERO);
