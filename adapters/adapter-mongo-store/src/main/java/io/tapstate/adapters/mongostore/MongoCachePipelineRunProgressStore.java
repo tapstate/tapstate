@@ -19,6 +19,7 @@ import org.bson.Document;
 public final class MongoCachePipelineRunProgressStore {
     public enum Execution { KEEP, BIND, REQUIRE_BOUND }
     public record Snapshot(long startRevision, PipelineRunProgress progress) {}
+    private static final String START_REVISION = "startRevision";
     private static final SystemCollections TABLE = SystemCollections.CACHE_PIPELINE_RUN_PROGRESS;
     private final MongoCachePipelineAccess access;
     private final WorkloadClaimFence claim;
@@ -32,7 +33,7 @@ public final class MongoCachePipelineRunProgressStore {
         return access.pointRead(() -> {
             var row = rows().withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY)
                     .find(filter(access.scope)).first();
-            return Optional.ofNullable(row).map(saved -> new Snapshot(saved.getLong("startRevision"), decode(saved)));
+            return Optional.ofNullable(row).map(saved -> new Snapshot(saved.getLong(START_REVISION), decode(saved)));
         });
     }
 
@@ -60,26 +61,35 @@ public final class MongoCachePipelineRunProgressStore {
             var id = key(access.scope);
             var preparation = MongoPipelinePreparationFacts.scope(access.scope);
             var saved = rows().find(session, new Document("_id", id)).first();
-            if (saved != null && preparation.equals(saved.get("scope"))
-                    && startRevision < saved.getLong("startRevision")) return false;
-            boolean same = saved != null && preparation.equals(saved.get("scope"))
-                    && Long.valueOf(startRevision).equals(saved.get("startRevision"));
-            var bound = same ? saved.get("execution", Document.class) : null;
-            if (execution == Execution.REQUIRE_BOUND && !authority.equals(bound)) return false;
-            if (execution == Execution.BIND && writer.executionGeneration() == 0) throw MongoCachePipelineAccess.claimFenced();
-            var nextBinding = execution == Execution.BIND ? authority : bound;
-            var previous = same ? decode(saved) : seed;
-            if (!previous.runId().equals(seed.runId())) throw access.unreadable("runId");
-            var next = change.apply(previous);
-            boolean unchanged = same && next.equals(previous) && java.util.Objects.equals(nextBinding, bound);
-            if (unchanged && attempt == null) return true;
+            var progress = prepareChange(saved, preparation, startRevision, seed, execution, change, authority);
+            if (progress == null) return false;
+            if (progress.unchanged() && attempt == null) return true;
             var checkpoint = access.state(session, true);
             access.proveClaim(session, true);
             if (attempt != null && !recordStartup(session, checkpoint, attempt, observedAt, confirmed)) return false;
-            if (unchanged) return true;
-            saveProgress(session, saved, id, preparation, startRevision, next, nextBinding);
+            if (!progress.unchanged()) {
+                saveProgress(session, saved, id, preparation, startRevision, progress.next(), progress.binding());
+            }
             return true;
         });
+    }
+
+    private record ProgressChange(PipelineRunProgress next, Document binding, boolean unchanged) {}
+
+    private ProgressChange prepareChange(Document saved, Document preparation, long startRevision,
+            PipelineRunProgress seed, Execution execution, UnaryOperator<PipelineRunProgress> change, Document authority) {
+        boolean sameScope = saved != null && preparation.equals(saved.get("scope"));
+        if (sameScope && startRevision < saved.getLong(START_REVISION)) return null;
+        boolean same = sameScope && Long.valueOf(startRevision).equals(saved.get(START_REVISION));
+        var bound = same ? saved.get("execution", Document.class) : null;
+        if (execution == Execution.REQUIRE_BOUND && !authority.equals(bound)) return null;
+        if (execution == Execution.BIND && claim.executionGeneration() == 0) throw MongoCachePipelineAccess.claimFenced();
+        var nextBinding = execution == Execution.BIND ? authority : bound;
+        var previous = same ? decode(saved) : seed;
+        if (!previous.runId().equals(seed.runId())) throw access.unreadable("runId");
+        var next = change.apply(previous);
+        boolean unchanged = same && next.equals(previous) && java.util.Objects.equals(nextBinding, bound);
+        return new ProgressChange(next, nextBinding, unchanged);
     }
 
     private boolean recordStartup(ClientSession session, Document checkpoint, io.tapstate.spi.store.PipelineRunAttempt attempt,
@@ -101,7 +111,7 @@ public final class MongoCachePipelineRunProgressStore {
     private void saveProgress(ClientSession session, Document saved, Document id, Document preparation, long startRevision,
             PipelineRunProgress next, Document nextBinding) {
         var replacement = encode(next).append("_id", id).append("scope", preparation)
-                .append("startRevision", startRevision).append("execution", nextBinding);
+                .append(START_REVISION, startRevision).append("execution", nextBinding);
         if (saved == null) rows().insertOne(session, replacement);
         else if (rows().replaceOne(session, new Document("_id", id), replacement).getMatchedCount() != 1)
             throw MongoCachePipelineAccess.claimFenced();

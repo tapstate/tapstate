@@ -298,7 +298,8 @@ class CloudProductOutcomesTest {
                     assertThat(e.at("/payload/startup_outcome_schema").isMissingNode()).isTrue());
             assertThat(CloudProductOutcomes.startResult(original, Map.of(), at.minusSeconds(1)))
                     .doesNotContainKey("duration_ms");
-            assertThatThrownBy(() -> CloudProductOutcomes.startResult(null, Map.of(), at))
+            Map<String, Object> emptyDimensions = Map.of();
+            assertThatThrownBy(() -> CloudProductOutcomes.startResult(null, emptyDimensions, at))
                     .isInstanceOf(NullPointerException.class).hasMessageContaining("accepted attempt");
         } finally { server.stop(0); }
     }

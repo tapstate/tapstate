@@ -91,6 +91,8 @@ final class MongoPipelineRunAttempt {
     }
 
     static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed, Instant at) {
+        // Without an attempt there is no startup evidence to attach to this checkpoint.
+        if (attempt == null) return;
         var confirmed = confirmedAt(current, attempt);
         // A completed bounded job ran, even when no RUNNING sample survived.
         if (confirmed == null && completed) confirmed = at;

@@ -44,6 +44,13 @@ class MongoPipelineRunAttemptTest {
                 .isEqualTo(unconsented);
     }
 
+    @Test void aCheckpointWithoutAnAttemptCannotIdentifyAStartupOutcome() {
+        var terminal = new Document();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), null, false, AT);
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(null, null, terminal))
+                .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(null, null, "unknown", null));
+    }
+
     @Test void terminalProofStaysWithItsAttemptAndHandlesOlderCheckpoints() {
         var attempt = PipelineRunAttempt.started(AT, null);
         var retry = PipelineRunAttempt.started(AT.plusSeconds(4), attempt);
