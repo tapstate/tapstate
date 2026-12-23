@@ -245,6 +245,7 @@ def reconcile_slot(repo, repository, due, health_id):
     aggregates = {}
     generation = 1
     pinned_sha = None
+    last_basic_run = None
     while generation <= MAX_BATCH_GENERATIONS:
         existing = record(repo, plan_name(slot, generation))
         if existing is None:
@@ -281,6 +282,8 @@ def reconcile_slot(repo, repository, due, health_id):
             undecided = uncertain - attempted
             if undecided:
                 raise ValueError(f"Unverified Nightly test entry for run {run['id']}: " + ', '.join(sorted(undecided)))
+            if plan['scope'] in ('both', 'basic'):
+                last_basic_run = run['id']
             attempted.update(started)
             for lane in started:
                 aggregates[lane] = next(
@@ -333,9 +336,11 @@ def reconcile_slot(repo, repository, due, health_id):
         return False
 
     missing = [lane for lane in LANES if lane not in attempted]
-    publish(repo, f'{EXHAUSTED}/{slot}',
-            {'last_generation': MAX_BATCH_GENERATIONS, 'unexecuted': missing, 'aggregates': aggregates},
-            pinned_sha)
+    exhausted = {'last_generation': MAX_BATCH_GENERATIONS, 'unexecuted': missing, 'aggregates': aggregates}
+    if 'basic' in missing:
+        # Opt in only when the coordinator first records exhaustion. Historical tags stay silent.
+        exhausted['basic_report_run'] = last_basic_run or health_id
+    publish(repo, f'{EXHAUSTED}/{slot}', exhausted, pinned_sha)
     raise ValueError(f"Nightly {slot} exhausted {MAX_BATCH_GENERATIONS} generations without executing "
                      + ', '.join(missing))
 
