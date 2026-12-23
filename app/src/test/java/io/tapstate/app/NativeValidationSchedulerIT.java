@@ -3,6 +3,8 @@ package io.tapstate.app;
 import com.hazelcast.config.Config;
 import com.hazelcast.config.ExecutorConfig;
 import com.hazelcast.core.*;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.engine.validation.ValidationProcessorRegistry;
 import io.tapstate.runtime.probe.ValidationOperation;
@@ -82,6 +84,92 @@ class NativeValidationSchedulerIT {
                     .isEqualTo(ValidationScheduleObservations.State.SKIPPED_LATE);
             assertThat(f.tasks.read("flow", "task").orElseThrow().full().permission()).isNull();
             assertThat(f.member.getJet().getJobs()).isEmpty();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {6, 31})
+    @Timeout(90)
+    void slowCountDoesNotConsumeAnotherTasksTriggerWindow(int elapsed) throws Exception {
+        var time = new Time();
+        var due = time.instant().plusSeconds(60);
+        var facts = new MemoryValidationSchedules();
+        var preparing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+                var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers, time,
+                        new io.tapstate.core.logging.SecretRedactor());
+                var processors = new ValidationProcessorRegistry(f.member, () -> {});
+                var router = new ValidationOwnerRouter(f.member, f.gate, () -> WorkloadClaimFence.from(f.node),
+                        f.owners::readOwner, f.owners, new NativeValidationCommands(f.owners, runs, f.member, processors,
+                                f.process, original -> { throw new AssertionError("waiting runs must not read"); }),
+                        () -> {}, Duration.ofSeconds(5));
+                var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources,
+                        f.process, () -> {}, Duration.ofSeconds(12), time);
+                var scheduler = new NativeValidationScheduler(f.configuration, f.resources, f.process, () -> coordinator,
+                        facts, time, new ValidationScheduleCalculator(), () -> {})) {
+            var schedule = new ValidationSchedule.Interval(1, ValidationSchedule.Unit.MINUTES, time.instant(), "UTC");
+            var settings = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT, 1,
+                    schedule, true, 10), new ValidationTaskStore.Incremental(0, 10));
+            var flow = (PipelineResource) f.configuration.artifacts().get("flow").orElseThrow();
+            var peer = new PipelineResource("other", null, flow.sources(), null, null, flow.serve(), null, null);
+            assertThat(f.configuration.artifacts().create(peer)).isEqualTo(ArtifactMutation.CREATED);
+            var hashes = new TreeMap<>(f.comparison.dependencyHashes());
+            hashes.remove(flow.id());
+            hashes.put(peer.id(), CanonicalHash.of(peer));
+            var other = new ValidationTaskSpec(peer.id(), hashes, 1, "rules", f.comparison.mappings());
+            var tasks = new ArrayList<ValidationReportAdmission.Task>();
+            for (var spec : List.of(f.comparison, other)) {
+                var task = new ValidationReportAdmission.Task("cluster", spec.pipelineId(), "scheduled", UUID.randomUUID());
+                assertThat(f.tasks.create(new ValidationTaskStore.Create(task, spec, settings, UUID.randomUUID())))
+                        .isEqualTo(ValidationTaskStore.Write.APPLIED);
+                tasks.add(task);
+            }
+            var attempts = new AtomicInteger();
+            f.startup = (saved, spec) -> {
+                attempts.incrementAndGet();
+                try (var probe = f.resources.admitProbe()) {
+                    probe.require();
+                    preparing.countDown();
+                    if (!release.await(15, TimeUnit.SECONDS)) throw new AssertionError("probe was not released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return new NativeValidationOwnerReservations.StartupGate(true,
+                        () -> ValidationRunLifecycle.Readiness.WAITING_FOR_INITIAL_LOAD);
+            };
+            scheduler.start();
+            await(() -> tasks.stream().allMatch(task -> fact(facts, coordinator, task, 1)
+                    .filter(value -> due.equals(value.nextDue())).isPresent()));
+            time.now.set(due);
+            try {
+                assertThat(preparing.await(10, TimeUnit.SECONDS)).isTrue();
+                // A barrier behind both triggers must pass while the first native probe is still held.
+                var dispatch = (ThreadPoolExecutor) org.springframework.test.util.ReflectionTestUtils
+                        .getField(scheduler, "starts");
+                dispatch.submit(() -> true).get(5, TimeUnit.SECONDS);
+            } finally {
+                time.now.set(due.plusSeconds(elapsed));
+                release.countDown();
+            }
+            for (var task : tasks) {
+                await(() -> fact(facts, coordinator, task, 1).filter(value -> due.equals(value.lastDue())).isPresent());
+                var observed = fact(facts, coordinator, task, 1).orElseThrow();
+                if (elapsed > 30) {
+                    assertThat(observed.state()).as("expired %s", observed)
+                            .isEqualTo(ValidationScheduleObservations.State.SKIPPED_LATE);
+                    assertThat(f.tasks.read(task.pipelineId(), task.taskId()).orElseThrow().full().permission()).isNull();
+                    continue;
+                }
+                assertThat(observed.state()).as("scheduled result %s", observed)
+                        .isEqualTo(ValidationScheduleObservations.State.START_REQUESTED);
+                await(() -> f.tasks.read(task.pipelineId(), task.taskId()).orElseThrow().full().permission() != null);
+                var mode = f.tasks.read(task.pipelineId(), task.taskId()).orElseThrow().full();
+                assertThat(mode.scheduledAdmission().lastDue()).isEqualTo(due);
+                assertThat(mode.nextStartSequence()).isEqualTo(2);
+            }
+            assertThat(attempts.get()).isEqualTo(elapsed > 30 ? 1 : 2);
         }
     }
 
