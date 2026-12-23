@@ -112,7 +112,7 @@ final class NativeValidationRuns implements AutoCloseable {
         // Publishes actor handles or snapshots; inFlight, lifecycle and quota guards protect mutation.
         @SuppressWarnings("java:S3077")
         volatile ValidationControlStore.Status terminalKnown;
-        java.time.Instant terminalKnownAt,readingStarted,readingFinished;
+        java.time.Instant terminalKnownAt,readingStarted,readingFinished,drainedAt;
         boolean reportSettled,retirementReleased,expired;
         // Publishes actor handles or snapshots; inFlight, lifecycle and quota guards protect mutation.
         @SuppressWarnings("java:S3077")
@@ -193,10 +193,21 @@ final class NativeValidationRuns implements AutoCloseable {
         private void prepareMirror(){
             if(readingStarted!=null&&readingFinished==null){var finished=clock.instant();if(!finished.isBefore(readingStarted))readingFinished=finished;}
             if(execution instanceof ValidationJobExecution job)job.releaseFactories();
-            if(mirrorWaiting.compareAndSet(false,true))allocation.allReleased().whenComplete((ignored,failed)->{
-                if(failed==null){mirrorReady=true;dispatch();}
-                else reportFailure=NativeValidationReportFailure.capture(failed,reportRedactor);
-            });
+            if (mirrorWaiting.compareAndSet(false, true)) {
+                allocation.allReleased().whenComplete((ignored, failure) -> onAllocationReleased(failure));
+            }
+        }
+        private void onAllocationReleased(Throwable failure) {
+            if (failure != null) {
+                reportFailure = NativeValidationReportFailure.capture(failure, reportRedactor);
+                return;
+            }
+            // A history mirror can precede physical release. Only the original run can attest to it.
+            if (original.identity().mode() == ValidationMode.FULL && observed.state() == ValidationRunState.STOPPED) {
+                drainedAt = clock.instant();
+            }
+            mirrorReady = true;
+            dispatch();
         }
         private void disposeClosedContext(){
             // This is local context disposal, never a new durable retirement or a completed mirror claim.
@@ -220,7 +231,7 @@ final class NativeValidationRuns implements AutoCloseable {
             }
             var window=readingStarted==null?null:new ValidationReportMetadata.Window(readingStarted,readingFinished);
             var answer=reports.mirror(new ValidationReports.TerminalMirror(terminalKnown,terminalKnownAt,window,
-                    NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor),reservation.generatedRootIds));
+                    NativeValidationReportFailure.capture(lifecycle.executionFailure(),reportRedactor),reservation.generatedRootIds,drainedAt));
             if(answer==ValidationReports.Mirror.CLOSED_OR_EXPIRED){settleReport();return;}
             if(!state.drained())return;
             var saved=reservation.retainedTask().orElse(null);

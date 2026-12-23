@@ -46,6 +46,8 @@
   {"module": "app", "class": "io.tapstate.app.NativeIdlePipelineCostIT", "method": "warmNestObservationPublishesBatchedFactsAndAdvancesAfterCdc"},
   {"module": "app", "class": "io.tapstate.app.NativeValidationApiIT"},
   {"module": "app", "class": "io.tapstate.app.NativeValidationOperatorIT"},
+  {"module": "app", "class": "io.tapstate.app.NativeValidationCommandsIT", "method": "exactActivationIsIdempotentAndAnOldStopNeverControlsTheNextRun"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "stoppedDrainEvidenceSurvivesHistoryReplayOnlyForTheSameRetirement"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "generatedRootIdEvidenceUsesTheOriginalMappingOrderAndNeverGuessesForOldReports"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "onlyAnIsolatedFirstMirrorCanWriteGeneratedIdEvidenceAndRecoveryKeepsIt"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationReportsIT", "method": "multiTaskListAndLatestSummariesStayBoundedAcrossPageSizeAndUnrelatedPipelines"},

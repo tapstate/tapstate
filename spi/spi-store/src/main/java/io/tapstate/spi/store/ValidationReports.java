@@ -37,7 +37,14 @@ public interface ValidationReports {
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
             long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
-            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds){
+            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Instant drainedAt){
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason,Set<String> generatedRootIds){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,
+                    counts,tableFailures,stopReason,generatedRootIds,null);
+        }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
@@ -59,6 +66,7 @@ public interface ValidationReports {
         public Snapshot{
             generatedRootIds = Set.copyOf(generatedRootIds);
             Objects.requireNonNull(admission);Objects.requireNonNull(specification);counts=List.copyOf(counts);tableFailures=List.copyOf(tableFailures);
+            checkDrain(drainedAt, terminal, admission.run().mode());
             if(!admission.run().specHash().equals(specification.fingerprint())||rootCount<0||retainedBytes<0
                     ||terminal!=null&&(!terminal.terminal()||!closed||terminalKnownAt==null)||terminal==null&&terminalKnownAt!=null
                     ||counts.size()+tableFailures.size()>specification.task().mappings().size())
@@ -78,9 +86,15 @@ public interface ValidationReports {
     /**
      * Caller supplies a known original CACHE retirement, never a request DTO or a cross-store commit
      * claim. CONFIG verifies its exact sealed report identity; this cannot reopen publication or birth.
+     * Only the original execution may supply drainedAt after all readers and processors have released.
+     * History replay and legacy callers leave it absent.
      */
     record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
-                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds){
+                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt){
+        public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
+                              ValidationReportMetadata.Failure failure, Set<String> generatedRootIds) {
+            this(known,knownAt,window,failure,generatedRootIds,null);
+        }
         public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                               ValidationReportMetadata.Failure failure) {
             this(known,knownAt,window,failure,Set.of());
@@ -89,7 +103,13 @@ public interface ValidationReports {
             generatedRootIds = Set.copyOf(generatedRootIds);
             Objects.requireNonNull(known);Objects.requireNonNull(knownAt);
             if(!known.retired()||!known.state().terminal()||known.run().admission()==null||known.run().snapshot()==null)
-                throw invalid("report.terminalMirror");}
+                throw invalid("report.terminalMirror");
+            checkDrain(drainedAt, known.state(), known.run().identity().mode());
+        }
+    }
+    private static void checkDrain(Instant drainedAt, ValidationRunState terminal, ValidationMode mode) {
+        if (drainedAt != null && (terminal != ValidationRunState.STOPPED || mode != ValidationMode.FULL))
+            throw invalid("report.drainedAt");
     }
     /** Original in-progress observation facts; this carries no terminal claim or publication reopening. */
     record Observation(ValidationResultStore.Report report,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure){

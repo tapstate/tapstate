@@ -82,6 +82,43 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void stoppedDrainEvidenceSurvivesHistoryReplayOnlyForTheSameRetirement() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var original = open(f, create.task(), "stopped");
+            var known = retire(original, ValidationRunState.STOPPED);
+            var ref = reference(original.reservation().start());
+            var reports = original.reservation().access().reports();
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, known.endedAt());
+            var history = new ValidationReports.TerminalMirror(known, known.endedAt(), window, null);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().drainedAt()).isNull();
+
+            var drained = known.endedAt().plusNanos(123);
+            var different = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt().plusSeconds(1));
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    different, drained, null, null, Set.of(), drained)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.args()).containsEntry("field", "report.conflictingTerminalTime"));
+            assertThat(reports.find(ref).orElseThrow().drainedAt()).isNull();
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, drained, null, null, Set.of(), drained)))
+                    .isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, drained, null, null, Set.of(), drained.plusSeconds(1))))
+                    .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var saved = f.configuration.validationReports(() -> {}).find(ref).orElseThrow();
+            assertThat(saved.drainedAt()).isEqualTo(drained);
+            assertThat(saved.window()).isEqualTo(window);
+            assertThat(saved.terminalKnownAt()).isEqualTo(known.endedAt());
+
+            SystemCollections.VALIDATION_REPORTS.on(f.configDb).updateOne(
+                    new Document("_id", MongoValidationAdmissionStore.reportId(original.run().identity())),
+                    new Document("$set", new Document("terminalMetadata.drainedAt", "invalid")));
+            assertThatThrownBy(() -> reports.find(ref)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
     @Test void aLegacyMirrorRetainsTheConfirmedManualStopOnlyForTheSameTerminal() throws Exception {
         try (var f = new MongoValidationTaskStoreIT.Fixture()) {
             var create = f.create("flow");

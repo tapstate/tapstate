@@ -28,6 +28,7 @@ import java.util.ArrayList;
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
     private static final String STOP_REASON = "stopReason";
+    private static final String DRAINED_AT = "drainedAt";
     private static final String REPORT_TASK = "report.task";
     private static final String REPORT_BSON_SIZE = "report-bson-size";
     static final long MAX_REPORT_BYTES = 64L * 1024 * 1024;
@@ -151,6 +152,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(!Boolean.TRUE.equals(report.getBoolean("closed")))throw invalid("report.mirrorBeforeClosure");
             if(!MongoValidationTaskCodec.run(known.run().snapshot()).equals(report.get("specSnapshot")))throw invalid("report.mirrorSnapshot");
             var previous=terminal(report);
+            mergeDrainEvidence(next, previous, command);
             // Legacy history writers replace direct terminal metadata without a cause. Never backfill it.
             if (known.stopReason() != null) {
                 boolean includeReason = previous == null ? MongoValidationTaskCodec.canWrite(database)
@@ -198,6 +200,15 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return Mirror.APPLIED;
         });
     }
+    private static void mergeDrainEvidence(Document next, Document previous, TerminalMirror command) {
+        // A terminal may arrive from history before the owner releases its resources.
+        if (previous != null && previous.containsKey(DRAINED_AT)) {
+            next.put(DRAINED_AT, previous.get(DRAINED_AT));
+        } else if (command.drainedAt() != null) {
+            next.put(DRAINED_AT, command.drainedAt().toString());
+        }
+    }
+
     @Override public Mirror observe(Observation command){
         Objects.requireNonNull(command);requireCluster(command.report());var next=new Document("formatVersion",1);
         if(command.window()!=null)next.put("window",window(command.window()));
@@ -617,7 +628,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
-                    generatedRootIds(terminal, specification));
+                    generatedRootIds(terminal, specification), drainedAt(terminal));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
     private static final String GENERATED_ROOT_IDS = "generatedRootIdsV1";
@@ -644,13 +655,18 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 ||!(value.get("seconds") instanceof Long seconds)||!(value.get("nanos") instanceof Integer nanos)||nanos<0||nanos>999999999)throw unreadable("report-terminal-time");
         return java.time.Instant.ofEpochSecond(seconds,nanos);
     }
+    private static java.time.Instant drainedAt(Document terminal) {
+        if (terminal == null || !terminal.containsKey(DRAINED_AT)) return null;
+        return java.time.Instant.parse(terminal.getString(DRAINED_AT));
+    }
+
     private static Document terminal(Document row){
         if(row==null||!row.containsKey("terminalMetadata"))return null;
         if(!(row.get("terminalMetadata") instanceof Document terminal)||!Integer.valueOf(1).equals(terminal.get("formatVersion"))
                 ||!Boolean.TRUE.equals(row.getBoolean("closed")))throw unreadable("report-terminal");
         try{
             if(!ValidationRunState.valueOf(terminal.getString("state")).terminal()||number(terminal,"countingGeneration")<1)throw unreadable("report-terminal");
-            java.time.Instant.parse(terminal.getString("knownAt"));terminalEnd(terminal);window(terminal);
+            java.time.Instant.parse(terminal.getString("knownAt"));terminalEnd(terminal);window(terminal);drainedAt(terminal);
             if(terminal.containsKey("failure"))failure(terminal.get("failure",Document.class));
             if(terminal.containsKey("earlierFailure"))failure(terminal.get("earlierFailure",Document.class));
         }catch(RuntimeException bad){throw unreadable("report-terminal");}

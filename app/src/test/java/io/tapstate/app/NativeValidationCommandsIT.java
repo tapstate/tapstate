@@ -201,6 +201,25 @@ class NativeValidationCommandsIT {
         var second=new ValidationReports.Reference("flow","task",ValidationMode.FULL,next.run(),f.task.generation(),2);
         await(()->reports.find(second).map(value->value.terminal()==ValidationRunState.STOPPED).orElse(false));
         await(()->f.resources.snapshot().metadataFrames()==0);assertThat(f.member.getJet().getJobs()).hasSize(1);
+        verifyStoppedCloseAfterOwnerLoss(f, router, ownerGone, next);
+    }
+
+    private static void verifyStoppedCloseAfterOwnerLoss(NativeValidationOwnerReservationsIT.Fixture f,
+            ValidationOwnerRouter router, AtomicBoolean ownerGone, Request next) {
+        var saved = f.tasks.read("flow", "task").orElseThrow();
+        var stopped = saved.full().permission();
+        assertThat(stopped.phase()).isEqualTo(ValidationTaskStore.Phase.CLOSED);
+        assertThat(stopped.start().run().runId()).isEqualTo(next.run());
+        ownerGone.set(true);
+        try (var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+            var start = stopped.start();
+            assertThat(coordinator.closedPermissionDrained(start)).isTrue();
+            var different = new ValidationReportAdmission.Start(start.task(), start.configurationRevision(),
+                    start.sequence(), UUID.randomUUID().toString(), start.run());
+            assertThat(coordinator.closedPermissionDrained(different)).isFalse();
+        } finally {
+            ownerGone.set(false);
+        }
     }
 
     @Test void stoppingAnUnusedOriginalReservationNeverCreatesAPermissionOrJob()throws Exception{
@@ -475,6 +494,11 @@ class NativeValidationCommandsIT {
                     try(var stopped=coordinator.stop(operations.get("flow"))){assertThat(stopped.value().original()).isEqualTo(operations.get("flow"));}
                     await(()->stopAttempts.get()>=2&&f.tasks.read("flow","task").orElseThrow().full().permission().phase()==ValidationTaskStore.Phase.CLOSED);
                     try(var foreground=coordinator.read(operations.get("count-b"))){assertThat(foreground.value().state()).isEqualTo("RUNNING");}
+                    var start = f.tasks.read("flow", "task").orElseThrow().full().permission().start();
+                    var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL,
+                            start.run().runId(), start.task().generation(), start.sequence());
+                    var reports = f.configuration.validationReports(() -> {});
+                    assertThat(reports.find(ref).orElseThrow().drainedAt()).isNull();
                     // Keep the original native frame until the first drain observation has contended.
                     await(()->f.resources.snapshot().metadataFrames()==3);
                     try(var contention=f.resources.admitControl()){
@@ -491,6 +515,7 @@ class NativeValidationCommandsIT {
                             finally{releaseControl.countDown();allowDrain.set(true);}});
                         assertThat(refusals).isGreaterThanOrEqualTo(1);
                     }
+                    await(() -> reports.find(ref).orElseThrow().drainedAt() != null);
                     for(String id:tasks.keySet())assertThat(f.tasks.read(id,"task").orElseThrow().full().nextStartSequence()).isEqualTo(2);
                 }finally{
                     releaseControl.countDown();allowDrain.set(true);
