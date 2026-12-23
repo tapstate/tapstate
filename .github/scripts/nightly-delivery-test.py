@@ -4,7 +4,7 @@ from collections import Counter
 import copy
 from hashlib import sha256
 from datetime import datetime, timedelta
-from http.client import IncompleteRead
+from http.client import HTTPResponse, IncompleteRead
 import json
 from argparse import Namespace
 import importlib.util
@@ -16,7 +16,7 @@ import tempfile
 from time import monotonic
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import nightly_basic_card as basic_card
@@ -223,6 +223,15 @@ class TransportTest(DeliveryFixture):
                          owner_chat='oc_owner', owner_open_id='ou_owner', lark='lark-cli',
                          as_identity='user')
 
+    @staticmethod
+    def wire_reply(status, body, missing=0):
+        headers = f'HTTP/1.1 {status} Test\r\nContent-Length: {len(body) + missing}\r\n\r\n'.encode()
+        socket = Mock()
+        socket.makefile.return_value = io.BytesIO(headers + body)
+        response = HTTPResponse(socket)
+        response.begin()
+        return response
+
     def test_ambiguous_group_send_does_not_block_private_delivery_or_repeat(self):
         first, second = self.planned()
         with tempfile.TemporaryDirectory() as directory:
@@ -331,6 +340,35 @@ class TransportTest(DeliveryFixture):
                         with self.assertRaisesRegex(ValueError, 'unresolved'):
                             notifier.send_group('o/r', group, sha, webhook)
                         request.assert_called_once()
+
+    def test_short_fixed_length_reply_cannot_authorize_acceptance_or_retry(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        webhook = 'https://example.test/webhook'
+        for status, body in ((200, b'{"code":0}'), (429, b'{"code":11232}')):
+            with self.subTest(status=status):
+                records = {}
+                response = self.wire_reply(status, body, missing=10)
+                error = HTTPError(webhook, status, 'Rate limit', response.headers, response) if status == 429 else None
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))), \
+                        patch.object(notifier, 'urlopen', return_value=response, side_effect=error) as request:
+                    with self.assertRaisesRegex(ValueError, 'incomplete'):
+                        notifier.send_group('o/r', group, sha, webhook)
+                    with self.assertRaisesRegex(ValueError, 'unresolved'):
+                        notifier.send_group('o/r', group, sha, webhook)
+                request.assert_called_once()
+                self.assertFalse(any(key.endswith(('-accepted', '-rejected')) for key in records))
+
+    def test_complete_fixed_length_responses_keep_their_delivery_authority(self):
+        for status, code in ((200, 0), (429, 11232)):
+            with self.subTest(status=status):
+                response = self.wire_reply(status, json.dumps({'code': code}).encode())
+                error = HTTPError('https://example.test/webhook', status, 'Rate limit',
+                                  response.headers, response) if status == 429 else None
+                with patch.object(notifier, 'urlopen', return_value=response, side_effect=error):
+                    self.assertEqual(code, notifier.post_group(object()))
 
     def test_only_the_matching_transport_claim_may_post_after_losing_a_write_response(self):
         group = self.planned()[0]
@@ -517,6 +555,37 @@ class TransportTest(DeliveryFixture):
             with self.assertRaisesRegex(ValueError, 'attention for 2026-12-04$'):
                 notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
         self.assertEqual([newer, older], [call.args[1] for call in send.call_args_list])
+
+    def test_reconciliation_reports_the_failed_date_and_run_for_exact_inbox_readback(self):
+        group = self.planned()[0]
+        slot, sha = group['batch_id'], self.context['tested_sha']
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'job-summary.md'
+            with patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    patch.object(notifier.batch, 'record', side_effect=lambda _, key:
+                                 ({'first_slot': slot}, sha) if key == notifier.batch.START_REF else None), \
+                    patch.object(notifier.batch, 'recorded_slots',
+                                 side_effect=subprocess.CalledProcessError(1, 'listing')), \
+                    patch.object(notifier, 'exhausted_group_message', return_value=group), \
+                    patch.object(notifier, 'send_group', side_effect=ValueError('unresolved')) as send:
+                with self.assertRaisesRegex(ValueError, f'attention for {slot}'):
+                    notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+            self.assertIn(f'--run 3 --basic-slot {slot}', summary.read_text())
+        send.assert_called_once()
+
+    def test_receipt_listing_failure_preserves_accepted_dates(self):
+        slot, sha = self.context['batch_id'], self.context['tested_sha']
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        records = {notifier.batch.START_REF: ({'first_slot': slot}, sha),
+                   f'{notifier.BASIC_WEBHOOK_RECEIPTS}/{slot}': ({'text_sha256': 'old'}, sha)}
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'recorded_slots', side_effect=TimeoutError('list')), \
+                patch.object(notifier, 'exhausted_group_message') as plan, \
+                patch.object(notifier, 'send_group') as send:
+            notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+        plan.assert_not_called()
+        send.assert_not_called()
 
     def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
         since = datetime.fromisoformat('2026-12-04T01:00:00+08:00')
@@ -795,6 +864,23 @@ class BasicGroupCardTest(DeliveryFixture):
                 patch.object(consumer, 'exhausted_group_message', side_effect=[TimeoutError('read'), first]):
             self.assertEqual([first], list(consumer.validated_intents('o/r', 6, 'main', errors)))
         self.assertEqual(['2026-12-03 basic: TimeoutError'], errors)
+
+    def test_exact_health_receipt_bypasses_the_historical_listing(self):
+        group = self.planned()[0]
+        run = {'id': 3, 'path': notifier.batch.HEALTH, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'schedule'}
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(notifier.batch, 'recorded_slots',
+                             side_effect=subprocess.CalledProcessError(1, 'listing')) as listing, \
+                patch.object(consumer, 'exhausted_group_message', return_value=group) as lookup, \
+                patch.object(consumer, 'dispatch') as dispatch, \
+                patch.object(sys, 'argv', ['consumer', '--repo', 'o/r', '--run', '3', '--confirm-basic-receipt',
+                                           '--basic-slot', group['batch_id'], '--ledger', 'unused']):
+            consumer.main()
+        self.assertEqual([group], dispatch.call_args.args[1])
+        self.assertEqual(group['batch_id'], lookup.call_args.args[1])
+        self.assertEqual(3, lookup.call_args.kwargs['readback_run'])
+        listing.assert_not_called()
 
     def test_interrupted_basic_uses_its_own_completion_without_feature_or_skipped_jobs(self):
         self.results['basic']['conclusion'] = 'cancelled'

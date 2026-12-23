@@ -228,9 +228,13 @@ def prepare_group(repo, message, terminal, scope, *, counts_path=None, reconcile
 
 
 def webhook_code(response):
+    # A bounded HTTPResponse.read can return an early EOF without raising IncompleteRead.
+    remaining = getattr(response, 'length', None)
     raw = response.read(MAX_WEBHOOK_REPLY_BYTES + 1)
     if len(raw) > MAX_WEBHOOK_REPLY_BYTES:
         raise ValueError('The scheduled Basic group webhook response exceeds the reply limit')
+    if remaining is not None and len(raw) != remaining:
+        raise ValueError('The scheduled Basic group webhook returned an incomplete response')
     acknowledgement = json.loads(raw)
     code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
     if type(code) is not int:
@@ -357,19 +361,47 @@ def confirm_group_readback(repo, message, receipt):
     raise ValueError('Basic group readback has no matching unresolved reservation')
 
 
+def report_group_failures(repo, failures):
+    lines = ['### Nightly Basic group delivery needs attention', '',
+             'Use the exact report run and date to check the configured group inbox.']
+    for slot, run_id, error_name in failures:
+        print(f'::error title=Nightly Basic group delivery failed::{slot}: {error_name}'
+              + (f' (report run {run_id})' if run_id is not None else ''))
+        if run_id is None:
+            lines.append(f'- `{slot}`: {error_name} before the report run could be identified.')
+        else:
+            link = f'https://github.com/{repo}/actions/runs/{run_id}/attempts/1'
+            lines.append(f'- `{slot}`: {error_name} in [report run {run_id}]({link}). '
+                         f'Confirm with `--confirm-basic-receipt --run {run_id} --basic-slot {slot}`.')
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        try:
+            with Path(summary).open('a') as output:
+                output.write('\n'.join(lines) + '\n')
+        except OSError:
+            print('::warning::Could not write the Basic group delivery failure summary')
+
+
 def reconcile_group(repo, event, webhook, destinations, now):
     first = batch.record(repo, batch.START_REF)
     if first is None:
         return
-    accepted = batch.recorded_slots(repo, BASIC_WEBHOOK_RECEIPTS)
-    errors = []
+    try:
+        accepted = batch.recorded_slots(repo, BASIC_WEBHOOK_RECEIPTS)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print('::warning::Basic receipt listing unavailable; checking each slot directly')
+        accepted = None
+    failures = []
     for due in batch.window(now, first[0]['first_slot']):
         slot = chain.business_date(due)
-        if slot in accepted:
+        if accepted is not None and slot in accepted:
             continue
+        message = None
         try:
             deadline = monotonic() + 45
             with chain.read_deadline(deadline):
+                if accepted is None and batch.record(repo, f'{BASIC_WEBHOOK_RECEIPTS}/{slot}') is not None:
+                    continue
                 exhausted = exhausted_group_message(repo, slot, destinations)
                 if exhausted is not None:
                     messages = [exhausted]
@@ -385,10 +417,11 @@ def reconcile_group(repo, event, webhook, destinations, now):
             for message in messages:
                 send_group(repo, message, message['results']['basic']['tested_sha'], webhook)
         except (HTTPException, OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f'::warning::Nightly {slot} Basic group delivery deferred: {type(error).__name__}')
-            errors.append(slot)
-    if errors:
-        raise ValueError('Basic group reconciliation requires attention for ' + ', '.join(errors))
+            run_id = message['results']['basic']['run_id'] if message is not None else None
+            failures.append((slot, run_id, type(error).__name__))
+    if failures:
+        report_group_failures(repo, failures)
+        raise ValueError('Basic group reconciliation requires attention for ' + ', '.join(slot for slot, _, _ in failures))
 
 
 def project_basic(repo, event, run_id, source, output):
