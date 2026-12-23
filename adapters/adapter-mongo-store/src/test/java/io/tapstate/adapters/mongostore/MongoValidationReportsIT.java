@@ -141,7 +141,7 @@ class MongoValidationReportsIT {
                     new Document("$set", new Document("terminalMetadata.drainedAt", Instant.EPOCH.toString())));
             assertThatThrownBy(() -> reports.mirror(history))
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
-                            error -> assertThat(error.args()).containsEntry("field", "report-terminal"));
+                            error -> assertThat(error.args()).containsEntry("field", "report-drain"));
         }
     }
 

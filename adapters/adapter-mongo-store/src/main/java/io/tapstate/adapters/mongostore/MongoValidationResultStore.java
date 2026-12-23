@@ -28,7 +28,6 @@ import java.util.ArrayList;
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
     private static final String STOP_REASON = "stopReason";
-    private static final String KNOWN_AT = "knownAt";
     private static final String DRAINED_AT = "drainedAt";
     private static final String REPORT_TASK = "report.task";
     private static final String REPORT_BSON_SIZE = "report-bson-size";
@@ -140,8 +139,9 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     @Override public Mirror mirror(TerminalMirror command){
         Objects.requireNonNull(command);var known=command.known();var expected=known.run().report();requireCluster(expected);
         var initial=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
-                .append(KNOWN_AT,command.knownAt().toString());
+                .append("knownAt",command.knownAt().toString());
         if(known.endedAt()!=null)initial.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
+        putDrainEvidence(initial, command.drainedAt());
         if(command.window()!=null)initial.put("window",window(command.window()));
         if(command.failure()!=null)initial.put("failure",failure(command.failure()));
         if(encoded(initial).length>80*1024)throw MongoValidationObservationCodec.limit();
@@ -153,7 +153,6 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(!Boolean.TRUE.equals(report.getBoolean("closed")))throw invalid("report.mirrorBeforeClosure");
             if(!MongoValidationTaskCodec.run(known.run().snapshot()).equals(report.get("specSnapshot")))throw invalid("report.mirrorSnapshot");
             var previous=terminal(report);
-            mergeDrainEvidence(next, previous, command);
             // Legacy history writers replace direct terminal metadata without a cause. Never backfill it.
             if (known.stopReason() != null) {
                 boolean includeReason = previous == null ? MongoValidationTaskCodec.canWrite(database)
@@ -181,7 +180,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(previous!=null){
                 if(!known.state().name().equals(previous.getString("state"))||number(previous,"countingGeneration")!=known.run().countingGeneration())
                     throw invalid("report.conflictingTerminal");
-                next.put(KNOWN_AT,previous.get(KNOWN_AT));
+                next.put("knownAt",previous.get("knownAt"));
                 if(!Objects.equals(previous.get("endedAt"),next.get("endedAt")))throw invalid("report.conflictingTerminalTime");
                 // A legacy replay can lack the cause already confirmed for this exact terminal.
                 var retainedReason = previous.get(STOP_REASON);
@@ -189,6 +188,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                         && (StopReason.MANUAL.name().equals(retainedReason) || StopReason.PROBLEM_LIMIT.name().equals(retainedReason)))
                     next.put(STOP_REASON, retainedReason);
                 if (!Objects.equals(retainedReason, next.get(STOP_REASON))) throw invalid("report.conflictingStopReason");
+                retainDrainEvidence(next, previous, known);
                 mergeFacts(next,previous);
                 if(previous.equals(next))return Mirror.DUPLICATE;
             }
@@ -201,12 +201,21 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return Mirror.APPLIED;
         });
     }
-    private static void mergeDrainEvidence(Document next, Document previous, TerminalMirror command) {
-        // A terminal may arrive from history before the owner releases its resources.
-        if (previous != null && previous.containsKey(DRAINED_AT)) {
-            next.put(DRAINED_AT, previous.get(DRAINED_AT));
-        } else if (command.drainedAt() != null) {
-            next.put(DRAINED_AT, command.drainedAt().toString());
+    private static void putDrainEvidence(Document terminal, java.time.Instant instant) {
+        if (instant != null) terminal.put(DRAINED_AT, instant.toString());
+    }
+
+    private static void retainDrainEvidence(Document next, Document previous,
+            io.tapstate.spi.store.ValidationControlStore.Status known) {
+        // Admission, terminal state and counting generation already match this retirement.
+        // History can arrive first, but only the original run supplies release evidence.
+        if (!previous.containsKey(DRAINED_AT)) return;
+        try {
+            var retained = drainedAt(previous);
+            ValidationReports.checkDrain(retained, known.state(), known.run().identity().mode());
+            putDrainEvidence(next, retained);
+        } catch (RuntimeException invalid) {
+            throw unreadable("report-drain");
         }
     }
 
@@ -600,60 +609,38 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     private Snapshot snapshot(Document row){ return snapshot(row, null); }
     private Snapshot snapshot(Document row, ValidationRunSpec verified){
         try{
-            var start = start(row);
-            var spec = row.get("specSnapshot", Document.class);
-            if (spec == null) throw unreadable("report-specification");
-            var specification = verified == null ? MongoValidationTaskCodec.run(spec) : verified;
-            var terminal = terminal(row);
-            var facts = terminal == null ? observation(row) : terminal;
+            var start=start(row);var spec=row.get("specSnapshot",Document.class);if(spec==null)throw unreadable("report-specification");
+            var specification=verified == null ? MongoValidationTaskCodec.run(spec) : verified;var terminal=terminal(row);var facts=terminal==null?observation(row):terminal;var counts=new ArrayList<ValidationCountCheck>();
             if(!specification.fingerprint().equals(start.run().specHash()))throw unreadable("report-specification");
             long summaryBytes=countSummaryBytes(row)+tableFailureBytes(row);
             var failures=tableFailures(row,specification);
-            var seen = new java.util.HashSet<String>();
-            failures.forEach(value -> seen.add(value.mappingId()));
-            var counts = readCounts(row, specification, start.report(), seen);
-            long rootCount = number(row, "rootCount");
-            long retained = number(row, "resultBytes");
-            validateAccounting(specification, terminal, seen.size(), rootCount, retained, summaryBytes);
+            var seen=new java.util.HashSet<String>();
+            failures.forEach(value->seen.add(value.mappingId()));
+            if(row.containsKey("countSummaries")){
+                if(specification.method()!=ValidationMethod.COUNT||!(row.get("countSummaries") instanceof List<?> summaries)
+                        ||summaries.size()>specification.task().mappings().size())throw unreadable("count-summaries");
+                for(var entry:summaries){
+                    if(!(entry instanceof Document summary))throw unreadable("count-summary");validateCount(summary,start.report());
+                    String mapping=summary.getString("mappingId"),output=summary.getString("outputId");
+                    if(!seen.add(mapping)||specification.task().mappings().stream().noneMatch(value->value.mappingId().equals(mapping)&&value.outputId().equals(output)))throw unreadable("count-summary-scope");
+                    counts.add(new ValidationCountCheck(start.run(),mapping,output,number(summary,"sourceCount"),number(summary,"targetCount"),
+                            readBoundary(summary.get("sourceRead",Document.class)),readBoundary(summary.get("targetRead",Document.class))));
+                }
+            }
+            long rootCount=number(row,"rootCount"), retained=number(row,"resultBytes");
+            if(specification.method()==ValidationMethod.COUNT){
+                if(rootCount!=0||retained!=summaryBytes)throw unreadable("count-summary-accounting");
+                if(terminal!=null&&"COMPLETED".equals(terminal.get("state"))&&seen.size()!=specification.task().mappings().size())
+                    throw unreadable("incomplete-count-report");
+            }
+            if(rootCount>MAX_STORED_ROOTS||retained<summaryBytes||retained>MAX_REPORT_BYTES)throw unreadable("report-accounting");
             return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
-                    terminal==null?null:java.time.Instant.parse(terminal.getString(KNOWN_AT)),terminalEnd(terminal),window(facts),
+                    terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
                     generatedRootIds(terminal, specification), drainedAt(terminal));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
-    private static List<ValidationCountCheck> readCounts(Document row, ValidationRunSpec specification,
-            Report report, java.util.Set<String> seen) {
-        if (!row.containsKey("countSummaries")) return List.of();
-        if (specification.method() != ValidationMethod.COUNT || !(row.get("countSummaries") instanceof List<?> summaries)
-                || summaries.size() > specification.task().mappings().size()) throw unreadable("count-summaries");
-        var counts = new ArrayList<ValidationCountCheck>();
-        for (var entry : summaries) {
-            if (!(entry instanceof Document summary)) throw unreadable("count-summary");
-            validateCount(summary, report);
-            String mapping = summary.getString("mappingId");
-            String output = summary.getString("outputId");
-            if (!seen.add(mapping) || specification.task().mappings().stream().noneMatch(
-                    value -> value.mappingId().equals(mapping) && value.outputId().equals(output)))
-                throw unreadable("count-summary-scope");
-            counts.add(new ValidationCountCheck(report.run(), mapping, output, number(summary, "sourceCount"),
-                    number(summary, "targetCount"), readBoundary(summary.get("sourceRead", Document.class)),
-                    readBoundary(summary.get("targetRead", Document.class))));
-        }
-        return counts;
-    }
-
-    private static void validateAccounting(ValidationRunSpec specification, Document terminal, int outcomes,
-            long rootCount, long retained, long summaryBytes) {
-        if (specification.method() == ValidationMethod.COUNT) {
-            if (rootCount != 0 || retained != summaryBytes) throw unreadable("count-summary-accounting");
-            if (terminal != null && "COMPLETED".equals(terminal.get("state"))
-                    && outcomes != specification.task().mappings().size()) throw unreadable("incomplete-count-report");
-        }
-        if (rootCount > MAX_STORED_ROOTS || retained < summaryBytes || retained > MAX_REPORT_BYTES)
-            throw unreadable("report-accounting");
-    }
-
     private static final String GENERATED_ROOT_IDS = "generatedRootIdsV1";
 
     private static java.util.Set<String> generatedRootIds(Document terminal, ValidationRunSpec spec) {
@@ -688,12 +675,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         if(!(row.get("terminalMetadata") instanceof Document terminal)||!Integer.valueOf(1).equals(terminal.get("formatVersion"))
                 ||!Boolean.TRUE.equals(row.getBoolean("closed")))throw unreadable("report-terminal");
         try{
-            var state = ValidationRunState.valueOf(terminal.getString("state"));
-            if (!state.terminal() || number(terminal, "countingGeneration") < 1) throw unreadable("report-terminal");
-            java.time.Instant.parse(terminal.getString(KNOWN_AT));terminalEnd(terminal);window(terminal);
-            if (terminal.containsKey(DRAINED_AT)) {
-                ValidationReports.checkDrain(drainedAt(terminal), state, start(row).run().mode());
-            }
+            if(!ValidationRunState.valueOf(terminal.getString("state")).terminal()||number(terminal,"countingGeneration")<1)throw unreadable("report-terminal");
+            java.time.Instant.parse(terminal.getString("knownAt"));terminalEnd(terminal);window(terminal);
             if(terminal.containsKey("failure"))failure(terminal.get("failure",Document.class));
             if(terminal.containsKey("earlierFailure"))failure(terminal.get("earlierFailure",Document.class));
         }catch(RuntimeException bad){throw unreadable("report-terminal");}
