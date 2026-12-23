@@ -43,6 +43,103 @@ class NativePipelineCatalogBudgetIT {
     private static final ConcurrentLinkedQueue<Map<String, Object>> READINGS = new ConcurrentLinkedQueue<>();
     @TempDir Path directory;
 
+    @Test void checkingADraftKeepsItsReadBudgetWhenUnrelatedDefinitionsGrow() throws Exception {
+        READINGS.clear();
+        String pipeline = "configuration_budget";
+        String path = "/api/pipelines/" + pipeline + "/draft:preview";
+        var graph = Map.of("nodes", List.of(
+                        Map.of("id", "input", "type", "source", "sourceId", "budget_source", "table", "orders"),
+                        Map.of("id", "expanded", "type", "unwind",
+                                "config", Map.of("path", "items", "includeArrayIndex", "ordinal")),
+                        Map.of("id", "output", "type", "target", "sourceId", "budget_target", "table", "orders",
+                                "config", Map.of("writeMode", "append"))),
+                "edges", List.of(Map.of("id", "a", "source", "input", "target", "expanded"),
+                        Map.of("id", "b", "source", "expanded", "target", "output")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        var draft = Map.of("pipelineId", pipeline, "mode", "dag", "name", pipeline, "graph", graph);
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()))) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    java.nio.file.Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var parser = new DslParser();
+            try (var configuration = MongoConfigurationDomain.openExisting(
+                    new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+                configuration.artifacts().saveAll(List.of(
+                        parser.parse(Workspaces.cdcSourceYaml("budget_source", directory.resolve("source"))),
+                        parser.parse(Workspaces.targetYaml("budget_target", directory.resolve("target"))),
+                        // Keep the native readiness gate on its populated-configuration path in both requests.
+                        parser.parse(Workspaces.pipelineYaml("unrelated_check_seed", "budget_source", "budget_target", "orders"))));
+            }
+            control.createPipelineDraft(pipeline, draft);
+            READINGS.clear();
+            var savedRequest = Map.<String, Object>of("revision", 1, "configurationCheck", true);
+            var before = control.sourceRequest("POST", path, savedRequest, null, 200);
+            var baseline = configurationCheckBudget(storage, requestReading());
+            assertThat(before.body()).contains("TS0010025");
+
+            var unrelated = IntStream.range(0, 200).mapToObj(index -> parser.parse(
+                    Workspaces.pipelineYaml("unrelated_check_" + index, "budget_source", "budget_target", "orders")))
+                    .toList();
+            try (var configuration = MongoConfigurationDomain.openExisting(
+                    new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+                configuration.artifacts().saveAll(unrelated);
+            }
+            try (var client = com.mongodb.client.MongoClients.create(storage.configurationUri())) {
+                var config = client.getDatabase(storage.configurationDatabase());
+                config.runCommand(new org.bson.Document("profile", 2));
+                try {
+                    var after = control.sourceRequest("POST", path, savedRequest, null, 200);
+                    assertThat(JsonReader.parse(after.body())).isEqualTo(JsonReader.parse(before.body()));
+                    assertThat(configurationCheckBudget(storage, requestReading())).isEqualTo(baseline);
+                    var transientCheck = control.sourceRequest("POST", path,
+                            Map.of("revision", 1, "configurationCheck", true, "candidate", draft), null, 200);
+                    assertThat(transientCheck.body()).contains("TS0010025");
+                    assertThat(configurationCheckBudget(storage, requestReading())).isEqualTo(baseline);
+                } finally {
+                    config.runCommand(new org.bson.Document("profile", 0));
+                }
+                assertNoUnrelatedPipelineReads(config);
+            }
+        } finally {
+            READINGS.clear();
+        }
+    }
+
+    private static void assertNoUnrelatedPipelineReads(com.mongodb.client.MongoDatabase config) {
+        // The checked draft is unpublished. Every Pipeline document in this fixture is unrelated.
+        var pipelines = SystemCollections.PIPELINES.on(config).getNamespace();
+        var reads = config.getCollection("system.profile").find(new org.bson.Document("ns", pipelines.getFullName())
+                .append("command.autocommit", false)).into(new ArrayList<>());
+        assertThat(reads).filteredOn(read -> read.get("command", org.bson.Document.class).containsKey("aggregate"))
+                .as("inventory lookups for the saved draft and the transient candidate").hasSize(2);
+        assertThat(reads).allSatisfy(read -> {
+            assertThat(read.get("docsExamined", Number.class).longValue()).isZero();
+            assertThat(read.get("nreturned", Number.class).longValue()).isZero();
+        });
+    }
+
+    private static List<String> configurationCheckBudget(PreparedNativeStore storage, Map<String, Object> reading) {
+        assertThat(reading).containsEntry("pending_commands", 0).containsEntry("grouped_as_other", 0);
+        @SuppressWarnings("unchecked")
+        var groups = (List<Map<String, Object>>) reading.get("mongo_groups");
+        assertThat(groups).isNotEmpty().allSatisfy(group -> {
+            if (storage.cacheDatabase().equals(group.get("database"))) {
+                // The native HTTP readiness gates attest the CACHE identity and schema.
+                assertThat(group.get("collection")).isIn(SystemCollections.CACHE_IDENTITY.collectionName(),
+                        SystemCollections.CACHE_SCHEMA_MIGRATIONS.collectionName());
+                assertThat(group).containsEntry("command", "find");
+            }
+            assertThat(group.get("command")).isNotIn("insert", "update", "delete", "findAndModify", "bulkWrite");
+            assertThat(((Number) group.get("failures")).longValue()).isZero();
+        });
+        printReading(storage, "draft-configuration", 0, reading);
+        return groups.stream().map(group -> group.get("database") + "/" + group.get("collection") + "/"
+                + group.get("command") + "=" + group.get("started")).sorted().toList();
+    }
+
     @Test void aMixedCatalogPageDoesNotAddConfigurationCursorCommands(@TempDir Path directory) throws Exception {
         READINGS.clear();
         try (var storage = PreparedNativeStore.create();
@@ -442,6 +539,8 @@ class NativePipelineCatalogBudgetIT {
             registration.setFilter(new OncePerRequestFilter() {
                 @Override protected boolean shouldNotFilter(HttpServletRequest request) {
                     String path = request.getRequestURI();
+                    if ("POST".equals(request.getMethod())
+                            && "/api/pipelines/configuration_budget/draft:preview".equals(path)) return false;
                     if ("POST".equals(request.getMethod()) && path.startsWith("/api/pipelines/join_resume:")) return false;
                     if ("GET".equals(request.getMethod()) && path.equals("/api/pipelines/join_resume/start-checks")) return false;
                     return !"GET".equals(request.getMethod())
