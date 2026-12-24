@@ -19,6 +19,25 @@ class ImageHealthPortTest {
     }
 
     @Test
+    void onlyTheOpImageRegistersTheHealthPortPublisher() {
+        assertThat(Bootstrap.serviceApplication(null).getListeners()).noneMatch(ImageHealthPort.class::isInstance);
+        assertThat(Bootstrap.serviceApplication("false").getListeners()).noneMatch(ImageHealthPort.class::isInstance);
+        assertThat(Bootstrap.serviceApplication("true").getListeners())
+                .filteredOn(ImageHealthPort.class::isInstance)
+                .containsExactly(new ImageHealthPort(Path.of("/run/tapstate"), Path.of("/proc/self/stat")));
+    }
+
+    @Test
+    void missingProcessStatSkipsPublicationWithoutThrowing(@TempDir Path directory) {
+        var publisher = new ImageHealthPort(directory, directory.resolve("missing-stat"));
+        try (var main = new ServletWebServerApplicationContext()) {
+            publisher.onApplicationEvent(new ServletWebServerInitializedEvent(new BoundServer(9090), main));
+            assertThat(directory.resolve("health")).doesNotExist();
+            assertThat(directory.resolve("health.new")).doesNotExist();
+        }
+    }
+
+    @Test
     void onlyTheMainListenerCanReplaceThePreviousPort(@TempDir Path directory) throws IOException {
         Path stat = directory.resolve("stat");
         Files.writeString(stat, "1 (java ) worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 456 20");

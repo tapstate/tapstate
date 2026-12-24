@@ -73,10 +73,7 @@ public class Bootstrap {
             System.exit(InstallationCommand.run(args, System.out, System.err));
             return;
         }
-        SpringApplication app = new SpringApplication(Bootstrap.class);
-        if ("true".equals(System.getenv("TAPSTATE_OP_IMAGE"))) {
-            app.addListeners(new ImageHealthPort(Path.of("/run/tapstate"), Path.of("/proc/self/stat")));
-        }
+        SpringApplication app = serviceApplication(System.getenv("TAPSTATE_OP_IMAGE"));
         var exitStatus = new java.util.concurrent.atomic.AtomicInteger();
         app.addInitializers(context -> context.getBeanFactory().registerSingleton("singleMemberProcessExit",
                 (SingleMemberGuard.ProcessExit) () -> {
@@ -95,6 +92,14 @@ public class Bootstrap {
         // run() returns only after all startup runners and the application-ready event complete.
         log.info("Tapstate application is ready");
         new GracefulShutdown(context::close, ignored -> Runtime.getRuntime().halt(exitStatus.get())).install();
+    }
+
+    static SpringApplication serviceApplication(String opImage) {
+        SpringApplication app = new SpringApplication(Bootstrap.class);
+        if ("true".equals(opImage)) {
+            app.addListeners(new ImageHealthPort(Path.of("/run/tapstate"), Path.of("/proc/self/stat")));
+        }
+        return app;
     }
 
     /** The explicitly owned storage domains and connector bridge used by the production assembly. */
