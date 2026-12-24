@@ -164,6 +164,12 @@
       <artifactId>log4j-api</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- Thin connectors expect the host to supply PKIX and its matching provider and utilities. -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcpkix-jdk18on</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
