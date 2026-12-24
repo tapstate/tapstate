@@ -7,6 +7,7 @@ import io.tapstate.adapters.pdk.ConnectorIntrospector;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.capture.CaptureConfig;
@@ -178,7 +179,8 @@ class PostgresHeartbeatResumeIT {
 
         private List<String> ids() {
             assertThat(failure.get()).as("the capture must remain healthy").isNull();
-            return events.stream().map(event -> String.valueOf(event.after().get("id"))).sorted().toList();
+            return events.stream().map(event -> String.valueOf(ConvertedValue.unwrap(event.after().get("id"))))
+                    .sorted().toList();
         }
     }
 

@@ -11,6 +11,7 @@ import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.adapters.pdk.ConnectorNoteScopes;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkCapturePort;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.PipelineNode;
@@ -157,7 +158,7 @@ class MongoParallelCaptureIsolationIT {
         try (var batch = port.snapshot(config)) {
             while (batch.hasNext()) {
                 var event = batch.next(); assertThat(event.op()).isEqualTo(Op.READ);
-                values.put(String.valueOf(event.after().get("_id")), ((Number) event.after().get("value")).longValue());
+                values.put(String.valueOf(event.after().get("_id")), (Long) ConvertedValue.unwrap(event.after().get("value")));
             }
             assertThat(values).containsExactlyInAnyOrderEntriesOf(Map.of("seed", 1L, "remove", 20L));
             return batch.seam().orElseThrow();
@@ -208,7 +209,8 @@ class MongoParallelCaptureIsolationIT {
             return events.stream().filter(received -> {
                 var event = received.envelope(); var data = op == Op.DELETE ? event.before() : event.after();
                 return event.op() == op && data != null && id.equals(String.valueOf(data.get("_id")))
-                        && (value == null || data.get("value") instanceof Number actual && actual.intValue() == value);
+                        && (value == null || ConvertedValue.unwrap(data.get("value")) instanceof Long actual
+                                && actual.longValue() == value);
             }).map(Received::position).filter(java.util.Objects::nonNull).findFirst();
         }
         void await(String id, Op op, Integer value) {
