@@ -56,6 +56,31 @@ class MongoPipelineRunAttemptTest {
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(null, null, "unknown", null));
     }
 
+    @Test void aVerifiedAdvanceMovesOnlyTheMatchingPendingAdmission() {
+        var observations = new MongoPipelineRunAttempt.Observations();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var original = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "orders"),
+                new WorkloadOwner("node", "boot"), 1, 0, 3);
+        var aligned = new WorkloadClaimFence(original.key(), original.owner(), 1, 0, 4);
+        var submitted = new WorkloadClaimFence(original.key(), original.owner(), 1, 1, 4);
+        var attempt = PipelineRunAttempt.started(AT, null);
+        var retry = PipelineRunAttempt.started(AT.plusSeconds(1), attempt);
+        observations.advanceAdmission(scope, original, aligned, attempt);
+        assertThat(observations.evidence(scope, aligned, attempt).local()).isFalse();
+        observations.admitted(scope, original, attempt);
+        observations.advanceAdmission(scope, original, aligned, retry);
+        assertThat(observations.evidence(scope, aligned, retry).local()).isFalse();
+        observations.advanceAdmission(scope, original, aligned, attempt);
+        observations.advanceAdmission(scope, aligned, submitted, attempt);
+        assertThat(observations.evidence(scope, original, attempt).local()).isFalse();
+        assertThat(observations.evidence(scope, submitted, attempt)).isEqualTo(new MongoPipelineRunAttempt.Evidence(true, null));
+        observations.observe(scope, submitted, attempt, AT);
+        var later = new WorkloadClaimFence(original.key(), original.owner(), 1, 2, 4);
+        observations.advanceAdmission(scope, submitted, later, attempt);
+        assertThat(observations.first(scope, submitted, attempt)).isEqualTo(AT);
+        assertThat(observations.evidence(scope, later, attempt).local()).isFalse();
+    }
+
     @Test void unrelatedPipelinesCannotEvictAnUncommittedEngineObservation() {
         var observations = new MongoPipelineRunAttempt.Observations();
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);

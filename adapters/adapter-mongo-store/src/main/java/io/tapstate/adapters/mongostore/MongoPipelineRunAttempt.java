@@ -39,6 +39,15 @@ final class MongoPipelineRunAttempt {
                     prior != null && prior.key().equals(key) && prior.at() != null ? prior : new Fact(key, at));
         }
 
+        // Move only the admission that this pass actually committed. Never manufacture one on takeover
+        // or reinterpret an engine observation as a new admission.
+        void advanceAdmission(PipelineIntentScope scope, WorkloadClaimFence before, WorkloadClaimFence after,
+                PipelineRunAttempt attempt) {
+            var previous = new Key(scope, before, attempt.attemptId());
+            var next = new Key(scope, after, attempt.attemptId());
+            pending.replace(scope.pipelineId(), new Fact(previous, null), new Fact(next, null));
+        }
+
         Instant first(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
             return evidence(scope, fence, attempt).at();
         }

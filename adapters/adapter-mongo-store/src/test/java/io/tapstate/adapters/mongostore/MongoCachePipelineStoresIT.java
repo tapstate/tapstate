@@ -583,7 +583,25 @@ class MongoCachePipelineStoresIT {
             assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, failing.read("orders").orElseThrow(), ACTIVE))
                     .contains(new MongoCacheDomain.PipelineTerminalAnalytics(fast, failure.code(), "running", AT.plusSeconds(7)));
         });
+        withFixture(f -> verifyAdmissionAcrossSubmission(f.domain(), f.domain().workloadClaims(BUSINESS), f.fence()));
         withFixture(f -> verifyUnconfirmedStartAcrossTransfer(f.domain(), f.domain().workloadClaims(BUSINESS), f.fence()));
+    }
+
+    private static void verifyAdmissionAcrossSubmission(MongoCacheDomain domain,
+            io.tapstate.spi.store.WorkloadClaimStore claims, WorkloadClaimFence fence) {
+        var failure = new ObservationFailure("test.failed", Map.of());
+        var local = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(10), null);
+        var owner = domain.pipelineStates(SCOPE, fence, ACTIVE, local);
+        assertThat(owner.compareAndSwap("orders", 0, "RUNNING", AT.plusSeconds(10))).isInstanceOf(CasOutcome.Applied.class);
+        // Submission advances execution after admission, before operator preparation can refuse the start.
+        var advanced = WorkloadClaimFence.from(claims.advanceExecution(claims.read(KEY).orElseThrow().claim(),
+                1, Set.of("node-a")).orElseThrow());
+        assertThat(advanced.executionGeneration()).isEqualTo(fence.executionGeneration() + 1);
+        domain.advancePipelineAdmission(SCOPE, fence, advanced, local);
+        var submitted = domain.pipelineStates(SCOPE, advanced, ACTIVE, local);
+        assertThat(submitted.fail("orders", 1, AT.plusSeconds(11), failure)).isInstanceOf(CasOutcome.Applied.class);
+        assertThat(domain.pipelineTerminalAnalytics(SCOPE, submitted.read("orders").orElseThrow(), ACTIVE))
+                .contains(new MongoCacheDomain.PipelineTerminalAnalytics(local, failure.code(), "starting", null));
     }
 
     private static void verifyUnconfirmedStartAcrossTransfer(MongoCacheDomain domain,

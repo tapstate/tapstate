@@ -186,6 +186,26 @@ class PipelineConvergencePassTest {
         assertThat(pass.claim()).isEqualTo(execution(1));
     }
 
+    @Test void onlyVerifiedStartFenceChangesCarryTheTrackedAdmission() {
+        var cache = org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(T0, null);
+        var tracked = new PipelineIntentSnapshot(SCOPE, 4, INTENT.desired(), attempt);
+        var pass = new PipelineConvergencePass(tracked, ORIGINAL, cache, () -> {});
+        var foreign = new WorkloadClaimFence(KEY, new WorkloadOwner("node", "other"), 2, 1, 8);
+        var invalid = new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, foreign), 8L, foreign);
+        assertThatThrownBy(() -> pass.advancedSubmission(invalid)).isInstanceOf(IllegalStateException.class);
+        org.mockito.Mockito.verifyNoInteractions(cache);
+        var aligned = new WorkloadClaimFence(KEY, OWNER, 2, 0, 8);
+        pass.rebasedForStart(aligned);
+        var submitted = new WorkloadClaimFence(KEY, OWNER, 2, 1, 9);
+        pass.advancedSubmission(new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, submitted),
+                9L, submitted));
+        var ordered = org.mockito.Mockito.inOrder(cache);
+        ordered.verify(cache).advancePipelineAdmission(SCOPE, ORIGINAL, aligned, attempt);
+        ordered.verify(cache).advancePipelineAdmission(SCOPE, aligned, submitted, attempt);
+        ordered.verifyNoMoreInteractions();
+    }
+
     @Test void aSubmissionCannotChangePhysicalScopeOwnerTenureOrMoveTopologyBackwards() {
         var pass = new PipelineConvergencePass(INTENT, ORIGINAL, views, () -> {});
         for (WorkloadClaimFence other : List.of(

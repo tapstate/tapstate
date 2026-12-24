@@ -304,7 +304,7 @@ final class PipelineConvergencePass {
                 || !claim.compareAndSet(before, next)) {
             throw fenced();
         }
-        advancedObserver.accept(this);
+        notifyAdvance(before, next);
     }
 
     /** Only a new submission, after the old run retires, may adopt a forward committed topology. */
@@ -325,6 +325,15 @@ final class PipelineConvergencePass {
                 || actual.executionGeneration() != Math.addExact(before.executionGeneration(), 1)
                 || !claim.compareAndSet(before, actual)) {
             throw new IllegalStateException("a convergence pass can advance only its exact original claim");
+        }
+        notifyAdvance(before, actual);
+    }
+
+    private void notifyAdvance(WorkloadClaimFence before, WorkloadClaimFence after) {
+        var attempt = intent.runAttempt();
+        if (attempt != null && attempt.tracksStartup()
+                && views instanceof io.tapstate.adapters.mongostore.MongoCacheDomain cache) {
+            cache.advancePipelineAdmission(scope(), before, after, attempt);
         }
         advancedObserver.accept(this);
     }

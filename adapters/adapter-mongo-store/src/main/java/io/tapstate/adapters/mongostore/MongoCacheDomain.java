@@ -1198,6 +1198,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         observedStarts.observe(scope, fence, attempt, at);
     }
 
+    /** Only called after a live convergence pass has validated and adopted its next start fence. */
+    public void advancePipelineAdmission(PipelineIntentScope scope, WorkloadClaimFence before,
+            WorkloadClaimFence after, PipelineRunAttempt attempt) {
+        observedStarts.advanceAdmission(scope, before, after, attempt);
+    }
+
     public void retainPipelineObservations(Set<String> activePipelines) {
         observedStarts.retain(activePipelines);
     }
