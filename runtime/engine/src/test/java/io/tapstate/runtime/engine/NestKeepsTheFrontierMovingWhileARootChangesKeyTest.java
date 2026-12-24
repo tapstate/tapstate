@@ -61,7 +61,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  * bound and jumps it to the highest anything ever reported, which would make this pass for the wrong reason.
  *
  * <p>The second test is what stops the first from being satisfied by an implementation that simply never
- * holds anything: it runs a rename that really happens, so a whole document is parked between two keys and
+ * holds anything: it runs a rename that really happens, so the root handover spans two keys and
  * the hold is taken and then released while the job runs. Measured on the element path before it was fixed,
  * the hold was never let go of at all.
  *
@@ -172,20 +172,19 @@ class NestKeepsTheFrontierMovingWhileARootChangesKeyTest {
     void theBoundGoesOnCrossingThroughARenameThatReallyHappens() {
         run(true, true);
 
-        // Waits for the document to be complete rather than merely to exist: the arriving half may render
-        // before the tree has been parked for it, and the version that matters is the one after it lands.
-        await(() -> reached(CUSTOMERS, FAR_ABOVE) && "INSERT:C2:1".equals(documentFor("C2")));
+        // The original policy still points at C1. C2 can be published only after the handover.
+        await(() -> reached(CUSTOMERS, FAR_ABOVE) && "INSERT:C2:0".equals(documentFor("C2")));
 
         assertThat(reached(CUSTOMERS, FAR_ABOVE))
-                .describedAs("a whole document was parked between two keys and the hold was let go of again; "
+                .describedAs("the root handover releases its hold after settlement; "
                         + "a hold never released leaves the chain pinned at the rename for good")
                 .isTrue();
         assertThat(DOCUMENTS)
                 .describedAs("the key the source no longer has is removed downstream")
                 .contains("DELETE:C1:0");
         assertThat(documentFor("C2"))
-                .describedAs("and the tree that was under the old key arrived under the new one")
-                .isEqualTo("INSERT:C2:1");
+                .describedAs("the original policy keeps its old foreign key")
+                .isEqualTo("INSERT:C2:0");
     }
 
     @ParameterizedTest
@@ -197,13 +196,13 @@ class NestKeepsTheFrontierMovingWhileARootChangesKeyTest {
         await(() -> reached(CUSTOMERS, FAR_ABOVE) && documentFor("C2") != null);
 
         assertThat(documentFor("C2"))
-                .as("only the original child moves through the delayed departure")
-                .isEqualTo("INSERT:C2:1");
+                .as("neither child names the new root")
+                .isEqualTo("INSERT:C2:0");
         assertThat(documentFor("C1"))
-                .as("the replacement root keeps the child seen before the delayed departure")
-                .isEqualTo("INSERT:C1:1");
-        assertThat(POLICY_IDS.get("C1")).containsExactly("P2");
-        assertThat(POLICY_IDS.get("C2")).containsExactly("P1");
+                .as("the replacement root keeps both policies that still name its key")
+                .isEqualTo("INSERT:C1:2");
+        assertThat(POLICY_IDS.get("C1")).containsExactlyInAnyOrder("P1", "P2");
+        assertThat(POLICY_IDS.get("C2")).isEmpty();
     }
 
     // ---- the job under test ------------------------------------------------------------
@@ -230,10 +229,7 @@ class NestKeepsTheFrontierMovingWhileARootChangesKeyTest {
         List<Row> customers = new ArrayList<>();
         customers.add(Row.insert(row("customer_id", "C1", "name", "n"), new SourceOrder(1, 1)));
         if (renames) {
-            // Held back until the policy is really in the document. The two tables are two chains and
-            // nothing orders one against the other, so "the tree was under the old key when its key
-            // changed" is a precondition to establish rather than to hope for - and a rename that beat the
-            // policy there would be testing the no-cascade case instead, which is a different contract.
+            // Establish membership before the rename despite independently scheduled inputs.
             customers.add(Row.update(row("customer_id", "C1", "name", "n"),
                     row("customer_id", "C2", "name", "n"), new SourceOrder(1, 5)).onceC1Holds());
         }

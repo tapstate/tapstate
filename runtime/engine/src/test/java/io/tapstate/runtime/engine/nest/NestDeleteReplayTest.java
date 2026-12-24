@@ -203,6 +203,30 @@ class NestDeleteReplayTest {
                 failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
     }
 
+    @Test void aMissingSparseProofIsNotAbsenceButCompleteBeforeImagesStillReplay() {
+        var sparse = new Fixture(false, 1000);
+        sparse.add("payments", 11, 7);
+        sparse.remove("payments", 11, 101);
+        for (var key : new ArrayList<>(sparse.rows.keys.values())) if (node(key)) sparse.rows.remove(key);
+        sparse.restart();
+        assertThatThrownBy(() -> sparse.remove("payments", 11, 101))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        var complete = new Fixture(false, 1000);
+        complete.add("payments", 11, 7);
+        var deletion = Envelope.delete(1, CHAIN,
+                row("id", 11, "physical", 11, "owner", 7, "site", "A", "amount", "private-business"), null)
+                .withOrder(at(101));
+        assertThat(complete.feed("payments", deletion)).extracting(NestMembership.Update::key).containsExactly(List.of(1));
+        assertThat(complete.rows.proofs()).isEmpty();
+        complete.restart();
+        assertThat(complete.feed("payments", deletion)).extracting(NestMembership.Update::key).containsExactly(List.of(1));
+        assertThat(complete.rows.proofs()).isEmpty();
+        assertThatThrownBy(() -> complete.remove("payments", 11, 101))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
     @Test void capacityRefusalLeavesTheNextMemberLiveAndNoHistoryInventsNoParent() {
         var f = new Fixture(false, 1);
         f.add("payments", 11, 7);

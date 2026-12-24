@@ -183,7 +183,8 @@ final class NestMembership {
                 ? deletions.event(stream, event, oldKey, owner(stream, image)) : null;
         var retained = withdrawal == null ? null : withdrawal.read();
         if (retained != null) before = retained;
-        if (withdrawal != null && retained == null && (later(current, event) || later(old, event)))
+        if (withdrawal != null && retained == null && (later(current, event)
+                || old != null && old.chain().equals(event.src()) && old.order().compareTo(order) >= 0))
             throw NestStateEncoding.unreadable(root.mapName(), "delete-withdrawal");
         if (later(current, event) || later(old, event)) {
             // The writer may be ahead of the sink. A replayed move still owes its old parents
