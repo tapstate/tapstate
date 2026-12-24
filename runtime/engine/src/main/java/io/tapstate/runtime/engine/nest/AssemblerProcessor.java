@@ -2220,7 +2220,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // document without rows that reached nowhere else, and the replay that would move them again
             // resumes above the change that moved them - so nothing looks for them ever again. A failure
             // here costs a retry that parks the same rows twice, which their identities make harmless.
-            resolveChildren(List.of(assembly), change.movedFrom(), true);
+            // The handover carries compact keys. Only the receiving root needs the descendant images.
             hand(ParkedSubtree.At.of(change), assembly.subtreeAt(change.movedFrom()), change.positions(), null);
             assembly.detachSubtree(change.movedFrom());
             return;

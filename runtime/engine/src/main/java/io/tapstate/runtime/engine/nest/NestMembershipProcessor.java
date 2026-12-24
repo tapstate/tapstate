@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine.nest;
 
 import com.hazelcast.jet.core.AbstractProcessor;
+import com.hazelcast.jet.core.Inbox;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.Watermark;
 import com.hazelcast.jet.datamodel.Tuple2;
@@ -13,6 +14,7 @@ import io.tapstate.core.lifecycle.Staged;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.LevelBounds;
 import io.tapstate.runtime.engine.SettledPositions;
+import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.spi.store.IoError;
 import java.util.ArrayDeque;
 import java.util.Iterator;
@@ -46,6 +48,7 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         return this;
     }
     private NestFailureRecording failures;
+    private StageTimer timer = StageTimer.none(Stage.NEST);
 
     NestMembershipProcessor(NestTopology topology, NestSettings settings, NestBinding.NestStores stores,
             Map<Integer, String> aliases, ChainAxes axes, Map<Integer, List<String>> chains) {
@@ -68,6 +71,7 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         var sources = replicas.bindRows(context.hazelcastInstance(), root);
         if (!sources.isEmpty()) membership.withRelations(new NestRelations(topology, sources));
         failures = NestFailureRecording.of(context);
+        timer = StageTimer.of(stage(), context);
     }
 
     private SourceOrder lowestHeld(String chain) {
@@ -76,6 +80,16 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         var held = active == null ? null : active.positions().get(chain);
         if (held == null || held.order() == null) return first;
         return first == null || held.order().compareTo(first) < 0 ? held.order() : first;
+    }
+
+    @Override public void process(int ordinal, Inbox inbox) {
+        if (inbox.isEmpty()) return;
+        long started = timer.begin();
+        try {
+            super.process(ordinal, inbox);
+        } finally {
+            timer.end(started);
+        }
     }
 
     @Override protected boolean tryProcess(int ordinal, Object item) {
