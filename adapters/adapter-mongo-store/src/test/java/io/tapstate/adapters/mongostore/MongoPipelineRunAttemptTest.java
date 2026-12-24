@@ -79,6 +79,20 @@ class MongoPipelineRunAttemptTest {
         assertThat(observations.first(scope, fence, retry)).isNull();
     }
 
+    @Test void aRestartCannotInferStartupFailureFromMissingProofOnARunningCheckpoint() {
+        var attempt = PipelineRunAttempt.started(AT, null);
+        var checkpoint = new Document("stateJson", "RUNNING");
+        var terminal = new Document();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, checkpoint, attempt, false, AT.plusSeconds(2));
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
+                .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "unknown", null));
+        checkpoint.put(MongoPipelineRunAttempt.START_PROOF, new Document("attemptId", attempt.attemptId().toString())
+                .append("observedMillis", AT.plusSeconds(1).toEpochMilli()));
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, checkpoint, attempt, false, AT.plusSeconds(2));
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
+                .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "running", AT.plusSeconds(1)));
+    }
+
     @Test void clockSkewCannotPlaceStartupAfterTheTerminalEvent() {
         var attempt = PipelineRunAttempt.started(AT.minusSeconds(1), null);
         var current = new Document(MongoPipelineRunAttempt.START_PROOF,

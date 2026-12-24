@@ -301,29 +301,44 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
         boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
         boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
-        CasOutcome outcome = access.checkpointWithPreparedState((session, current) -> {
+        record Transition(CasOutcome outcome, boolean admitted) {}
+        var result = access.checkpointWithPreparedState((session, current) -> {
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
-            if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) return new CasOutcome.Fenced(epoch);
+            if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) {
+                return new Transition(new CasOutcome.Fenced(epoch), false);
+            }
+            boolean admitted = StateJson.of(PipelineState.RUNNING).equals(nextStateJson)
+                    && !nextStateJson.equals(current.get(STATE_JSON));
             var values = new Document(STATE_JSON, nextStateJson).append(TOUCH_MILLIS, touchTime.toEpochMilli());
             recordResume(pipelineId, current, epoch, values, resume);
-            if (failure != null) {
-                values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
-            } else if (current.get(MongoTerminalFailure.FIELD) != null) {
-                values.append(MongoTerminalFailure.FIELD, null);
-            }
+            recordFailure(current, values, epoch, failure);
             var previous = MongoStateStore.leaseRecovery(current);
             recordTerminal(current, values, epoch, touchTime, failed, completed);
             if (previous != null && !failed) values.append("leaseRecovery", null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);
-            return new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
+            var applied = new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
+            return new Transition(applied, admitted);
         });
-        if (outcome instanceof CasOutcome.Applied && runAttempt != null && (failed || completed)) {
-            observedStarts.committed(access.scope, access.originalClaim(), runAttempt);
+        if (result.outcome() instanceof CasOutcome.Applied && runAttempt != null) {
+            trackTransition(result.admitted(), failed || completed);
         }
-        return outcome;
+        return result.outcome();
+    }
+
+    private void recordFailure(Document current, Document values, long epoch, ObservationFailure failure) {
+        if (failure != null) {
+            values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
+        } else if (current.get(MongoTerminalFailure.FIELD) != null) {
+            values.append(MongoTerminalFailure.FIELD, null);
+        }
+    }
+
+    private void trackTransition(boolean admitted, boolean terminal) {
+        if (admitted) observedStarts.admitted(access.scope, access.originalClaim(), runAttempt);
+        if (terminal) observedStarts.committed(access.scope, access.originalClaim(), runAttempt);
     }
 
     private void recordResume(String pipelineId, Document current, long epoch, Document values,
@@ -341,7 +356,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
     private void recordTerminal(Document current, Document values, long epoch, Instant touchTime, boolean failed, boolean completed) {
         if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
             var terminal = MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim());
-            var observed = observedStarts.first(access.scope, access.originalClaim(), runAttempt);
+            var observed = observedStarts.evidence(access.scope, access.originalClaim(), runAttempt);
             MongoPipelineRunAttempt.writeTerminalProof(terminal, current, runAttempt, completed, touchTime, observed);
             values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, terminal);
         } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {

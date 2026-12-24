@@ -574,6 +574,29 @@ class MongoCachePipelineStoresIT {
             assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, failing.read("orders").orElseThrow(), ACTIVE))
                     .contains(new MongoCacheDomain.PipelineTerminalAnalytics(fast, failure.code(), "running", AT.plusSeconds(7)));
         });
+        withFixture(f -> verifyUnconfirmedStartAcrossTransfer(f.domain(), f.domain().workloadClaims(BUSINESS), f.fence()));
+    }
+
+    private static void verifyUnconfirmedStartAcrossTransfer(MongoCacheDomain domain,
+            io.tapstate.spi.store.WorkloadClaimStore claims, WorkloadClaimFence fence) {
+        var failure = new ObservationFailure("test.failed", Map.of());
+        var local = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(10), null);
+        var owner = domain.pipelineStates(SCOPE, fence, ACTIVE, local);
+        assertThat(owner.compareAndSwap("orders", 0, "RUNNING", AT.plusSeconds(10))).isInstanceOf(CasOutcome.Applied.class);
+        assertThat(owner.fail("orders", 1, AT.plusSeconds(11), failure)).isInstanceOf(CasOutcome.Applied.class);
+        assertThat(domain.pipelineTerminalAnalytics(SCOPE, owner.read("orders").orElseThrow(), ACTIVE))
+                .contains(new MongoCacheDomain.PipelineTerminalAnalytics(local, failure.code(), "starting", null));
+
+        var moving = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(12), local);
+        var source = domain.pipelineStates(SCOPE, fence, ACTIVE, moving);
+        assertThat(source.compareAndSwap("orders", 2, "RUNNING", AT.plusSeconds(12))).isInstanceOf(CasOutcome.Applied.class);
+        domain.observePipelineRunning(SCOPE, fence, moving, AT.plusSeconds(13));
+        assertThat(claims.release(claims.read(KEY).orElseThrow().claim())).isTrue();
+        var granted = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+        var successor = domain.pipelineStates(SCOPE, WorkloadClaimFence.from(granted.claim()), ACTIVE, moving);
+        assertThat(successor.fail("orders", 3, AT.plusSeconds(14), failure)).isInstanceOf(CasOutcome.Applied.class);
+        assertThat(domain.pipelineTerminalAnalytics(SCOPE, successor.read("orders").orElseThrow(), ACTIVE))
+                .contains(new MongoCacheDomain.PipelineTerminalAnalytics(moving, failure.code(), "unknown", null));
     }
 
     @Test void aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution() {

@@ -1,5 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
@@ -25,16 +27,27 @@ final class MongoPipelineRunAttempt {
         // The scheduler serializes passes per pipeline. A busy neighbor cannot evict an outstanding fact.
         private final java.util.concurrent.ConcurrentMap<String, Fact> pending = new java.util.concurrent.ConcurrentHashMap<>();
 
+        // A RUNNING checkpoint is admission, not engine confirmation. Only its original live owner
+        // can distinguish "not observed yet" from a successor that lost an in-flight observation.
+        void admitted(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
+            observe(scope, fence, attempt, null);
+        }
+
         void observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
             var key = new Key(scope, fence, attempt.attemptId());
             pending.compute(scope.pipelineId(), (id, prior) ->
-                    prior != null && prior.key().equals(key) ? prior : new Fact(key, at));
+                    prior != null && prior.key().equals(key) && prior.at() != null ? prior : new Fact(key, at));
         }
 
         Instant first(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
+            return evidence(scope, fence, attempt).at();
+        }
+
+        Evidence evidence(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
             var fact = pending.get(scope.pipelineId());
             var expected = new Key(scope, fence, attempt.attemptId());
-            return fact != null && fact.key().equals(expected) ? fact.at() : null;
+            return fact != null && fact.key().equals(expected)
+                    ? new Evidence(true, fact.at()) : new Evidence(false, null);
         }
 
         void committed(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
@@ -120,27 +133,30 @@ final class MongoPipelineRunAttempt {
         return Instant.ofEpochMilli(millis);
     }
 
+    record Evidence(boolean local, Instant at) {}
+
     static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed, Instant at) {
-        writeTerminalProof(terminal, current, attempt, completed, at, null);
+        writeTerminalProof(terminal, current, attempt, completed, at, new Evidence(false, null));
     }
 
     static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed,
-            Instant at, Instant observed) {
+            Instant at, Evidence observed) {
         // Without an attempt there is no startup evidence to attach to this checkpoint.
         if (attempt == null) return;
         var confirmed = confirmedAt(current, attempt);
-        if (confirmed == null) confirmed = observed;
+        if (confirmed == null) confirmed = observed.at();
         // A completed bounded job ran, even when no RUNNING sample survived.
         if (confirmed == null && completed) confirmed = at;
         // A clock offset cannot reverse event order or erase positive proof of RUNNING.
         if (confirmed != null && confirmed.isAfter(at)) confirmed = at;
-        terminal.append("failurePhase", startupPhase(confirmed, attempt));
+        boolean inherited = !observed.local() && StateJson.of(PipelineState.RUNNING).equals(current.get("stateJson"));
+        terminal.append("failurePhase", startupPhase(confirmed, attempt, inherited));
         if (confirmed != null) terminal.append("startedRunningMillis", confirmed.toEpochMilli());
     }
 
-    private static String startupPhase(Instant confirmed, PipelineRunAttempt attempt) {
+    private static String startupPhase(Instant confirmed, PipelineRunAttempt attempt, boolean inherited) {
         if (confirmed != null) return "running";
-        return attempt.tracksStartup() ? "starting" : "unknown";
+        return attempt.tracksStartup() && !inherited ? "starting" : "unknown";
     }
 
     static MongoCacheDomain.PipelineTerminalAnalytics terminalEvidence(PipelineRunAttempt attempt,
