@@ -74,7 +74,12 @@ class NestSiblingRelationsIT {
             var mixed = NestRelationFixture.example("customer_documents")
                     .replace("transforms:", "transforms:\n  - {id: visible, from: transactions, type: filter, "
                             + "expr: \"after.reference_id != 'hidden'\"}")
-                    .replace("txn: transactions", "txn: visible")
+                    .replace("  - id: assemble_customers", """
+                              - {id: copy_ref, type: map, from: visible, fields: {copy_id: "=after.reference_id"}}
+                              - {id: drop_copy, type: map, from: copy_ref, fields: {copy_id: false}}
+                              - id: assemble_customers
+                            """.stripTrailing())
+                    .replace("txn: transactions", "txn: drop_copy")
                     // The selected-key write plan only accepts Nest as the first transform.
                     // Keep the same upsert key through the customer table's primary key.
                     .replace("      match_fields: [customer_id]", "");

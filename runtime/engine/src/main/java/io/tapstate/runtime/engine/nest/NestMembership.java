@@ -124,6 +124,19 @@ final class NestMembership {
                         "fields", String.join(", ", local ? stream.arrayKey() : identity(stream))), null);
     }
 
+    // A legacy identity is local to an actual match, including every repeated parent-column predicate.
+    private boolean hasPossibleLocalParent(NestStream stream, Map<String, Object> image) {
+        if (stream.isRoot() || stream.arrayKey() == null || !stream.relation().rowKey().isEmpty()) return true;
+        if (image == null) return false;
+        var parent = new LinkedHashMap<String, Object>();
+        var predicates = new ArrayList<NestJoinSplit.MatchPredicate>();
+        stream.relation().on().forEach((child, column) -> {
+            parent.putIfAbsent(column, image.get(child));
+            predicates.add(new NestJoinSplit.MatchPredicate(child, column));
+        });
+        return NestKeys.matchesPredicates(image, parent, predicates);
+    }
+
     private Change check(NestStream stream, Envelope event) {
         var order = NestKeys.orderOf(event);
         var image = NestKeys.rowOf(event);
@@ -161,19 +174,22 @@ final class NestMembership {
             // The writer may be ahead of the sink. A replayed move still owes its old parents
             // a redraw even if another move (or reuse of the key) has replaced the row.
             // The log selects the affected tuples only. Build from the current registrations.
-            if (stream.isRoot() || event.op() == Op.READ) return null;
+            // Root moves still need their original departure, without rolling registration back.
+            if (event.op() == Op.READ || stream.isRoot() && oldKey.equals(key)) return null;
             return new Change(stream, oldKey, key, before,
                     new NestMember(event.src(), order, List.of(), event.after()), true);
         }
         var physical = owner(stream, image);
         var prior = owner(stream, before);
-        if (live(current) && !current.owner().isEmpty() && !physical.isEmpty() && !current.owner().equals(physical)) {
+        boolean possible = hasPossibleLocalParent(stream, image);
+        if (live(current) && possible && hasPossibleLocalParent(stream, current.relation())
+                && !current.owner().isEmpty() && !physical.isEmpty() && !current.owner().equals(physical)) {
             if (NestKeys.isDeletion(event)) return null;
             if (event.op() != Op.UPDATE || !key.equals(oldKey) || !current.owner().equals(prior))
                 throw conflict(stream, !stream.isRoot() && stream.arrayKey() != null && stream.relation().rowKey().isEmpty());
         }
-        if (!key.equals(oldKey) && live(old) && !old.owner().isEmpty() && !prior.isEmpty()
-                && !old.owner().equals(prior))
+        if (!key.equals(oldKey) && live(old) && hasPossibleLocalParent(stream, old.relation())
+                && !old.owner().isEmpty() && !prior.isEmpty() && !old.owner().equals(prior))
             throw conflict(stream, !stream.isRoot() && stream.arrayKey() != null && stream.relation().rowKey().isEmpty());
         if (live(old) && old.order().compareTo(order) < 0) before = old.relation();
         if (live(current) && physical.isEmpty() && key.equals(oldKey)) physical = current.owner();
@@ -181,8 +197,11 @@ final class NestMembership {
             // A snapshot position is shared by all rows. Compare independent owners before folding.
             image = current.relation();
         }
+        // Unmatched rows must still supply the bound physical identity before their contribution is omitted.
+        if (!possible && !NestKeys.isDeletion(event) && relations != null)
+            relations.select(stream.pathId(), image);
         return new Change(stream, oldKey, key, before, new NestMember(event.src(), order, physical,
-                NestKeys.isDeletion(event) ? null : image), false);
+                NestKeys.isDeletion(event) || !possible ? null : image), false);
     }
 
     private static boolean later(NestMember held, Envelope event) {

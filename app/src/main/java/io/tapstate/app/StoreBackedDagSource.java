@@ -4257,26 +4257,20 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     static List<String> projectedReplicaKey(String alias, List<String> key, List<Step.Inline> stages) {
+        var aliases = key.stream().map(Set::of).toList();
         for (var stage : stages) {
             if (!replayableRowOutput(stage.body())) throw unavailableNestInput(alias, stage.id());
             if (!(stage.body() instanceof TransformBody.MapProjection map)) continue;
-            var next = new ArrayList<String>();
-            for (String field : key) {
-                String projected = null;
-                for (var entry : map.fields().entrySet()) {
-                    if (entry.getValue() instanceof FieldRule.Rename rename && rename.sourceField().equals(field)
-                            || entry.getValue() instanceof FieldRule.Computed computed
-                            && field.equals(RowExpressions.movedAfterColumn(computed.celExpr()))) {
-                        projected = entry.getKey();
-                        break;
-                    }
-                }
-                if (projected == null && map.fields().containsKey(field)) throw unavailableNestInput(alias, stage.id());
-                next.add(projected == null ? field : projected);
-            }
-            key = List.copyOf(next);
+            // A direct computed copy leaves the original field alive. Defer choosing
+            // the name of each component until all maps have been applied.
+            aliases = KeyProjection.candidates(aliases, map.fields(), ignored -> true);
+            var available = KeyProjection.projectedFields(map.fields(), ignored -> true);
+            // KeyProjection retains a dropped name for callers with a runtime guard.
+            // Replica reads need an actual surviving field at this stage.
+            if (aliases.stream().anyMatch(names -> names.stream().noneMatch(available)))
+                throw unavailableNestInput(alias, stage.id());
         }
-        return key;
+        return aliases.stream().map(names -> names.iterator().next()).toList();
     }
 
     /** Use the same expanded wiring as execution, before a start can allocate capture or clear targets. */

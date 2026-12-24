@@ -4,6 +4,8 @@ import io.tapstate.core.common.Severity;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.TransformBody;
@@ -19,6 +21,23 @@ import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 
 class NestDiagnosticContractTest {
+    @Test void aCopiedReplicaKeyCanBeDroppedWhenTheOriginalSurvives() {
+        var from = io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("items"));
+        var copy = new Step.Inline("copy", from, new TransformBody.MapProjection(
+                Map.of("copy_id", new FieldRule.Computed("after.id"))), null);
+        var drop = new Step.Inline("drop", from, new TransformBody.MapProjection(
+                Map.of("copy_id", new FieldRule.Drop())), null);
+        var keepCopy = new Step.Inline("keep_copy", from, new TransformBody.MapProjection(
+                Map.of("id", new FieldRule.Drop())), null);
+        var key = List.of("site", "id");
+        assertThat(StoreBackedDagSource.projectedReplicaKey("items", key, List.of(copy, drop))).isEqualTo(key);
+        assertThat(StoreBackedDagSource.projectedReplicaKey("items", key, List.of(copy, keepCopy)))
+                .containsExactly("site", "copy_id");
+        assertThatThrownBy(() -> StoreBackedDagSource.projectedReplicaKey("items", key,
+                List.of(copy, keepCopy, drop))).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.INPUT_NOT_REPLAYABLE));
+    }
+
     @Test void aCompositeKeyMayBeRenamedButCannotBeDroppedOrReplacedBeforeNest() {
         var key = List.of("site", "id");
         var from = io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("items"));

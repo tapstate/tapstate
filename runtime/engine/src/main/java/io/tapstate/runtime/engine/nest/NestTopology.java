@@ -237,7 +237,8 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             if (!stream.isRoot() && NestLocalKey.of(this, stream) != null) {
                 var path = stream.pathId();
                 var parent = vertexAt(path.subList(0, path.size() - 1));
-                if (stream.relation().on().size() != parent.partitionKey().size()
+                if (path.size() > 1 && stream.relation().trackKeyChanges()
+                        || stream.relation().on().size() != parent.partitionKey().size()
                         || !NestJoinSplit.matchesParentKeyExactly(stream.relation().on(), parent.partitionKey())) return true;
             }
             var fields = stream.isRoot() ? assembler().partitionKey() : stream.relation().rowKey();
