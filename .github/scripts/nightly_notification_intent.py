@@ -418,7 +418,10 @@ def reconcile_group(repo, event, webhook, destinations, now):
                 send_group(repo, message, message['results']['basic']['tested_sha'], webhook)
         except (HTTPException, OSError, ValueError, subprocess.SubprocessError) as error:
             run_id = message['results']['basic']['run_id'] if message is not None else None
-            failures.append((slot, run_id, type(error).__name__))
+            diagnostic = type(error).__name__
+            if isinstance(error, HTTPError) and type(error.code) is int and 100 <= error.code <= 599:
+                diagnostic += f' (HTTP {error.code})'
+            failures.append((slot, run_id, diagnostic))
     if failures:
         report_group_failures(repo, failures)
         raise ValueError('Basic group reconciliation requires attention for ' + ', '.join(slot for slot, _, _ in failures))

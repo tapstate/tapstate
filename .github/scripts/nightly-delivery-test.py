@@ -1,6 +1,7 @@
 """Offline counterexamples for independent Nightly reports and readback."""
 
 from collections import Counter
+from contextlib import redirect_stdout
 import copy
 from hashlib import sha256
 from datetime import datetime, timedelta
@@ -573,6 +574,37 @@ class TransportTest(DeliveryFixture):
                     notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
             self.assertIn(f'--run 3 --basic-slot {slot}', summary.read_text())
         send.assert_called_once()
+
+    def test_reconciliation_preserves_http_status_without_exposing_transport_details(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        slots = ['2026-12-04', '2026-12-03', '2026-12-02']
+        messages = [dict(group, batch_id=slot) for slot in slots]
+        secret = 'fixture-secret'
+        errors = [HTTPError(f'https://example.test/{secret}', status, secret,
+                            {'Authorization': secret}, io.BytesIO(secret.encode()))
+                  for status in (403, 503)]
+        now = datetime.fromisoformat('2026-12-04T08:00:00+08:00')
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'job-summary.md'
+            output = io.StringIO()
+            with patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    patch.object(notifier.batch, 'record', return_value=({'first_slot': slots[-1]}, sha)), \
+                    patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                    patch.object(notifier, 'exhausted_group_message', side_effect=messages), \
+                    patch.object(notifier, 'send_group', side_effect=[*errors, None]) as send, \
+                    redirect_stdout(output):
+                with self.assertRaisesRegex(ValueError, 'attention for 2026-12-04, 2026-12-03$'):
+                    notifier.reconcile_group('o/r', {'repository': {}}, 'unused-webhook',
+                                             self.destinations, now)
+            for diagnostic in (output.getvalue(), summary.read_text()):
+                for slot, status in zip(slots, (403, 503)):
+                    self.assertRegex(diagnostic, rf'{slot}`?: HTTPError \(HTTP {status}\)')
+                self.assertNotIn(secret, diagnostic)
+                self.assertNotIn('Authorization', diagnostic)
+                self.assertNotIn('unused-webhook', diagnostic)
+            self.assertEqual(messages, [call.args[1] for call in send.call_args_list])
+            self.assertEqual(3, send.call_count)
 
     def test_receipt_listing_failure_preserves_accepted_dates(self):
         slot, sha = self.context['batch_id'], self.context['tested_sha']
