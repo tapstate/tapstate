@@ -66,6 +66,30 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return new Page<>(items,reports.countDocuments(session,filter),page);
         });
     }
+    @Override
+    public <T> List<T> recentFull(io.tapstate.spi.store.ValidationReportAdmission.Task task, int limit,
+            java.util.function.Function<Snapshot,T> project) {
+        if (!clusterId.equals(task.clusterId()) || limit < 1 || limit > 12) throw unreadable("report-scope");
+        admission.requirePipeline(task.pipelineId());
+        return admission.transaction(session -> {
+            var filter = new Document("_id.clusterId", clusterId).append("_id.pipelineId", task.pipelineId())
+                    .append("_id.taskId", task.taskId()).append("admission.mode", ValidationMode.FULL.name())
+                    .append("admission.taskGeneration", task.generation().toString());
+            var result = new ArrayList<T>();
+            try (var cursor = reports.withDocumentClass(RawBsonDocument.class).find(session, filter)
+                    .sort(new Document("openVersion", -1)).limit(limit).batchSize(2).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = snapshot(decodeBounded(cursor.next(), reports.getCodecRegistry().get(Document.class),
+                            MAX_REPORT_HEADER_BYTES, "report-bson-size"));
+                    if (!task.equals(row.admission().task())) throw unreadable("report-identity");
+                    var projected = project.apply(row);
+                    if (projected != null) result.add(projected);
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
     @Override public java.util.Optional<Snapshot> find(Reference reference){
         Objects.requireNonNull(reference);admission.requirePipeline(reference.pipelineId());
         return admission.transaction(session->java.util.Optional.ofNullable(referenced(session,reference)).map(this::snapshot));
@@ -159,6 +183,30 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                         : previous.containsKey(STOP_REASON) || known.run().snapshot().task().hasOperatorBindings();
                 if (includeReason) next.put(STOP_REASON, known.stopReason().name());
             }
+            var monitored = command.monitorWindow();
+            if (previous != null && previous.containsKey(MONITOR_WINDOW)) {
+                if (monitored != null && !monitored.equals(monitorWindow(previous))) throw invalid("report.conflictingMonitorWindow");
+                next.put(MONITOR_WINDOW, previous.get(MONITOR_WINDOW));
+            } else if (monitored != null) {
+                if (!monitored.applies(known.run().snapshot(), known.state(), command.window()) || command.failure() != null)
+                    throw invalid("report.invalidMonitorWindow");
+                next.put(MONITOR_WINDOW, new Document("from", monitored.from().toString())
+                        .append("through", monitored.through().toString()).append("checked", monitored.checkedRoots())
+                        .append("reads", monitored.sourceReads()).append("writes", monitored.targetWrites())
+                        .append("job", monitored.jobId()).append("execution", monitored.executionId()));
+            }
+            var proof = command.confirmation();
+            if (previous != null && previous.containsKey(CONFIRMATION)) {
+                if (proof != null && !proof.equals(confirmation(previous))) throw invalid("report.conflictingConfirmation");
+                next.put(CONFIRMATION, previous.get(CONFIRMATION));
+            } else if (proof != null) {
+                // This optional read receipt only applies to direct format-compatible snapshots.
+                // Legacy terminal replays can omit it, which reverts to observation-only semantics.
+                if (!proof.applies(known.run().snapshot(), known.state(), command.window()) || command.failure() != null)
+                    throw invalid("report.invalidConfirmation");
+                next.put(CONFIRMATION, new Document("from", proof.from().toString()).append("through", proof.through().toString())
+                        .append("checked", proof.checkedRoots()).append("different", proof.differentRoots()));
+            }
             // Recovery may only have the terminal status. Never reconstruct the exemption from current models.
             if (previous != null && previous.containsKey(GENERATED_ROOT_IDS)) {
                 var retained = generatedRootIds(previous, known.run().snapshot());
@@ -195,6 +243,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(previous==null)mergeFacts(next,observation(report));
             if(encoded(next).length>80*1024)throw MongoValidationObservationCodec.limit();
             var replacement=new Document(report);replacement.remove("observationMetadata");replacement.put("terminalMetadata",next);requireReportCapacity(replacement);
+            if (next.containsKey(CONFIRMATION) || next.containsKey(MONITOR_WINDOW)) snapshot(replacement);
             if(reports.updateOne(session,original(expected,report).append("closed",true),new Document("$set",new Document("terminalMetadata",next))
                     .append("$unset",new Document("observationMetadata",""))).getMatchedCount()!=1)
                 throw unreadable("terminal-mirror-fence");
@@ -659,8 +708,25 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
                     terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
-                    generatedRootIds(terminal, specification), drainedAt(terminal));
+                    generatedRootIds(terminal, specification), drainedAt(terminal), confirmation(terminal), monitorWindow(terminal));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
+    }
+    private static final String MONITOR_WINDOW = "monitorWindowV1";
+    private static MonitorWindow monitorWindow(Document terminal) {
+        if (terminal == null || !terminal.containsKey(MONITOR_WINDOW)) return null;
+        var window = terminal.get(MONITOR_WINDOW, Document.class);
+        if (window == null || window.size() != 7) throw unreadable("report-monitor-window");
+        return new MonitorWindow(java.time.Instant.parse(window.getString("from")), java.time.Instant.parse(window.getString("through")),
+                window.getLong("checked"), window.getLong("reads"), window.getLong("writes"), window.getLong("job"), window.getLong("execution"));
+    }
+
+    private static final String CONFIRMATION = "directStableWindowV1";
+    private static Confirmation confirmation(Document terminal) {
+        if (terminal == null || !terminal.containsKey(CONFIRMATION)) return null;
+        var proof = terminal.get(CONFIRMATION, Document.class);
+        if (proof == null || proof.size() != 4) throw unreadable("report-confirmation");
+        return new Confirmation(java.time.Instant.parse(proof.getString("from")), java.time.Instant.parse(proof.getString("through")),
+                proof.getLong("checked"), proof.getLong("different"));
     }
     private static final String GENERATED_ROOT_IDS = "generatedRootIdsV1";
 

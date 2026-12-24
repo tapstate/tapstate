@@ -44,6 +44,12 @@ final class ValidationMemberResources implements AutoCloseable {
     private final ExecutorService queries = pool("validation-query", 16, 64);
     private final ExecutorService decoders = pool("validation-decode", 16, 64);
     private final ExecutorService checks = pool("validation-check", 4, 32);
+    // A member invocation may ignore interruption. Never queue it or share check, query or cleanup workers.
+    private final ExecutorService monitorReads = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), Thread.ofPlatform().daemon(true).name("validation-monitor-", 0).factory());
+
+    void executeMonitor(Runnable read) { monitorReads.execute(read); }
+
     private final ExecutorService controls = pool("validation-control-io", 4, 64);
     private final ExecutorService cleanup = pool("validation-cleanup", 4, 32);
     private final ScheduledThreadPoolExecutor controlTicks = ticks();
@@ -606,12 +612,12 @@ final class ValidationMemberResources implements AutoCloseable {
         // Original metadata handles still need bounded retry dispatch after native pool shutdown.
         originals.forEach(Probe::close);
         // Queued wrappers still run/exit their own original bodies. Removing them would lose ownership.
-        queries.shutdown(); decoders.shutdown(); checks.shutdown(); controls.shutdown();
+        queries.shutdown(); decoders.shutdown(); checks.shutdown(); controls.shutdown(); monitorReads.shutdown();
         boolean stopCleanup;synchronized(this){stopCleanup=probes.isEmpty();}
         if(stopCleanup){controlTicks.shutdown();cleanup.shutdown();}
     }
     void awaitStopped(long deadline) {
-        for (var worker : List.of(queries, decoders, checks, controls, controlTicks, cleanup)) {
+        for (var worker : List.of(queries, decoders, checks, controls, controlTicks, cleanup, monitorReads)) {
             ShutdownAwait.executor(worker, deadline);
         }
     }
