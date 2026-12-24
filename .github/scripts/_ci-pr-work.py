@@ -103,7 +103,12 @@ def query(expected, etag=None):
                  and (not tags or tag == etag))
         return PullResponse(status, etag=etag if valid else None)
     if status == 200 and result.returncode == 0:
-        return PullResponse(status, live_identity(json.loads(body), expected), tag)
+        try:
+            identity = live_identity(json.loads(body), expected)
+        except (ValueError, KeyError, TypeError):
+            # The HTTP response remains observable when the PR cannot be validated.
+            return PullResponse(status)
+        return PullResponse(status, identity, tag)
     return PullResponse(status, retry_after=retry_delay(status, headers, body))
 
 

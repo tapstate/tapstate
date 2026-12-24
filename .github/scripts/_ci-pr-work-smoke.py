@@ -515,24 +515,33 @@ time.sleep(30)
     api_file.write_text(json.dumps(live()))
     gh = root / 'gh'
     gh.write_text('#!' + sys.executable + '\nimport json,os,sys\nfrom pathlib import Path\n'
-                  'with open(os.environ["FAKE_API_LOG"],"a") as out: out.write(json.dumps(sys.argv[1:])+"\\n")\n'
+                  'log = Path(os.environ["FAKE_API_LOG"])\n'
+                  'previous = len(log.read_text().splitlines()) if log.exists() else 0\n'
+                  'with log.open("a") as out: out.write(json.dumps(sys.argv[1:])+"\\n")\n'
                   'if os.environ.get("FAKE_API_FAIL") == "true": raise SystemExit(5)\n'
                   'print("HTTP/2.0 200 OK\\nETag: \\"fixture\\"\\n")\n'
-                  'print(Path(os.environ["FAKE_API_FILE"]).read_text())\n')
+                  'replies = json.loads(Path(os.environ["FAKE_API_FILE"]).read_text())\n'
+                  'print(json.dumps(replies[min(previous, len(replies)-1)]))\n')
     gh.chmod(0o755)
     event_file = root / 'original.json'
     event_file.write_text(json.dumps(original))
     api_log = root / 'api.log'
     cli_env = {**environment, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
                'FAKE_API_LOG': str(api_log), 'FAKE_API_FILE': str(api_file), 'GH_TOKEN': 'fixture-only-secret'}
-    for name, data, extra, expected_exit in [
-        ('current', live(), {}, 0),
-        ('obsolete', live(head_sha='f'*40), {}, w.OBSOLETE),
-        ('base-advanced', live(base_sha='f'*40), {}, 0),
-        ('unavailable', live(), {'FAKE_API_FAIL': 'true'}, 0),
-        ('malformed', {'private_body': 'must-not-leak'}, {}, 0),
+    calls = []
+    closed = {**live(), 'state': 'closed'}
+    replacement = live(head_sha='f'*40)
+    for name, replies, extra, expected_exit, state, statuses in [
+        ('current', [live()], {}, 0, 'current', [200]),
+        ('obsolete', [replacement], {}, w.OBSOLETE, 'obsolete', [200, 200]),
+        ('base-advanced', [live(base_sha='f'*40)], {}, 0, 'current', [200]),
+        ('unavailable', [live()], {'FAKE_API_FAIL': 'true'}, 0, 'unknown', []),
+        ('malformed', [{'private_body': 'must-not-leak'}], {}, 0, 'unknown', [200]),
+        ('closed', [closed], {}, 0, 'unknown', [200]),
+        ('closed-during-confirmation', [replacement, closed], {}, 0, 'unknown', [200, 200]),
     ]:
-        api_file.write_text(json.dumps(data))
+        api_log.unlink(missing_ok=True)
+        api_file.write_text(json.dumps(replies))
         marker = root / ('cli-marker-' + name)
         command = [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).touch()', str(marker)]
         out = root / ('cli-' + name + '.json')
@@ -543,7 +552,11 @@ time.sleep(30)
               'actual CLI preserves current, obsolete and unknown API behavior: '+name+' exit='+str(result.returncode)+' '+result.stdout+' '+result.stderr)
         check('fixture-only-secret' not in result.stdout + result.stderr + out.read_text()
               and 'must-not-leak' not in result.stdout + result.stderr + out.read_text(), 'CLI logs and artifact contain no raw API body/token')
-    calls = [json.loads(line) for line in api_log.read_text().splitlines()]
+        observation = json.loads(out.read_text())['last_observation']
+        check((observation['state'], observation['http_statuses']) == (state, statuses)
+              and 'CI_PR_WORK_JSON ' + json.dumps({'phase': 'prepare', **observation}, sort_keys=True) in result.stdout.splitlines(),
+              'CLI log and receipt retain every HTTP status without authorizing unknown work to stop: ' + name)
+        calls.extend(json.loads(line) for line in api_log.read_text().splitlines())
     check(calls and all(row == ['api', '--include', '--method', 'GET', 'repos/sample/repo/pulls/12'] for row in calls),
           'actual GH client performs only scoped read-only PR calls')
 print('CI owned PR work controls passed:', checks)
