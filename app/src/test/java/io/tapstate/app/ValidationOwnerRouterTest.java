@@ -122,6 +122,23 @@ class ValidationOwnerRouterTest {
         }
     }
 
+    @Test void slowOwnerLookupConsumesTheReservationBudgetWithoutExtendingOrdinaryRpcs() {
+        var now = new AtomicLong();
+        try (var f = new Fixture(Duration.ofSeconds(5), 2, now::get)) {
+            f.ownerReads.set(pipeline -> {
+                now.addAndGet(Duration.ofSeconds(6).toNanos());
+                return Optional.of(reading("b", pipeline));
+            });
+            var ordinary = f.left.reserveAttempt(request(), ManualStart.DIRECT_FULL);
+            assertThat(ordinary.dispatched()).isFalse();
+            assertThat(f.calls.get("b")).hasValue(0);
+            var prepared = f.left.reserveAttempt(request(), ManualStart.COUNT, Duration.ofSeconds(30).toNanos());
+            assertThat(prepared.reply().outcome()).isEqualTo(Outcome.ACCEPTED);
+            assertThat(prepared.receiver().identity().node()).isEqualTo("b");
+            assertThat(f.calls.get("b")).hasValue(1);
+        }
+    }
+
     @Test void aDeadlineAfterCapacityKeepsTheOriginalDispatchedReceipt() {
         deadlineAfterCapacity(0);
     }
