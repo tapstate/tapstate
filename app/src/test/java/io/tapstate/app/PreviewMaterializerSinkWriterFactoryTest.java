@@ -75,7 +75,7 @@ class PreviewMaterializerSinkWriterFactoryTest {
         try (var writer = factory(name, Map.of("orders", List.of("id")), WriteMode.UPSERT).getEx()) {
             writer.write(List.of(event, event)).toCompletableFuture().join();
         }
-        var stored = member.<String, String>getMap(name);
+        Map<String, String> stored = member.getMap(name);
         assertThat(stored).containsOnlyKeys("orders:[25]");
         var image = PreviewDocumentStorage.decode(stored.get("orders:[25]"));
         assertThat(image).isEqualTo(event.after());
