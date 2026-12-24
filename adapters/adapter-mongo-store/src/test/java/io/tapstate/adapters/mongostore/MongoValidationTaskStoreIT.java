@@ -1706,11 +1706,16 @@ class MongoValidationTaskStoreIT {
             var receipt = retireHandoff(original, run);
             assertThat(f.tasks.close(run.admission().task())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
             // Leave the quota and schema intact, but make the exact original transfer proof unreadable.
-            handoffRows(f).deleteOne(new Document("_id", MongoValidationSuccessHandoffStore.key(run.admission())));
-            SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(run.identity())));
+            assertThat(handoffRows(f).deleteOne(new Document("_id",
+                    MongoValidationSuccessHandoffStore.key(run.admission()))).getDeletedCount()).isOne();
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(
+                    new Document("_id", MongoValidationAdmissionStore.reportId(run.identity()))).getDeletedCount()).isOne();
             var control = original.access().control();
             assertThatThrownBy(() -> control.expire(new ValidationControlStore.Expiration(original.owner(), receipt)))
-                    .isInstanceOf(TapstateException.class);
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("field", "success-handoff-reservation");
+                    });
             assertThat(control.read(original.owner(), run)).contains(receipt);
             assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
         }
