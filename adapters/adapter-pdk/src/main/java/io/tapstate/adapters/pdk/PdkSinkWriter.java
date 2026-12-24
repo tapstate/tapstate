@@ -3,6 +3,7 @@ package io.tapstate.adapters.pdk;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.DocumentIdentity;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -34,7 +35,6 @@ import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -1123,47 +1123,10 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     private void requireImmutableDocumentId(TargetTable target, Envelope row) {
         boolean changesId = row.op() == Op.UPDATE && row.before() != null && row.after() != null
                 && row.before().containsKey(DOCUMENT_ID) && row.after().containsKey(DOCUMENT_ID)
-                && !sameDocumentId(row.before().get(DOCUMENT_ID), row.after().get(DOCUMENT_ID));
+                && !DocumentIdentity.same(row.before().get(DOCUMENT_ID), row.after().get(DOCUMENT_ID));
         if (!changesId && (row.op() == Op.DELETE || row.removed().isEmpty()
                 || row.removed().stream().noneMatch(field -> field.equals(DOCUMENT_ID) || field.startsWith(DOCUMENT_ID + ".")))) return;
         throw identityCheckFailed(target, "cannot change or remove immutable _id");
-    }
-
-    /** A BSON document's field order is part of its identity, including documents nested inside it. */
-    private static boolean sameDocumentId(Object before, Object after) {
-        if (before == after) return true;
-        if (before instanceof ConvertedValue left && PdkValueConversions.INT32.equals(left.valueKind())) {
-            before = left.value();
-        }
-        if (after instanceof ConvertedValue right && PdkValueConversions.INT32.equals(right.valueKind())) {
-            after = right.value();
-        }
-        if (before instanceof Map<?, ?> left && after instanceof Map<?, ?> right) {
-            if (left.size() != right.size()) return false;
-            var next = right.entrySet().iterator();
-            for (var field : left.entrySet()) {
-                var other = next.next();
-                if (!Objects.equals(field.getKey(), other.getKey())
-                        || !sameDocumentId(field.getValue(), other.getValue())) return false;
-            }
-            return true;
-        }
-        if (before instanceof Collection<?> left && after instanceof Collection<?> right) {
-            if (left.size() != right.size()) return false;
-            var next = right.iterator();
-            for (Object item : left) {
-                if (!sameDocumentId(item, next.next())) return false;
-            }
-            return true;
-        }
-        if (before instanceof ConvertedValue left && after instanceof ConvertedValue right) {
-            return Objects.equals(left.originType(), right.originType())
-                    && Objects.equals(left.valueKind(), right.valueKind())
-                    && Objects.equals(left.typeDescription(), right.typeDescription())
-                    && Objects.equals(left.temporalDescription(), right.temporalDescription())
-                    && sameDocumentId(left.value(), right.value());
-        }
-        return Objects.deepEquals(before, after);
     }
 
     /** Reforge a row envelope into an insert (append mode): the row's payload becomes an inserted row. */
