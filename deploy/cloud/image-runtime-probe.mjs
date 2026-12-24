@@ -167,7 +167,18 @@ function save(path, value) {
 function cookieHeader(value) {
   const [cookie, ...attributes] = value.split(';').map((part) => part.trim());
   assert(cookie.startsWith(`${COOKIE}=`) && cookie.length > COOKIE.length + 10);
-  assert.deepEqual(attributes.sort(), ['Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax'].sort());
+  const expires = attributes.filter((part) => part.startsWith('Expires='));
+  assert.equal(expires.length, 1);
+  // The release smoke starts Cloud with its default absolute session lifetime.
+  const lifetimeSeconds = 7 * 24 * 60 * 60;
+  const text = expires[0].slice('Expires='.length);
+  const expiry = Date.parse(text);
+  assert(Number.isFinite(expiry));
+  const canonical = new Date(expiry).toUTCString();
+  assert(text === canonical || text === canonical.replace(', 0', ', '));
+  assert(Math.abs(expiry - Date.now() - lifetimeSeconds * 1000) <= 30000);
+  assert.deepEqual(attributes.sort(),
+    ['Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax', `Max-Age=${lifetimeSeconds}`, expires[0]].sort());
   return cookie;
 }
 
@@ -198,13 +209,25 @@ async function jsonRequest(base, path, body, cookie) {
   return value;
 }
 
+function expectSetupPhase(operation, phase, ...expected) {
+  const observed = ['LOCAL_SETUP', 'CONFIG_PREPARED', 'STORAGE_BOUND', 'COMPLETE'].includes(phase)
+    ? phase : 'unavailable';
+  stage = `${operation} (HTTP 200, phase ${observed}) expected ${expected.join(' or ')}`;
+  assert(expected.includes(phase));
+}
+
 async function exchange(base, code) {
+  const operation = stage;
   const response = await request(base, `/auth/exchange?code=${code}`);
+  stage += ` (HTTP ${response.status})`;
   assert.equal(response.status, 302);
   assert.equal(response.headers.get('location'), '/');
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(await response.text(), '');
-  return cookieHeader(response.headers.get('set-cookie') ?? '');
+  stage += ' cookie attributes';
+  const cookie = cookieHeader(response.headers.get('set-cookie') ?? '');
+  stage = operation;
+  return cookie;
 }
 
 async function logout(base, cookie) {
@@ -231,30 +254,47 @@ export async function verify(phase, base, fixture, metadataPath, statePath) {
     stage = 'fresh Cloud storage setup entry';
     await awaitState(async () => (await request(base, '/auth/storage-entry')).json(),
       (value) => value.mode === 'CLOUD' && value.entry === 'SETUP_REQUIRED');
-    stage = 'temporary SDK exchange and storage setup';
+    stage = 'temporary SDK exchange';
     const temporary = await exchange(base, CODE);
+    stage = 'storage status before setup';
     const snapshot = await jsonRequest(base, '/api/storage/status', {}, temporary);
-    assert.equal(snapshot.setupPhase, 'CONFIG_PREPARED');
+    expectSetupPhase(stage, snapshot.setupPhase, 'CONFIG_PREPARED');
+    stage = 'load storage candidate';
     const candidate = JSON.parse(readFileSync(process.env.TAPSTATE_RUNTIME_SMOKE_CANDIDATE, 'utf8'));
     const original = { operationId: snapshot.operationId, generation: snapshot.setupGeneration, candidate };
+    stage = 'CACHE storage test';
     const tested = await jsonRequest(base, '/api/storage/test', { ...original, layer: 'CACHE' }, temporary);
+    stage = 'storage setup commit';
     const committed = await jsonRequest(base, '/api/storage/setup/commit',
       { ...original, testStamps: { CACHE: tested.testStamp } }, temporary);
-    assert(['STORAGE_BOUND', 'COMPLETE'].includes(committed.setupPhase));
+    expectSetupPhase(stage, committed.setupPhase, 'STORAGE_BOUND', 'COMPLETE');
     stage = 'same-process setup completes and preserves the setup session';
     await awaitState(async () => (await request(base, '/auth/storage-entry')).json(),
       (value) => value.entry === 'LOGIN');
-    const initialized = await awaitState(() => jsonRequest(base, '/api/storage/status', {}, temporary),
-      (value) => value.businessPhase === 'READY' && value.applicationDataVerification.status === 'PASSED');
-    assert.equal(initialized.setupPhase, 'COMPLETE');
+    const initialized = await awaitState(() => {
+      stage = 'post-commit storage status';
+      return jsonRequest(base, '/api/storage/status', {}, temporary);
+    },
+      (value) => {
+        stage = 'waiting for business READY';
+        if (value.businessPhase !== 'READY') return false;
+        stage = 'business READY, waiting for application data verification';
+        const status = value.applicationDataVerification.status;
+        if (['UNKNOWN', 'CHECKING', 'FAILED', 'EXPIRED'].includes(status)) stage += ` (${status})`;
+        assert(status !== 'FAILED' && status !== 'EXPIRED');
+        return status === 'PASSED';
+      });
+    expectSetupPhase('post-commit storage status', initialized.setupPhase, 'COMPLETE');
     stage = 'setup session logout and revocation';
     await logout(base, temporary);
     assert.equal((await request(base, '/api/storage/status', { method: 'POST',
       headers: { Cookie: temporary, 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
-    stage = 'formal SDK reauthentication and business readiness';
+    stage = 'formal SDK reauthentication';
     const cookie = await exchange(base, FORMAL_CODE);
+    stage = 'formal session storage status';
     const ready = await jsonRequest(base, '/api/storage/status', {}, cookie);
-    assert.equal(ready.setupPhase, 'COMPLETE');
+    expectSetupPhase(stage, ready.setupPhase, 'COMPLETE');
+    stage = 'formal session business readiness';
     assert.equal(ready.businessPhase, 'READY');
     console.log('PASS: real image Cloud setup, session continuity, logout and formal reauthentication');
     stage = 'anonymous API rejection';

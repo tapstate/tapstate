@@ -38,6 +38,7 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.testcontainers.containers.MongoDBContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -242,6 +243,21 @@ class ValidationAdmissionKeepsPipelineObservationIT {
     @Test @Timeout(105)
     void aStaleValidationScheduleOpensAFaultWithoutAdmittingARun() throws Exception {
         RealConnectorGate.require("mongodb");
+        verifyScheduledCount(null);
+    }
+
+    @Test @Timeout(150)
+    void scheduledCountSurvivesSlowSourceMetadata() throws Exception {
+        RealConnectorGate.require("mongodb");
+        // Keep the one-shot command delay off the shared CONFIG, CACHE and target replica set.
+        try (var source = new MongoDBContainer(SharedMongo.IMAGE)
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
+            source.start();
+            verifyScheduledCount(source.getReplicaSetUrl("slow_source"));
+        }
+    }
+
+    private static void verifyScheduledCount(String slowSource) throws Exception {
         try (var storage = PreparedNativeStore.create()) {
             prepareValidation(storage);
             String targetName = "validation_target_" + UUID.randomUUID().toString().replace("-", "");
@@ -259,11 +275,11 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                         mode: snapshot
                         tables: %s
                         """;
-                String sourceUri = storage.masterUri();
+                String sourceUri = slowSource == null ? storage.masterUri() : slowSource;
                 // The original configuration must be executable before its source definition changes.
-                try (var mongo = MongoClients.create(sourceUri)) {
-                    mongo.getDatabase(storage.masterDatabase()).createCollection("orders");
-                    mongo.getDatabase(targetName).createCollection("orders");
+                try (var mongo = MongoClients.create(sourceUri); var target = MongoClients.create(targetUri)) {
+                    mongo.getDatabase(slowSource == null ? storage.masterDatabase() : "slow_source").createCollection("orders");
+                    target.getDatabase(targetName).createCollection("orders");
                 }
                 control.apply(Map.of("source.tap.yml", source.formatted(sourceUri, "[orders]"), "target.tap.yml", """
                         version: tapstate/v1
@@ -294,9 +310,13 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                         "fingerprint", evaluated.get("fingerprint"), "commandId", UUID.randomUUID().toString(),
                         "historyLimit", 10, "schedule", schedule, "scheduleEnabled", true));
                 assertThat(saved).containsEntry("outcome", "APPLIED");
+                String taskPath = "/api/pipelines/" + PIPELINE + "/validation-tasks/" + task;
+                if (slowSource != null) {
+                    verifySlowCount(http, endpoint, token, taskPath, slowSource);
+                    return;
+                }
                 control.apply(Map.of("source.tap.yml", source.formatted(sourceUri, "[orders, unused]")));
 
-                String taskPath = "/api/pipelines/" + PIPELINE + "/validation-tasks/" + task;
                 var failed = Await.answered("the scheduler to refuse the stale definition", Duration.ofSeconds(65), () ->
                         Optional.of(request(http, endpoint, token, taskPath, null))
                                 .filter(row -> row.get("scheduleObservation") instanceof Map<?, ?> observation
@@ -319,6 +339,39 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                     mongo.getDatabase(targetName).drop();
                 }
             }
+        }
+    }
+
+    private static void verifySlowCount(HttpClient http, URI endpoint, String token, String path, String sourceUri) {
+        try (var client = MongoClients.create(sourceUri)) {
+            var admin = client.getDatabase("admin");
+            var gate = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("listCollections"))
+                            .append("blockConnection", true).append("blockTimeMS", 6000)));
+            admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                    .append("timesEntered", ((Number) gate.get("count")).longValue() + 1).append("maxTimeMS", 45000));
+            var task = Await.answered("admission and the first scheduled start observation", Duration.ofSeconds(35), () ->
+                    Optional.of(request(http, endpoint, token, path, null))
+                            .filter(row -> "2".equals(row.get("nextStartSequence"))
+                                    && row.get("scheduleObservation") instanceof Map<?, ?> scheduled
+                                    && "START_REQUESTED".equals(scheduled.get("state"))
+                                    && "1".equals(scheduled.get("sequence"))));
+            @SuppressWarnings("unchecked")
+            var observation = (Map<String, Object>) task.get("scheduleObservation");
+            assertThat(observation).containsEntry("state", "START_REQUESTED").containsEntry("sequence", "1");
+            Await.answered("the original permission to create its report", WAIT, () ->
+                    Optional.of(request(http, endpoint, token, path, null))
+                            .filter(row -> row.get("permission") instanceof Map<?, ?> permission
+                                    && observation.get("run").equals(permission.get("run"))
+                                    && ("BORN".equals(permission.get("phase")) || "CLOSED".equals(permission.get("phase")))));
+            String report = path + "/reports/" + observation.get("run") + "?generation=" + task.get("taskGeneration") + "&sequence=1";
+            var result = Await.answered("the delayed count report to close", WAIT, () ->
+                    Optional.of(request(http, endpoint, token, report, null))
+                            .filter(row -> Boolean.TRUE.equals(row.get("closed")) && row.get("terminal") != null));
+            assertThat(result).containsEntry("terminal", "COMPLETED");
+            assertThat((List<?>) result.get("mappings")).hasSize(1);
+            assertThat((List<?>) result.get("tableFailures")).isEmpty();
         }
     }
 
