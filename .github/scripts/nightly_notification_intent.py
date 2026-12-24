@@ -27,8 +27,17 @@ FEISHU_RATE_LIMIT_CODES = {11232, 99991400}
 MAX_WEBHOOK_REPLY_BYTES = 32 * 1024
 
 
-class GroupWebhookRateLimited(ValueError):
-    """The webhook confirmed rejection of this HTTP 429 request."""
+class GroupWebhookFailure(ValueError):
+    """Keep only bounded webhook response evidence for the operator diagnostic."""
+
+    def __init__(self, message, *, kind='GroupWebhookFailure', status=None, code=None):
+        super().__init__(message)
+        hints = []
+        if type(status) is int and 100 <= status <= 599:
+            hints.append(f'HTTP {status}')
+        if type(code) is int and code != 0 and -99999999 <= code <= 99999999:
+            hints.append(f'Feishu code {code}')
+        self.diagnostic = f"{kind} ({', '.join(hints)})" if hints else kind
 
 
 def result(lane, run, batch_id, sha, conclusion):
@@ -125,7 +134,11 @@ def reserved_group_message(message, saved, *, repo=None):
         return None
     reservation, source = saved
     result = message['results']['basic']
+    if not isinstance(reservation, dict):
+        raise ValueError('Basic report reservation is not an object')
     card = reservation.get('card')
+    if card is not None and not isinstance(card, dict):
+        raise ValueError('Basic report reservation has an invalid card')
     if card is not None:
         replay = with_group_card(message, card)
     elif 'card' in message:
@@ -137,8 +150,8 @@ def reserved_group_message(message, saved, *, repo=None):
         replay['text_sha256'] = delivery.digest(replay['text'])
     else:
         replay = message
-    if (source != result['tested_sha'] or reservation['run_id'] != result['run_id']
-            or reservation['text_sha256'] != replay['text_sha256']):
+    if (source != result['tested_sha'] or reservation.get('run_id') != result['run_id']
+            or reservation.get('text_sha256') != replay['text_sha256']):
         raise ValueError('Basic report reservation does not match the admitted attempt')
     return replay
 
@@ -246,21 +259,27 @@ def webhook_code(response):
     return code
 
 
+def read_webhook_code(response, status):
+    try:
+        return webhook_code(response)
+    except (HTTPException, OSError, ValueError) as error:
+        raise GroupWebhookFailure(str(error), kind=type(error).__name__, status=status) from error
+
+
 def post_group(request):
     try:
-        with urlopen(request, timeout=20) as response:
-            return webhook_code(response), None
+        response = urlopen(request, timeout=20)
     except HTTPError as error:
         with error:
-            if error.code != 429:
-                raise
-            try:
-                code = webhook_code(error)
-            except (HTTPException, OSError, ValueError) as parse_error:
-                raise parse_error from error
-            if code not in FEISHU_RATE_LIMIT_CODES:
-                raise
-            return code, error.code
+            if error.code == 429:
+                code = read_webhook_code(error, error.code)
+                if code in FEISHU_RATE_LIMIT_CODES:
+                    return code, error.code
+            raise GroupWebhookFailure('The scheduled Basic group webhook returned an HTTP error',
+                                      kind='HTTPError', status=error.code) from error
+    with response:
+        status = getattr(response, 'status', None)
+        return read_webhook_code(response, status), status
 
 
 def claim_transport(repo, key, digest, sha):
@@ -300,10 +319,13 @@ def send_group(repo, message, sha, webhook):
                 break
             # Legacy reservations and claimed sends may already have reached the webhook.
             raise ValueError('Basic group delivery is unresolved; confirm the recipient inbox before retry')
-        if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
+        receipt, rejection_source = rejected
+        if (not isinstance(receipt, dict) or rejection_source != sha
+                or receipt.get('text_sha256') != digest):
             raise ValueError('Basic report rejection does not match its reservation')
     else:
-        raise ValueError('The scheduled Basic group webhook rejected three verified delivery attempts')
+        raise GroupWebhookFailure('The scheduled Basic group webhook rejected three verified delivery attempts',
+                                  kind='GroupWebhookAttemptsExhausted', code=receipt.get('code'))
 
     if not webhook:
         raise ValueError('The scheduled Basic group webhook is not configured')
@@ -325,8 +347,8 @@ def send_group(repo, message, sha, webhook):
     code, http_status = post_group(request)
     if code != 0:
         batch.publish(repo, key + '-rejected', {'text_sha256': digest, 'code': code}, sha)
-        rejection = GroupWebhookRateLimited if http_status == 429 else ValueError
-        raise rejection(f'Feishu rejected the scheduled Basic group webhook: {code}')
+        raise GroupWebhookFailure(f'Feishu rejected the scheduled Basic group webhook: {code}',
+                                  kind='GroupWebhookRejected', status=http_status, code=code)
     # A webhook response has no message identifier; confirm delivery from the group's inbox.
     batch.publish(repo, key + '-accepted', {'text_sha256': digest}, sha)
     batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
@@ -426,13 +448,7 @@ def reconcile_group(repo, event, webhook, destinations, now):
                 send_group(repo, message, message['results']['basic']['tested_sha'], webhook)
         except (HTTPException, OSError, ValueError, subprocess.SubprocessError) as error:
             run_id = message['results']['basic']['run_id'] if message is not None else None
-            diagnostic = type(error).__name__
-            http_status = 429 if isinstance(error, GroupWebhookRateLimited) else None
-            http_error = error if isinstance(error, HTTPError) else error.__cause__
-            if isinstance(http_error, HTTPError):
-                http_status = http_error.code
-            if type(http_status) is int and 100 <= http_status <= 599:
-                diagnostic += f' (HTTP {http_status})'
+            diagnostic = error.diagnostic if isinstance(error, GroupWebhookFailure) else type(error).__name__
             failures.append((slot, run_id, diagnostic))
     if failures:
         report_group_failures(repo, failures)
