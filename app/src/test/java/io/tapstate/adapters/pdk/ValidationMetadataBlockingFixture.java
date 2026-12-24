@@ -30,6 +30,7 @@ public final class ValidationMetadataBlockingFixture {
                         while (gates.get("release").getCount()!=0) try { gates.get("release").await(); } catch (InterruptedException ignored) {}
                         sink.accept(List.of("orders"));
                     });
+                    f.supportCountByPartitionFilterFunction((c,t,q) -> {throw new AssertionError("metadata cannot count business rows");});
                     f.supportQueryByAdvanceFilter((c,q,t,s)->{throw new AssertionError("metadata cannot query business rows");});
                 }
                 public void init(TapConnectionContext c){}
