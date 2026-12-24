@@ -133,6 +133,14 @@ record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
 
     static boolean mayMove(Envelope row, List<String> keys) {
         if (row.op() != Op.UPDATE) return false;
+        // A source delta attests the unchanged key even when the old document is unavailable.
+        // Do not reserve a move across replay epochs for that key alone. Additional protected
+        // columns and contradictory images still need the ordinary comparison below.
+        var delta = row.rowDelta();
+        if (delta != null && keys.size() == 1 && delta.stableKey().equals(keys.getFirst())
+                && (row.before() == null || row.before().isEmpty()) && row.after() != null
+                && io.tapstate.core.event.ConvertedValue.unwrap(row.after().get(delta.stableKey())) != null
+                && row.after().keySet().containsAll(delta.assignments())) return false;
         for (var key : keys) {
             if (row.before() == null || row.after() == null || !row.before().containsKey(key) || !row.after().containsKey(key)
                     || !Objects.deepEquals(io.tapstate.core.event.ConvertedValue.unwrap(row.before().get(key)),

@@ -84,7 +84,9 @@ public enum TransformError implements TapstateErrorCode {
      */
     UNWIND_ROWS_SHARE_A_KEY(TransformErrorDefinitions.UNWIND_ROWS_SHARE_A_KEY),
 
-    ROW_EXPANSION_LIMIT(TransformErrorDefinitions.ROW_EXPANSION_LIMIT);
+    ROW_EXPANSION_LIMIT(TransformErrorDefinitions.ROW_EXPANSION_LIMIT),
+
+    FILTER_RETRACTION_MISSING_BEFORE(TransformErrorDefinitions.FILTER_RETRACTION_MISSING_BEFORE);
 
     private final ProductErrorDefinition definition;
 
