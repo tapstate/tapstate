@@ -12,7 +12,6 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -76,6 +75,39 @@ class WhatAJobsOwnStatisticsSayAboutDeliveryTest {
                 List.of(firstTotal, Measurement.of(millis, 400, 599, second)))))).isNull();
         assertThat(Engine.cdcDeliveryIn(JobMetrics.of(Map.of(count, counts, millis,
                 List.of(firstTotal, Measurement.of(millis, 600, 600, first)))))).isNull();
+    }
+
+    @Test
+    void aMonitorWindowNeedsAllParticipantsAndExplicitIdleWritersRegardlessOfEventTime() {
+        var execution = com.hazelcast.jet.Util.idToString(7);
+        var tags = Map.of(MetricTags.MEMBER, "a", MetricTags.ADDRESS, "first", MetricTags.EXECUTION, execution,
+                MetricTags.VERTEX, "sink", MetricTags.PROCESSOR, "0", MetricTags.PROCESSOR_TYPE, "SinkProcessor");
+        var values = new LinkedHashMap<String, List<Measurement>>();
+        var names = List.of(com.hazelcast.jet.core.metrics.MetricNames.EXECUTION_START_TIME,
+                com.hazelcast.jet.core.metrics.MetricNames.RECEIVED_COUNT, JetDeliveryGauge.SINCE_METRIC,
+                JetDeliveryGauge.CDC_COUNT, JetDeliveryGauge.CDC_TOTAL_MILLIS, "sourceCountingSince");
+        for (String name : names) values.put(name, List.of(Measurement.of(name, 1, 500, tags)));
+        String pending = JetDeliveryGauge.HAS_PENDING_WRITES;
+        values.put(pending, List.of(Measurement.of(pending, 0, 500, tags)));
+        var participant = Set.of("first");
+        assertThat(Engine.movementIn(JobMetrics.of(values), 1, 7, participant)).isPresent();
+        assertThat(Engine.movementIn(JobMetrics.of(values), 1, 7, Set.of("first", "absent")))
+                .as("a participant did not report").isEmpty();
+        values.put(pending, List.of(Measurement.of(pending, 1, 500, tags)));
+        for (long event : List.of(0L, 501L)) {
+            String age = JetDeliveryGauge.OLDEST_PENDING_CDC;
+            values.put(age, List.of(Measurement.of(age, event, 500, tags)));
+            assertThat(Engine.movementIn(JobMetrics.of(values), 1, 7, participant))
+                    .as("pending write with missing or future event time").isEmpty();
+        }
+        values.put(pending, List.of(Measurement.of(pending, 0, 500, tags)));
+        var count = values.remove(JetDeliveryGauge.CDC_COUNT);
+        assertThat(Engine.movementIn(JobMetrics.of(values), 1, 7, participant)).as("missing CDC total").isEmpty();
+        values.put(JetDeliveryGauge.CDC_COUNT, count);
+        values.remove(pending);
+        assertThat(Engine.movementIn(JobMetrics.of(values), 1, 7, participant)).as("no idle evidence").isEmpty();
+        values.put(pending, List.of(Measurement.of(pending, 0, 499, tags)));
+        assertThat(Engine.movementIn(JobMetrics.of(values), 1, 7, participant)).as("stale writer").isEmpty();
     }
 
     @Test
