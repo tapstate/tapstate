@@ -262,7 +262,7 @@ final class SinkLaneClaims implements java.io.Serializable {
             }
         }
         if (e.op() == Op.UPDATE && (hasId(e.before()) || hasId(e.after()))
-                && !java.util.Objects.equals(e.before().get("_id"), e.after().get("_id"))) throw unsupported(e);
+                && !Objects.equals(documentId(e.before()), documentId(e.after()))) throw unsupported(e);
         return new Row(e, table(), keys, List.copyOf(fences), RoutingKeys.writerLane(node, target, e, last),
                 reserved, tableOrdered, null);
     }
@@ -304,6 +304,13 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     private static boolean supportsEquality(TapstateType type) {
         return type == TapstateType.STRING || type == TapstateType.INT64;
+    }
+
+    // The physical integer width does not change identity. Keep native identifiers distinct from text.
+    private static Object documentId(Map<String, Object> image) {
+        Object value = image.get("_id");
+        return value instanceof ConvertedValue carrier && "Int32".equals(carrier.valueKind())
+                ? carrier.value() : value;
     }
 
     private static boolean hasId(Map<String, Object> image) {

@@ -57,6 +57,19 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void joinRecognizesAnExistingIntegerAcrossWidthsWithoutRewritingIt(@TempDir Path dir) throws Exception {
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("id", 7, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
+        var stored = Map.<String, Object>of("id", 7L, "value", 25L);
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of("id"))) {
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+        }
+    }
+
+    @Test
     void keyedJoinReplacesOneImageAndRollsBackAFailedDispatch(@TempDir Path dir) throws Exception {
         var original = Map.<String, Object>of("id", 7, "value", "old");
         var changed = Map.<String, Object>of("id", 7, "value", "new");
