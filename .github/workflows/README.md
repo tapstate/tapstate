@@ -259,11 +259,12 @@ explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
 seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
 requiring the default-fork profile on the declared exception list.
 
-The Feature matrix includes setup and evidence in its 45-minute daily target and
-60-minute job cap. The planner adds a 210-second allowance to estimated test time
-and reports over-budget workers. Reaching the daily target emits a warning and
-lets tests continue. The job stops selected tests at minute 53 to retain available
-receipts and reports. Partial coverage still fails admission. A Basic + Feature
+Each Feature Connector shard has a 120-minute GitHub Actions job cap that covers
+setup, test execution and evidence handling. The planner adds a 210-second
+allowance to estimated test time and compares the total with the job cap. The
+selected tests share the job deadline. If a shard exhausts the full job budget,
+Actions may stop it before it can finish uploading evidence. Partial coverage
+still fails admission. A Basic + Feature
 batch allows nine Reactor workers per lane and caps its native CLI matrix at
 three. Each lane retains its ten Connector workers.
 

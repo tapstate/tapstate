@@ -204,6 +204,9 @@ def check_entry_witness(text):
     assert 'nightly-test-entry.py observe' in inspect and 'always()' in inspect
     assert "steps.test-entry-before.outcome == 'success'" in inspect
     assert "steps.selected-tests.outcome != 'skipped'" in inspect
+    if "id: selected-tests-other" in text:
+        assert "inputs.nightly-lane == 'feature' && steps.selected-tests.outcome != 'skipped'" in inspect
+        assert "inputs.nightly-lane != 'feature' && steps.selected-tests-other.outcome != 'skipped'" in inspect
     assert "steps.test-entry.outputs.state == 'entered'" in entered
     assert "steps.test-entry.outputs.state == 'not-entered'" in absent
 
@@ -280,13 +283,20 @@ def check(text):
     assert witness.index('connector-maven-inputs.sh restore') < witness.index('-DskipTests install')
     steps = re.split(r'^      - ', witness, flags=re.M)[1:]
     install, = (step for step in steps if '-DskipTests install' in step)
-    run, = (step for step in steps if 'connector-witnesses.sh run --input-mode' in step)
+    run, = (step for step in steps if 'id: selected-tests\n' in step)
+    other, = (step for step in steps if 'id: selected-tests-other\n' in step)
+    assert "timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}" in witness
+    assert "if: inputs.nightly-lane == 'feature'" in run and 'timeout-minutes:' not in run
+    assert "if: inputs.nightly-lane != 'feature'" in other and 'timeout-minutes: 45\n' in other
+    assert 'env: *connector-test-env' in other and 'run: *connector-test-run' in other
+    assert 'run: &connector-test-run |' in run
+    assert 'exec .github/scripts/connector-witnesses.sh run --input-mode' in run
     for step, expected_args in (
         (install, '-o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml'),
         (run, '-o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors '
               '-Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar'),
     ):
-        env, = re.findall(r'^        env:\n((?:^          [^\n]*\n)+)', step, re.M)
+        env, = re.findall(r'^        env:(?: &connector-test-env)?\n((?:^          [^\n]*\n)+)', step, re.M)
         assert re.findall(r'^          MAVEN_ARGS: (.+)$', env, re.M) == [expected_args]
     assert '-DskipTests install' in witness and '-Dmaven.repo.local="$RUNNER_TEMP/m2"' in witness
     assert 'connector-witnesses.sh run --input-mode' in witness and 'connector-witnesses.sh pack --input-mode' in witness
