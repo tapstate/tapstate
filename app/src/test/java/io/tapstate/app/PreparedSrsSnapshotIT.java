@@ -59,6 +59,45 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class PreparedSrsSnapshotIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Test void rawClockDescriptorAndLogicalKeysSurviveTheStoredSourceLog() throws Exception {
+        withFixture(f -> {
+            var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+            var model = new SrsModelKey(f.chain(), "t1", f.run.cacheScope().cacheIncarnation(), 1, 0);
+            var shape = new SourceTable("t1", List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            f.stores.models().publish(new SrsModel(model, ring, shape, 0), f.capture);
+            var time = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-05:00[America/New_York]");
+            var values = List.of(time, time.toOffsetDateTime(), time.toLocalDateTime(), time.toLocalDate(), time.toLocalTime());
+            var clocks = values.stream().map(item -> {
+                var raw = new io.tapdata.entity.schema.value.TapRawValue(item);
+                var type = new io.tapdata.entity.schema.type.TapRaw();
+                type.setCannotWrite(true);
+                raw.setTapType(type);
+                raw.setOriginType("time-column");
+                return raw;
+            }).toList();
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                    .after(Map.of("id", 1L, "clocks", clocks));
+            var converted = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
+                    new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of());
+            var log = f.stores.log();
+            log.storeAll(ring, 0, List.of(new SrsLogRecord("clock", Op.INSERT, 1L,
+                    null, converted.after(), 0, f.capture, 1)));
+            var restored = log.load(ring, 0).orElseThrow().after();
+            assertThat(io.tapstate.runtime.srs.RowKeyV1.encode(restored))
+                    .isEqualTo(io.tapstate.runtime.srs.RowKeyV1.encode(Map.of("id", 1L, "clocks", values)));
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, raw -> {
+                        assertThat(raw.getOriginType()).isEqualTo("time-column");
+                        assertThat(raw.getTapType()).isNotNull();
+                        assertThat(raw.getTapType().getCannotWrite()).isTrue();
+                        return raw.getValue();
+                    });
+            var result = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    Envelope.insert(1L, "t1", restored, null), target);
+            assertThat(result.getAfter()).containsEntry("clocks", values);
+        });
+    }
+
     @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
         replicaJoin(false);
     }

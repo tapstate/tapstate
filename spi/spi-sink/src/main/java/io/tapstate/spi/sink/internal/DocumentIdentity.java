@@ -71,6 +71,8 @@ public final class DocumentIdentity {
         return switch (value.valueKind()) {
             case "ZonedDateTime", "OffsetDateTime", "RawZonedDateTime", "RawOffsetDateTime" ->
                     value.value() instanceof Instant ? null : value.typeDescription();
+            case "LocalDate", "LocalDateTime", "LocalTime", "OffsetTime" ->
+                    value.typeDescription() != null && value.typeDescription().startsWith("[") ? null : value.typeDescription();
             case null, default -> value.typeDescription();
         };
     }

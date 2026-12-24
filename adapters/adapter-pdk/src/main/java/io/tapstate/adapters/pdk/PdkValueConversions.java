@@ -7,6 +7,8 @@ import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.value.*;
 import io.tapdata.entity.utils.JsonParser;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.RowDecimals;
@@ -101,7 +103,7 @@ final class PdkValueConversions {
         }
         if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
         if (value instanceof Number number) return SourceNumbers.carry(number);
-        return value instanceof java.time.temporal.Temporal time ? carryTime(time, null, false) : value;
+        return value instanceof java.time.temporal.Temporal time ? carryTime(time, null, false, null) : value;
     }
 
     // The legacy getter of a standard exact number exposes only its approximate Double view.
@@ -154,7 +156,7 @@ final class PdkValueConversions {
         String declared = declaredType(tap, matches ? field : null, original, path, context);
         if (tap instanceof TapRawValue && payload instanceof java.time.temporal.Temporal time
                 && !(time instanceof Instant)) {
-            Object carried = carryTime(time, declared, rawBox && type == null);
+            Object carried = carryTime(time, declared, rawBox && type == null, context.schema().description(type));
             if (carried instanceof ConvertedValue) return carried;
         }
         return new ConvertedValue(portable, TapEventCodec.portableOriginType(originalPayload, portable, declared), kind,
@@ -211,18 +213,25 @@ final class PdkValueConversions {
     }
 
     // Keep the comparison instant separate from the source zone. Local values have no instant.
-    private static Object carryTime(java.time.temporal.Temporal value, String origin, boolean untypedRaw) {
-        return switch (value) {
-            case ZonedDateTime t -> new ConvertedValue(t.toInstant(), origin,
-                    untypedRaw ? "RawZonedDateTime" : "ZonedDateTime", t.getZone().getId(), null);
-            case OffsetDateTime t -> new ConvertedValue(t.toInstant(), origin,
-                    untypedRaw ? "RawOffsetDateTime" : "OffsetDateTime", t.getOffset().getId(), null);
-            case LocalDateTime t -> new ConvertedValue(t, origin, "LocalDateTime", null, null);
-            case LocalDate t -> new ConvertedValue(t, origin, "LocalDate", null, null);
-            case LocalTime t -> new ConvertedValue(t, origin, "LocalTime", null, null);
-            case OffsetTime t -> new ConvertedValue(t, origin, "OffsetTime", null, null);
-            default -> value;
+    private static Object carryTime(java.time.temporal.Temporal value, String origin, boolean untypedRaw,
+            String rawDescriptor) {
+        String kind = switch (value) {
+            case ZonedDateTime ignored -> untypedRaw ? "RawZonedDateTime" : "ZonedDateTime";
+            case OffsetDateTime ignored -> untypedRaw ? "RawOffsetDateTime" : "OffsetDateTime";
+            case LocalDateTime ignored -> "LocalDateTime";
+            case LocalDate ignored -> "LocalDate";
+            case LocalTime ignored -> "LocalTime";
+            case OffsetTime ignored -> "OffsetTime";
+            default -> null;
         };
+        if (kind == null) return value;
+        var zone = value.query(java.time.temporal.TemporalQueries.zone());
+        String clock = zone == null || value instanceof OffsetTime ? null : zone.getId();
+        // Older row-key encoders reject temporal descriptors. Only a typed raw
+        // clock packs its PDK descriptor with the original zone or wall time.
+        String description = rawDescriptor == null ? clock
+                : JsonWriter.write(List.of(clock == null ? value.toString() : clock, rawDescriptor));
+        return new ConvertedValue(clock == null ? value : Instant.from(value), origin, kind, description, null);
     }
 
     /** Preserve the distinction between an absent image and a present, empty document. */
@@ -322,17 +331,30 @@ final class PdkValueConversions {
             default -> VALUES.get(carrier.valueKind());
         };
         if (factory == null) {
+            String clock = carrier.typeDescription();
+            String descriptor = null;
+            if (clock != null && clock.startsWith("[") && switch (carrier.valueKind()) {
+                case "ZonedDateTime", "OffsetDateTime", "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> true;
+                default -> false;
+            }) {
+                var parts = (List<?>) JsonReader.parseUnique(clock);
+                clock = (String) parts.getFirst();
+                descriptor = (String) parts.getLast();
+            }
             Object time = switch (carrier.valueKind()) {
                 case "ZonedDateTime", "RawZonedDateTime" ->
-                        ((Instant) carrier.value()).atZone(ZoneId.of(carrier.typeDescription()));
+                        ((Instant) carrier.value()).atZone(ZoneId.of(clock));
                 case "OffsetDateTime", "RawOffsetDateTime" ->
-                        ((Instant) carrier.value()).atOffset(ZoneOffset.of(carrier.typeDescription()));
+                        ((Instant) carrier.value()).atOffset(ZoneOffset.of(clock));
                 case "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> carrier.value();
                 default -> null;
             };
             if (time != null) {
                 var raw = new TapRawValue(time);
                 raw.setOriginType(carrier.originType());
+                if (descriptor != null) {
+                    raw.setTapType(parser().fromJson(descriptor, io.tapdata.entity.schema.type.TapRaw.class));
+                }
                 return raw;
             }
             // A newer producer may know a kind this runtime does not. Keep the portable payload

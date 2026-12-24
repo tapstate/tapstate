@@ -2807,7 +2807,7 @@
     {
       "id": "mongo.store.srs_log",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
@@ -2823,7 +2823,7 @@
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Only explicitly typed raw clocks pair the zone or wall time and the source descriptor in the existing type description. The temporal descriptor stays absent so older key readers can use the value. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
@@ -2939,7 +2939,7 @@
     {
       "id": "mongo.nest.nest_dead_letters",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "NEST",
@@ -2955,7 +2955,7 @@
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Only explicitly typed raw clocks pair the zone or wall time and the source descriptor in the existing type description. The temporal descriptor stays absent so older key readers can use the value. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoNestDeadLetterStoreIT.java",
@@ -3941,7 +3941,7 @@
     {
       "id": "mongo.cache.srs_events",
       "resourceVersion": 2,
-      "proposalVersion": 10,
+      "proposalVersion": 11,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -3957,7 +3957,7 @@
       ],
       "recovery": "srs-log-retention",
       "consistency": "srs-log-retention",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. An optional completeImages flag on update evidence attests that both images belong to this log event and contain all columns with an unchanged source key. Check that key and the column set before replay. Only these complete images permit replay without a stored predecessor. Unmarked assignments and removals retain the original predecessor requirement. Older records without evidence remain unproved. No new identity, query, retention field or index. Time expiry skips only interior missing intervals covered by the original committed table frontier. Read at most 512 actual rows per page plus bounded lookahead. Consumption never skips missing events. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. An optional completeImages flag on update evidence attests that both images belong to this log event and contain all columns with an unchanged source key. Check that key and the column set before replay. Only these complete images permit replay without a stored predecessor. Unmarked assignments and removals retain the original predecessor requirement. Older records without evidence remain unproved. No new identity, query, retention field or index. Time expiry skips only interior missing intervals covered by the original committed table frontier. Read at most 512 actual rows per page plus bounded lookahead. Consumption never skips missing events. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Only explicitly typed raw clocks pair the zone or wall time and the source descriptor in the existing type description. The temporal descriptor stays absent so older key readers can use the value. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4791,14 +4791,14 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_progress"
       ],
-      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement.",
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement. Before replaying a pending target operation, verify the saved fact and both images of the interrupted event against source identity and Join keys for the affected aliases. Require a rebuild on ambiguous legacy numbers without advancing the stored head.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4811,7 +4811,8 @@
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
+        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java"
       ]
     },
     {

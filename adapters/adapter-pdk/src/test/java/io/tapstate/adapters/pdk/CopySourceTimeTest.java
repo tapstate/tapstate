@@ -23,6 +23,34 @@ class CopySourceTimeTest {
     private final TapCodecsRegistry codecs = new TapCodecsRegistry();
 
     @Test
+    void typedRawClocksReachTheReverseCodecWithTheirSourceDescriptor() {
+        var value = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-05:00[America/New_York]");
+        var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, raw -> {
+            assertThat(raw.getTapType()).isNotNull();
+            assertThat(raw.getTapType().getCannotWrite()).isTrue();
+            assertThat(raw.getOriginType()).isEqualTo("native-time");
+            return raw.getValue();
+        });
+        for (Object clock : List.of(value, value.toOffsetDateTime(), value.toLocalDateTime(),
+                value.toLocalDate(), value.toLocalTime(), value.toOffsetDateTime().toOffsetTime())) {
+            var type = new io.tapdata.entity.schema.type.TapRaw();
+            type.setCannotWrite(true);
+            var raw = new TapRawValue(clock);
+            raw.setTapType(type);
+            raw.setOriginType("native-time");
+            var event = TapInsertRecordEvent.create().table("t").after(Map.of("clock", raw));
+            var image = TapEventCodec.decodeChange(event, codecs, Map.of());
+            var carried = (ConvertedValue) image.after().get("clock");
+            assertThat(carried.temporalDescription()).isNull();
+            var prior = new ConvertedValue(carried.value(), carried.originType(), carried.valueKind(),
+                    carried.value() instanceof java.time.Instant ? "UTC" : null, null);
+            assertThat(DocumentIdentity.same(carried, prior)).isTrue();
+            assertThat(((TapInsertRecordEvent) TapEventCodec.encode(image, target)).getAfter())
+                    .containsEntry("clock", clock);
+        }
+    }
+
+    @Test
     void sourceZoneAndOffsetSurviveBothSidesOfAnOverlapWithoutChangingTheInstant() {
         var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
         var second = first.withLaterOffsetAtOverlap();

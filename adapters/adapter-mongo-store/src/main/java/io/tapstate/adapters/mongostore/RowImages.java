@@ -111,7 +111,9 @@ final class RowImages {
                 case "OffsetTime" -> payload.toString();
                 case null, default -> encoded(payload);
             };
-            if (stored instanceof Date && payload instanceof java.time.temporal.Temporal) description = payload.toString();
+            if (stored instanceof Date && payload instanceof java.time.temporal.Temporal && description == null) {
+                description = payload.toString();
+            }
             Document held = new Document(CARRIED, stored);
             // Written only when present, never as an explicit null: the target's way back tests this, and
             // "no declared type" and "a type spelled with no characters" must not arrive as one answer.
@@ -182,16 +184,25 @@ final class RowImages {
                 String kind = (String) map.get(VALUE_KIND);
                 String description = (String) map.get(TYPE_DESCRIPTION);
                 Object stored = decoded(map.get(CARRIED));
+                boolean local = stored instanceof Date && ("LocalDateTime".equals(kind)
+                        || "LocalDate".equals(kind) || "LocalTime".equals(kind));
+                // A typed raw clock also retains its descriptor alongside the exact wall time.
+                String clock = description;
+                if (local && description.startsWith("[")) {
+                    clock = (String) ((List<?>) io.tapstate.core.common.JsonReader.parseUnique(description)).getFirst();
+                } else if (local) {
+                    description = null;
+                }
                 Object payload = switch (kind) {
                     case "WideInteger" -> ((BigDecimal) stored).toBigIntegerExact();
-                    case "LocalDateTime" -> LocalDateTime.parse(description);
-                    case "LocalDate" -> LocalDate.parse(description);
-                    case "LocalTime" -> LocalTime.parse(description);
+                    case "LocalDateTime" -> LocalDateTime.parse(clock);
+                    case "LocalDate" -> LocalDate.parse(clock);
+                    case "LocalTime" -> LocalTime.parse(clock);
                     case "OffsetTime" -> OffsetTime.parse((String) stored);
                     case null, default -> stored;
                 };
                 return new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
-                        stored instanceof Date && payload != stored ? null : description,
+                        description,
                         (String) map.get(TEMPORAL_DESCRIPTION));
             }
             if (map.get(INSTANT) instanceof String instant) {
