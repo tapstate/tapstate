@@ -29,31 +29,42 @@ public final class NativeMongoStorageFixture {
 
     static void prepare(String configUri, StorageBinding.Connection cacheBinding, String targetUri, String cluster,
             String username, String password) {
+        prepare(configUri, cacheBinding, targetUri, cluster, username, password, false);
+    }
+
+    static void prepare(String configUri, StorageBinding.Connection cacheBinding, String targetUri, String cluster,
+            String username, String password, boolean currentSetup) {
         var target = new SourceResource("views", null, "mongodb", Map.of("isUri", true, "uri", targetUri), null, null, null, null);
-        prepare(configUri, cacheBinding, target, cluster, username, password);
+        prepare(configUri, cacheBinding, target, cluster, username, password, StorageBinding.Mode.OP, currentSetup);
     }
 
     static void prepareCloud(String configUri, StorageBinding.Connection cacheBinding, String targetUri, String cluster) {
         var target = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.CLOUD), null, "mongodb", Map.of("isUri", true, "uri", targetUri), null, null, null, null);
-        prepare(configUri, cacheBinding, target, cluster, null, null, StorageBinding.Mode.CLOUD);
+        prepare(configUri, cacheBinding, target, cluster, null, null, StorageBinding.Mode.CLOUD, false);
     }
 
     static void prepare(String configUri, StorageBinding.Connection cacheBinding, SourceResource target, String cluster,
             String username, String password) {
-        prepare(configUri, cacheBinding, target, cluster, username, password, StorageBinding.Mode.OP);
+        prepare(configUri, cacheBinding, target, cluster, username, password, StorageBinding.Mode.OP, false);
     }
 
     private static void prepare(String configUri, StorageBinding.Connection cacheBinding, SourceResource target, String cluster,
-            String username, String password, StorageBinding.Mode mode) {
+            String username, String password, StorageBinding.Mode mode, boolean currentSetup) {
         var scope = new StorageSetupScope(cluster, "installation", "setup", 1);
         try (var configuration = MongoConfigurationBootstrap.prepare(
                 new MongoConnectionSettings(configUri, null, Duration.ofSeconds(5)), cluster, "installation", "setup", 1)) {
             var committed = configuration.bindings().commitWithFirstCache(scope, mode, cacheBinding, target);
             try (var cache = MongoCacheDomain.connect(cacheBinding, Duration.ofSeconds(5), "fixture")) {
                 cache.prepareFirstAuth(committed.firstCreation().orElseThrow());
-                cache.prepareInitialBusiness(committed.preparation(), () -> {});
+                if (currentSetup) {
+                    configuration.prepareInitialValidationSchema(committed.preparation(), cache, () -> {});
+                    configuration.prepareInitialValidationAlertHandoff(committed.preparation(), () -> {});
+                } else {
+                    cache.prepareInitialBusiness(committed.preparation(), () -> {});
+                }
+                configuration.bindings().complete(scope);
+                if (currentSetup) configuration.prepareClusterRecoveryStorage(committed.preparation(), cache, () -> {});
             }
-            configuration.bindings().complete(scope);
             if (mode == StorageBinding.Mode.OP) configuration.firstAdmin().create(configuration.firstAdmin().load().orElseThrow().scope(),
                     new User(username, new BCryptPasswordHasher().hash(password), "admin"));
         }
