@@ -232,11 +232,13 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
 
     public boolean requiresMembership() {
         for (var stream : streams) {
-            if (!stream.isRoot() && stream.relation().requiresMembership()) return true;
+            if (!stream.isRoot() && (stream.relation().requiresMembership()
+                    || stream.relation().rowKey().isEmpty() && stream.arrayKey() != null)) return true;
             if (!stream.isRoot() && NestLocalKey.of(this, stream) != null) {
                 var path = stream.pathId();
                 var parent = vertexAt(path.subList(0, path.size() - 1));
-                if (!NestJoinSplit.matchesParentKeyExactly(stream.relation().on(), parent.partitionKey())) return true;
+                if (stream.relation().on().size() != parent.partitionKey().size()
+                        || !NestJoinSplit.matchesParentKeyExactly(stream.relation().on(), parent.partitionKey())) return true;
             }
             var fields = stream.isRoot() ? assembler().partitionKey() : stream.relation().rowKey();
             var source = sources.get(stream.alias());

@@ -324,7 +324,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * one never asks, leaving the document under neither key with every count reading healthy.
      */
     private record Owed(Object key, long ts, long awaitedSince, Map<String, ChainPosition> since,
-            ParkedSubtree.Move move) {
+            ParkedSubtree.Move move, boolean membershipSelected) {
     }
 
     /** An assembler in a job that propagates no frontier: it promises nothing and passes nothing on. */
@@ -918,7 +918,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             for (Object item; (item = inbox.peek()) != null; ) {
                 if (RootMoveAcks.payload(item) instanceof Tuple2<?, ?> membership
                         && membership.f1() instanceof NestMembership.Update update) {
-                    if (!touched.isEmpty()) throw new IllegalStateException("membership input must settle one root at a time");
+                    if (!touched.isEmpty()) {
+                        settle(touched);
+                        touched.clear();
+                        if (!flush()) return;
+                    }
                     acceptMembership(edge, item, (Envelope) membership.f0(), update);
                     inbox.remove();
                     if (!flush()) return;
@@ -1051,7 +1055,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         var document = touched.get(update.key());
         if (document != null && document.assembly.rootPresent()) {
             document.assembly.replaceMembership(update.elements());
-            if (update.root()) document.assembly.absorb(cause.positions());
+            if (update.root()) {
+                document.assembly.absorb(cause.positions());
+                // A later handover supplies history, while this projection already chose the children.
+                var address = ParkedSubtree.At.ofRoot(update.key());
+                owed.computeIfPresent(address, (ignored, prior) -> new Owed(prior.key(), prior.ts(),
+                        prior.awaitedSince(), prior.since(), prior.move(), true));
+            }
         }
         var references = update.references();
         if (relations != null) {
@@ -2125,7 +2135,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (previouslySent) document.assembly.coverRootReplay(event.positions());
         var move = moveIdentity(document, leaving, key, order);
         if (!collect(key, document.assembly, at, move) && !previouslySent) {
-            owed.putIfAbsent(at, new Owed(key, document.ts, clock.millis(), event.positions(), move));
+            owed.putIfAbsent(at, new Owed(key, document.ts, clock.millis(), event.positions(), move, false));
         }
     }
 
@@ -2245,7 +2255,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // pipeline runs.
         ParkedSubtree.At at = ParkedSubtree.At.of(change);
         if (!collect(key, assembly, at, null)) {
-            owed.put(at, new Owed(key, document.ts, clock.millis(), change.positions(), null));
+            owed.put(at, new Owed(key, document.ts, clock.millis(), change.positions(), null, false));
         }
     }
 
@@ -2332,6 +2342,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** Applies a hand-over, whichever pieces it was written in, in the order they were written. */
     private void takeIn(RootAssembly assembly, ParkedSubtree.At at, ParkedSubtree waiting, ParkedSubtree.Move move) {
+        takeIn(assembly, at, waiting, move, false);
+    }
+
+    private void takeIn(RootAssembly assembly, ParkedSubtree.At at, ParkedSubtree waiting, ParkedSubtree.Move move,
+            boolean membershipSelected) {
         var transfer = waiting.transfer();
         if (move != null || transfer != null) {
             // Ticket equality is intentional: only the originating execution may claim a parked
@@ -2344,11 +2359,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (!assembly.rootSentAt(move.order())) assembly.outputHistory(transfer.history());
         }
         // A parked row keeps its original order. A newer departure at the receiving root still wins.
-        waiting.changes().forEach(assembly::takeTrackedLeaf);
+        if (!membershipSelected) waiting.changes().forEach(assembly::takeTrackedLeaf);
         for (int piece = 1; piece <= waiting.batches(); piece++) {
             ParkedSubtree more = parking.load(at.piece(piece));
             if (move != null && more == null) throw RootMoveAcks.unconfirmed(vertex);
-            if (more != null) {
+            if (more != null && !membershipSelected) {
                 more.changes().forEach(assembly::takeTrackedLeaf);
             }
         }
@@ -2418,7 +2433,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 landed.put(key, document);
             }
             document.ts = Math.max(document.ts, entry.getValue().ts());
-            takeIn(document.assembly, entry.getKey(), waiting, entry.getValue().move());
+            takeIn(document.assembly, entry.getKey(), waiting, entry.getValue().move(),
+                    entry.getValue().membershipSelected());
             taken.put(entry.getKey(), waiting.batches());
             handedOver.remove(entry.getKey());
             pending.remove();

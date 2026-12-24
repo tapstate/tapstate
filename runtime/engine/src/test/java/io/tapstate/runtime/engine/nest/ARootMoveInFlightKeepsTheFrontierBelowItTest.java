@@ -305,6 +305,156 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 128})
+    void aMembershipRootRenameSettlesBothMessagesInTheSameInbox(int capacity) throws Exception {
+        startMember();
+        var scenario = new MembershipMove();
+        var output = new TestOutbox(capacity);
+        var processor = scenario.assembler(store, output);
+        scenario.seed(processor, output);
+        scenario.rename();
+        var dispatcher = scenario.dispatcher();
+        try {
+            var routed = scenario.dispatch(dispatcher);
+            var inbox = new TestInbox(routed);
+            processor.process(ROOT_ROWS, inbox);
+            assertThat(inbox.isEmpty()).isTrue();
+            scenario.assertMoved(store, processor, output);
+            scenario.assertDispatcherReleased(dispatcher);
+        } finally {
+            dispatcher.close();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aMembershipRootRenameKeepsOnlyTheNewRootsMembersWhicheverOwnerRunsFirst(boolean arrivalFirst)
+            throws Exception {
+        startMember();
+        var scenario = new MembershipMove();
+        var arrivingStore = new HeapNestStore<RootAssembly>();
+        var arrivingOutput = new TestOutbox(128);
+        var leaving = scenario.assembler(store, outbox);
+        var arriving = scenario.assembler(arrivingStore, arrivingOutput);
+        scenario.seed(leaving);
+        scenario.rename();
+        var dispatcher = scenario.dispatcher();
+        try {
+            var routed = scenario.dispatch(dispatcher);
+            if (arrivalFirst) {
+                arriving.process(ROOT_ROWS, new TestInbox(List.of(routed.get(1))));
+                assertThat(arrivingOutput.queue(0)).isEmpty();
+            }
+            leaving.process(ROOT_ROWS, new TestInbox(List.of(routed.getFirst())));
+            if (!arrivalFirst) arriving.process(ROOT_ROWS, new TestInbox(List.of(routed.get(1))));
+            arriving.tryProcess();
+            scenario.assertMoved(arrivingStore, arriving, arrivingOutput);
+            scenario.assertDispatcherReleased(dispatcher);
+        } finally {
+            dispatcher.close();
+        }
+    }
+
+    private final class MembershipMove {
+        private final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000);
+        private final Map<String, Map<String, Map<String, Object>>> rows = new LinkedHashMap<>();
+        private final NestRelations relations;
+        private final TestOutbox dispatched = new TestOutbox(16);
+        private final NestBinding.OutputTarget target = new NestBinding.OutputTarget(
+                "names", "customers", "origin", List.of("name"), List.of("customer_id"));
+        private final Map<String, Object> first = row("policy_id", "P1", "customer_id", "C1", "policy_no", "PN-P1",
+                "policy_note", "old-private-note");
+        private final Map<String, Object> second = row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2",
+                "policy_note", "new-private-note");
+
+        MembershipMove() {
+            rows.put(CUSTOMERS, new LinkedHashMap<>(Map.of("C1", row("customer_id", "C1", "name", "n"))));
+            rows.put(POLICIES, new LinkedHashMap<>(Map.of("P1", first, "P2", second)));
+            var readers = new LinkedHashMap<String, NestBinding.RowSource>();
+            rows.forEach((alias, data) -> readers.put(alias, new NestBinding.RowSource() {
+                public List<String> key() { return List.of(alias.equals(CUSTOMERS) ? "customer_id" : "policy_id"); }
+                public Object scope() { return alias; }
+                public void await(Envelope event) {}
+                public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                    var found = new LinkedHashMap<Object, Map<String, Object>>();
+                    selected.forEach((key, selection) -> found.put(key, data.get(selection.get(key().getFirst()))));
+                    return found;
+                }
+            }));
+            relations = new NestRelations(TOPOLOGY, readers);
+        }
+
+        AssemblerProcessor assembler(NestStore<RootAssembly> documents, TestOutbox output) throws Exception {
+            var processor = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), documents,
+                    "doc", AXES, CHAINS, ReplayFloor.NONE, NestSettings.defaults(), now::get,
+                    NestSendPolicy.within(50), stores.forParking(TOPOLOGY.assembler()))
+                    .withRelations(relations).withOutputTargets(List.of(target)).withRootHandoverTransport(member);
+            processor.init(output, new TestProcessorContext());
+            return processor;
+        }
+
+        void seed(AssemblerProcessor processor) { seed(processor, outbox); }
+
+        void seed(AssemblerProcessor processor, TestOutbox output) {
+            processor.process(ROOT_ROWS, new TestInbox(List.of(project(customer(1, "C1"), "C1", first))));
+            assertThat(output.queue(0)).hasSize(1);
+            output.queue(0).clear();
+        }
+
+        void rename() {
+            now.addAndGet(100);
+            rows.get(CUSTOMERS).clear();
+            rows.get(CUSTOMERS).put("C2", row("customer_id", "C2", "name", "n"));
+        }
+
+        RootMoveDispatcher dispatcher() throws Exception {
+            var dispatcher = new RootMoveDispatcher(TOPOLOGY.assembler(), NestSettings.defaults(), now::get, null, null);
+            dispatcher.withRootHandoverTransport(member);
+            dispatcher.init(dispatched, new TestProcessorContext());
+            return dispatcher;
+        }
+
+        List<Object> dispatch(RootMoveDispatcher dispatcher) {
+            dispatcher.process(ROOT_ROWS, new TestInbox(List.of(project(renamed("C1", "C2"), "C2", second))));
+            var routed = new ArrayList<Object>();
+            dispatched.drainQueueAndReset(0, routed, false);
+            assertThat(routed).hasSize(2);
+            return routed;
+        }
+
+        Object project(Envelope event, String key, Map<String, Object> policy) {
+            var child = new NestElement(new ElementRef(List.of("policies"), null,
+                    List.of(policy.get("policy_no")), null), policy, at(2), Map.of());
+            return com.hazelcast.jet.datamodel.Tuple2.tuple2(event, new NestMembership.Update(
+                    List.of(key), true, List.of(child), new LinkedHashMap<>(), true));
+        }
+
+        void assertMoved(NestStore<RootAssembly> documents, AssemblerProcessor processor, TestOutbox output) {
+            now.addAndGet(100);
+            var emitted = new ArrayList<Object>();
+            for (int turn = 0; turn < 3; turn++) {
+                output.drainQueueAndReset(0, emitted, false);
+                processor.tryProcess();
+            }
+            output.drainQueueAndReset(0, emitted, false);
+            var landed = emitted.stream().filter(Envelope.class::isInstance).map(Envelope.class::cast)
+                    .filter(event -> event.after() != null && "C2".equals(event.after().get("customer_id"))).toList();
+            assertThat(landed).singleElement().satisfies(event -> {
+                assertThat(event.before()).containsEntry("customer_id", "C1");
+                assertThat((List<?>) event.after().get("policies")).singleElement().satisfies(policy ->
+                        assertThat(((Map<?, ?>) policy).get("policy_id")).isEqualTo("P2"));
+            });
+            assertThat(new String(NestStateEncoding.encode(documents.load(List.of("C2"))),
+                    java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("policy_note", "private-note");
+        }
+
+        void assertDispatcherReleased(RootMoveDispatcher dispatcher) {
+            dispatcher.process(ROOT_ROWS, new TestInbox(List.of(customer(201, "C2"))));
+            assertThat(dispatched.queue(0)).containsExactly(customer(201, "C2"));
+        }
+    }
+
     private void startMember() {
         var config = new com.hazelcast.config.Config().setClusterName(java.util.UUID.randomUUID().toString());
         var join = config.getNetworkConfig().getJoin();

@@ -170,10 +170,11 @@ final class NestMembership {
         if (live(current) && !current.owner().isEmpty() && !physical.isEmpty() && !current.owner().equals(physical)) {
             if (NestKeys.isDeletion(event)) return null;
             if (event.op() != Op.UPDATE || !key.equals(oldKey) || !current.owner().equals(prior))
-                throw conflict(stream, false);
+                throw conflict(stream, !stream.isRoot() && stream.arrayKey() != null && stream.relation().rowKey().isEmpty());
         }
         if (!key.equals(oldKey) && live(old) && !old.owner().isEmpty() && !prior.isEmpty()
-                && !old.owner().equals(prior)) throw conflict(stream, false);
+                && !old.owner().equals(prior))
+            throw conflict(stream, !stream.isRoot() && stream.arrayKey() != null && stream.relation().rowKey().isEmpty());
         if (live(old) && old.order().compareTo(order) < 0) before = old.relation();
         if (live(current) && physical.isEmpty() && key.equals(oldKey)) physical = current.owner();
         if (event.op() == Op.READ && live(current) && current.order().equals(order)) {
