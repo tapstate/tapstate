@@ -217,17 +217,51 @@ test('the executable probe checks the seven-day cookie and reports storage refus
   const sha = value => createHash('sha256').update(value).digest('hex');
   const metadata = join(root, 'metadata.json');
   writeFileSync(metadata, JSON.stringify({webFiles: {'index.html': sha(html), 'assets/runtime.js': sha(asset)}}));
-  const valid = 'Path=/; Max-Age=604800; Expires=Wed, 1 Jan 2031 00:00:00 GMT; Secure; HttpOnly; SameSite=Lax';
-  let attributes = valid;
+  const validCookie = expiry => `Path=/; Max-Age=604800; Expires=${expiry}; Secure; HttpOnly; SameSite=Lax`;
+  const sevenDaysFromNow = () => new Date(Date.now() + 604800000).toUTCString();
+  let attributes;
+  let scenario;
+  let committed = false;
+  let loggedOut = false;
+  let revoked = false;
+  let polls = 0;
   let code;
   const server = createServer((req, res) => {
     if (req.url.startsWith('/auth/exchange?')) {
       res.writeHead(302, {Location: '/', 'Cache-Control': 'no-store',
-        'Set-Cookie': `__Host-tapstate-cloud-session=private-cookie-sentinel; ${attributes}`});
+        'Set-Cookie': `__Host-tapstate-cloud-session=private-cookie-sentinel; ${attributes ?? validCookie(sevenDaysFromNow())}`});
       return res.end();
     }
-    if (req.url === '/auth/storage-entry') {res.setHeader('Content-Type', 'application/json');return res.end(JSON.stringify({mode: 'CLOUD', entry: 'SETUP_REQUIRED'}));}
-    if (req.url === '/api/storage/status') {res.writeHead(503, {'Content-Type': 'application/json'});return res.end(JSON.stringify({code, message: 'private-message-sentinel', params: {uri: 'private-uri-sentinel'}}));}
+    if (req.url === '/auth/storage-entry') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({mode: 'CLOUD', entry: committed ? 'LOGIN' : 'SETUP_REQUIRED'}));
+    }
+    if (req.url === '/auth/logout') {
+      loggedOut = true;
+      res.writeHead(204, {'Set-Cookie': 'session=; Max-Age=0'});
+      return res.end();
+    }
+    if (req.url.startsWith('/api/storage/')) {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/storage/test') return res.end(JSON.stringify({testStamp: 'stamp'}));
+      if (req.url === '/api/storage/setup/commit') {
+        committed = true;
+        return res.end(JSON.stringify({setupPhase: scenario.commit ?? 'COMPLETE'}));
+      }
+      if (!scenario || (committed && scenario.refused)) {
+        res.statusCode = 503;
+        return res.end(JSON.stringify({code, message: 'private-message-sentinel', params: {uri: 'private-uri-sentinel'}}));
+      }
+      if (!committed) return res.end(JSON.stringify({setupPhase: scenario.initial ?? 'CONFIG_PREPARED'}));
+      if (loggedOut && !revoked) {
+        revoked = true;
+        res.statusCode = 401;
+        return res.end('{}');
+      }
+      const status = ++polls === 1 ? scenario.status ?? 'PASSED' : 'PASSED';
+      return res.end(JSON.stringify({setupPhase: loggedOut ? 'LOCAL_SETUP' : scenario.final ?? 'COMPLETE',
+        businessPhase: 'READY', applicationDataVerification: {status}}));
+    }
     if (req.url.startsWith('/api/')) {res.writeHead(404, {'Content-Type': 'application/json'});return res.end('{}');}
     res.end(req.url === '/assets/runtime.js' ? asset : html);
   });
@@ -236,9 +270,11 @@ test('the executable probe checks the seven-day cookie and reports storage refus
   const base = `http://127.0.0.1:${server.address().port}`;
   const runProbe = async () => {
     const failure = await promisify(execFile)(process.execPath, [fileURLToPath(new URL('./image-runtime-probe.mjs', import.meta.url)),
-      'verify', 'cloud', base, base, metadata, join(root, 'state.json')], {timeout: 10000}).catch(error => error);
+      'verify', 'cloud', base, base, metadata, join(root, 'state.json')], {
+        timeout: 10000, env: {...process.env, TAPSTATE_RUNTIME_SMOKE_CANDIDATE: metadata}
+      }).catch(error => error);
     assert.equal(failure.code, 1);
-    for (const secret of [CODE, 'private-message-sentinel', 'private-uri-sentinel', 'private-cookie-sentinel'])
+    for (const secret of [CODE, FORMAL_CODE, 'private-message-sentinel', 'private-uri-sentinel', 'private-cookie-sentinel', 'private-phase-sentinel'])
       assert(!failure.stderr.includes(secret));
     return failure.stderr;
   };
@@ -250,7 +286,36 @@ test('the executable probe checks the seven-day cookie and reports storage refus
     assert.match(stderr, new RegExp(`HTTP 503, code ${expected}\\)`));
     assert.match(stderr, /storage status before setup/);
   }
-  for (const invalid of [valid.replace('604800', '0'), valid.replace('Secure; ', ''),
+  for (const [input, expected] of [
+    [{initial: 'LOCAL_SETUP'}, /storage status.*HTTP 200.*LOCAL_SETUP/],
+    [{commit: 'CONFIG_PREPARED'}, /storage setup commit.*HTTP 200.*CONFIG_PREPARED/],
+    [{commit: 'private-phase-sentinel'}, /storage setup commit.*HTTP 200.*unavailable/],
+    [{refused: true}, /post-commit storage status.*HTTP 503, code TS0210015/],
+    [{status: 'FAILED'}, /verification.*FAILED/],
+    [{status: 'EXPIRED'}, /verification.*EXPIRED/],
+    [{final: 'STORAGE_BOUND'}, /post-commit storage status.*HTTP 200.*STORAGE_BOUND/],
+    [{status: 'CHECKING'}, /formal session storage status.*HTTP 200.*LOCAL_SETUP/],
+  ]) {
+    await t.test(expected.source, async () => {
+      scenario = input;
+      code = 'TS0210015';
+      committed = loggedOut = revoked = false;
+      polls = 0;
+      const stderr = await runProbe();
+      assert.match(stderr, expected);
+      assert.doesNotMatch(stderr, /cookie attributes|HTTP 302/);
+      if (input.status) assert.equal(polls, input.status === 'CHECKING' ? 3 : 1);
+    });
+  }
+  scenario = undefined;
+  committed = false;
+  const expiry = sevenDaysFromNow();
+  const valid = validCookie(expiry);
+  const wrongDay = expiry.startsWith('Mon') ? 'Tue' : 'Mon';
+  for (const invalid of [valid.replace(expiry, new Date(Date.now() + 3600000).toUTCString()),
+    valid.replace(expiry, 'Wed, 1 Jan 2020 00:00:00 GMT'),
+    valid.replace(expiry, wrongDay + expiry.slice(3)), valid.replace(expiry, '123' + expiry.slice(3)),
+    valid.replace('604800', '0'), valid.replace('Secure; ', ''),
     valid.replace(/Expires=[^;]+; /, ''), valid.replace(/Expires=[^;]+/, 'Expires=invalid GMT'),
     valid + '; Domain=example.test', valid + '; Max-Age=604800']) {
     attributes = invalid;
