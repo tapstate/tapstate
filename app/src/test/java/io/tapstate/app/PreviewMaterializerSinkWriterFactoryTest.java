@@ -85,6 +85,26 @@ class PreviewMaterializerSinkWriterFactoryTest {
     }
 
     @Test
+    void previewReadbackPreservesSourceClocksAndLeavesSimilarTextUntouched() throws Exception {
+        String name = mapName();
+        var codecs = new TapCodecsRegistry();
+        var local = java.time.LocalDateTime.parse("2026-11-01T01:30:12.123456789");
+        var clocks = List.of(local, local.toLocalTime(), local.toLocalDate(),
+                java.time.OffsetTime.parse("01:30:12.123456789+05:45"), local.toString());
+        var source = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "values", clocks, "raw", new TapRawValue(clocks)));
+        var event = TapEventCodec.decodeChange(source, codecs, Map.of());
+        try (var writer = factory(name, Map.of(), WriteMode.APPEND).getEx()) {
+            writer.write(List.of(event)).toCompletableFuture().join();
+        }
+        var document = member.<String, String>getMap(name).values().iterator().next();
+        var image = PreviewDocumentStorage.decode(document);
+        assertThat(image).isEqualTo(event.after());
+        var output = (TapInsertRecordEvent) TapEventCodec.encode(Envelope.read(1L, "orders", image, null), codecs);
+        assertThat(output.getAfter()).containsEntry("values", clocks).containsEntry("raw", clocks);
+    }
+
+    @Test
     void aMatchKeyEditChangesMaterializationAndKeepsTheSamePerTableSnapshots() throws Exception {
         var source = Mockito.mock(StoreBackedDagSource.class);
         var store = Mockito.mock(StorePort.class);

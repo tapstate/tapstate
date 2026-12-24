@@ -287,6 +287,16 @@ final class PreviewDocumentStorage {
         }
 
         ConvertedValue wrap(Object payload) {
+            // JSON renders clocks as text. Only a recorded source kind can turn the text back into a clock.
+            if (payload instanceof String text && "json".equals(kind)) {
+                payload = switch (valueKind) {
+                    case "LocalDateTime" -> java.time.LocalDateTime.parse(text);
+                    case "LocalDate" -> java.time.LocalDate.parse(text);
+                    case "LocalTime" -> java.time.LocalTime.parse(text);
+                    case "OffsetTime" -> java.time.OffsetTime.parse(text);
+                    case null, default -> text;
+                };
+            }
             return new ConvertedValue(payload, originType instanceof String origin ? origin : null,
                     valueKind, typeDescription, temporalDescription);
         }
