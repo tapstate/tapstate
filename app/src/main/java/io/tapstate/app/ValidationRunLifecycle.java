@@ -98,7 +98,7 @@ final class ValidationRunLifecycle {
     private ValidationReportAdmission.Reservation reserveOriginal() {
         if (scheduledDue == null) return admissions.reserve(original.admission());
         return admissions.reserveScheduled(original.admission(), scheduledDue, new ValidationScheduleCalculator(),
-                () -> !clock.instant().isAfter(scheduledDue.plus(NativeValidationScheduler.LATENESS)));
+                () -> !clock.instant().isAfter(scheduledDue.plus(NativeValidationScheduler.ADMISSION_WINDOW)));
     }
 
     private ValidationReportAdmission.Reservation reserveForActivation() {
