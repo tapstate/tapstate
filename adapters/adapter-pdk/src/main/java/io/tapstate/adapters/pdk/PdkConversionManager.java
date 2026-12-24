@@ -6,6 +6,7 @@ import io.tapdata.entity.codec.filter.StopFilterException;
 import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
+import io.tapdata.entity.schema.value.TapRawValue;
 import java.util.Collection;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -115,11 +116,13 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     private static Object from(Object value, String path, boolean nested, EntryFilter filter) {
         Object converted = filter.filter(path, value, nested);
         Object result = converted == null ? value : converted;
-        if (value instanceof TapMapValue && result instanceof Map<?, ?> map) {
+        boolean rawContainer = value instanceof TapRawValue raw
+                && (raw.getValue() instanceof Map<?, ?> || raw.getValue() instanceof Collection<?>);
+        if ((value instanceof TapMapValue || rawContainer) && result instanceof Map<?, ?> map) {
             return PdkContainerValues.map(map, (key, index, child) ->
                     from(child, PdkContainerValues.childPath(path, key, index), true, filter));
         }
-        if (value instanceof TapArrayValue && result instanceof Collection<?> collection) {
+        if ((value instanceof TapArrayValue || rawContainer) && result instanceof Collection<?> collection) {
             return PdkContainerValues.collection(collection, (key, index, child) ->
                     from(child, path + ".#" + index, true, filter));
         }

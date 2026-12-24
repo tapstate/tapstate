@@ -78,14 +78,14 @@ final class PdkValueConversions {
         }
         try (PdkSourceRow converted = new PdkSourceRow(row)) {
             source.transformToTapValueMap(converted, schema.fields());
-            ReadContext context = new ReadContext(schema, origin, compatibility, converted, codecs);
+            ReadContext context = new ReadContext(schema, origin, compatibility, converted);
             converted.replaceAll((key, value) -> carry(value, row.get(key), key, key, context));
             return Optional.of(converted);
         }
     }
 
     private record ReadContext(PdkRowSchema schema, BiFunction<Object, String, String> origin,
-            BinaryOperator<Object> compatibility, PdkSourceRow originals, TapCodecsRegistry codecs) { }
+            BinaryOperator<Object> compatibility, PdkSourceRow originals) { }
 
     private static Object carry(Object value, Object original, String path, String schemaPath, ReadContext context) {
         if (value instanceof TapValue<?, ?> tap) {
@@ -146,8 +146,7 @@ final class PdkValueConversions {
         }
         String declared = declaredType(tap, matches ? field : null, original, path, context);
         if (tap instanceof TapRawValue && payload instanceof java.time.temporal.Temporal time
-                && !(time instanceof Instant) && (rawBox || payload == original
-                && context.codecs().getCustomToTapValueCodec(time.getClass()) == null)) {
+                && !(time instanceof Instant)) {
             Object carried = carryTime(time, declared, rawBox && type == null);
             if (carried instanceof ConvertedValue) return carried;
         }

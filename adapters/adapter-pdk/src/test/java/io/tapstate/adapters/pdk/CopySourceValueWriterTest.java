@@ -146,6 +146,39 @@ class CopySourceValueWriterTest {
     }
 
     @Test
+    void rawContainersDeliverNativeClocksAtEveryDepth(@TempDir Path directory) throws Exception {
+        var zone = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var list = List.of(zone.toLocalDateTime(), Map.of("zone", zone, "offset", zone.toOffsetDateTime()));
+        var map = Map.of("times", list, "time", zone.toLocalTime());
+        var input = TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("list", new TapRawValue(list), "map", new TapRawValue(map)));
+        try (var writer = writer(directory)) {
+            writer.write(List.of(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("list", list).containsEntry("map", map);
+    }
+
+    private record DriverClock(Object value) { }
+
+    @Test
+    void registeredRawClocksRetainTheirOriginalZoneForTheReverseCodec(@TempDir Path directory) throws Exception {
+        var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var values = List.of(first, first.withLaterOffsetAtOverlap(), first.toOffsetDateTime());
+        var source = new TapCodecsRegistry().registerToTapValue(DriverClock.class,
+                (value, type) -> new TapRawValue(((DriverClock) value).value()));
+        var input = TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("values", values.stream().map(DriverClock::new).toList()));
+        var event = TapEventCodec.decodeChange(input, source, Map.of());
+        try (var writer = writer(directory)) {
+            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("values", values);
+        var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, raw -> new DriverClock(raw.getValue()));
+        assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter()).isEqualTo(input.getAfter());
+    }
+
+    @Test
     void aWideIntegerInALaterRowPreventsTheEntireWrite(@TempDir Path directory) {
         var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
         var invalid = Envelope.insert(2L, "orders", Map.of("nested", List.of(BigInteger.TEN.pow(34).add(BigInteger.ONE))), null);

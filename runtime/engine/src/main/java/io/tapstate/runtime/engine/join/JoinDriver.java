@@ -1,8 +1,10 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -1113,9 +1115,18 @@ public final class JoinDriver {
             sources.put(dimension.source(), dimensionRow);
         }
         Map<String, Object> row = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> logical = null;
         for (OutputField field : plan.outputFields()) {
-            row.put(field.name(),
-                    Expressions.coerce(Expressions.evaluate(field.from(), sources), field.type()));
+            // Only computed expressions consume logical values. Direct columns retain source metadata.
+            boolean computed = field.from() instanceof Expr.Call;
+            if (computed && logical == null) {
+                logical = new HashMap<>();
+                for (var source : sources.entrySet()) {
+                    logical.put(source.getKey(), ConvertedValue.unwrapRow(source.getValue()));
+                }
+            }
+            var value = Expressions.evaluate(field.from(), computed ? logical : sources);
+            row.put(field.name(), Expressions.coerce(value, field.type()));
         }
         return removed ? Envelope.delete(ts, outputStream, row, null)
                 : Envelope.insert(ts, outputStream, row, null);

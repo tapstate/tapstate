@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine.join;
 
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.sql.Expr;
@@ -21,6 +22,28 @@ class JoinProjectionTest {
     private final MapJoinStores stores = new MapJoinStores();
     private final JoinPlan plan = plan();
     private final JoinProjection projection = new JoinProjection(plan, List.of("id"), "joined", stores);
+
+    @Test
+    void evaluateCarriedNumbersButKeepTheOriginalProjectedColumn() {
+        var qty = new ConvertedValue(2L, null, "Int32", null, null);
+        var price = new ConvertedValue(10L, null, "Int16", null, null);
+        var left = new Expr.Column(new JoinTree.ColumnRef("o", "qty"));
+        var right = new Expr.Column(new JoinTree.ColumnRef("c", "price"));
+        var selected = new JoinPlan(List.of(
+                new OutputField("quantity", TapstateType.INT64, false, left),
+                new OutputField("total", TapstateType.INT64, false, new Expr.Call("*", List.of(left, right))),
+                new OutputField("smaller", TapstateType.BOOLEAN, false, new Expr.Call("<", List.of(left, right)))),
+                plan.from(), Map.of("o", List.of("id", "customer_id", "qty"), "c", List.of("id", "price")));
+        var driver = new JoinDriver(selected, List.of("id"), "joined", stores);
+        driver.absorb(List.of(new SourceChange("c", Envelope.insert(1, "customers", Map.of("id", 25L, "price", price), null)),
+                new SourceChange("o", Envelope.insert(2, "orders", Map.of("id", 1L, "customer_id", 25L, "qty", qty), null))));
+        var updates = new ArrayList<JoinUpdate>();
+        driver.drainUpdates(updates::add);
+        assertThat(updates.getLast().event().after()).containsEntry("quantity", qty)
+                .containsEntry("total", 20L).containsEntry("smaller", true);
+        var refreshed = new JoinProjection(selected, List.of("id"), "joined", stores).refresh(updates);
+        assertThat(refreshed.getLast().after()).isEqualTo(updates.getLast().event().after());
+    }
 
     @Test
     void aLateOutboxImageCannotOverwriteTheMatchThatAlreadyArrived() {

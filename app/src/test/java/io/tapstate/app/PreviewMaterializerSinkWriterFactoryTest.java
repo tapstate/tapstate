@@ -17,6 +17,11 @@ import io.tapstate.spi.store.StorePort;
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.value.TapNumberValue;
+import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapstate.adapters.pdk.TapEventCodec;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -57,6 +62,26 @@ class PreviewMaterializerSinkWriterFactoryTest {
     @AfterAll
     static void stopMember() {
         member.shutdown();
+    }
+
+    @Test
+    void materializedNumericWrappersAreRestoredForTheTargetPreview() throws Exception {
+        var name = mapName();
+        var codecs = new TapCodecsRegistry();
+        var big = java.math.BigInteger.TEN.pow(38);
+        var source = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "id", new TapRawValue((short) 25), "items", List.of(TapNumberValue.ofNumber(big))));
+        var event = TapEventCodec.decodeSnapshotRow(source, codecs, Map.of());
+        try (var writer = factory(name, Map.of("orders", List.of("id")), WriteMode.UPSERT).getEx()) {
+            writer.write(List.of(event, event)).toCompletableFuture().join();
+        }
+        var stored = member.<String, String>getMap(name);
+        assertThat(stored).containsOnlyKeys("orders:[25]");
+        var image = PreviewDocumentStorage.decode(stored.get("orders:[25]"));
+        assertThat(image).isEqualTo(event.after());
+        var result = (TapInsertRecordEvent) TapEventCodec.encode(Envelope.read(1, "orders", image, null), codecs);
+        assertThat(result.getAfter()).containsEntry("id", (short) 25)
+                .containsEntry("items", List.of(new java.math.BigDecimal(big)));
     }
 
     @Test

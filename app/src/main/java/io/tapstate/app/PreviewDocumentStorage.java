@@ -5,6 +5,7 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -58,9 +59,18 @@ final class PreviewDocumentStorage {
             Carrier carrier = new Carrier(type, raw.get("originType"), raw.get("value"),
                     optionalString(raw.get("valueKind")), optionalString(raw.get("typeDescription")),
                     optionalString(raw.get("temporalDescription")));
-            if (carriers.put(pointer, carrier) != null) {
-                throw new IllegalStateException("preview materializer stored duplicate type metadata");
+            Carrier outer = carriers.get(pointer);
+            if (outer != null) {
+                // Only a numeric wrapper and its physical box legitimately share a pointer.
+                var number = carrier.wrap(readWireValue(carrier.kind(), carrier.value()));
+                if (!"json".equals(outer.kind()) || outer.value() instanceof ConvertedValue
+                        || !("RawNumber".equals(outer.valueKind()) || "ExactNumber".equals(outer.valueKind()))
+                        || !SourceNumbers.marked(number)) {
+                    throw new IllegalStateException("preview materializer stored duplicate type metadata");
+                }
+                carrier = outer.withPayload(number);
             }
+            carriers.put(pointer, carrier);
         }
         Object restored = restore(document, "", carriers);
         return stringKeyedMap((Map<?, ?>) restored);
@@ -113,9 +123,7 @@ final class PreviewDocumentStorage {
         Carrier carrier = carriers.get(pointer);
         if (carrier != null) {
             Object restoredValue = readWireValue(carrier.kind(), carrier.value());
-            return new ConvertedValue(restoreMembers(restoredValue, pointer, carriers),
-                    carrier.originType() instanceof String origin ? origin : null,
-                    carrier.valueKind(), carrier.typeDescription(), carrier.temporalDescription());
+            return carrier.wrap(restoreMembers(restoredValue, pointer, carriers));
         }
         return restoreMembers(value, pointer, carriers);
     }
@@ -189,7 +197,7 @@ final class PreviewDocumentStorage {
             }
             case "datetime" -> PdkPreviewDateTimes.fromIsoString(requireString(value));
             case "string" -> requireString(value);
-            case "double" -> number(value).doubleValue();
+            case "double" -> value instanceof Double d ? d : number(value).doubleValue();
             case "big-decimal" -> new BigDecimal(requireString(value));
             case "big-integer" -> new BigInteger(requireString(value));
             case "integer" -> number(value).intValueExact();
@@ -274,5 +282,13 @@ final class PreviewDocumentStorage {
 
     private record Carrier(String kind, Object originType, Object value,
             String valueKind, String typeDescription, String temporalDescription) {
+        Carrier withPayload(Object payload) {
+            return new Carrier(kind, originType, payload, valueKind, typeDescription, temporalDescription);
+        }
+
+        ConvertedValue wrap(Object payload) {
+            return new ConvertedValue(payload, originType instanceof String origin ? origin : null,
+                    valueKind, typeDescription, temporalDescription);
+        }
     }
 }

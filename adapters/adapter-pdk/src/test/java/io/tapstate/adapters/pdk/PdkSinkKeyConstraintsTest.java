@@ -538,6 +538,51 @@ class PdkSinkKeyConstraintsTest {
     }
 
     @Test
+    void guardedDeleteRestoresBigIntegerOwnershipAndReplaysTheOriginalReceipt(@TempDir Path directory)
+            throws Exception {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var config = new SinkConfig("mongodb", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, target,
+                new PipelineNode("flow", "orders-sink"));
+        var input = io.tapdata.entity.event.dml.TapDeleteRecordEvent.create().table("stream")
+                .before(Map.of("owner", "Ada", "id", java.math.BigInteger.valueOf(Long.MAX_VALUE)));
+        var row = TapEventCodec.decodeChange(input, new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of())
+                .withPosition(new ChainPosition(new SourceOrder(1, 1), "delete"));
+        var receipt = new AtomicReference<byte[]>();
+        Receipt saved = new Receipt() {
+            @Override public Optional<byte[]> load(String node) { return Optional.ofNullable(receipt.get()); }
+            @Override public void save(String node, byte[] bytes) { assertThat(receipt.compareAndSet(null, bytes)).isTrue(); }
+        };
+        var commands = new ArrayList<String>();
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of());
+             var writer = new PdkSinkWriter(connector, (context, events, table, reply) -> {
+                 throw new AssertionError("unexpected unguarded delete");
+             }, config, Map.of(row.src(), target), null, true)) {
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                commands.add(command.getCommand());
+                if ("aggregate".equals(command.getCommand())) {
+                    var hit = Map.of("nativeType", "objectId", "identity", "0123456789abcdef01234567");
+                    out.accept(new ExecuteResult<>().result(List.of(Map.of("hits", receipt.get() == null ? List.of(hit) : List.of()))));
+                } else {
+                    assertThat(receipt.get()).isNotNull();
+                    var owner = Map.of("$eq", List.of("$owner", Map.of("$literal", "Ada")));
+                    var id = Map.of("$eq", List.of("$id", Map.of("$literal", Map.of("$numberLong", "9223372036854775807"))));
+                    assertThat(command.getParams()).containsEntry("filter", Map.of("$and", List.of(
+                            Map.of("_id", Map.of("$oid", "0123456789abcdef01234567")),
+                            Map.of("$expr", Map.of("$and", List.of(owner, id))))));
+                    out.accept(new ExecuteResult<Long>().result(commands.size() == 2 ? 1L : 0L));
+                }
+            });
+            assertThat(writer.deleteNestRoot(row, false, List.of("id"), saved).toCompletableFuture().join())
+                    .isEqualTo(new WriteResult(1, 1));
+            var legacy = Envelope.delete(1, "stream", Map.of("owner", "Ada", "id", Long.MAX_VALUE), null)
+                    .withPositions(row.positions());
+            assertThat(writer.deleteNestRoot(legacy, true, List.of("id"), saved).toCompletableFuture().join())
+                    .isEqualTo(new WriteResult(0, 1));
+            assertThat(commands).containsExactly("aggregate", "execute", "execute", "aggregate");
+        }
+    }
+
+    @Test
     void rootDeletePersistsTheOriginalIdBeforeWritingAndReusesItAfterALostResponse(@TempDir Path directory)
             throws Throwable {
         var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));

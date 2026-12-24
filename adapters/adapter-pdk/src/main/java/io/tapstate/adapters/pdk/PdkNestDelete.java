@@ -107,6 +107,7 @@ final class PdkNestDelete {
             case Short s -> (int) s;
             case Integer i -> i;
             case Long l -> Map.of("$numberLong", l.toString());
+            case java.math.BigInteger n when n.bitLength() < Long.SIZE -> Map.of("$numberLong", n.toString());
             case String s -> s;
             case Boolean b -> b;
             case null, default -> throw unproven("the native ownership value cannot be compared exactly");
