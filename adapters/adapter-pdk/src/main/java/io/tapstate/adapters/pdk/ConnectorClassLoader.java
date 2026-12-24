@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.jar.JarFile;
 
 /**
  * A live, isolated class loader for one connector.
@@ -28,8 +29,8 @@ import java.util.function.Supplier;
  * contract ({@code io.tapdata.*}), so every connector binds to the same {@code TapConnector} /
  * {@code TapEvent} types and events cross as one contract; and the runtime's own infrastructure a
  * connector links against but does not bundle — bytecode generation ({@code net.sf.cglib.*}) and the
- * logging facade ({@code org.slf4j.*}). Log4j is shared only when the connector classpath does not
- * bundle its own API; a bundled Log4j stays entirely isolated. Everything else on the host —
+ * logging facade ({@code org.slf4j.*}). Log4j and Bouncy Castle are each shared only when the
+ * connector does not bundle that library family. Everything else on the host —
  * the tapstate application classes and the service framework libraries — is hidden from the connector.
  *
  * <p>Introspection opens a private loader. Connector handles lease a shared loader. Loaders for
@@ -43,8 +44,8 @@ public final class ConnectorClassLoader implements AutoCloseable {
      * library — mapping connection config generates a {@code BeanMap} subclass and defines it into this
      * loader (the config bean lives here), so the generated subclass cannot link unless this loader
      * resolves cglib from the host. {@code org.slf4j.*} is the logging facade a thin connector and its
-     * bundled driver log through and do not carry themselves. Log4j is handled separately by the
-     * connector loader so its API and implementation cannot split across the host and connector. The tapstate
+     * bundled driver log through and do not carry themselves. Log4j and Bouncy Castle each use one
+     * loader for the whole family, preferring the connector when bundled. The tapstate
      * application classes and the service framework (Spring, Hazelcast, Mongo, the web container) stay hidden.
      */
     private static final List<String> SHARED_HOST_PREFIXES =
@@ -162,7 +163,7 @@ public final class ConnectorClassLoader implements AutoCloseable {
         URL[] urls = classpath.stream().map(ConnectorClassLoader::toUrl).toArray(URL[]::new);
         ClassLoader host = ConnectorClassLoader.class.getClassLoader();
         ClassLoader sharedContract = new SharedContractClassLoader(host);
-        return new ConnectorJarLoader(urls, sharedContract, host);
+        return new ConnectorJarLoader(urls, sharedContract, host, List.copyOf(classpath));
     }
 
     /** Loads {@code className} in isolation (from the connector jar or the shared PDK contract). */
@@ -249,17 +250,42 @@ public final class ConnectorClassLoader implements AutoCloseable {
 
         private final ClassLoader host;
         private final boolean bundledLog4j;
+        private final List<Path> classpath;
+        private Boolean bundledBouncyCastle;
 
-        private ConnectorJarLoader(URL[] urls, ClassLoader parent, ClassLoader host) {
+        private ConnectorJarLoader(URL[] urls, ClassLoader parent, ClassLoader host, List<Path> classpath) {
             super(urls, parent);
             this.host = host;
+            this.classpath = classpath;
             bundledLog4j = findResource("org/apache/logging/log4j/LogManager.class") != null;
+        }
+
+        // Inspect only on first use. Shading can remove directory entries and any individual marker class.
+        private synchronized boolean bundlesBouncyCastle() {
+            if (bundledBouncyCastle == null) {
+                bundledBouncyCastle = classpath.stream().anyMatch(ConnectorJarLoader::hasBouncyCastle);
+            }
+            return bundledBouncyCastle;
+        }
+
+        private static boolean hasBouncyCastle(Path path) {
+            if (Files.isDirectory(path)) return Files.isDirectory(path.resolve("org/bouncycastle"));
+            try (var jar = new JarFile(path.toFile(), false, JarFile.OPEN_READ, JarFile.runtimeVersion())) {
+                return jar.versionedStream().anyMatch(entry -> entry.getName().startsWith("org/bouncycastle/")
+                        && entry.getName().endsWith(".class"));
+            } catch (IOException unreadable) {
+                // Never substitute host classes when the connector's contents cannot be determined.
+                return true;
+            }
         }
 
         @Override
         protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
             if (!bundledLog4j && name.startsWith("org.apache.logging.log4j.")) {
                 // Thin connectors use the host facade as a whole; never mix in connector fallbacks.
+                return host.loadClass(name);
+            }
+            if (name.startsWith("org.bouncycastle.") && !bundlesBouncyCastle()) {
                 return host.loadClass(name);
             }
             int separator = name.lastIndexOf('.');
