@@ -89,6 +89,8 @@ public final class JoinDriver {
     private final JoinPlan plan;
     private final JoinStores stores;
     private final String outputStream;
+    private final String pipelineId;
+    private final Map<String, List<String>> retainedKeys;
     private final String factSource;
     private final List<String> factKeyColumns;
     /**
@@ -213,6 +215,13 @@ public final class JoinDriver {
             JoinStores stores, int keysPerRead, JoinGauge gauge,
             Map<String, List<String>> dimensionRowKeyColumns,
             DimensionRowDisplacedAlert displaced) {
+        this(plan, factKeyColumns, outputStream, stores, keysPerRead, gauge, dimensionRowKeyColumns, displaced, outputStream);
+    }
+
+    JoinDriver(JoinPlan plan, List<String> factKeyColumns, String outputStream,
+            JoinStores stores, int keysPerRead, JoinGauge gauge, Map<String, List<String>> dimensionRowKeyColumns,
+            DimensionRowDisplacedAlert displaced, String pipelineId) {
+        this.pipelineId = pipelineId;
         this.gauge = Objects.requireNonNull(gauge, "gauge");
         this.displaced = Objects.requireNonNull(displaced, "displaced");
         if (keysPerRead < 1) {
@@ -230,6 +239,7 @@ public final class JoinDriver {
         this.factReadColumns = List.copyOf(plan.readColumns().getOrDefault(this.factSource, List.of()));
         this.dimensions = compile(plan,
                 Objects.requireNonNull(dimensionRowKeyColumns, "dimensionRowKeyColumns"));
+        this.retainedKeys = JoinDag.retainedKeyColumns(plan, this.factKeyColumns, dimensionRowKeyColumns);
     }
 
     /** Which source the rows are driven from: the one a change to any other source reaches through. */
@@ -265,6 +275,9 @@ public final class JoinDriver {
      * inside {@link #apply}, which is why the caller that needs to tell them apart is given both.
      */
     public void absorb(List<SourceChange> changes) {
+        for (var change : changes) {
+            JoinKeys.requireCompatible(pipelineId, change.event(), retainedKeys.get(change.source()));
+        }
         batch++;
         mirroredThisBatch = false;
         prime(changes);
@@ -1117,7 +1130,7 @@ public final class JoinDriver {
         Map<String, Object> row = new LinkedHashMap<>();
         Map<String, Map<String, Object>> logical = null;
         for (OutputField field : plan.outputFields()) {
-            // Only computed expressions consume logical values. Direct columns retain source metadata.
+            // Share one logical view across computed expressions.
             boolean computed = field.from() instanceof Expr.Call;
             if (computed && logical == null) {
                 logical = new HashMap<>();
@@ -1126,7 +1139,14 @@ public final class JoinDriver {
                 }
             }
             var value = Expressions.evaluate(field.from(), computed ? logical : sources);
-            row.put(field.name(), Expressions.coerce(value, field.type()));
+            // A direct column keeps its source metadata only while coercion leaves its value intact.
+            if (field.from() instanceof Expr.Column && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
+                var raw = ConvertedValue.unwrap(value);
+                var projected = Expressions.coerce(raw, field.type());
+                row.put(field.name(), Objects.equals(raw, projected) ? value : projected);
+            } else {
+                row.put(field.name(), Expressions.coerce(value, field.type()));
+            }
         }
         return removed ? Envelope.delete(ts, outputStream, row, null)
                 : Envelope.insert(ts, outputStream, row, null);

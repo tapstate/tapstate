@@ -130,7 +130,10 @@ final class PdkValueConversions {
         Object portable = (rawBox || rawWideInteger || exact) && payload instanceof Number number
                 ? SourceNumbers.carry(number)
                 : portablePayload(payload, originalPayload, path, schemaPath, context);
-        String kind = exact ? EXACT_NUMBER : CANONICAL_KINDS.get(tap.getClass());
+        // A legacy TapNumberValue holding a Double can also be a rounded integer or decimal.
+        // Record known Double payloads too so they remain safe Join keys on every restart.
+        String kind = exact || tap.getClass() == TapNumberValue.class && portable instanceof Double
+                ? EXACT_NUMBER : CANONICAL_KINDS.get(tap.getClass());
         if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
         // Older readers recursively unwrap unknown kinds. Their TapRawValue path would
         // otherwise hand the inner physical-number carrier to a connector as a raw object.

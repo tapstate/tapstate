@@ -639,6 +639,36 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         };
     }
 
+    // A placement can mix rows of several ages. Resolve schema only for mirrors
+    // with unmarked numbers or a container that could hide one. The caller checks
+    // only key fields in those candidates through the regular Join row decoder.
+    void checkJoinKeys(java.util.function.Function<OperatorPlacement, List<String>> resolve,
+            java.util.function.BiConsumer<List<String>, byte[]> check) {
+        var containers = new Document("$in", List.of("map", "array", "set"));
+        var field = new Document("$or", List.of(
+                new Document("1.type", "converted").append("1.value.2", "TapNumberValue")
+                        .append("1.value.0", new Document("$type", "double")),
+                new Document("1.type", containers), new Document("1", new Document("$type", "array")),
+                new Document("1.value.0.type", containers), new Document("1.value.0", new Document("$type", "array"))));
+        var filter = new Document(ID_PLACEMENT, address)
+                .append("state.payload.fields", new Document("$elemMatch", field));
+        var committedRows = rows().withReadConcern(com.mongodb.ReadConcern.MAJORITY);
+        if (!access.pointRead(() -> committedRows.find(filter).hintString("operator_placement")
+                .projection(new Document("_id", 1)).first() != null)) return;
+        var columns = resolve.apply(placement);
+        if (columns.isEmpty()) throw new io.tapstate.core.common.TapstateException(
+                io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", access.scope.pipelineId()), null);
+        field.append("0", new Document("$in", columns));
+        access.pointRead(() -> {
+            try (var cursor = committedRows.find(filter).hintString("operator_placement").batchSize(BATCH_KEYS).iterator()) {
+                while (cursor.hasNext()) {
+                    check.accept(columns, MongoJoinStateDocument.read(access, joinKind, cursor.next()));
+                }
+            }
+            return null;
+        });
+    }
+
     void requireCompatibleJoin(ClientSession session) {
         // A generation has one writer format. Probe one indexed header per registered placement.
         // Each actual load, including a batched one, still validates its full payload.

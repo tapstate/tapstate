@@ -24,6 +24,29 @@ class JoinProjectionTest {
     private final JoinProjection projection = new JoinProjection(plan, List.of("id"), "joined", stores);
 
     @Test
+    void directColumnsCoerceLogicalValuesAndRetainUnchangedCarriers() {
+        var amount = new Expr.Column(new JoinTree.ColumnRef("o", "amount"));
+        var selected = new JoinPlan(List.of(
+                new OutputField("decimal", TapstateType.DECIMAL, false, amount),
+                new OutputField("label", TapstateType.STRING, false, amount),
+                new OutputField("price", TapstateType.DOUBLE, false, amount)),
+                plan.from(), Map.of("o", List.of("id", "customer_id", "amount"), "c", List.of("id")));
+        var driver = new JoinDriver(selected, List.of("id"), "joined", stores);
+        for (Object value : List.of(new ConvertedValue(25L, null, "Int32", null, null),
+                new ConvertedValue(10L, null, "BigInteger", null, null),
+                new ConvertedValue(java.math.BigInteger.ONE.shiftLeft(65), null, "WideInteger", null, null),
+                new java.math.BigDecimal("25.00"))) {
+            var raw = (Number) ConvertedValue.unwrap(value);
+            var row = driver.rowEvent(Map.of("id", 1L, "amount", value), 1L, false).after();
+            assertThat(row).containsEntry("decimal", new java.math.BigDecimal(raw.toString()))
+                    .containsEntry("label", raw.toString()).containsEntry("price", raw.doubleValue());
+        }
+        var original = new ConvertedValue(new java.math.BigDecimal("25.00"), null, "ExactNumber", null, null);
+        assertThat(driver.rowEvent(Map.of("id", 1L, "amount", original), 1L, false).after())
+                .containsEntry("decimal", original).containsEntry("label", "25.00");
+    }
+
+    @Test
     void evaluateCarriedNumbersButKeepTheOriginalProjectedColumn() {
         var qty = new ConvertedValue(2L, null, "Int32", null, null);
         var price = new ConvertedValue(10L, null, "Int16", null, null);

@@ -107,6 +107,40 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
                 .isEqualTo("Ada");
     }
 
+    @Test
+    void ambiguousReplayedKeysFailBeforeRoutingOrChangingEitherMirror() {
+        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+        var current = new ConvertedValue(25d, null, "ExactNumber", null, null);
+        var exact = new ConvertedValue(25L, null, "ExactNumber", null, null);
+        var dag = graphWithOneJoin();
+        assertThat(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", current))))
+                .isEqualTo(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", 25d))))
+                .isNotEqualTo(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", exact))));
+        assertThat(routingKeyOf(dag, 0, event(Map.of("id", new ConvertedValue(9007199254740993L, null,
+                "ExactNumber", null, null))))).isNotEqualTo(routingKeyOf(dag, 0, event(Map.of("id", 9007199254740992L))));
+        var stores = new MapJoinStores();
+        var driver = new JoinDriver(PLAN, List.of("id"), STREAM, stores);
+        var published = new ArrayList<Envelope>();
+        for (var change : List.of(new SourceChange("o", event(Map.of("id", old))),
+                new SourceChange("o", event(Map.of("id", 10L, "cust_id", old))),
+                new SourceChange("c", event(Map.of("id", old))),
+                new SourceChange("c", Envelope.update(1, "src", Map.of("id", old), Map.of("id", exact), null)))) {
+            int ordinal = change.source().equals("c") ? DIMENSION_EDGE : 0;
+            assertRebuild(() -> routingKeyOf(dag, ordinal, change.event()));
+            assertRebuild(() -> apply(driver, published, change));
+        }
+        assertThat(published).isEmpty();
+        apply(driver, published, new SourceChange("c", event(Map.of("id", current, "name", "Ada", "other", old))));
+        apply(driver, published, new SourceChange("o", event(Map.of("id", 10L, "cust_id", current))));
+        assertThat(published).singleElement().satisfies(row -> assertThat(row.after()).containsEntry("customer_name", "Ada"));
+    }
+
+    private static void assertRebuild(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(action)
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
+    }
+
     /** The graph one join node draws, with a stand-in vertex feeding each source it reads. */
     private static DAG graphWithOneJoin() {
         DAG dag = new DAG();

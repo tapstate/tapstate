@@ -31,6 +31,11 @@ public final class JoinStateEncoding {
         throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "join-result", "field", "row"), null);
     }
 
+    /** A nested key has the same compatibility rules on disk and in a replayed source event. */
+    public static void requireCompatibleKeys(String pipeline, List<String> columns, byte[] payload) {
+        JoinKeys.requireCompatible(pipeline, decodeRow(payload), columns);
+    }
+
     static byte[] encode(String namespace, Object state) {
         try {
             var payload = switch (state) {
