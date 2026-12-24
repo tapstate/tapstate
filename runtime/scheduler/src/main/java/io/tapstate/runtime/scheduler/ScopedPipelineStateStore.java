@@ -129,7 +129,7 @@ public final class ScopedPipelineStateStore implements StateStore, StateStore.St
     private StopReservations stopWriter(String id) {
         var claim = requireOriginalClaim();
         requirePipeline(id);
-        return (StopReservations) views.pipelineStates(scope, claim, requireActive);
+        return (StopReservations) writeStore(claim);
     }
 
     public ResumeMetrics.Checkpoint resumeCheckpoint(CheckpointDoc expected) {
@@ -150,8 +150,7 @@ public final class ScopedPipelineStateStore implements StateStore, StateStore.St
     @Override public CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
             io.tapstate.spi.store.PendingPipelineResume resume) {
         requirePipeline(id);
-        return committed(views.pipelineStates(scope, requireOriginalClaim(), requireActive)
-                .acceptResume(id, epoch, at, metrics, resume));
+        return committed(writeStore(requireOriginalClaim()).acceptResume(id, epoch, at, metrics, resume));
     }
 
     @Override public Optional<io.tapstate.spi.store.PendingPipelineResume> pendingResume(CheckpointDoc expected) {

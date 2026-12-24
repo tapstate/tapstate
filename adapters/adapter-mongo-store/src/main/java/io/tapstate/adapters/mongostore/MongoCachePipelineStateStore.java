@@ -34,6 +34,7 @@ import java.util.Optional;
 /** Writes the native checkpoint within each caller's original CACHE transaction. */
 final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader, StateStore.StopReservations {
     private static final String TOUCH_MILLIS = "touchMillis";
+    private static final String LEASE_RECOVERY = "leaseRecovery";
     private static final String STATE_JSON = "stateJson";
     private static final int MAX_CALLERS = 1024;
     private static final class Lane {
@@ -234,7 +235,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             var values = new Document(STATE_JSON, next).append(TOUCH_MILLIS, at.toEpochMilli())
                     .append(MongoStopReservation.RESERVATION, MongoStopReservation.encode(closed));
             if (row.get(MongoTerminalFailure.FIELD) != null) values.append(MongoTerminalFailure.FIELD, null);
-            if (current.checkpoint().leaseRecovery() != null) values.append("leaseRecovery", null);
+            if (current.checkpoint().leaseRecovery() != null) values.append(LEASE_RECOVERY, null);
             access.updateState(session, row, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, permit.checkpointEpoch() + 1,
                     Instant.ofEpochMilli(at.toEpochMilli())));
@@ -254,7 +255,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
     @Override public CasOutcome startAfterStop(String pipelineId, StopReservation expected, Instant at) {
         access.requirePipeline(pipelineId);
         if (!expected.completed()) throw new IllegalArgumentException("replacement requires a completed Stop");
-        return access.checkpointWithPreparedState((session, row) -> {
+        CasOutcome outcome = access.checkpointWithPreparedState((session, row) -> {
             access.proveClaim(session, true);
             var current = stopReading(row);
             if (!expected.equals(current.reservation())) return new CasOutcome.Fenced(current.checkpoint().epoch());
@@ -265,6 +266,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, current.checkpoint().epoch() + 1,
                     Instant.ofEpochMilli(at.toEpochMilli())));
         });
+        return trackTransition(outcome, true, false);
     }
 
     private static Reading stopReading(Document row) {
@@ -315,17 +317,14 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             recordFailure(current, values, epoch, failure);
             var previous = MongoStateStore.leaseRecovery(current);
             recordTerminal(current, values, epoch, touchTime, failed, completed);
-            if (previous != null && !failed) values.append("leaseRecovery", null);
+            if (previous != null && !failed) values.append(LEASE_RECOVERY, null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);
             var applied = new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
             return new Transition(applied, admitted);
         });
-        if (result.outcome() instanceof CasOutcome.Applied && runAttempt != null) {
-            trackTransition(result.admitted(), failed || completed);
-        }
-        return result.outcome();
+        return trackTransition(result.outcome(), result.admitted(), failed || completed);
     }
 
     private void recordFailure(Document current, Document values, long epoch, ObservationFailure failure) {
@@ -336,9 +335,11 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         }
     }
 
-    private void trackTransition(boolean admitted, boolean terminal) {
+    private CasOutcome trackTransition(CasOutcome outcome, boolean admitted, boolean terminal) {
+        if (!(outcome instanceof CasOutcome.Applied) || runAttempt == null) return outcome;
         if (admitted) observedStarts.admitted(access.scope, access.originalClaim(), runAttempt);
         if (terminal) observedStarts.committed(access.scope, access.originalClaim(), runAttempt);
+        return outcome;
     }
 
     private void recordResume(String pipelineId, Document current, long epoch, Document values,
@@ -389,7 +390,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             var value = new Document("intentRevision", recovery.intentRevision())
                     .append("failedExecution", recovery.failedExecution()).append("attempts", recovery.attempts())
                     .append("retryAfter", recovery.retryAfter().toEpochMilli());
-            access.updateState(session, current, new Document("leaseRecovery", value), false);
+            access.updateState(session, current, new Document(LEASE_RECOVERY, value), false);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, checkpoint.stateJson(), checkpoint.epoch(),
                     checkpoint.touchTime(), recovery));
         });

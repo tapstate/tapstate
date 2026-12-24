@@ -460,15 +460,24 @@ class MongoCachePipelineStoresIT {
 
             var completed = stops.readStop(id);
             var forged = new StopReservation(competing.permit(), subject, 1L, true);
-            assertThat(stops.startAfterStop(id, forged, AT)).isEqualTo(new CasOutcome.Fenced(3));
+            var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(2), null);
+            assertThat(attempt.tracksStartup()).isTrue();
+            var replacement = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE, attempt);
+            var writer = (StateStore.StopReservations) replacement;
+            assertThat(writer.startAfterStop(id, forged, AT)).isEqualTo(new CasOutcome.Fenced(3));
             assertThat(stops.readStop(id)).isEqualTo(completed);
-            assertThat(stops.startAfterStop(id, completed.reservation(), AT.plusSeconds(2)))
+            assertThat(writer.startAfterStop(id, completed.reservation(), AT.plusSeconds(2)))
                     .isInstanceOfSatisfying(CasOutcome.Applied.class, moved -> {
                         assertThat(moved.next().epoch()).isEqualTo(4);
                         assertThat(moved.next().stateJson()).isEqualTo("RUNNING");
                     });
             assertThat(stops.readStop(id).reservation()).isNull();
             assertThat(stops.completeStop(id, permit, AT)).isEqualTo(new CasOutcome.Fenced(4));
+
+            var refusal = new ObservationFailure("test.refused", Map.of());
+            assertThat(replacement.fail(id, 4, AT.plusSeconds(3), refusal)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, replacement.read(id).orElseThrow(), ACTIVE))
+                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, refusal.code(), "starting", null));
         });
     }
 
