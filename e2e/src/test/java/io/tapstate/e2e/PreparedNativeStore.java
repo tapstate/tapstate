@@ -78,6 +78,10 @@ final class PreparedNativeStore implements AutoCloseable {
         }
     }
 
+    static PreparedNativeStore createCurrentOnPrem() {
+        return install("e2e-" + UUID.randomUUID(), "e2e", "e2e-password", null, SharedMongo::replicaSetUrl, true);
+    }
+
     static PreparedNativeStore create() {
         return create("e2e", "e2e-password");
     }
@@ -144,10 +148,15 @@ final class PreparedNativeStore implements AutoCloseable {
 
     private static PreparedNativeStore install(String cluster, String username, String password, SourceResource target,
             Function<String, String> uriForDatabase) {
+        return install(cluster, username, password, target, uriForDatabase, false);
+    }
+
+    private static PreparedNativeStore install(String cluster, String username, String password, SourceResource target,
+            Function<String, String> uriForDatabase, boolean currentSetup) {
         var result = new PreparedNativeStore(cluster, username, password, target, uriForDatabase, false);
         try {
             var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, result.cacheUri(), result.cacheDatabase, null);
-            if (target == null) NativeMongoStorageFixture.prepare(result.configurationUri(), cache, result.masterUri(), cluster, username, password);
+            if (target == null) NativeMongoStorageFixture.prepare(result.configurationUri(), cache, result.masterUri(), cluster, username, password, currentSetup);
             else NativeMongoStorageFixture.prepare(result.configurationUri(), cache, target, cluster, username, password);
             return result;
         } catch (RuntimeException | Error failure) {
