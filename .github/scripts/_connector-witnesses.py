@@ -29,6 +29,19 @@ LEDGER = Path('e2e/target/witness-ledger.txt')
 TIERS = ('IN_PROCESS', 'REAL_PROCESS')
 LEDGERS = Path('e2e/target/witness-ledgers')
 MARKER = 'tapstate.published-case='
+JOIN_TARGET_MARKER = 'tapstate.join-target-sha256='
+JOIN_CLASS = 'io.tapstate.e2e.AStoppedPipelineLetsGoOfItsJoinStateIT'
+# These witnesses stop at publication or exercise the original unsigned path.
+NO_SIGNED_TARGET = {
+    'stoppingLetsGoOfEveryNamespaceTheJoinKeptAndTheNextRunStillRebuilds',
+    'aColdMemberRecomputesExistingOrdersAfterADimensionUpdate',
+    'aJoinRefusesFractionalMySqlOffsetsAtPublication',
+}
+MYSQL_TARGET = {
+    'caseInsensitiveTargetKeepsDistinctSqlCounts',
+    'aSignedJoinConfirmsLocalDateTimesUsingTheDestinationOffset',
+    'aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision',
+}
 SRS_RELEASE_MONGO_MARKER = 'tapstate.srs-release-mongodb-sha256='
 SRS_UPGRADE_CLASS = 'io.tapstate.e2e.SrsPublishedCaptureUpgradeIT'
 SRS_SWITCH_CLASS = 'io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT'
@@ -121,7 +134,7 @@ def strict_reports(root, selected, nightly, lock):
     identities = Counter()
     expected_latencies = int(any(test['class'] == SRS_SWITCH_CLASS for test in selected['tests']))
     observed_latencies = 0
-    locked_mongo = None
+    locked = None
     for report in (root / 'e2e/target/failsafe-reports').glob('TEST-*.xml'):
         suite = ET.parse(report).getroot()
         name = suite.get('name', '').split('$', 1)[0]
@@ -139,12 +152,16 @@ def strict_reports(root, selected, nightly, lock):
             method = case.attrib['name'].split('(', 1)[0]
             latency = name == SRS_SWITCH_CLASS and method == SRS_LATENCY_METHOD
             observed_latencies += int(latency)
-            expected = []
-            if name == SRS_UPGRADE_CLASS or latency:
-                if locked_mongo is None:
-                    entries, _ = connector_inputs.stage.read_lock(lock)
-                    locked_mongo = next(entry['sha256'] for entry in entries if entry['id'] == 'mongodb')
-                expected = [locked_mongo]
+            srs = name == SRS_UPGRADE_CLASS or latency
+            join = name == JOIN_CLASS and method not in NO_SIGNED_TARGET
+            if (srs or join) and locked is None:
+                entries, _ = connector_inputs.stage.read_lock(lock)
+                locked = {entry['id']: entry['sha256'] for entry in entries}
+            target = 'mysql' if method in MYSQL_TARGET else 'mongodb'
+            expected_target = [target + ':' + locked[target]] if join else []
+            shards.require(receipt_values(case, JOIN_TARGET_MARKER) == expected_target,
+                           'Join target connector identity differs: ' + name + '#' + case.attrib['name'])
+            expected = [locked['mongodb']] if srs else []
             shards.require(receipt_values(case, SRS_RELEASE_MONGO_MARKER) == expected,
                            'SRS release MongoDB connector identity differs: ' + name + '#' + method)
     for test in selected['tests']:

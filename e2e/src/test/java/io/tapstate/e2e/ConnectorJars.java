@@ -76,6 +76,17 @@ final class ConnectorJars {
         catch (IOException failure) { throw new UncheckedIOException("cannot read the managed Mongo connector at " + supplied, failure); }
     }
 
+    /** Use the verified release only for signed destinations. A local run can supply its own control. */
+    static byte[] joinTargetBytes(String id) throws IOException, NoSuchAlgorithmException {
+        String release = System.getProperty("tapstate.test.cloud-release-dir",
+                System.getenv("TAPSTATE_TEST_CLOUD_RELEASE_DIR"));
+        byte[] bytes = release == null ? bytesFor(id)
+                : Files.readAllBytes(Path.of(release, "connectors", id + "-connector.jar"));
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        System.out.println("tapstate.join-target-sha256=" + id + ":" + digest);
+        return bytes;
+    }
+
     /** SRS release witnesses can use the locked connector without replacing the shard's upstream input. */
     static byte[] srsReleaseMongoBytes() throws IOException, NoSuchAlgorithmException {
         String supplied = System.getProperty("tapstate.e2e.srs-release-mongo-jar");

@@ -525,7 +525,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
-                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.registerConnector("mongodb", ConnectorJars.joinTargetBytes("mongodb"));
                 execute(mysql, "ALTER TABLE customers ADD COLUMN match_id INT");
                 execute(mysql, "UPDATE customers SET match_id = IF(id = 3, 1, id)");
                 if (mixed || manual) {

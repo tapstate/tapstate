@@ -268,5 +268,29 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'SRS release MongoDB connector identity differs' in str(failure)
         else:
             raise AssertionError('admitted a release witness without its exact testcase input identity')
-print('connector-witnesses smoke: deferrals, SRS inputs, XML preservation and adverse admission/run scenarios passed')
+
+    write_cases(upgrade, [('upgrade[1]', release_marker)])
+    join = 'io.tapstate.e2e.AStoppedPipelineLetsGoOfItsJoinStateIT'
+    selected['tests'].append({'class': join})
+    def target(name):
+        sha = next(row['sha256'] for row in json.loads(lock.read_text())['connectors'] if row['id'] == name)
+        return 'tapstate.join-target-sha256=' + name + ':' + sha
+    mongo = target('mongodb')
+    mysql = target('mysql')
+    def join_cases(first, second, generic=None):
+        write_cases(join, [('twoUpsertTargetsShareOneConfirmedChange', first),
+                           ('aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision(boolean)[1]', second),
+                           ('aColdMemberRecomputesExistingOrdersAfterADimensionUpdate(Path)', generic)])
+    join_cases(mongo, mysql)
+    witness['strict_reports'](root, selected, 'feature', lock)
+    for invalid in [(None, mysql), (mongo, mongo), (mongo + '\n' + mongo, mysql),
+                    (mongo, mysql, mongo), (mongo, 'tapstate.join-target-sha256=mysql:' + '0' * 64)]:
+        join_cases(*invalid)
+        try:
+            witness['strict_reports'](root, selected, 'feature', lock)
+        except ValueError as failure:
+            assert 'Join target connector identity differs' in str(failure)
+        else:
+            raise AssertionError('admitted incorrect Join target evidence')
+print('connector-witnesses smoke: deferrals, Join and SRS inputs, XML preservation and adverse admission/run scenarios passed')
 PY
