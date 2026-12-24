@@ -94,7 +94,7 @@ class NativeValidationMetadataTest {
         assertThat(ValidationOperatorProgram.confirmed(List.of(), null)).isEmpty();
     }
 
-    private static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash) {
+    static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash) {
         return savedForProbe(method, direct, gate, hash, List.of(method == ValidationMethod.COUNT
                 ? new ValidationOperatorBinding.Rule("keep", "filter", "linear-v1", hash)
                 : new ValidationOperatorBinding.Rule("keep", "confirmed-key", UUID.randomUUID().toString(), hash)));
