@@ -2807,7 +2807,7 @@
     {
       "id": "mongo.store.srs_log",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
@@ -2823,7 +2823,7 @@
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers use exact Decimal128 values. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
@@ -2939,7 +2939,7 @@
     {
       "id": "mongo.nest.nest_dead_letters",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "NEST",
@@ -2955,7 +2955,7 @@
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers use exact Decimal128 values. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoNestDeadLetterStoreIT.java",
@@ -3941,7 +3941,7 @@
     {
       "id": "mongo.cache.srs_events",
       "resourceVersion": 2,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -3957,7 +3957,7 @@
       ],
       "recovery": "srs-log-retention",
       "consistency": "srs-log-retention",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. An optional completeImages flag on update evidence attests that both images belong to this log event and contain all columns with an unchanged source key. Check that key and the column set before replay. Only these complete images permit replay without a stored predecessor. Unmarked assignments and removals retain the original predecessor requirement. Older records without evidence remain unproved. No new identity, query, retention field or index. Time expiry skips only interior missing intervals covered by the original committed table frontier. Read at most 512 actual rows per page plus bounded lookahead. Consumption never skips missing events. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers use exact Decimal128 values. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. An optional completeImages flag on update evidence attests that both images belong to this log event and contain all columns with an unchanged source key. Check that key and the column set before replay. Only these complete images permit replay without a stored predecessor. Unmarked assignments and removals retain the original predecessor requirement. Older records without evidence remain unproved. No new identity, query, retention field or index. Time expiry skips only interior missing intervals covered by the original committed table frontier. Read at most 512 actual rows per page plus bounded lookahead. Consumption never skips missing events. Row images retain source numeric types and time metadata in the existing conversion carrier. Wide integers and decimals require exact Decimal128 representation. Remove excess trailing zeros only where required to fit an exact BSON coefficient. Local timestamps keep their original local text alongside the BSON date. Zoned timestamps retain the instant and source zone or offset. Missing and null type or temporal descriptions are equivalent. Writers omit null descriptions and retain empty strings.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4663,14 +4663,14 @@
     {
       "id": "mongo.cache.join_facts",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_facts"
       ],
-      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row. At startup and takeover, require a rebuild if fact identity and foreign keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4682,20 +4682,21 @@
       "growth": "One live fact per placement and retained fact identity. Project only fields required for recomputation after switching to replica reads.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
-        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/AJoinResumesAfterItsTargetConfirmsIT.java"
       ]
     },
     {
       "id": "mongo.cache.join_dimensions",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_dimensions"
       ],
-      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows. At startup and takeover, require a rebuild if dimension lookup and identity keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4707,7 +4708,8 @@
       "growth": "One row per private dimension lookup key during the private-read stage. No second complete mirror in replica mode.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
-        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java"
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/AJoinResumesAfterItsTargetConfirmsIT.java"
       ]
     },
     {
