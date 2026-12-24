@@ -1,6 +1,11 @@
 package io.tapstate.adapters.mongostore;
 
 import io.tapstate.spi.store.PipelineRunAttempt;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadOwner;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
@@ -49,6 +54,29 @@ class MongoPipelineRunAttemptTest {
         MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), null, false, AT);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(null, null, terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(null, null, "unknown", null));
+    }
+
+    @Test void unrelatedPipelinesCannotEvictAnUncommittedEngineObservation() {
+        var observations = new MongoPipelineRunAttempt.Observations();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "orders"),
+                new WorkloadOwner("node", "boot"), 1, 2, 3);
+        var attempt = PipelineRunAttempt.started(AT, null);
+        observations.observe(scope, fence, attempt, AT);
+        for (int index = 0; index < 2048; index++) {
+            var other = new PipelineIntentScope("cluster", 1, "cache", "other-" + index, 1);
+            observations.observe(other, fence, PipelineRunAttempt.started(AT, null), AT);
+        }
+        assertThat(observations.first(scope, fence, attempt)).isEqualTo(AT);
+        var retry = PipelineRunAttempt.started(AT.plusSeconds(1), attempt);
+        observations.observe(scope, fence, retry, AT.plusSeconds(2));
+        observations.committed(scope, fence, attempt);
+        assertThat(observations.first(scope, fence, retry)).isEqualTo(AT.plusSeconds(2));
+        observations.committed(scope, fence, retry);
+        assertThat(observations.first(scope, fence, retry)).isNull();
+        observations.observe(scope, fence, retry, AT.plusSeconds(3));
+        observations.retain(java.util.Set.of());
+        assertThat(observations.first(scope, fence, retry)).isNull();
     }
 
     @Test void clockSkewCannotPlaceStartupAfterTheTerminalEvent() {

@@ -103,7 +103,10 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     @Override public void retainPipelines(Set<String> pipelineIds) {
-        if (outcomes != null) outcomes.retain(pipelineIds);
+        if (outcomes != null) {
+            cache.retainPipelineObservations(pipelineIds);
+            outcomes.retain(pipelineIds);
+        }
     }
 
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
@@ -145,7 +148,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         var attempt = intent.runAttempt();
         boolean tracked = attempt != null && !attempt.stoppedAfterFailure();
         Optional<PipelineTerminalAnalytics> evidence = tracked
-                ? terminalEvidence(intent.scope(), checkpoint, false).filter(value -> attempt.equals(value.attempt()))
+                ? liveTerminalEvidence(intent.scope(), checkpoint).filter(value -> attempt.equals(value.attempt()))
                 : Optional.empty();
         var source = sourceDimensionsFor(intent);
         var parameters = new LinkedHashMap<>(source);
@@ -171,7 +174,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
 
     private Map<String, Object> replayedFailureParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint) {
         var pipeline = intent.scope();
-        var persisted = terminalEvidence(pipeline, checkpoint, true);
+        var persisted = terminalEvidence(pipeline, checkpoint);
         if (persisted.isEmpty()) return unknownPhase(checkpoint);
         var terminal = persisted.orElseThrow();
         var attempt = terminal.attempt();
@@ -193,13 +196,26 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
     }
 
+    private Optional<PipelineTerminalAnalytics> liveTerminalEvidence(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        try {
+            return terminalEvidence(pipeline, checkpoint);
+        } catch (TapstateException transientFailure) {
+            // Retry while this checkpoint is still current. A prolonged outage must not strand a committed live failure.
+            try {
+                return terminalEvidence(pipeline, checkpoint);
+            } catch (TapstateException stillUnavailable) {
+                return Optional.empty();
+            }
+        }
+    }
+
     private Optional<PipelineTerminalAnalytics> terminalEvidence(
-            PipelineIntentScope pipeline, CheckpointDoc checkpoint, boolean replay) {
+            PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
         try {
             return cache.pipelineTerminalAnalytics(pipeline, checkpoint, active)
                     .map(terminal -> boundedStartupTime(terminal, checkpoint.touchTime()));
         } catch (RuntimeException unavailable) {
-            if (replay && unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
+            if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
                 throw unavailable;
             }
             LOG.debug("Could not verify the terminal checkpoint for analytics");
@@ -263,13 +279,19 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         // Timestamp that observation for analytics before queuing it; keep the progress milestone time unknown.
         Instant activationObservedAt = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
                 ? Objects.requireNonNullElseGet(event.at(), Instant::now) : null;
-        var attempt = event.intent().runAttempt();
-        if (outcomes != null && activationObservedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
-            cache.observePipelineRunning(event.intent().scope(), event.claim(), attempt, activationObservedAt);
-        }
+        if (outcomes != null && activationObservedAt != null) observeRunning(event, key, activationObservedAt);
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
                         engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false, activationObservedAt));
+    }
+
+    private void observeRunning(Event event, Object key, Instant observedAt) {
+        var attempt = event.intent().runAttempt();
+        if (attempt == null || attempt.stoppedAfterFailure()) return;
+        synchronized (recorded) {
+            if (recorded.containsKey(key)) return;
+        }
+        cache.observePipelineRunning(event.intent().scope(), event.claim(), attempt, observedAt);
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,

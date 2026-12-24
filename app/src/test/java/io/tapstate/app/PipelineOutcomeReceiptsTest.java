@@ -398,8 +398,8 @@ class PipelineOutcomeReceiptsTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void aTemporaryLookupCanRecoverBeforeThePayloadIsFrozen(boolean replayed) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,false", "false,true", "false,false"})
+    void aTemporaryLookupCanRecoverBeforeThePayloadIsFrozen(boolean replayed, boolean sustained) {
         var at = Instant.now();
         var now = new AtomicReference<>(at);
         var clock = mock(Clock.class);
@@ -411,8 +411,9 @@ class PipelineOutcomeReceiptsTest {
         var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
         var cache = mock(MongoCacheDomain.class);
         var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "fixture"), null);
-        when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any())).thenThrow(unavailable)
-                .thenReturn(Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, ConnectorErrorDefinitions.READ_TIMEOUT.code())));
+        var lookup = when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any())).thenThrow(unavailable);
+        if (!sustained) lookup.thenReturn(Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(
+                attempt, ConnectorErrorDefinitions.READ_TIMEOUT.code(), "starting", null)));
         var member = mock(HazelcastInstance.class);
         when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
         var sender = mock(CloudProductOutcomes.class);
@@ -431,7 +432,7 @@ class PipelineOutcomeReceiptsTest {
             if (!replayed) {
                 assertThat(payload.getValue().get()).containsEntry("attempt_id", attempt.attemptId().toString())
                         .containsEntry("error_code", ConnectorErrorDefinitions.READ_TIMEOUT.code())
-                        .containsEntry("failure_phase", "unknown");
+                        .containsEntry("failure_phase", sustained ? "unknown" : "starting");
                 return;
             }
             assertThatThrownBy(() -> payload.getValue().get()).isSameAs(unavailable);

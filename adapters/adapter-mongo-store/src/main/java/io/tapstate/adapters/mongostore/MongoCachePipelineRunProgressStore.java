@@ -28,7 +28,11 @@ public final class MongoCachePipelineRunProgressStore {
     private final MongoCachePipelineAccess access;
     private final WorkloadClaimFence claim;
 
-    MongoCachePipelineRunProgressStore(MongoCachePipelineAccess access, WorkloadClaimFence claim) {
+    private final MongoPipelineRunAttempt.Observations observedStarts;
+
+    MongoCachePipelineRunProgressStore(MongoCachePipelineAccess access, WorkloadClaimFence claim,
+            MongoPipelineRunAttempt.Observations observedStarts) {
+        this.observedStarts = observedStarts;
         this.access = access;
         this.claim = claim;
     }
@@ -49,7 +53,10 @@ public final class MongoCachePipelineRunProgressStore {
 
     public Update confirmStartup(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
-        return update(startRevision, seed, execution, change, attempt, observedAt);
+        var first = observedStarts.first(access.scope, claim, attempt);
+        var result = update(startRevision, seed, execution, change, attempt, first == null ? observedAt : first);
+        if (result.confirmed() != null) observedStarts.committed(access.scope, claim, attempt);
+        return result;
     }
 
     public record Update(boolean accepted, Instant confirmed) {}

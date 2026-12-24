@@ -1198,6 +1198,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         observedStarts.observe(scope, fence, attempt, at);
     }
 
+    public void retainPipelineObservations(Set<String> activePipelines) {
+        observedStarts.retain(activePipelines);
+    }
+
     public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode, String failurePhase, java.time.Instant startedRunningAt) {
         public PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) { this(attempt, errorCode, "unknown", null); }
     }
@@ -1507,7 +1511,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public MongoCachePipelineRunProgressStore pipelineRunProgress(PipelineIntentScope scope,
             WorkloadClaimFence claim, Runnable requireActive) {
-        return new MongoCachePipelineRunProgressStore(pipelineAccess(scope, claim, requireActive), claim);
+        return new MongoCachePipelineRunProgressStore(pipelineAccess(scope, claim, requireActive), claim, observedStarts);
     }
 
     /** Prepares the optional display resource without placing schema work on the Start path. */

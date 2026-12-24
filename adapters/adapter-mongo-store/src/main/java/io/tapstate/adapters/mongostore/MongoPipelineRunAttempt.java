@@ -21,16 +21,29 @@ final class MongoPipelineRunAttempt {
     /** Domain-local bridge from a synchronous engine signal to the original fenced checkpoint transaction. */
     static final class Observations {
         private record Key(PipelineIntentScope scope, WorkloadClaimFence fence, UUID attemptId) {}
-        private final java.util.LinkedHashMap<Key, Instant> pending = new java.util.LinkedHashMap<>();
-        private static final int MAX_PENDING = 2048;
+        private record Fact(Key key, Instant at) {}
+        // The scheduler serializes passes per pipeline. A busy neighbor cannot evict an outstanding fact.
+        private final java.util.concurrent.ConcurrentMap<String, Fact> pending = new java.util.concurrent.ConcurrentHashMap<>();
 
-        synchronized void observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
-            pending.putIfAbsent(new Key(scope, fence, attempt.attemptId()), at);
-            if (pending.size() > MAX_PENDING) pending.pollFirstEntry();
+        void observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
+            var key = new Key(scope, fence, attempt.attemptId());
+            pending.compute(scope.pipelineId(), (id, prior) ->
+                    prior != null && prior.key().equals(key) ? prior : new Fact(key, at));
         }
 
-        synchronized Instant first(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
-            return pending.get(new Key(scope, fence, attempt.attemptId()));
+        Instant first(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
+            var fact = pending.get(scope.pipelineId());
+            var expected = new Key(scope, fence, attempt.attemptId());
+            return fact != null && fact.key().equals(expected) ? fact.at() : null;
+        }
+
+        void committed(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
+            var key = new Key(scope, fence, attempt.attemptId());
+            pending.computeIfPresent(scope.pipelineId(), (id, fact) -> fact.key().equals(key) ? null : fact);
+        }
+
+        void retain(java.util.Set<String> pipelineIds) {
+            pending.keySet().retainAll(pipelineIds);
         }
     }
 

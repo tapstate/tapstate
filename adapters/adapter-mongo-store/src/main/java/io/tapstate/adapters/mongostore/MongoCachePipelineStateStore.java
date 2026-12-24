@@ -299,7 +299,9 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             io.tapstate.spi.store.PendingPipelineResume resume) {
         access.requirePipeline(pipelineId); Objects.requireNonNull(nextStateJson, STATE_JSON); Objects.requireNonNull(touchTime, "touchTime");
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
-        return access.checkpointWithPreparedState((session, current) -> {
+        boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
+        boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
+        CasOutcome outcome = access.checkpointWithPreparedState((session, current) -> {
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) return new CasOutcome.Fenced(epoch);
@@ -311,8 +313,6 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
                 values.append(MongoTerminalFailure.FIELD, null);
             }
             var previous = MongoStateStore.leaseRecovery(current);
-            boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
-            boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
             recordTerminal(current, values, epoch, touchTime, failed, completed);
             if (previous != null && !failed) values.append("leaseRecovery", null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
@@ -320,6 +320,10 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
         });
+        if (outcome instanceof CasOutcome.Applied && runAttempt != null && (failed || completed)) {
+            observedStarts.committed(access.scope, access.originalClaim(), runAttempt);
+        }
+        return outcome;
     }
 
     private void recordResume(String pipelineId, Document current, long epoch, Document values,
