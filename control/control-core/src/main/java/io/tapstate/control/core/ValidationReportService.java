@@ -50,7 +50,24 @@ public final class ValidationReportService {
         @Override public void close(){value=null;owner=null;allocation.close();}
     }
     private final ValidationReports reports;private final ValidationMetadataBudget budget;
-    public ValidationReportService(ValidationReports reports,ValidationMetadataBudget budget){this.reports=Objects.requireNonNull(reports);this.budget=Objects.requireNonNull(budget);}
+    private final java.util.function.Supplier<ValidationTaskStore> definitions;
+    public ValidationReportService(ValidationReports reports, ValidationMetadataBudget budget) {
+        this(reports, budget, () -> { throw new TapstateException(ControlError.STORAGE_UNAVAILABLE, Map.of(), null); });
+    }
+    public ValidationReportService(ValidationReports reports, ValidationMetadataBudget budget,
+            java.util.function.Supplier<ValidationTaskStore> definitions) {
+        this.reports = Objects.requireNonNull(reports);
+        this.budget = Objects.requireNonNull(budget);
+        this.definitions = Objects.requireNonNull(definitions);
+    }
+
+    public Response<ViewHealth.Result> health(ViewCatalogService views, String pipeline, String view, String task) {
+        name(pipeline);
+        name(view);
+        if (task != null) name(task);
+        return read(() -> views.healthTarget(pipeline, view)
+                .map(target -> ViewHealth.read(target, definitions.get(), reports, task)).orElse(null));
+    }
     public Response<Page<Summary>> history(String pipeline,String task,String offset,String limit){
         name(pipeline);name(task);var page=paging(offset,limit);
         return read(()->{var found=reports.history(pipeline,task,ValidationMode.FULL,page);
@@ -146,10 +163,10 @@ public final class ValidationReportService {
     }
     private static Boundary boundary(ValidationCheckEvent.ReadBoundary value){return new Boundary(value.readId(),value.contractVersion(),value.startedAt().toString(),value.finishedAt().toString());}
     private static Failure failure(ValidationReportMetadata.Failure value){return value==null?null:new Failure(value.code(),value.params(),value.exceptionType(),value.message(),value.technical(),value.fatal());}
-    private static Window window(ValidationReportMetadata.Window value){return value==null?null:new Window(value.startedAt().toString(),instant(value.finishedAt()));}
+    static Window window(ValidationReportMetadata.Window value){return value==null?null:new Window(value.startedAt().toString(),instant(value.finishedAt()));}
     private static String instant(java.time.Instant value){return value==null?null:value.toString();}
     private static String state(ValidationRunState value){return value==null?null:value.name();}
-    private static Reference reference(ValidationReports.Reference value){return new Reference(value.pipelineId(),value.taskId(),value.taskGeneration().toString(),Long.toString(value.sequence()),value.runId());}
+    static Reference reference(ValidationReports.Reference value){return new Reference(value.pipelineId(),value.taskId(),value.taskGeneration().toString(),Long.toString(value.sequence()),value.runId());}
     private static ValidationReports.Reference reference(Reference value){
         if(value==null)throw invalid("reference");name(value.pipeline());name(value.task());name(value.run());
         return new ValidationReports.Reference(value.pipeline(),value.task(),ValidationMode.FULL,value.run(),uuid(value.generation()),number(value.sequence(),false));

@@ -30,6 +30,25 @@ import org.junit.jupiter.api.Test;
 
 class SourceMoveColumnsTest {
     @Test
+    void onlyTheAttestedStableKeyCanExcludeAMoveWithoutAPreviousDocument() {
+        var delta = new io.tapstate.core.event.RowDelta("_id", List.of("status"), List.of());
+        var key = List.of("_id");
+        var after = Map.<String, Object>of("_id", 7, "status", "inactive");
+        var update = Envelope.update(1, "orders", Map.of(), after, null).withRowDelta(delta);
+
+        assertThat(ScopedKeyMoveGuard.mayMove(update, key)).isFalse();
+        assertThat(ScopedKeyMoveGuard.mayMove(update.withRowDelta(null), key)).isTrue();
+        assertThat(ScopedKeyMoveGuard.mayMove(update, List.of("_id", "status"))).isTrue();
+        assertThat(ScopedKeyMoveGuard.mayMove(update, List.of("status"))).isTrue();
+        var changed = Envelope.update(1, "orders", Map.of("_id", 8), after, null).withRowDelta(delta);
+        assertThat(ScopedKeyMoveGuard.mayMove(changed, key)).isTrue();
+        var missing = Envelope.update(1, "orders", Map.of(), Map.of("status", "inactive"), null);
+        assertThat(ScopedKeyMoveGuard.mayMove(missing.withRowDelta(delta), key)).isTrue();
+        var inconsistent = Envelope.update(1, "orders", Map.of(), Map.of("_id", 7), null);
+        assertThat(ScopedKeyMoveGuard.mayMove(inconsistent.withRowDelta(delta), key)).isTrue();
+    }
+
+    @Test
     void onlyAnAttestedAssociationMoveWithTheSamePinnedRowIdentityCanUseJoinReplay() {
         var keys = List.of("id", "code");
         var id = new io.tapstate.spi.store.SrsReplicaSettingsStore.Identity("shop", "capture", "", "", "customers");

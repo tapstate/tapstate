@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.hazelcast.internal.metrics.*;
+import com.hazelcast.internal.metrics.impl.MetricDescriptorImpl;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
@@ -483,6 +485,54 @@ class WhatReachedTheTargetIsCountedWhereItLandedTest {
         assertThatCode(() -> drain(processor)).doesNotThrowAnyException();
     }
 
+    @Test void aWriterIsBusyBeforeDispatchAndOnlyIdleAfterSettlement() throws Exception {
+        var gauge = new RecordingDelivery();
+        var observed = new ArrayList<Boolean>();
+        var writer = new SinkWriter() {
+            public CompletionStage<WriteResult> write(List<Envelope> records) {
+                observed.add(gauge.idle);
+                return CompletableFuture.completedFuture(new WriteResult(records.size()));
+            }
+            public void close() {}
+        };
+        var processor = new SinkProcessor(writer, null, null, 1, 1, FrontierGauge.none(), gauge);
+        processor.init(new TestOutbox(new int[] {}, 128), new TestProcessorContext());
+        processor.tryProcess();
+        assertThat(gauge.idle).isTrue();
+        pump(processor, row("orders", 1L));
+        assertThat(observed).containsExactly(false);
+        assertThat(gauge.idle).isTrue();
+    }
+
+    @Test void settlementDuringCollectionCannotPairEarlierTotalsWithALaterIdleFlag() {
+        var gauge = new JetDeliveryGauge();
+        gauge.countingSince(100);
+        var readings = new LinkedHashMap<String, Long>();
+        var collector = new MetricsCollectionContext() {
+            @Override public void collect(MetricDescriptor descriptor, String name, ProbeLevel level, ProbeUnit unit, long value) {
+                readings.put(name, value);
+                if (JetDeliveryGauge.SINCE_METRIC.equals(name)) {
+                    gauge.cdcDelivered(new CdcDeliveryTotals(1, 25));
+                    gauge.waiting(Map.of(), Map.of());
+                }
+            }
+            @Override public void collect(MetricDescriptor d, Object s) { throw new AssertionError(); }
+            @Override public void collect(MetricDescriptor d, String n, ProbeLevel l, ProbeUnit u, double v) { throw new AssertionError(); }
+            @Override public void collect(MetricDescriptor d, long v) { throw new AssertionError(); }
+            @Override public void collect(MetricDescriptor d, double v) { throw new AssertionError(); }
+        };
+        gauge.collectCdcDelivery(descriptor(), collector);
+        assertThat(readings).containsEntry(JetDeliveryGauge.CDC_COUNT, 0L)
+                .containsEntry(JetDeliveryGauge.HAS_PENDING_WRITES, -1L);
+        gauge.collectCdcDelivery(descriptor(), collector);
+        assertThat(readings).containsEntry(JetDeliveryGauge.CDC_COUNT, 1L)
+                .containsEntry(JetDeliveryGauge.HAS_PENDING_WRITES, 0L);
+    }
+
+    private static MetricDescriptorImpl descriptor() {
+        return new MetricDescriptorImpl(WhatReachedTheTargetIsCountedWhereItLandedTest::descriptor);
+    }
+
     /** A row of {@code table} whose event time is {@code ts}. */
     private static Envelope row(String table, long ts) {
         return Envelope.insert(ts, table, Map.of("id", ts), null);
@@ -526,6 +576,9 @@ class WhatReachedTheTargetIsCountedWhereItLandedTest {
 
     /** Keeps every reading handed to it, so a test can assert both what was reported and when. */
     private static final class RecordingDelivery implements DeliveryGauge {
+        private boolean idle;
+        @Override public void acceptingWrites() { idle = false; }
+
         private final List<Map<String, Map<String, Long>>> rows = new ArrayList<>();
         private final List<Map<String, Long>> bytes = new ArrayList<>();
         private final List<Map<String, Long>> eventTimes = new ArrayList<>();
@@ -543,6 +596,7 @@ class WhatReachedTheTargetIsCountedWhereItLandedTest {
 
         @Override
         public void waiting(Map<String, Long> queuedByStream, Map<String, Long> inFlightByTable) {
+            idle = queuedByStream.isEmpty() && inFlightByTable.isEmpty();
             queued.add(Map.copyOf(queuedByStream));
             inFlight.add(Map.copyOf(inFlightByTable));
         }

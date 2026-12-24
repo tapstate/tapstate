@@ -18,6 +18,34 @@ class MongoValidationReportsIT {
     @Container static final MongoDBContainer CACHE=MongoValidationTaskStoreIT.CACHE;
     private record Run(MongoValidationTaskStoreIT.Reserved reservation,ValidationControlStore.Run run){}
 
+    @Test void recentFullBoundsHistoryBeforeProjectionAndIsolatesTaskGenerations() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var task = create.task();
+            var first = open(f, task, "first");
+            retire(first, ValidationRunState.COMPLETED);
+            var second = open(f, task, "second");
+            var reports = second.reservation().access().reports();
+            for (int invalid : List.of(0, 13)) {
+                assertThatThrownBy(() -> reports.recentFull(task, invalid, row -> true))
+                        .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            }
+            var foreign = new ValidationReportAdmission.Task("other-cluster", task.pipelineId(), task.taskId(), task.generation());
+            assertThatThrownBy(() -> reports.recentFull(foreign, 12, row -> true))
+                    .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            assertThat(reports.recentFull(task, 12, row -> reference(row.admission()).runId()))
+                    .containsExactly("second", "first");
+            assertThat(reports.recentFull(task, 1, row -> reference(row.admission()).runId()))
+                    .containsExactly("second");
+            assertThat(reports.recentFull(task, 12, row -> row.closed() ? "closed" : null))
+                    .containsExactly("closed");
+            var other = new ValidationReportAdmission.Task(task.clusterId(), task.pipelineId(),
+                    task.taskId(), UUID.randomUUID());
+            assertThat(reports.recentFull(other, 12, row -> true)).isEmpty();
+        }
+    }
+
     @Test void limitSurvivesAReplacementGenerationBeforeTheOriginalReportIsMirrored() throws Exception {
         try(var f=new MongoValidationTaskStoreIT.Fixture(); var permit=f.configuration.permitOperatorValidation(f.cache)){
             var create=f.create("flow");f.tasks.create(create);var first=open(f,create.task(),"limited");
@@ -232,6 +260,74 @@ class MongoValidationReportsIT {
                 }
                 assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEqualTo(allowed ? mappings : Set.of());
             }
+        }
+    }
+
+    @Test void monitorEvidenceIsSeparateAndCannotChangeOnReplay() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var original = open(f, create.task(), "direct");
+            var status = retire(original, ValidationRunState.COMPLETED);
+            var reports = original.reservation().access().reports();
+            var ref = reference(original.reservation().start());
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(12));
+            var known = Instant.EPOCH.plusSeconds(13);
+            var history = new ValidationReports.TerminalMirror(status, known, null, null);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
+            assertThat(reports.find(ref).orElseThrow().monitorWindow()).isNull();
+            var evidence = new ValidationReports.MonitorWindow(Instant.EPOCH, Instant.EPOCH.plusSeconds(10), 2, 4, 4, 1, 2);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, null, null, Set.of(), null, null, evidence)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.invalidMonitorWindow"));
+            var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), null, null, evidence);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var other = new ValidationReports.MonitorWindow(Instant.EPOCH, Instant.EPOCH.plusSeconds(10), 2, 4, 4, 1, 3);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, window, null, Set.of(), null, null, other)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.conflictingMonitorWindow"));
+            assertThat(reports.find(ref).orElseThrow().monitorWindow()).isEqualTo(evidence);
+            assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
+        }
+    }
+
+    @Test void directProofSurvivesHistoryReplayWithoutAnOperatorPermit() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var original = open(f, create.task(), "direct");
+            var status = retire(original, ValidationRunState.COMPLETED);
+            var reports = original.reservation().access().reports();
+            var ref = reference(original.reservation().start());
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(2));
+            var known = Instant.EPOCH.plusSeconds(3);
+            var history = new ValidationReports.TerminalMirror(status, known, null, null);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().confirmation()).isNull();
+            var proof = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 2, 0);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, null, null, Set.of(), null, proof, null)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.invalidConfirmation"));
+            var reader = new ValidationReports.TerminalMirror(status, known, window, null, Set.of(), null, proof, null);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var conflicting = new ValidationReports.Confirmation(Instant.EPOCH, Instant.EPOCH.plusSeconds(1), 5, 0);
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(
+                    status, known, window, null, Set.of(), null, conflicting, null)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("field", "report.conflictingConfirmation"));
+            assertThat(reports.find(ref).orElseThrow().confirmation()).isEqualTo(proof);
         }
     }
 

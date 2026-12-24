@@ -2692,6 +2692,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.FilterRetractionRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: MongoDB pre-image loss during shared capture must stop Filter before live and replay acknowledgements pass an uncertain retraction."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.FirstClearingStopIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aClearingStopAfterARejectedFirstStartAllowsTheNextStart, aRetainedObservationAloneLeavesTheFirstClearUnproven"
