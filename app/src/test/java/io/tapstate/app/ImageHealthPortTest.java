@@ -5,6 +5,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.web.server.WebServer;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerInitializedEvent;
@@ -33,6 +35,23 @@ class ImageHealthPortTest {
         try (var main = new ServletWebServerApplicationContext()) {
             publisher.onApplicationEvent(new ServletWebServerInitializedEvent(new BoundServer(9090), main));
             assertThat(directory.resolve("health")).doesNotExist();
+            assertThat(directory.resolve("health.new")).doesNotExist();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "1 (java S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 456",
+            "1 (java)",
+            "1 (java) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18"
+    })
+    void malformedProcessStatLeavesThePreviousRecordUntouched(String input, @TempDir Path directory) throws IOException {
+        Path stat = Files.writeString(directory.resolve("stat"), input);
+        Path record = Files.writeString(directory.resolve("health"), "1 123 8080\n");
+        try (var main = new ServletWebServerApplicationContext()) {
+            var publisher = new ImageHealthPort(directory, stat);
+            publisher.onApplicationEvent(new ServletWebServerInitializedEvent(new BoundServer(9090), main));
+            assertThat(Files.readString(record)).isEqualTo("1 123 8080\n");
             assertThat(directory.resolve("health.new")).doesNotExist();
         }
     }

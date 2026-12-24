@@ -37,14 +37,18 @@ record ImageHealthPort(Path directory, Path processStat) implements ApplicationL
             Path staged = directory.resolve("health.new");
             Path target = directory.resolve("health");
             Files.writeString(staged, ProcessHandle.current().pid() + " " + start + " " + event.getWebServer().getPort() + "\n");
-            try {
-                Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException unsupported) {
-                Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING);
-            }
+            replaceRecord(staged, target);
         } catch (IOException unavailable) {
             log.warn("Image health port record was not published in " + directory, unavailable);
             // Leave the probe failing without a current record. HTTP service can still proceed.
+        }
+    }
+
+    private static void replaceRecord(Path staged, Path target) throws IOException {
+        try {
+            Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException unsupported) {
+            Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 }
