@@ -519,6 +519,9 @@ time.sleep(30)
                   'previous = len(log.read_text().splitlines()) if log.exists() else 0\n'
                   'with log.open("a") as out: out.write(json.dumps(sys.argv[1:])+"\\n")\n'
                   'if os.environ.get("FAKE_API_FAIL") == "true": raise SystemExit(5)\n'
+                  'if os.environ.get("FAKE_API_THROTTLE") == "true":\n'
+                  '    print("HTTP/2.0 429 Too Many Requests\\nRetry-After: 45\\n")\n'
+                  '    raise SystemExit(1)\n'
                   'print("HTTP/2.0 200 OK\\nETag: \\"fixture\\"\\n")\n'
                   'replies = json.loads(Path(os.environ["FAKE_API_FILE"]).read_text())\n'
                   'print(json.dumps(replies[min(previous, len(replies)-1)]))\n')
@@ -531,6 +534,16 @@ time.sleep(30)
     calls = []
     closed = {**live(), 'state': 'closed'}
     replacement = live(head_sha='f'*40)
+
+    def run_cli(name, phase, extra):
+        marker = root / ('cli-marker-' + name)
+        command = [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).touch()', str(marker)]
+        out = root / ('cli-' + name + '.json')
+        result = subprocess.run(['bash', str(HERE / 'ci-pr-work.sh'), '--root', str(repo),
+                                 '--event-inputs', str(event_file), '--output', str(out), '--phase', phase,
+                                 '--', *command], env={**cli_env, **extra}, capture_output=True, text=True, timeout=10)
+        return result, marker.exists(), out.read_text()
+
     for name, replies, extra, expected_exit, state, statuses in [
         ('current', [live()], {}, 0, 'current', [200]),
         ('obsolete', [replacement], {}, w.OBSOLETE, 'obsolete', [200, 200]),
@@ -542,21 +555,36 @@ time.sleep(30)
     ]:
         api_log.unlink(missing_ok=True)
         api_file.write_text(json.dumps(replies))
-        marker = root / ('cli-marker-' + name)
-        command = [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).touch()', str(marker)]
-        out = root / ('cli-' + name + '.json')
-        result = subprocess.run(['bash', str(HERE / 'ci-pr-work.sh'), '--root', str(repo),
-                                 '--event-inputs', str(event_file), '--output', str(out), '--phase', 'prepare',
-                                 '--', *command], env={**cli_env, **extra}, capture_output=True, text=True, timeout=10)
-        check(result.returncode == expected_exit and marker.exists() == (expected_exit == 0),
+        result, ran, output = run_cli(name, 'prepare', extra)
+        check(result.returncode == expected_exit and ran == (expected_exit == 0),
               'actual CLI preserves current, obsolete and unknown API behavior: '+name+' exit='+str(result.returncode)+' '+result.stdout+' '+result.stderr)
-        check('fixture-only-secret' not in result.stdout + result.stderr + out.read_text()
-              and 'must-not-leak' not in result.stdout + result.stderr + out.read_text(), 'CLI logs and artifact contain no raw API body/token')
-        observation = json.loads(out.read_text())['last_observation']
+        check('fixture-only-secret' not in result.stdout + result.stderr + output
+              and 'must-not-leak' not in result.stdout + result.stderr + output, 'CLI logs and artifact contain no raw API body/token')
+        observation = json.loads(output)['last_observation']
         check((observation['state'], observation['http_statuses']) == (state, statuses)
               and 'CI_PR_WORK_JSON ' + json.dumps({'phase': 'prepare', **observation}, sort_keys=True) in result.stdout.splitlines(),
               'CLI log and receipt retain every HTTP status without authorizing unknown work to stop: ' + name)
         calls.extend(json.loads(line) for line in api_log.read_text().splitlines())
     check(calls and all(row == ['api', '--include', '--method', 'GET', 'repos/sample/repo/pulls/12'] for row in calls),
           'actual GH client performs only scoped read-only PR calls')
+
+    api_log.unlink()
+    api_file.write_text(json.dumps([live()]))
+    env_file = root / 'workflow-env'
+    prepare, ran, output = run_cli('throttled-prepare', 'prepare', {'GITHUB_ENV': str(env_file), 'FAKE_API_THROTTLE': 'true'})
+    check(prepare.returncode == 0 and ran and json.loads(output)['last_observation']['http_statuses'] == [429],
+          'rate-limited prepare still completes its command')
+    job_environment = dict(line.split('=', 1) for line in env_file.read_text().splitlines()) if env_file.exists() else {}
+    requests = api_log.read_text()
+    verify, ran, output = run_cli('deferred-verify', 'verify', {**job_environment, 'FAKE_API_THROTTLE': 'true'})
+    observation = json.loads(output)['last_observation']
+    check(verify.returncode == 0 and ran and api_log.read_text() == requests,
+          'verify starts the command without requesting GitHub before the inherited deadline')
+    check(float(job_environment['CI_PR_WORK_RETRY_UNTIL']) > time.time(), 'prepare publishes a future deadline')
+    check(observation['state'] == 'unknown' and not observation['http_statuses'] and observation['retry_after'] > 0
+          and 'CI_PR_WORK_JSON ' + json.dumps({'phase': 'verify', **observation}, sort_keys=True) in verify.stdout.splitlines(),
+          'verify reports the inherited delay in both its log and receipt without counting a request')
+    verify, ran, output = run_cli('expired-verify', 'verify', {'CI_PR_WORK_RETRY_UNTIL': '1'})
+    check(verify.returncode == 0 and ran and json.loads(output)['last_observation']['http_statuses'] == [200]
+          and len(api_log.read_text().splitlines()) == 2, 'verify resumes its ordinary probe after the deadline expires')
 print('CI owned PR work controls passed:', checks)

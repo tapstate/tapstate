@@ -5,6 +5,7 @@ from email.parser import Parser
 import hashlib
 import importlib.util
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -282,9 +283,26 @@ def supervise(command, root, expected, output, phase, interval=15.0):
         json.dump({'schema': 1, 'type': value['type'], 'status': 'starting'}, stream)
     process, interrupted, prior = None, [], {}
     current_pr = {}
+    handoff_file = os.environ.get('GITHUB_ENV') if phase == 'prepare' and expected is not None else None
+    inherited = os.environ.get('CI_PR_WORK_RETRY_UNTIL', '')
+    retry_until = (int(inherited) if phase == 'verify' and expected is not None
+                   and re.fullmatch(r'[0-9]{1,12}', inherited) else 0)
 
     def observe():
-        result = probe(expected, current_pr)
+        remaining = ceil(retry_until - time.time()) if retry_until else 0
+        if remaining > 0:
+            result = {'state': 'unknown', 'reason': 'PR read deferred by prepare rate limit',
+                      'http_statuses': [], 'retry_after': remaining}
+        else:
+            result = probe(expected, current_pr)
+            delay = result.get('retry_after', 0)
+            if handoff_file and delay:
+                # GitHub applies this environment file only to later steps of this shard job.
+                try:
+                    with Path(handoff_file).open('a') as stream:
+                        stream.write(f'CI_PR_WORK_RETRY_UNTIL={ceil(time.time() + delay)}\n')
+                except OSError:
+                    print('::warning::Could not pass PR API retry deadline to the next step.', file=sys.stderr)
         value['last_observation'] = result
         value['probe_count'] = value.get('probe_count', 0) + 1
         # Bound artifact size; every observation still reaches the original workflow log.
