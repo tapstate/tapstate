@@ -564,6 +564,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     private void processTimed(Inbox inbox) {
+        if (!inbox.isEmpty()) delivery.acceptingWrites();
         reapSettled();
         // Taking in more is worth it only while writes are going out: with the queues full and nothing due,
         // the rest of the inbox waits where it is.
@@ -727,6 +728,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      * taking turns, and only a stream whose rows are due. Answers whether it handed over any.
      */
     private boolean writeWhatIsDue() {
+        if (!queued.isEmpty() || queuedMove != null) delivery.acceptingWrites();
         long now = nanoClock.getAsLong();
         boolean wrote = false;
         if (queuedFence != null && firstUnlanded() >= queuedFence.before()) {

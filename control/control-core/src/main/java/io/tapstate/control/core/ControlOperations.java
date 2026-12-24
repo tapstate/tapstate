@@ -317,6 +317,9 @@ public final class ControlOperations {
                     + "when no authoring draft exists. Refused if the Pipeline is not stopped, is still "
                     + "referenced, or if the stored artifact hash or draft revision has moved on.",
             Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
+    public static final Operation VIEW_HEALTH = new Operation(
+            "view.health", Scope.READ, false, null,
+            "Read validation evidence for one configured output without initiating a check.", REST_ONLY);
     public static final Operation VIEW_LIST = new Operation(
             "view.list", Scope.READ, false, null,
             "List materialized views and replicas with their location, maintaining pipeline, and freshness.",
@@ -582,7 +585,7 @@ public final class ControlOperations {
             PIPELINE_LIST,
             PIPELINE_CATALOG,
             PIPELINE_DELETE,
-            VIEW_LIST,
+            VIEW_LIST, VIEW_HEALTH,
             PIPELINE_GET,
             PIPELINE_LAYOUT_GET,
             PIPELINE_LAYOUT_UPDATE,

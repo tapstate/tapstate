@@ -100,6 +100,9 @@ interface DeliveryGauge {
         return false;
     }
 
+    /** Revoke a previous idle observation before any new work can be admitted. */
+    default void acceptingWrites() {}
+
     /**
      * Takes the reading of what is waiting in the sink rather than settled: the rows taken in and not yet handed
      * to the writer, by the stream they came on, and the rows handed to it whose writes have not settled, by the
