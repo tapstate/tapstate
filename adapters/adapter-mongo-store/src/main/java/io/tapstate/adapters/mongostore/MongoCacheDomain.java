@@ -622,6 +622,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return false;
     }
 
+    /** Only a scoped legacy history upgrade can defer startup checks until the recovery opener. */
+    public boolean hasClusterUpgradeJournal(CacheBusinessScope expected) {
+        businessActive();
+        return MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(clusterRecoverySchema(), expected);
+    }
+
     private Document clusterRecoverySchema() {
         return StoreIo.call(() -> SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database)
                 .find(new Document("_id", "business")).first());

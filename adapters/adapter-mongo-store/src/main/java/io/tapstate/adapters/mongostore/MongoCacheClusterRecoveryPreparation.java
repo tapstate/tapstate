@@ -273,6 +273,21 @@ final class MongoCacheClusterRecoveryPreparation {
 
     static boolean published(Document schema) { return schema != null && Integer.valueOf(VERSION).equals(schema.get(VERSION_FIELD)); }
 
+    static boolean hasUpgradeJournal(Document schema, CacheBusinessScope scope) {
+        if (schema == null || !schema.containsKey(MARKER)) return false;
+        if (!(schema.get(MARKER) instanceof Document marker)) throw unreadable(MARKER);
+        CacheBusinessScope recorded;
+        try {
+            recorded = MongoValidationSchema.scope(marker);
+        } catch (TapstateException malformed) {
+            var failure = unreadable(MARKER);
+            failure.addSuppressed(malformed);
+            throw failure;
+        }
+        var validated = requireMarker(schema, recorded, published(schema) ? READY : PREPARING);
+        return scope.equals(recorded) && validated.containsKey("sourceVersion");
+    }
+
     static boolean hasPublishedLegacyOrigin(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {
         var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
         return published(schema) && requireMarker(schema, scope, READY).containsKey("sourceVersion");
