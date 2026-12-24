@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.runtime.srs.SrsReplicaRows.Evidence;
 import io.tapstate.runtime.srs.SrsReplicaRows.Reason;
 import io.tapstate.runtime.srs.SrsReplicaRows.SelectedDeltaKeys;
@@ -18,18 +19,32 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 
 /** A single bounded projection under the original writer, generation, key version and ACK. */
 public final class SrsReplicaBatch {
     private record Change(ReplayEvent event, Envelope row, Evidence evidence, SelectedDeltaKeys keys) { }
 
+    private record ScanExit(long sequence, String stableKey, Object owner) {
+        static final ScanExit UNPROVEN = new ScanExit(-1, null, null);
+
+        boolean covers(Change change) {
+            if (sequence <= change.event().sequence()) return false;
+            return stableKey == null || consistent(change.row().before()) && consistent(change.row().after());
+        }
+
+        private boolean consistent(Map<String, Object> image) {
+            return image == null || !image.containsKey(stableKey) || Objects.deepEquals(image.get(stableKey), owner);
+        }
+    }
+
     private final SrsReplicaControlStore store;
     private final SrsReplicaControl current;
     private final SrsReplicaRows rows;
     private final Map<Bytes, Object> requested = new LinkedHashMap<>();
     private final Map<Bytes, Map<String, Object>> present = new HashMap<>();
-    private final Map<Bytes, Long> scanDeletes = new HashMap<>();
+    private final Map<Bytes, ScanExit> scanExits = new HashMap<>();
     private final SrsLogStore log;
     private long lookAhead;
     private boolean fullRows;
@@ -59,6 +74,13 @@ public final class SrsReplicaBatch {
                 for (var id : store.precedingKeys(current, ids)) present.put(key(id), Map.of());
             }
         }
+        if (current.phase() == SrsReplicaControl.Phase.CATCHING_UP && requested.size() > present.size()) {
+            for (var change : changes) {
+                var item = change.event().item();
+                if (change.event().sequence() > current.catchUpThrough()) break;
+                observeScanExit(item.op(), item.before(), item.after(), item.rowDelta(), change.event().sequence(), true);
+            }
+        }
         lookAhead = current.nextSequence() + events.size();
         var result = new ArrayList<List<Envelope>>(events.size());
         for (var change : changes) {
@@ -77,10 +99,6 @@ public final class SrsReplicaBatch {
         var item = event.item();
         var row = new Envelope(item.op(), item.ts(), current.id().table(), item.before(), item.after(), null);
         if (row.op() != Op.UPDATE || rows.keyFields().isEmpty()) {
-            if (row.op() == Op.DELETE && current.phase() == SrsReplicaControl.Phase.CATCHING_UP
-                    && event.sequence() <= current.catchUpThrough()) {
-                scanDeletes.put(key(rows.identity(row.before(), Reason.DELETE_KEY_MISSING)), event.sequence());
-            }
             return new Change(event, row, evidence, null);
         }
         var delta = item.rowDelta();
@@ -119,7 +137,7 @@ public final class SrsReplicaBatch {
                 && rows.restore(destination).equals(row.after())) {
             return List.of();
         }
-        if (stored == null && !keys.moved() && deletedDuringScan(previous, evidence.sequence())) {
+        if (stored == null && !keys.moved() && coveredByScan(previous, change)) {
             return List.of();
         }
         if (rows.acceptsDelta(delta)) return List.of(rows.replayDelta(row, delta, stored != null));
@@ -135,12 +153,40 @@ public final class SrsReplicaBatch {
         return rows.replay(row, evidence);
     }
 
-    // The snapshot can observe a deletion after the replay anchor. Only an unpublished scan
-    // can use this proof. Never move the reader or its ACK to the future deletion.
-    private boolean deletedDuringScan(Bytes missing, long sequence) {
+    // Only the first departure of the original owner can explain a missing predecessor.
+    // A reused key must not supply proof for an earlier update.
+    private void observeScanExit(Op op, Map<String, Object> before, Map<String, Object> after, RowDelta delta,
+            long sequence, boolean inBatch) {
+        if (op == Op.INSERT) {
+            if (after == null || !after.keySet().containsAll(rows.keyFields())) return;
+            var inserted = key(rows.identity(after, Reason.INSERT_AFTER_INCOMPLETE));
+            if (requested.containsKey(inserted)) scanExits.putIfAbsent(inserted, ScanExit.UNPROVEN);
+            return;
+        }
+        if (op != Op.DELETE && (op != Op.UPDATE || delta == null || !delta.completeImages())) return;
+        if (before == null || !before.keySet().containsAll(rows.keyFields())) return;
+        var previous = key(rows.identity(before, Reason.UPDATE_OLD_KEY_MISSING));
+        if (!requested.containsKey(previous) || present.containsKey(previous) || scanExits.containsKey(previous)) return;
+        if (op == Op.DELETE) {
+            scanExits.put(previous, new ScanExit(sequence, null, null));
+            return;
+        }
+        var next = rows.identity(after, Reason.UPDATE_AFTER_INCOMPLETE);
+        if (previous.equals(key(next))) return;
+        var destination = inBatch ? present.get(key(next))
+                : store.precedingRows(current, Collections.singletonList(next)).stream().findFirst().orElse(null);
+        var exact = destination != null && rows.restore(destination).equals(after);
+        scanExits.put(previous, exact ? new ScanExit(sequence, delta.stableKey(), after.get(delta.stableKey()))
+                : ScanExit.UNPROVEN);
+    }
+
+    // The unpublished scan may already reflect a later deletion or a verified move.
+    // A single cursor covers the batch. The normal writer still acknowledges each input in order.
+    private boolean coveredByScan(Bytes missing, Change change) {
+        long sequence = change.event().sequence();
         if (current.phase() != SrsReplicaControl.Phase.CATCHING_UP || sequence >= current.catchUpThrough()) return false;
         String ring = SrsRingbuffer.ringName(current.replayAnchor().model().miningChainId(), current.id().table());
-        while (scanDeletes.getOrDefault(missing, -1L) <= sequence && lookAhead <= current.catchUpThrough()) {
+        while (!scanExits.containsKey(missing) && lookAhead <= current.catchUpThrough()) {
             int count = (int) Math.min(128, current.catchUpThrough() - lookAhead + 1);
             var page = log.readBatch(ring, lookAhead, count);
             if (lookAhead <= page.bounds().trimmedThrough()) {
@@ -153,13 +199,10 @@ public final class SrsReplicaBatch {
                     throw new TapstateException(CaptureError.RECOVERY_LOG_GAP, Map.of("ring", ring,
                             "sequence", lookAhead, "reason", "missing scan replay evidence"), null);
                 }
-                if (item.op() == Op.DELETE) {
-                    var deleted = key(rows.identity(item.before(), Reason.DELETE_KEY_MISSING));
-                    if (requested.containsKey(deleted)) scanDeletes.put(deleted, lookAhead);
-                }
+                observeScanExit(item.op(), item.before(), item.after(), item.rowDelta(), lookAhead, false);
             }
         }
-        return scanDeletes.getOrDefault(missing, -1L) > sequence;
+        return scanExits.getOrDefault(missing, ScanExit.UNPROVEN).covers(change);
     }
 
     private void advance(Envelope write) {
