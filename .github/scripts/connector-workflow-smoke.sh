@@ -286,8 +286,9 @@ def check(text):
     run, = (step for step in steps if 'id: selected-tests\n' in step)
     other, = (step for step in steps if 'id: selected-tests-other\n' in step)
     assert "timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}" in witness
-    assert "if: inputs.nightly-lane == 'feature'" in run and 'timeout-minutes:' not in run
-    assert "if: inputs.nightly-lane != 'feature'" in other and 'timeout-minutes: 45\n' in other
+    assert "        if: inputs.nightly-lane == 'feature'" in run.splitlines()
+    assert "        if: inputs.nightly-lane != 'feature'" in other.splitlines()
+    assert 'timeout-minutes:' not in run and 'timeout-minutes: 45\n' in other
     assert 'env: *connector-test-env' in other and 'run: *connector-test-run' in other
     assert 'run: &connector-test-run |' in run
     assert 'exec .github/scripts/connector-witnesses.sh run --input-mode' in run
@@ -361,6 +362,10 @@ assert "inputs.connector-inputs != 'release'" in nightly
 assert 'uses: ./.github/workflows/real-connectors.yml' not in release
 assert 'gh workflow run real-connectors.yml' not in release
 mutations = [
+    ("        if: inputs.nightly-lane == 'feature'\n",
+     "        if: inputs.nightly-lane == 'feature' || inputs.nightly-lane == 'basic'\n"),
+    ("        if: inputs.nightly-lane != 'feature'\n",
+     "        if: inputs.nightly-lane != 'feature' || inputs.nightly-lane == 'feature'\n"),
     ("name: Load connector branch resolver for a historical source\n        if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha",
      "name: Load connector branch resolver for a historical source\n        if: env.CONNECTOR_INPUT_MODE == 'upstream'"),
     ('  real-connectors:', '  real-connectors-renamed:'),
