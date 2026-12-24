@@ -127,6 +127,40 @@ class ConnectorClassLoaderTest {
     }
 
     @Test
+    void thinConnectorsShareTheHostProviderAndPemParser(@TempDir Path dir) throws Exception {
+        try (var loader = ConnectorClassLoader.open(List.of(widgetJar(dir, "thin")))) {
+            for (String type : List.of("org.bouncycastle.jce.provider.BouncyCastleProvider",
+                    "org.bouncycastle.openssl.PEMParser", "org.bouncycastle.asn1.cms.ContentInfo")) {
+                assertThat(loader.load(type)).isSameAs(Class.forName(type));
+            }
+        }
+    }
+
+    @Test
+    void aTrimmedJarWithoutDirectoryEntriesKeepsItsOwnLibrary(@TempDir Path dir) throws Exception {
+        String type = "org.bouncycastle.util.Strings";
+        Path jar = SyntheticJar.compileToJar(dir, type,
+                "package org.bouncycastle.util; public class Strings { public static int marker() { return 42; } }");
+        try (var loader = ConnectorClassLoader.open(List.of(jar))) {
+            assertThat(loader.load(type).getMethod("marker").invoke(null)).isEqualTo(42);
+            assertThatThrownBy(() -> loader.load("org.bouncycastle.jce.provider.BouncyCastleProvider"))
+                    .isInstanceOf(ClassNotFoundException.class);
+        }
+    }
+
+    @Test
+    void aPrivateProviderCannotMixWithHostPkix() throws Exception {
+        String name = "org.bouncycastle.jce.provider.BouncyCastleProvider";
+        Class<?> host = Class.forName(name);
+        Path jar = Path.of(host.getProtectionDomain().getCodeSource().getLocation().toURI());
+        try (var loader = ConnectorClassLoader.open(List.of(jar))) {
+            assertThat(loader.load(name)).isNotSameAs(host);
+            assertThatThrownBy(() -> loader.load("org.bouncycastle.openssl.PEMParser"))
+                    .isInstanceOf(ClassNotFoundException.class);
+        }
+    }
+
+    @Test
     void sharesTheLog4jApiFromTheHost(@TempDir Path dir) throws Exception {
         // A connector built for the Tapdata engine logs through the log4j API and leaves it out of its jar,
         // because that engine provides it - the Db2 for i journal reader does. Unshared, its first change

@@ -23,7 +23,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * <p>Connectors are built against these libraries and do not carry them: they declare them
  * {@code provided}, meaning whoever hosts the connector has them, and the connector loader delegates
- * all of {@code io.tapdata} and an unbundled Log4j API to the host. A server whose boot jar omits one is a server where affected
+ * all of {@code io.tapdata} and unbundled logging and TLS libraries to the host. A server whose boot jar omits one is a server where affected
  * connectors half-work — they load, they connect, and they fail on the first call that reaches a class
  * from the missing library. These libraries are not referenced by app source, so they look unused to
  * anyone reading the pom, and neither absence fails a build.
@@ -78,6 +78,9 @@ class PdkRuntimeInBootJarIT {
         // Connectors link against these utilities without bundling them; the change-stream path of the
         // MongoDB connector is one that does, and it dies part-way through a follow when they are absent.
         "tapdata-common, connectors declare this provided and link against it through the host",
+        "bcprov-jdk18on, thin connectors link the TLS provider through the host",
+        "bcpkix-jdk18on, thin connectors parse PEM material through the host",
+        "bcutil-jdk18on, the PKIX library requires its companion utilities",
         "log4j-api, thin journal decoders use the host logging facade at runtime",
     })
     void theBootJarBundlesTheHostSideOfThePdk(String artifactId, String why) throws Exception {
