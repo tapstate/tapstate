@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.*;
+import io.tapstate.control.core.StorageInitializationProgress;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.*;
@@ -8,6 +9,8 @@ import java.time.Clock;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.MockedStatic;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -83,6 +86,28 @@ class StorageRootActivationAuthorizationTest {
             f.root.loadExisting(bound -> { throw new AssertionError("Unexpected business assembly"); });
             verify(f.cache).hasClusterUpgradeJournal(PREPARATION.businessScope());
             assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.AUTH_READY);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = IoError.class,
+            names = {"DOCUMENT_UNREADABLE", "STORE_UNAVAILABLE", "STORE_QUOTA_EXCEEDED"})
+    void journalFailureKeepsItsDiagnosticAndTheOriginalBusinessFence(IoError code) {
+        try (var f = new Fixture()) {
+            var fence = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            var cause = new IllegalStateException("journal lookup");
+            var lookup = new TapstateException(code, Map.of(), cause);
+            doThrow(fence).when(f.cache).prepareJoinResults(any(), any());
+            when(f.cache.hasClusterUpgradeJournal(PREPARATION.businessScope())).thenThrow(lookup);
+
+            f.root.loadExisting(bound -> { throw new AssertionError("Unexpected business assembly"); });
+
+            assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.AUTH_READY);
+            assertThat(f.root.initializationProgress().snapshot(SETUP).orElseThrow().milestones())
+                    .filteredOn(stage -> stage.id() == StorageInitializationProgress.Stage.START_RUNTIME)
+                    .singleElement().satisfies(stage -> assertThat(stage.errorCode()).isEqualTo(code.code()));
+            assertThat(lookup.getCause()).isSameAs(cause);
+            assertThat(lookup.getSuppressed()).containsExactly(fence);
         }
     }
 

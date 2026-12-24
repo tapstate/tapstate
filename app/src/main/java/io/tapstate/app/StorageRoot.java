@@ -561,6 +561,16 @@ final class StorageRoot implements AutoCloseable {
         original.cache().prepareJoinResults(original.preparation().businessScope(), original::requireActive);
     }
 
+    private static boolean hasUpgradeJournal(StorageRuntime.Bound original, TapstateException fence) {
+        try {
+            return original.cache().hasClusterUpgradeJournal(original.preparation().businessScope());
+        } catch (TapstateException lookup) {
+            // Keep the actionable lookup code (including quota) visible to initialization progress.
+            if (lookup != fence) lookup.addSuppressed(fence);
+            throw lookup;
+        }
+    }
+
     private static Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> prepareForAssembly(
             StorageRuntime.Bound original, Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> assembly,
             boolean initial) {
@@ -569,7 +579,7 @@ final class StorageRoot implements AutoCloseable {
             return assembly;
         } catch (TapstateException failure) {
             if (initial || failure.code() != IoError.CACHE_BUSINESS_FENCED
-                    || !original.cache().hasClusterUpgradeJournal(original.preparation().businessScope())) throw failure;
+                    || !hasUpgradeJournal(original, failure)) throw failure;
             // A peer may have committed PREPARING between controls. The recovery opener must
             // finish that journal before we recheck all controls and admit business.
             return bound -> {
