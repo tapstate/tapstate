@@ -347,6 +347,23 @@ class MongoSrsLogStoreIT {
     }
 
     @Test
+    void retainedIntegerWidthsAndLegacyLongsSurviveAClientRestart() {
+        String database = "tapstate_log_width_" + System.nanoTime();
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        var before = Map.<String, Object>of("qty", 25L);
+        var after = Map.<String, Object>of("qty", narrow, "items", List.of(25L, Map.of("qty", narrow)));
+        var change = new SrsLogRecord("position", Op.UPDATE, 1L, before, after, 0L);
+        try (var client = MongoClients.create(REPLICA_SET.getConnectionString())) {
+            var collection = client.getDatabase(database).getCollection("srs_log");
+            new MongoSrsLogStore(collection).store(RING, 1L, change);
+        }
+        try (var client = MongoClients.create(REPLICA_SET.getConnectionString())) {
+            var recovered = new MongoSrsLogStore(client.getDatabase(database).getCollection("srs_log"));
+            assertThat(recovered.load(RING, 1L)).contains(change);
+        }
+    }
+
+    @Test
     void anExactDecimalReloadsAsThePortableValueTheChangeCarried() {
         withStore(store -> {
             BigDecimal exact = new BigDecimal("1234567890.123456789012345678901234");
