@@ -130,6 +130,14 @@ class NativeValidationStartCoordinatorTest {
                 return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.BUSY,null,null);
             });
             try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{})){
+                // The scheduler releases its definition before observing the old owner. A
+                // retained definition, response and native probe may still occupy three slots.
+                try (var retained = resources.admitRetainedMetadata();
+                        var response = resources.admitMetadata(); var probe = resources.admitProbe()) {
+                    assertThat(resources.snapshot().metadataFrames()).isEqualTo(3);
+                    assertThat(coordinator.scheduledOwnerLease(oldOwner)).isEqualTo(ValidationOperation.OwnerLease.NOT_LIVE);
+                    assertThat(resources.snapshot().metadataFrames()).isEqualTo(3);
+                }
                 var next=new ValidationOperation(coordinator.context(),"flow","task",GENERATION,1,2,UUID.randomUUID());
                 try(var response=coordinator.start(next)){
                     assertThat(response.value().outcome()).isIn(ValidationOperation.Outcome.PENDING,ValidationOperation.Outcome.BUSY);
@@ -188,7 +196,54 @@ class NativeValidationStartCoordinatorTest {
             }
         }finally{release.countDown();}
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(30)
+    void expiredScheduledStartOnlyCancelsAnAlreadyReservedOwner(boolean reserved) {
+        var deadline = java.time.Instant.parse("2026-11-19T00:01:30Z");
+        var now = new AtomicReference<>(reserved ? deadline : deadline.plusSeconds(1));
+        var clock = mock(java.time.Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var commands = new CopyOnWriteArrayList<ValidationOwnerRouter.Command>();
+        try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5), 1);
+                var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "a", "boot-a", 2, () -> {});
+            for (var node : List.of("a", "b")) {
+                routing.behaviors.put(node, request -> {
+                    now.set(deadline.plusSeconds(1));
+                    return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.ACCEPTED,
+                            new ValidationOwner("cluster", "flow", node, "boot-" + node, 3, 4, 1), null);
+                });
+                routing.commands.put(node, command -> {
+                    commands.add(command);
+                    return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED, command,
+                            "STOPPED", false, false, false, true, true, null);
+                });
+            }
+            try (var coordinator = new NativeValidationStartCoordinator(routing.a, configuration(), routing.left,
+                    member, process, () -> {}, Duration.ofSeconds(5), clock)) {
+                var op = operation(coordinator.context());
+                try (var response = coordinator.startScheduled(op, deadline)) {
+                    assertThat(NativeValidationStartCoordinator.skippedLate(response)).isTrue();
+                    assertThat(response.value().reason()).isEqualTo(ValidationError.EXECUTION_CANCELLED.code());
+                }
+                assertThat(routing.manualCounts).hasValue(reserved ? 1 : 0);
+                if (reserved) {
+                    // Maintenance may observe the original owner after cancellation.
+                    assertThat(commands).filteredOn(command -> command.action() != ValidationOwnerRouter.Action.STATUS)
+                            .singleElement().satisfies(command -> {
+                        assertThat(command.action()).isEqualTo(ValidationOwnerRouter.Action.CANCEL_UNUSED);
+                        assertThat(command.request().command()).isEqualTo(op.command());
+                    });
+                } else {
+                    assertThat(commands).isEmpty();
+                }
+            }
+        }
+    }
+
     @Test @Timeout(30) void aScheduledAttemptBorrowsItsResponseFrameAndReturnsItsAdmissionResult()throws Exception{
+        var due=java.time.Instant.now();var activationDue=new AtomicReference<java.time.Instant>();
         var attempted=new CountDownLatch(1);var reservation=new AtomicReference<ValidationOwnerRouter.Outcome>();
         try(var routing=new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5),1);var process=new ValidationMemberResources()){
             var resources=process.bind("cluster","a","boot-a",2,()->{});
@@ -203,13 +258,15 @@ class NativeValidationStartCoordinatorTest {
                         reservation.set(ValidationOwnerRouter.Outcome.CAPACITY);return ValidationOwnerRouter.Result.capacity();
                     }finally{attempted.countDown();}
                 });
-                routing.commands.put(node,command->new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,true,false,false,false,null));
+                routing.commands.put(node,command->{activationDue.set(command.scheduledDue());return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,true,false,false,false,null);});
             }
             try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration(),routing.left,resources,process,()->{});
                     var first=resources.admitMetadata();var second=resources.admitMetadata()){
-                try(var response=coordinator.startScheduled(operation(coordinator.context()),java.time.Instant.now().plusSeconds(30))){
+                try(var response=coordinator.startScheduled(operation(coordinator.context()),due.plusSeconds(30))){
                     assertThat(attempted.await(3,TimeUnit.SECONDS)).isTrue();
                     assertThat(reservation.get()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+                    assertThat(routing.manualCounts).hasValue(1);
+                    assertThat(activationDue).hasValue(due);
                     assertThat(response.value().outcome()).isEqualTo(ValidationOperation.Outcome.ACCEPTED);
                 }
             }
@@ -345,7 +402,8 @@ class NativeValidationStartCoordinatorTest {
                     while(release.getCount()!=0)try{release.await();}catch(InterruptedException interrupted){/* Physical native completion owns the frame. */}}
                 return Optional.of(snapshot("flow","task"));
             });
-            try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{},Duration.ofMillis(100))){
+            try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,resources,process,()->{},
+                    new NativeValidationStartCoordinator.StartPolicy(Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(100)))){
                 var op=operation(coordinator.context());var answer=caller.submit(()->{
                     try(var response=coordinator.startScheduled(op,java.time.Instant.now().plusSeconds(30))){return response.value();}
                 });
@@ -480,8 +538,10 @@ class NativeValidationStartCoordinatorTest {
                 routing.commands.put(node,command->{if(command.action()==ValidationOwnerRouter.Action.ACTIVATE)activations.incrementAndGet();
                     return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STARTING",false,false,false,false,false,null);});
             }
-            try(var a=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,aResources,process,()->{});
-                    var b=new NativeValidationStartCoordinator(routing.b,configuration,routing.right,bResources,process,()->{})){
+            try(var a=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,aResources,process,()->{},
+                    new NativeValidationStartCoordinator.StartPolicy(Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.left::ownerLease, Duration.ofMillis(150)));
+                    var b=new NativeValidationStartCoordinator(routing.b,configuration,routing.right,bResources,process,()->{},
+                            new NativeValidationStartCoordinator.StartPolicy(Duration.ofSeconds(12), java.time.Clock.systemUTC(), routing.right::ownerLease, Duration.ofMillis(150)))){
                 var op=operation(a.context());
                 try{
                     try(var response=b.start(op)){assertThat(response.value().original()).isEqualTo(op);}
