@@ -234,19 +234,32 @@ If a record needs review, let replication catch up, pause writes if practical an
 run a full-column check from the validation task. Opening Data Health only reads
 saved results and monitoring data. It never starts a check or repairs a record.
 
-For an eligible direct copy, **Verified as of** can reflect a completed full-column
-comparison with no differences and a quiet monitoring window. Sampling must span
-at least two seconds before the comparison and five seconds after it. Initial sync
-must be complete. The same execution must report unchanged input, output and CDC
-delivery counters with no pending write. This evidence cannot exclude a direct
-write to the target or an event that arrives late. It does not establish a common
-database snapshot or confirm a candidate difference.
+For a direct copy, distinguish two full-column results.
 
-Check **Last verified** separately from **Last check**. A new attempt may have an
-unconfirmed start, incomplete results or an unavailable report. Expand the four
-most recent reports to see up to twelve retained runs. Inspect the method, time
-and mapping before comparing runs. Older reports without monitoring evidence
-remain readable.
+- **No differences observed** means the values read from the source and view
+  matched. Tapstate reads each side separately. Even when Monitor detects no
+  pipeline activity, the comparison can miss direct writes to the target or
+  late events.
+- **Verified** requires independent confirmation that both sides were stable
+  over the same period. The check must cover the entire current definition.
+  All required records, fields and relationships must match, with no extra,
+  duplicate or unresolved records. **Verified as of** shows the end of that
+  confirmed period.
+
+Suppose the last confirmed match was at 09:00. A later check finishes at 10:00
+with **No differences observed**. **Last check** advances to 10:00 and
+**Last verified** stays at 09:00.
+
+Select the info icon beside **Monitoring period** to see the assumptions.
+After initial sync, sampling must cover at least two seconds before the
+comparison and five seconds after it. The same execution must report unchanged
+input, output and CDC delivery counters with no pending writes. These samples
+alone cannot establish a shared snapshot or confirm a suspected difference.
+
+Expand the four most recent reports to see up to twelve retained runs. Check the
+method, time and mapping before comparing runs. A new attempt may have an
+unconfirmed start, incomplete results or an unavailable report. Older reports
+without monitoring evidence remain readable.
 
 ## Window and resolution
 
