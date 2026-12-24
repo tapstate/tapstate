@@ -130,7 +130,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 var interrupted = complete ? changes.interrupted() : Optional.<Envelope>empty();
                 if (complete && checkpoint.fact() != null && interrupted.isEmpty())
                     throw NativeJoinTargetApplications.refused(prepared.pipeline());
-                scan = candidate.beginScan();
+                scan = candidate.beginScan(factKeys);
                 interrupted.ifPresent(changes::accept);
                 load = candidate;
             } catch (RuntimeException | Error failed) {

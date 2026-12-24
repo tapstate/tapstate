@@ -59,10 +59,17 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     /** Finish the interrupted head before the new traversal can consume its first input. */
     long beginScan() {
+        return beginScan(List.of());
+    }
+
+    long beginScan(List<String> factKeys) {
         var saved = store.checkpoint();
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
             var image = input.length == 0 ? null : JoinStateEncoding.decodeRow(input);
+            // The head may predate the private mirror. Validate source identity and
+            // foreign keys before replaying even the first target's pending operation.
+            matches.requireRecoveryFact(pipeline, factKeys, image);
             if (!resume(saved.fact(), image)) throw refused();
         }
         if (saved.complete()) {

@@ -48,10 +48,21 @@ final class JoinReplicaChanges {
             var source = source(event.stream());
             var record = retained(source, event.sequence());
             if (record.epoch() != event.epoch()) throw unavailable();
+            // An interrupted event bypasses the normal input edges on takeover.
+            prepared.inputs().forEach((alias, input) -> {
+                if (!input.stream().equals(event.stream())) return;
+                requireRecoveryKeys(alias, record.before());
+                requireRecoveryKeys(alias, record.after());
+            });
             var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
             return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
                     null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
         });
+    }
+
+    private void requireRecoveryKeys(String alias, Map<String, Object> row) {
+        if (alias.equals(factAlias)) prepared.matches().requireRecoveryFact(prepared.pipeline(), factKeys, row);
+        else prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, row);
     }
 
     private JoinReplicaPreparation.Input source(String stream) {

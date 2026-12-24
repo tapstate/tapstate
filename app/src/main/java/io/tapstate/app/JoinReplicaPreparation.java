@@ -90,6 +90,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         var results = cache.joinResults(fact.scope(), fact.originalClaim(), step, destination, authority, active);
         var original = results.completedAnchors();
         var dimensions = new LinkedHashMap<String, JoinReplicaMatches.Dimension>();
+        var primaryKeys = new LinkedHashMap<String, List<String>>();
         var anchors = new LinkedHashMap<String, String>();
         for (var alias : plan.from().sources()) {
             if (alias.alternativeOf() != null) continue;
@@ -107,6 +108,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     || !snapshot.models().containsKey(table) || !input.binding().recoveryAfter().containsKey(table))
                 throw unavailable(run.miningChainId());
             var model = stores.models().require(snapshot.models().get(table));
+            primaryKeys.put(alias.name(), model.table().primaryKey());
             long floor = input.binding().recoveryAfter().get(table);
             var identity = new SrsReplicaSettingsStore.Identity(input.sourceId(), chain.captureId(),
                     input.database(), input.schema(), table);
@@ -148,7 +150,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     snapshot.snapshotEpoch(), snapshot.sourcePosition(), pinnedFloor, generation, keyVersion)));
         }
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
-        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024));
+        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024), primaryKeys);
         if (!matches.prepare()) {
             dimensions.values().forEach(dimension -> dimension.requireHealthy().run());
             return Optional.empty();

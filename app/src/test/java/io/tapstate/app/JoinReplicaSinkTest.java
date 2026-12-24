@@ -77,7 +77,7 @@ class JoinReplicaSinkTest {
         var load = mock(JoinReplicaFullLoad.class);
         when(load.fact(any(), any())).thenReturn(true);
         when(load.fact(any(), any(), any())).thenReturn(true);
-        when(load.beginScan()).thenReturn(2L);
+        when(load.beginScan(List.of("id"))).thenReturn(2L);
         when(prepared.openHandle(any(), any(), any(), any())).thenReturn(load);
         if (rejected) when(prepared.openHandle(any(), any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
         var sink = mock(PdkSinkWriterFactory.class);
@@ -136,7 +136,7 @@ class JoinReplicaSinkTest {
                     org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of(row)))
                             .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                                     failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
-                    verify(load, never()).beginScan();
+                    verify(load, never()).beginScan(anyList());
                     verify(results, never()).finishEvent(any());
                     return;
                 }

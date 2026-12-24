@@ -59,6 +59,7 @@ final class JoinReplicaMatches {
     private record Alias(String name, Dimension dimension, JoinKind kind, List<Branch> branches) {}
 
     private final JoinPlan plan;
+    private final Map<String, List<String>> recoveryKeys;
     private final SrsReplicaScan store;
     private final SrsReplicaScan.Budget budget;
     private final List<Alias> aliases = new ArrayList<>();
@@ -67,10 +68,33 @@ final class JoinReplicaMatches {
 
     JoinReplicaMatches(JoinPlan plan, Map<String, Dimension> dimensions,
             SrsReplicaScan store, SrsReplicaScan.Budget budget) {
+        this(plan, dimensions, store, budget, Map.of());
+    }
+
+    JoinReplicaMatches(JoinPlan plan, Map<String, Dimension> dimensions,
+            SrsReplicaScan store, SrsReplicaScan.Budget budget, Map<String, List<String>> primaryKeys) {
+        var fact = plan.factSource().name();
+        var keys = io.tapstate.runtime.engine.join.JoinDag.retainedKeyColumns(plan,
+                primaryKeys.getOrDefault(fact, List.of()), primaryKeys);
+        var byAlias = new LinkedHashMap<String, Set<String>>();
+        for (var source : plan.from().sources()) {
+            byAlias.computeIfAbsent(source.declared(), ignored -> new LinkedHashSet<>()).addAll(keys.get(source.name()));
+        }
+        this.recoveryKeys = new LinkedHashMap<>();
+        byAlias.forEach((alias, columns) -> recoveryKeys.put(alias, List.copyOf(columns)));
         this.plan = plan;
         this.store = store;
         this.budget = budget;
         collect(plan.from(), dimensions);
+    }
+
+    void requireRecoveryKeys(String pipeline, String alias, Map<String, Object> row) {
+        io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, recoveryKeys.get(alias), row);
+    }
+
+    void requireRecoveryFact(String pipeline, List<String> factKeys, Map<String, Object> row) {
+        io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, factKeys, row);
+        requireRecoveryKeys(pipeline, plan.factSource().name(), row);
     }
 
     private void collect(JoinTree node, Map<String, Dimension> dimensions) {
@@ -350,6 +374,8 @@ final class JoinReplicaMatches {
     private static Object project(Object value, TapstateType type) {
         if (!(value instanceof ConvertedValue carrier)) return Expressions.coerce(value, type);
         var raw = carrier.value();
+        // Peel the scalar wrappers without discarding the origins of document members.
+        while (raw instanceof ConvertedValue inner) raw = inner.value();
         var projected = Expressions.coerce(raw, type);
         // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
         // Numeric contributions use SQL equality, including decimal scale normalization.

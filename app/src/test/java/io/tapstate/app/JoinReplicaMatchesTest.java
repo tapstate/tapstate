@@ -33,6 +33,98 @@ class JoinReplicaMatchesTest {
     private static final List<SourceTable> TABLES = List.of(new SourceTable("orders", COLUMNS),
             new SourceTable("customers", COLUMNS), new SourceTable("states", COLUMNS));
 
+    @Test void numericWrappersProjectTheirLogicalValueAsTextOrDecimal() {
+        var plan = SqlFrontEnd.derive("SELECT o.hub, o.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        for (String kind : List.of("RawNumber", "ExactNumber")) {
+            for (var inner : List.of(new ConvertedValue(25L, null, "Int16", null, null),
+                    new ConvertedValue(java.math.BigInteger.ONE.shiftLeft(65), null, "WideInteger", null, null))) {
+                var column = new ConvertedValue(inner, null, kind, null, null);
+                var rows = new ArrayList<JoinReplicaMatches.Result>();
+                assertThat(matches.enumerate(Map.of("code", "C8", "hub", column, "label", column), rows::add)).isTrue();
+                var text = inner.value().toString();
+                assertThat(rows).singleElement().satisfies(row -> assertThat(row.projection())
+                        .containsEntry("hub", new java.math.BigDecimal(text)).containsEntry("label", text));
+            }
+        }
+    }
+
+    @Test void interruptedEventsCheckBothImagesAndAllAliasesBeforeResumingTheOpenFact() {
+        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code "
+                + "JOIN customers c2 ON o.hub=c2.hub", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers"), "c2", dimension("customers")),
+                new Pages(), new SrsReplicaScan.Budget(1, 4096));
+        var prepared = mock(JoinReplicaPreparation.class);
+        var store = mock(MongoJoinResultStore.class);
+        when(prepared.results()).thenReturn(store);
+        when(prepared.matches()).thenReturn(matches);
+        when(prepared.pipeline()).thenReturn("shop");
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
+        var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+        var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L, "customers", -1L));
+        var customers = new JoinReplicaPreparation.Input(binding, "src", "", "", "customers", "customers");
+        var orders = new JoinReplicaPreparation.Input(binding, "src", "", "", "orders", "orders");
+        when(prepared.inputs()).thenReturn(Map.of("o", orders, "c", customers, "c2", customers));
+        var stores = mock(SrsStores.class);
+        var log = mock(SrsLogStore.class);
+        when(prepared.stores()).thenReturn(stores);
+        when(stores.log()).thenReturn(log);
+        when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
+        var load = mock(JoinReplicaFullLoad.class);
+        var changes = new JoinReplicaChanges(prepared, load, new io.tapstate.runtime.engine.join.MapJoinStores(),
+                "o", List.of("id"), Object::toString, () -> {});
+        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+        for (String field : List.of("id", "code", "hub", "note")) {
+            var stream = field.equals("hub") ? "customers" : "orders";
+            when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event(stream, 2, 0)));
+            var image = Map.<String, Object>of(field, old);
+            var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9,
+                    field.equals("id") ? image : Map.of(), field.equals("id") ? Map.of() : image, 1,
+                    run.originalClaim(), 2, null);
+            when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
+                    new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, logged)));
+            if (field.equals("note")) {
+                assertThat(changes.interrupted()).isPresent();
+            } else {
+                org.assertj.core.api.Assertions.assertThatThrownBy(changes::interrupted)
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
+            }
+        }
+        verifyNoInteractions(load);
+        verify(store, never()).finishEvent(any());
+    }
+
+    @Test void ambiguousOpenFactCannotReconcileEvenAnAlreadyPendingEffect() {
+        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        var store = mock(MongoJoinResultStore.class);
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("target_only"), writer, Runnable::run, state);
+        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("target_only", 41L));
+        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+        when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "41", false));
+        when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", "key", row, 1, true)));
+        for (var saved : List.of(Map.<String, Object>of("id", 41L, "code", old),
+                Map.<String, Object>of("id", old, "code", "C8"))) {
+            when(store.recoveryInput("41")).thenReturn(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(saved));
+            var failure = org.assertj.core.api.Assertions.catchThrowable(() -> load.beginScan(List.of("id")));
+            verifyNoInteractions(writer);
+            assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, problem -> {
+                assertThat(problem.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED);
+                assertThat(problem.args()).containsEntry("pipeline", "shop");
+            });
+        }
+        verify(store, never()).restartFact(any());
+        verify(store, never()).confirmPrivate(any(), anyBoolean());
+        verify(store, never()).startScan();
+        assertThat(state.fact("41")).isNull();
+    }
+
     @Test void branchesUnionRetainedIdentitiesAndPreserveEqualProjections() {
         var store = new Pages();
         var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o LEFT JOIN customers c "

@@ -36,6 +36,11 @@ public final class JoinStateEncoding {
         JoinKeys.requireCompatible(pipeline, decodeRow(payload), columns);
     }
 
+    /** Validate a recovery image already decoded from the private head or source log. */
+    public static void requireCompatibleKeys(String pipeline, List<String> columns, Map<String, Object> row) {
+        JoinKeys.requireCompatible(pipeline, row, columns);
+    }
+
     static byte[] encode(String namespace, Object state) {
         try {
             var payload = switch (state) {

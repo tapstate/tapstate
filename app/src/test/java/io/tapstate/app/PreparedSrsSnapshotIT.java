@@ -60,6 +60,14 @@ import static org.assertj.core.api.Assertions.*;
 class PreparedSrsSnapshotIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
     @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
+        replicaJoin(false);
+    }
+
+    @Test void takeoverRejectsAnAmbiguousOpenFactBeforeAnyTargetEffectOrProgress() throws Exception {
+        replicaJoin(true);
+    }
+
+    private void replicaJoin(boolean ambiguous) throws Exception {
         withFixture(f -> {
             var run = f.run;
             var cache = run.cacheScope();
@@ -160,6 +168,36 @@ class PreparedSrsSnapshotIT {
                     .isInstanceOf(TapstateException.class);
             org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
             long scan = load.beginScan();
+            if (ambiguous) {
+                var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
+                var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L, "code", legacy));
+                results.beginFact("41", image);
+                var effect = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                        "41", "key", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 7L)), 1, false));
+                assertThat(privateState.fact("41")).isNull();
+                load.close();
+                var renewed = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+                renewed.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                    var saved = takeover.prepared().results();
+                    var checkpoint = saved.checkpoint();
+                    var failure = catchThrowable(() -> resumed.beginScan());
+                    assertThat(totals).as("target effects before compatibility was proven").isEmpty();
+                    assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
+                        assertThat(problem.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);
+                        assertThat(problem.args()).containsEntry("pipeline", run.scope().pipelineId());
+                    });
+                    assertThat(saved.checkpoint()).isEqualTo(checkpoint);
+                    assertThat(saved.pending().orElseThrow().operation()).isEqualTo(effect.operation());
+                    assertThat(saved.recoveryInput("41")).isEqualTo(image);
+                    assertThat(privateState.fact("41")).isNull();
+                    assertThat(consumers.progress(run.context())).contains(pinned);
+                }
+                return;
+            }
             var fact = Map.<String, Object>of("code", 7);
             org.mockito.Mockito.doThrow(new IllegalStateException("interrupt")).doCallRealMethod()
                     .when(privateState).putFact("41", fact);
