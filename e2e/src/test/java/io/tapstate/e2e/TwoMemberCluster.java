@@ -80,6 +80,11 @@ final class TwoMemberCluster implements AutoCloseable {
         return start(storage.configurationUri(), storage.clusterId(), nodeSessionTtl, true, true, Map.of(), storage);
     }
 
+    static TwoMemberCluster startPreparedWithLoginBarrier(PreparedNativeStore storage, Runnable beforeLogin) {
+        return start(storage.configurationUri(), storage.clusterId(), null, true, true, Map.of(), storage,
+                List.of(), List.of(), List.of(), null, null, beforeLogin);
+    }
+
     static TwoMemberCluster startPreparedWithSeeds(PreparedNativeStore storage, Path seeds) {
         var arguments = List.of("--tapstate.connectors.seed-dir=" + seeds);
         return start(storage.configurationUri(), storage.clusterId(), null, true, true, Map.of(), storage,
@@ -153,7 +158,7 @@ final class TwoMemberCluster implements AutoCloseable {
             throw new IllegalStateException("both original processes must stop before a cluster restart");
         }
         return start(storeUri, clusterId, nodeSessionTtl, true, true, stagingByNode, prepared,
-                List.of(), List.of(), List.of(), null, beforeSecondMember);
+                List.of(), List.of(), List.of(), null, beforeSecondMember, null);
     }
 
     /**
@@ -205,13 +210,13 @@ final class TwoMemberCluster implements AutoCloseable {
             PreparedNativeStore preparedStore, List<String> firstMemberArguments, List<String> secondMemberArguments,
             List<String> jvmOptions, Path release) {
         return start(storeUri, clusterId, nodeSessionTtl, concurrent, existingAdministrator, stagingByNode,
-                preparedStore, firstMemberArguments, secondMemberArguments, jvmOptions, release, null);
+                preparedStore, firstMemberArguments, secondMemberArguments, jvmOptions, release, null, null);
     }
 
     private static TwoMemberCluster start(String storeUri, String clusterId, Duration nodeSessionTtl,
             boolean concurrent, boolean existingAdministrator, Map<String, Path> stagingByNode,
             PreparedNativeStore preparedStore, List<String> firstMemberArguments, List<String> secondMemberArguments,
-            List<String> jvmOptions, Path release, Runnable beforeSecondMember) {
+            List<String> jvmOptions, Path release, Runnable beforeSecondMember, Runnable beforeLogin) {
         String bindAddress = RoutableAddress.ofThisMachine();
         Map<String, Integer> memberPorts = new LinkedHashMap<>();
         Map<String, RealProcessServer.PreparedLaunch> preparedLaunches = new LinkedHashMap<>();
@@ -283,6 +288,7 @@ final class TwoMemberCluster implements AutoCloseable {
                 second.awaitReady();
             }
             if (preparedStore != null) {
+                if (beforeLogin != null) beforeLogin.run();
                 preparedStore.loginAndAwaitBusiness(cluster.a);
                 preparedStore.loginAndAwaitBusiness(cluster.b);
             } else {
