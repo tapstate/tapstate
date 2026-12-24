@@ -913,7 +913,15 @@ class AQuietNestTableResumesAfterRestartIT {
                             .as("only SRS backfills %s", table).isOne();
                 }
                 var state = SystemCollections.CACHE_NEST_STATE.on(cache);
-                assertThat(state.countDocuments(new Document("state.kind", "resolver"))).isEqualTo(2);
+                // Local array keys use membership records. Check the two routes and their common product.
+                var members = state.find(new Document("state.kind", "member")).into(new java.util.ArrayList<>());
+                assertThat(members).hasSize(7).allSatisfy(member ->
+                        assertThat(member.toJson()).doesNotContain("apple", "amount", "sku"));
+                assertThat(members).extracting(member -> {
+                    var payload = member.get("state", Document.class).get("payload", Document.class);
+                    return payload.getString("chain") + payload.getList("owner", Number.class);
+                }).containsExactlyInAnyOrder("orders[1]", "orders[2]", "items[41]", "items[42]",
+                        "discounts[61]", "discounts[62]", "products[9]");
                 assertThat(state.countDocuments(new Document("state.kind", "references"))).isPositive();
                 var rootStates = state.find(new Document("state.kind", "root")).into(new java.util.ArrayList<>());
                 assertThat(rootStates).hasSize(2);
