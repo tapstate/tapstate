@@ -15,6 +15,8 @@ import java.util.concurrent.*;
 
 /** Pre-owner independent metadata over selected CONFIG declarations; no task, count result or Job is created. */
 final class NativeValidationMetadata {
+    // Resolution, initialization and physical cleanup of both sides share one deadline.
+    private static final Duration COUNT_PREPARATION = Duration.ofSeconds(30);
     private static final String METADATA_TABLE = "metadata";
     private static final ValidationValues.Limits ROW=new ValidationValues.Limits(64L*1024,8192,32);
     record Projection(List<String> source,List<String> target){
@@ -162,7 +164,7 @@ final class NativeValidationMetadata {
         // An independent outer frame here would compete with the entry's progress response.
         var borrowed = borrowStartupMetadata(retained);
         if(borrowed==null)throw new IllegalStateException("startup metadata retired");
-        try(var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method,original)){
+        try(var scope=new Scope(borrowed,clock.instant().plus(COUNT_PREPARATION),method,original)){
             scope.artifactStore=saved.artifacts();
             scope.inspectDirectCounts(declarations);
             for (int i = 0; i < declarations.size(); i++) {
