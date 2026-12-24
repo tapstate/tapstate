@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -29,6 +30,41 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class ColdClusterRecoveryIT {
     private static final Duration WAIT = Duration.ofMinutes(1);
+
+    @Test void bothMembersJoinAfterAnInterruptedHistoryUpgrade() {
+        DockerGate.require();
+        try (var storage = PreparedNativeStore.create();
+             var client = MongoClients.create(storage.cacheUri())) {
+            var schemas = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(client.getDatabase(storage.cacheDatabase()));
+            var key = new Document("_id", "business");
+            var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+            // Leave a real committed journal. No member has joined yet, so A needs B before the
+            // harness can log into B. A retry triggered by B's login cannot satisfy this witness.
+            class InterruptedUpgrade extends RuntimeException {}
+            try (var config = MongoConfigurationDomain.openForBusinessStartup(settings, storage.clusterId());
+                 var cache = MongoCacheDomain.connect(config.bindings().load().orElseThrow().cache(),
+                         Duration.ofSeconds(5), "interrupted-upgrade")) {
+                var original = config.bindings().cachePreparation().orElseThrow();
+                config.requireValidationHandoffOnAdmission();
+                config.prepareSrsReplicaSettings();
+                cache.prepareSrsLogManagement(original.businessScope(), () -> {});
+                cache.prepareSrsReplicaControls(original.businessScope(), () -> {});
+                cache.prepareJoinResults(original.businessScope(), () -> {});
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        config.openClusterRecoveryStorage(original, cache, () -> {
+                            if ("PREPARING".equals(schemas.find(key).first().getString("phase")))
+                                throw new InterruptedUpgrade();
+                        })).isInstanceOf(InterruptedUpgrade.class);
+            }
+            var journal = schemas.find(key).first().get("clusterRecoveryPreparation", Document.class);
+            assertThat(journal).containsEntry("phase", "PREPARING");
+            try (var cluster = TwoMemberCluster.startPrepared(storage)) {
+                assertThat(cluster.awaitBothMembers()).containsExactlyInAnyOrder(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B);
+                assertThat(schemas.find(key).first().get("clusterRecoveryPreparation", Document.class))
+                        .containsEntry("phase", "READY").containsEntry("operationId", journal.getString("operationId"));
+            }
+        }
+    }
 
     @Test void onlyThePriorRunningPipelineGetsASuccessorAfterEveryMemberIsGone(@TempDir Path directory) throws Exception {
         DockerGate.require();
