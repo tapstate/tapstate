@@ -33,6 +33,13 @@ final class NestMembership {
     private record Route(List<Object> key, List<List<Object>> parents) {}
 
     private NestRelations relations;
+    private NestDeleteReplay deletions;
+
+    NestMembership withDeleteReplay(NestDeleteReplay replay) {
+        deletions = replay;
+        return this;
+    }
+
 
     NestMembership withRelations(NestRelations relations) {
         this.relations = relations;
@@ -170,6 +177,14 @@ final class NestMembership {
         var oldKey = tracked && before != null ? key(stream, before) : key;
         var current = row(stream, key);
         var old = key.equals(oldKey) ? current : row(stream, oldKey);
+        var needed = deletions != null && NestKeys.isDeletion(event) ? deleteColumns(stream) : List.<String>of();
+        var withdrawal = deletions != null && NestKeys.isDeletion(event)
+                && (before == null || !before.keySet().containsAll(needed))
+                ? deletions.event(stream, event, oldKey, owner(stream, image)) : null;
+        var retained = withdrawal == null ? null : withdrawal.read();
+        if (retained != null) before = retained;
+        if (withdrawal != null && retained == null && (later(current, event) || later(old, event)))
+            throw NestStateEncoding.unreadable(root.mapName(), "delete-withdrawal");
         if (later(current, event) || later(old, event)) {
             // The writer may be ahead of the sink. A replayed move still owes its old parents
             // a redraw even if another move (or reuse of the key) has replaced the row.
@@ -191,7 +206,13 @@ final class NestMembership {
         if (!key.equals(oldKey) && live(old) && hasPossibleLocalParent(stream, old.relation())
                 && !old.owner().isEmpty() && !prior.isEmpty() && !old.owner().equals(prior))
             throw conflict(stream, !stream.isRoot() && stream.arrayKey() != null && stream.relation().rowKey().isEmpty());
-        if (live(old) && old.order().compareTo(order) < 0) before = old.relation();
+        if (retained == null && live(old) && old.order().compareTo(order) < 0) before = old.relation();
+        if (withdrawal != null && retained == null) {
+            var keys = new LinkedHashMap<String, Object>();
+            if (live(old) && old.order().compareTo(order) < 0)
+                for (String field : needed) keys.put(field, before.get(field));
+            before = withdrawal.protect(keys);
+        }
         if (live(current) && physical.isEmpty() && key.equals(oldKey)) physical = current.owner();
         if (event.op() == Op.READ && live(current) && current.order().equals(order)) {
             // A snapshot position is shared by all rows. Compare independent owners before folding.
@@ -202,6 +223,13 @@ final class NestMembership {
             relations.select(stream.pathId(), image);
         return new Change(stream, oldKey, key, before, new NestMember(event.src(), order, physical,
                 NestKeys.isDeletion(event) || !possible ? null : image), false);
+    }
+
+    private List<String> deleteColumns(NestStream stream) {
+        var fields = new LinkedHashSet<>(identity(stream));
+        if (!stream.isRoot()) fields.addAll(stream.relation().on().keySet());
+        for (var child : children.getOrDefault(stream.pathId(), List.of())) fields.addAll(child.relation().on().values());
+        return List.copyOf(fields);
     }
 
     private static boolean later(NestMember held, Envelope event) {

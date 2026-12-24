@@ -570,6 +570,80 @@ class NativeSrsReplicaCoordinatorTest {
         verify(f.controls, never()).replace(any(), any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"move", "pair", "split", "differentRow", "wrongOwner",
+            "missing", "unconfirmed", "sameEpoch", "newToken", "differentPatch", "differentTime", "intervening"})
+    void onlyAnAcknowledgedMoveRepeatedAtTheCaptureBoundaryCanExplainAMissingKey(String scenario) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.DISCOVERED);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        var from = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "original");
+        var edited = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "edited");
+        var moved = Map.<String, Object>of("patient", "P1", "hospital", "H8", "note", "edited");
+        var replacement = Map.<String, Object>of("patient", "P1", "hospital", "H7", "note", "new");
+        var stored = f.target.rows().snapshot(Envelope.read(1, TABLE, moved, null)).after();
+        when(f.controls.precedingRows(any(), anyList())).thenAnswer(call ->
+                ((List<?>) call.getArgument(1)).contains(H8) ? List.of(scenario.equals("differentRow")
+                        ? Map.of("_id", H8, "patient", "P1", "hospital", "H8", "note", "other") : stored) : List.of());
+        var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, CAPTURE);
+        var previous = new WorkloadClaimFence(scenario.equals("wrongOwner")
+                ? new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, "another") : key,
+                new WorkloadOwner("node", "first"), 2, 0, 1);
+        var next = new WorkloadClaimFence(key, new WorkloadOwner("node", "second"), 3, 0, 1);
+        long epoch = scenario.equals("sameEpoch") ? 1 : 2;
+        var model = new SrsModelKey(CHAIN, TABLE, "cache", epoch, 1);
+        String ring = SrsRingbuffer.ringName(CHAIN, TABLE);
+        var schema = new SourceTable(TABLE, List.of("patient", "hospital", "note").stream()
+                .map(column -> new SourceField(column, "varchar")).toList(), List.of("patient", "hospital"), List.of());
+        when(f.models.requireEvent(eq(model), eq(ring), anyLong(), eq(next))).thenReturn(new SrsModel(model, ring, schema, 3));
+        var records = new java.util.LinkedHashMap<Long, SrsLogRecord>();
+        var delta = new io.tapstate.core.event.RowDelta("patient", List.of("hospital", "note"), List.of(), true);
+        records.put(1L, new SrsLogRecord("patch", Op.UPDATE, 11, scenario.equals("differentPatch") ? replacement : from,
+                edited, 1, previous, 1, delta));
+        if (!scenario.equals("missing")) records.put(2L, new SrsLogRecord("move", Op.UPDATE,
+                scenario.equals("differentTime") ? 10 : 12, edited, moved, 1, previous, 1));
+        boolean pair = !scenario.equals("move");
+        if (pair) records.put(3L, new SrsLogRecord(null, Op.UPDATE, 11, from, edited, 1, next, epoch, delta));
+        if (scenario.equals("intervening")) records.put(3L, new SrsLogRecord(null, Op.INSERT, 11, null, from, 1, next, epoch));
+        long last = pair ? 4 : 3;
+        records.put(last, new SrsLogRecord(scenario.equals("newToken") ? "unrelated" : null,
+                Op.UPDATE, 12, edited, moved, 1, next, epoch));
+        when(f.log.readBatch(eq(ring), anyLong(), anyInt())).thenAnswer(call -> {
+            long first = call.getArgument(1);
+            int size = call.getArgument(2);
+            assertThat(size).isBetween(1, 128);
+            return new SrsLogBatch(new SrsLogBounds(last, -1), new java.util.TreeMap<>(records)
+                    .subMap(first, first + size));
+        });
+        var events = new java.util.ArrayList<ReplayEvent>();
+        records.forEach((seq, r) -> {
+            if (seq >= 3) events.add(new ReplayEvent(new SrsItem(r.srcToken() == null ? null
+                    : new io.tapstate.spi.capture.SourcePosition(r.srcToken()), r.op(), r.ts(), r.before(),
+                    r.after(), 1, next, epoch, r.rowDelta()), seq));
+        });
+        var control = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, scenario.equals("unconfirmed") ? 1 : 2, HOME);
+        if (scenario.equals("split")) {
+            assertThat(f.table.replayBatch(control, input, f.target.rows(), true, List.of(events.getFirst())))
+                    .containsExactly(List.of());
+            var advanced = new SrsReplicaControl(ID, ID.shortName(0), 4, 2, 4,
+                    SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, 3, HOME);
+            assertThat(f.table.replayBatch(advanced, input, f.target.rows(), true, List.of(events.getLast())))
+                    .containsExactly(List.of());
+        } else if (scenario.equals("move") || scenario.equals("pair")) {
+            events.add(new ReplayEvent(new SrsItem(null, Op.INSERT, 13, null, replacement, 1, next, epoch), last + 1));
+            var writes = f.table.replayBatch(control, input, f.target.rows(), true, events);
+            assertThat(writes).hasSize(events.size());
+            assertThat(writes.subList(0, events.size() - 1)).allSatisfy(batch -> assertThat(batch).isEmpty());
+            assertThat(writes.getLast()).singleElement().satisfies(row ->
+                    assertThat(row.after()).containsEntry("_id", H7).containsEntry("note", "new"));
+        } else {
+            if (scenario.equals("intervening")) events.removeFirst();
+            rejected(() -> f.table.replayBatch(control, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, events.getFirst().sequence());
+        }
+        verify(f.controls, never()).replace(any(), any());
+    }
+
     private static void rejected(Runnable attempt, IoError code, long sequence) {
         org.assertj.core.api.Assertions.assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class, error -> {
             assertThat(error.code()).isEqualTo(code);

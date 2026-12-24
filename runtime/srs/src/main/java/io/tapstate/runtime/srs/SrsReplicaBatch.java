@@ -57,6 +57,7 @@ public final class SrsReplicaBatch {
     private final Map<Bytes, Map<String, Object>> present = new HashMap<>();
     private final Map<Bytes, ScanExit> scanExits = new HashMap<>();
     private final SrsLogStore log;
+    private SrsReplicaMoveReplay restart;
     private long lookAhead;
     private boolean fullRows;
 
@@ -150,6 +151,10 @@ public final class SrsReplicaBatch {
         }
         if (stored == null && !keys.moved() && coveredByScan(previous, change)) {
             return List.of();
+        }
+        if (stored == null && current.phase() == SrsReplicaControl.Phase.READY) {
+            if (restart == null) restart = new SrsReplicaMoveReplay(current, store, rows, log);
+            if (restart.covers(change.event())) return List.of();
         }
         if (rows.acceptsDelta(delta)) return List.of(rows.replayDelta(row, delta, stored != null));
         if (rows.acceptsSelectedDelta(row, delta)) {

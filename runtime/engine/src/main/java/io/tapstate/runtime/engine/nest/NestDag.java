@@ -198,10 +198,13 @@ public final class NestDag {
         var settings = binding.settings();
         var stores = binding.stores();
         var replicas = binding.replicaLookups();
+        var deleteFloor = binding.replayFloor();
+        var deleteClock = binding.clock();
         String name = root.name() + ":membership";
         var single = NodeWidth.totalOne(width.node(), null).drawingInto(width.drawn());
         var owner = single.sized(dag.newVertex(name, single.metaSupplier(name, ProcessorSupplier.of(
-                () -> new NestMembershipProcessor(topology, settings, stores, inputs, axes, chains).withReplicas(replicas)), axes, chains)));
+                () -> new NestMembershipProcessor(topology, settings, stores, inputs, axes, chains).withReplicas(replicas)
+                        .withDeleteRecovery(deleteFloor, deleteClock)), axes, chains)));
         single.buffer(owner, new io.tapstate.runtime.engine.VertexBufferBound(
                 Math.addExact(settings.pendingAllowedIn(root.mapName()), settings.elementsAllowedIn(root.mapName()))
                         + (long) NestReferencePages.ROWS * (NestReferencePages.READ_WIDTH + topology.streams().size()), 1, true));

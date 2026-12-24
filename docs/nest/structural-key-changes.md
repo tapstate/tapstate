@@ -84,12 +84,29 @@ Descendants follow their own conditions. If a parent ID changes and the
 source leaves child foreign keys unchanged, those children still name the
 old ID. Nest cannot infer a cascade.
 
+For example, policy P1 names customer C1 and P2 names C2. When the customer
+changes from C1 to C2, the new document contains P2 alone. If a different
+customer later takes C1, its document includes P1. If P1 then changes its
+foreign key to C2, Nest updates both documents.
+
 ## While a move is in flight
 
 Readers can observe changes to different roots at different times. A shared
 row can trigger several batches. A page or a single successful target write
 cannot by itself confirm the source change. The checkpoint must cover all
 required work and writers. After an interruption an upsert can repeat.
+
+A child update still waiting in the send window may be confirmed through
+the replacement document. Its position follows the write even when the
+child no longer matches that document. A blocked target still holds back
+confirmation.
+
+When a delete omits fields needed to find the old parents, Nest retains the
+old relation keys for replay. Reusing the same row ID cannot overwrite that
+event's keys. Cleanup runs in batches after the durable replay position for
+that input has passed the delete. At the same position, or while the position
+is unknown, Nest keeps the keys. A quiet table may retain its last entries
+until more changes arrive.
 
 On paths that park rows during a move, `TS0490023` indicates too many waiting
 changes. The default limit is 50,000 changes per handoff. The default

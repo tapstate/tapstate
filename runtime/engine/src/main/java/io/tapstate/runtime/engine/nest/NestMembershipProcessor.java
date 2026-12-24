@@ -13,6 +13,8 @@ import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.LevelBounds;
+import io.tapstate.runtime.engine.ReplayFloor;
+import io.tapstate.runtime.engine.ReplayFloorFactory;
 import io.tapstate.runtime.engine.SettledPositions;
 import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.spi.store.IoError;
@@ -40,6 +42,19 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
     private Iterator<NestMembership.Update> cursor;
     private Object offering;
     private NestMembership membership;
+    private NestDeleteReplay deletions;
+    private final Map<Integer, List<String>> sourceChains;
+    private ReplayFloorFactory replayFloor = ReplayFloorFactory.NONE;
+    private ReplayFloor floor = ReplayFloor.NONE;
+    private NestClock clock = NestClock.SYSTEM;
+    private long nextSweep;
+
+    NestMembershipProcessor withDeleteRecovery(ReplayFloorFactory factory, NestClock time) {
+        replayFloor = factory;
+        clock = time;
+        return this;
+    }
+
     private NestBinding.ReplicaSnapshotRows discovery;
     private NestBinding.ReplicaLookups replicas = NestBinding.ReplicaLookups.NONE;
 
@@ -56,6 +71,7 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         this.settings = settings;
         this.stores = stores;
         this.aliases = aliases;
+        sourceChains = chains == null ? Map.of() : Map.copyOf(chains);
         inputs = axes == null ? null : new LevelBounds(chains, axes, LevelBounds.HOLDS_NOTHING);
         outputs = axes == null ? null : new LevelBounds(chains, axes, this::lowestHeld);
     }
@@ -66,7 +82,11 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
     @Override protected void init(Processor.Context context) {
         var bound = stores.bind(context.hazelcastInstance(), JetNestStateGauge::new);
         var root = topology.assembler();
-        membership = new NestMembership(topology, bound.forMembers(root), bound.forLinks(root), settings, bound::forLookup);
+        var members = bound.forMembers(root);
+        deletions = new NestDeleteReplay(topology, members, settings, aliases, sourceChains);
+        membership = new NestMembership(topology, members, bound.forLinks(root), settings, bound::forLookup)
+                .withDeleteReplay(deletions);
+        floor = replayFloor.resolve(context.hazelcastInstance());
         discovery = replicas.bindSnapshot(context.hazelcastInstance(), root);
         var sources = replicas.bindRows(context.hazelcastInstance(), root);
         if (!sources.isEmpty()) membership.withRelations(new NestRelations(topology, sources));
@@ -94,6 +114,7 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
 
     @Override protected boolean tryProcess(int ordinal, Object item) {
         return failures.recording(() -> {
+            reclaim();
             if (!pump(false)) return false;
             if (item instanceof SettledPositions) offering = item;
             else {
@@ -132,6 +153,13 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
         }
         cursor = membership.apply(input.alias(), active);
         if (!cursor.hasNext()) offering = new SettledPositions(active.positions());
+    }
+
+    private void reclaim() {
+        long now = clock.millis();
+        if (now < nextSweep) return;
+        int retired = deletions.pending() ? deletions.sweep(floor.forReleaseSweep()) : 0;
+        nextSweep = retired == 0 ? now + NestDeleteReplay.SWEEP_MILLIS : now;
     }
 
     private boolean pump(boolean complete) {
@@ -191,10 +219,10 @@ final class NestMembershipProcessor extends AbstractProcessor implements Staged 
     }
 
     @Override public boolean tryProcess() {
-        return failures.recording(() -> pump(false));
+        return failures.recording(() -> { reclaim(); return pump(false); });
     }
 
     @Override public boolean complete() {
-        return failures.recording(() -> pump(true));
+        return failures.recording(() -> { reclaim(); return pump(true); });
     }
 }
