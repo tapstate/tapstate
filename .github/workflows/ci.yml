@@ -224,6 +224,7 @@ jobs:
         with:
           name: ci-snapshot-lock
           artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}
+          same-run-first-attempt: ${{ github.run_attempt == 1 }}
       - name: Restore frozen Maven inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
@@ -497,6 +498,7 @@ jobs:
         with:
           name: ci-snapshot-lock
           artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}
+          same-run-first-attempt: ${{ github.run_attempt == 1 }}
       - name: Restore frozen Maven inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
@@ -1289,6 +1291,7 @@ jobs:
         with:
           name: ci-snapshot-lock
           artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}
+          same-run-first-attempt: ${{ github.run_attempt == 1 }}
       - name: Restore frozen Maven inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:

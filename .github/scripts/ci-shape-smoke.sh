@@ -76,11 +76,13 @@ def check(workflows, contexts, inputs):
     assert 'cache-mode: read' in lock and 'uses: ./.github/actions/restore-maven-dependencies' in lock
     assert 'connector-maven-inputs.sh prepare-ci' in lock and 'connector-maven-inputs.sh verify' in lock
     assert 'github.run_attempt == 1' in lock and 'overwrite: true' not in lock
+    assert 'same-run-first-attempt:' not in lock, 'retry lookup must retain its run-wide artifact path'
     assert 'needs: [shard-plan, snapshot-lock]' in ci['test-shards'], \
         'workers must wait for the frozen inputs'
     for role in ('test-shards', 'build', 'image-smoke'):
         block = ci[role]
         assert 'artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}' in block
+        assert 'same-run-first-attempt: ${{ github.run_attempt == 1 }}' in block
         assert 'name: ci-snapshot-lock' in block and 'connector-maven-inputs.sh restore' in block, \
             'every producer must restore the exact input artifact'
         assert 'MAVEN_ARGS=-nsu --settings' in block
@@ -291,6 +293,7 @@ for original, replacement in [
     ('export MAVEN_ARGS="$MAVEN_ARGS -nsu --settings', 'export MAVEN_ARGS="$MAVEN_ARGS --settings'),
     ('python3 .github/scripts/ci-snapshot-lock-smoke.py', 'echo snapshot-smoke-removed'),
     ('artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}', 'artifact-id: unrelated'),
+    ('same-run-first-attempt: ${{ github.run_attempt == 1 }}', 'same-run-first-attempt: true'),
     ("java-version: '21.0.13+9.0.LTS'", "java-version: '21.0.12+8.0.LTS'"),
     ('Verify exact Java build', 'Missing exact Java build'),
     ('bash .github/scripts/setup-ci-maven.sh', 'echo missing-maven-setup'),
