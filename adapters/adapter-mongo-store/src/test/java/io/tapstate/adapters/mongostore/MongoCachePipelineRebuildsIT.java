@@ -650,8 +650,21 @@ class MongoCachePipelineRebuildsIT {
                     new DesiredState("flow",PipelineState.STOPPED,intent.desired().revision(),false))).isTrue();
             var marker=seedSharedGate(f,f.scope,MongoCapturePreparationFacts.RecoveryPhase.READY);
             var stopped=f.configuration.intents().load("flow").orElseThrow();
-            assertCode(() -> f.configuration.intents().compareAndSet(f.scope,stopped.intentRevision(),
-                    new DesiredState("flow",PipelineState.RUNNING,stopped.desired().revision(),true)),IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+            var mapping = f.mapping();
+            var before = f.snapshot();
+            assertCode(() -> f.configuration.intents().compareAndSet(f.scope, stopped.intentRevision(),
+                    new DesiredState("flow", PipelineState.RUNNING, stopped.desired().revision(), true)),
+                    IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.configuration.intents().load("flow")).contains(stopped);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertCode(() -> f.configuration.intents().compareAndSet(f.scope, stopped.intentRevision(),
+                    new DesiredState("flow", PipelineState.RUNNING, stopped.desired().revision(), false,
+                            stopped.desired().assemblyRevision(), true, f.state().getLong("epoch"))),
+                    IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+            assertThat(f.configuration.intents().load("flow")).contains(stopped);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(f.snapshot()).isEqualTo(before);
             assertThat(f.configuration.intents().compareAndSet(f.scope,stopped.intentRevision(),
                     new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),true))).isTrue();
             var clearing=f.configuration.intents().load("flow").orElseThrow();
