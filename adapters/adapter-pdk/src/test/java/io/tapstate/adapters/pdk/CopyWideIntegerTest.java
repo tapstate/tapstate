@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.schema.value.TapNumberValue;
+import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapstate.core.common.TapstateException;
@@ -52,9 +54,46 @@ class CopyWideIntegerTest {
                         .isInstanceOfSatisfying(TapstateException.class, CopyWideIntegerTest::refused);
             }
         }
-        var original = new BigDecimal("12345678901234567890123456789012345.000");
-        var event = TapInsertRecordEvent.create().table("items").after(Map.of("n", original));
-        assertThat(TapEventCodec.decodeChange(event, codecs, Map.of()).after()).containsEntry("n", original);
+    }
+
+    private record DriverDecimal(BigDecimal value) { }
+
+    @Test
+    void decimalsRetainExactValuesAndRejectPrecisionOrExponentLossWithoutTheInput() {
+        var raw = new TapCodecsRegistry().registerToTapValue(DriverDecimal.class,
+                (v, type) -> new TapRawValue(((DriverDecimal) v).value()));
+        var number = new TapCodecsRegistry().registerToTapValue(DriverDecimal.class,
+                (v, type) -> TapNumberValue.ofNumber(((DriverDecimal) v).value()));
+        for (String text : List.of("1E+6144", "1E-6176", "-10E-6177", "0.0000",
+                "1234567890123456789012345678901234.0000")) {
+            var value = new BigDecimal(text);
+            var input = TapInsertRecordEvent.create().table("items").after(Map.of("n", value));
+            var event = TapEventCodec.decodeChange(input, codecs, Map.of());
+            assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, codecs)).getAfter()).containsEntry("n", value);
+            assertThat(new Decimal128(value).bigDecimalValue()).isEqualByComparingTo(value);
+        }
+        for (String text : List.of("1E+6145", "-1E-6177", "1.1E-6176", "12345678901234567890123456789012345.000")) {
+            var value = new BigDecimal(text);
+            for (var registry : List.of(raw, number)) {
+                for (var wrapped : List.of(value, new TapRawValue(value),
+                        TapNumberValue.ofNumber(value), new DriverDecimal(value))) {
+                    var nested = Map.<String, Object>of("secret", List.of(Map.of("v", wrapped)));
+                    var insert = TapInsertRecordEvent.create().table("items").after(nested);
+                    var update = TapUpdateRecordEvent.create().table("items").before(nested).after(Map.of("n", 1));
+                    assertThatThrownBy(() -> TapEventCodec.decodeSnapshotRow(insert, registry, Map.of()))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> decimalFailure(failure, text));
+                    assertThatThrownBy(() -> TapEventCodec.decodeChange(update, registry, Map.of()))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> decimalFailure(failure, text));
+                }
+            }
+        }
+    }
+
+    private static void decimalFailure(TapstateException failure, String text) {
+        assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT);
+        assertThat(failure.args()).containsExactlyEntriesOf(Map.of("targetType", "Decimal128"));
+        assertThat(failure.getMessage()).doesNotContain("secret", text);
+        assertThat(failure.getCause()).isNull();
     }
 
     private static void refused(TapstateException failure) {

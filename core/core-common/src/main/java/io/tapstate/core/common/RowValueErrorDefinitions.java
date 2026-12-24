@@ -13,6 +13,9 @@ public final class RowValueErrorDefinitions {
     public static final ProductErrorDefinition INTEGER_NOT_EXACT =
             DEFINITIONS.define(2, Severity.ERROR, Set.of("targetType"));
 
+    public static final ProductErrorDefinition DECIMAL_NOT_EXACT =
+            DEFINITIONS.define(3, Severity.ERROR, Set.of("targetType"));
+
     private RowValueErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

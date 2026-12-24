@@ -3,6 +3,7 @@ package io.tapstate.adapters.mongostore;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.RowMapKeys;
+import io.tapstate.core.event.RowDecimals;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
@@ -87,6 +88,7 @@ final class RowImages {
     }
 
     private static Object encoded(Object value) {
+        if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
         if (value instanceof ConvertedValue carrier) {
             Object payload = carrier.value();
             // Keep the BSON date older readers saw, alongside the exact local clock for replay.

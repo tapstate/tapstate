@@ -31,6 +31,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
+        if (value instanceof java.math.BigDecimal decimal) io.tapstate.core.event.RowDecimals.requireExact(decimal);
         // A floating schema must not round a large integer before its exactness can be checked.
         if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
                 && codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;

@@ -46,6 +46,24 @@ class RowImagesTest {
     private static final String OID = "650f1a2b3c4d5e6f70819200";
 
     @Test
+    void refusesAnInexactDecimalBeforeBsonCanDiscloseItsValue() {
+        for (String text : List.of("1E6145", "1E-6177", "12345678901234567890123456789012345.678")) {
+            var decimal = new BigDecimal(text);
+            var nested = new ConvertedValue(decimal, null, "ExactNumber", null, null);
+            assertThatThrownBy(() -> RowImages.toDocument(Map.of("list", List.of(nested))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT);
+                        assertThat(failure.getMessage()).doesNotContain(decimal.toString());
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+        for (String text : List.of("1E6144", "10E-6177", "1234567890123456789012345678901234.000")) {
+            var decimal = new BigDecimal(text);
+            assertThat((BigDecimal) overTheWire(Map.of("v", decimal)).get("v")).isEqualByComparingTo(decimal);
+        }
+    }
+
+    @Test
     void codecMetadataAndNanosecondsSurviveTheStoredRowImage() {
         var instant = java.time.Instant.parse("2021-11-22T00:08:03.849711123Z");
         var value = new ConvertedValue(instant, "timestamp(9)", "TapDateTimeValue",

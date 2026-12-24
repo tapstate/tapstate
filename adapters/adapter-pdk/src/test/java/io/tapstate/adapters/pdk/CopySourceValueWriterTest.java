@@ -189,4 +189,22 @@ class CopySourceValueWriterTest {
         }
         assertThat(writes).isEmpty();
     }
+
+    @Test
+    void anInexactDecimalInALaterRowPreventsTheEntireWrite(@TempDir Path directory) {
+        var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
+        var invalid = new BigDecimal("12345678901234567890123456789012345.67");
+        try (var writer = writer(directory)) {
+            for (Object value : List.of(invalid, new io.tapstate.core.event.ConvertedValue(invalid, null,
+                    "ExactNumber", null, null))) {
+                var last = Envelope.insert(2L, "orders", Map.of("nested", List.of(value)), null);
+                assertThatThrownBy(() -> writer.write(List.of(ordinary, last)).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                        .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT);
+                            assertThat(failure.getMessage()).doesNotContain(invalid.toString());
+                        });
+            }
+        }
+        assertThat(writes).isEmpty();
+    }
 }

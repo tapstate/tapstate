@@ -2373,7 +2373,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         event, connector.conversions(), declaredTypes(declared, event)));
             }
         } catch (RuntimeException e) {
-            if (e instanceof TapstateException coded && coded.code() == RowValueError.INTEGER_NOT_EXACT) throw coded;
+            if (e instanceof TapstateException coded && (coded.code() == RowValueError.INTEGER_NOT_EXACT
+                    || coded.code() == RowValueError.DECIMAL_NOT_EXACT)) throw coded;
             throw new TapstateException(ConnectorError.PROJECTION_FAILED,
                     Map.of(CONNECTOR, connector.connectorId(), DETAIL, detail(e)), e);
         }

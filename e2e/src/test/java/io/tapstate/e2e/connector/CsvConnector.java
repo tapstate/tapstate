@@ -567,10 +567,13 @@ public class CsvConnector implements TapConnector {
     }
 
     private static TapEvent insert(TapConnectionContext context, String table, Map<String, Object> row) {
-        // A CSV seed cannot itself express an arbitrary-precision integer from a driver.
+        // A CSV seed cannot itself express an arbitrary-precision number from a driver.
         if (context.getConnectionConfig() != null
                 && context.getConnectionConfig().getObject("integer_field") instanceof String field) {
             row.computeIfPresent(field, (key, value) -> new java.math.BigInteger(value.toString()));
+        } else if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject("decimal_field") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> new java.math.BigDecimal(value.toString()));
         }
         return TapInsertRecordEvent.create().table(table).referenceTime(System.currentTimeMillis()).after(row);
     }

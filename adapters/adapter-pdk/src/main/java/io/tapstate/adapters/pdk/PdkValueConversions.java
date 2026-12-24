@@ -9,7 +9,9 @@ import io.tapdata.entity.schema.value.*;
 import io.tapdata.entity.utils.JsonParser;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.RowDecimals;
 import io.tapstate.spi.sink.internal.SourceNumbers;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -97,6 +99,7 @@ final class PdkValueConversions {
         if (value instanceof Collection<?> collection) {
             return carryList(collection, original, schemaPath, context);
         }
+        if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
         if (value instanceof Number number) return SourceNumbers.carry(number);
         return value instanceof java.time.temporal.Temporal time ? carryTime(time, null, false) : value;
     }
@@ -118,6 +121,7 @@ final class PdkValueConversions {
         if (original != null) {
             payload = context.compatibility().apply(original, payload);
         }
+        if (payload instanceof BigDecimal decimal) RowDecimals.requireExact(decimal);
         Object originalPayload = original instanceof TapValue<?, ?> previous ? payloadValue(previous) : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
         boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
@@ -284,6 +288,7 @@ final class PdkValueConversions {
     }
 
     private static Object restore(Object value, java.util.function.Function<ConvertedValue, Object> legacy) {
+        if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
         if (value instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE) {
             return SourceNumbers.exactDecimal(integer);
         }
@@ -302,6 +307,7 @@ final class PdkValueConversions {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static Object restoreCarrier(ConvertedValue carrier,
             java.util.function.Function<ConvertedValue, Object> legacy) {
+        if (carrier.value() instanceof BigDecimal decimal) RowDecimals.requireExact(decimal);
         if (SourceNumbers.marked(carrier)) return SourceNumbers.restore(carrier);
         if (carrier.valueKind() == null) {
             return legacy.apply(carrier);

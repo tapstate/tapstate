@@ -6,5 +6,9 @@
   "TS0430002": {
     "message": "A source integer cannot be represented exactly as {targetType}.",
     "solution": "Reduce the integer precision at the source or supply the value as text. The row was rejected before delivery to prevent rounding."
+  },
+  "TS0430003": {
+    "message": "A source decimal cannot be represented exactly as {targetType}.",
+    "solution": "Check the precision and exponent at the source or supply the value as text. The row was rejected before delivery to prevent rounding."
   }
 }

@@ -69,12 +69,23 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
     @ParameterizedTest
     @CsvSource({"false,false", "true,false", "false,true", "true,true"})
     void refusesAnInexactIntegerBeforeDelivery(boolean shared, boolean duringCdc, @TempDir Path dir) throws Exception {
+        refuseInexact(shared, duringCdc, dir, "integer_field", java.math.BigInteger.TEN.pow(38).toString(),
+                java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE).toString(), RowValueError.INTEGER_NOT_EXACT);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void refusesAnInexactDecimalBeforeDelivery(boolean shared, boolean duringCdc, @TempDir Path dir) throws Exception {
+        refuseInexact(shared, duringCdc, dir, "decimal_field", "12345678901234567890.12345678901234",
+                "12345678901234567890.123456789012345", RowValueError.DECIMAL_NOT_EXACT);
+    }
+
+    private static void refuseInexact(boolean shared, boolean duringCdc, Path dir, String option,
+            String exact, String invalid, RowValueError expected) throws Exception {
         var source = Files.createDirectory(dir.resolve("source"));
         var target = Files.createDirectory(dir.resolve("target"));
         var input = source.resolve("orders.csv");
         var output = target.resolve("orders.csv");
-        String exact = java.math.BigInteger.TEN.pow(38).toString();
-        String invalid = java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE).toString();
         String header = "id,seq,dict";
         Files.writeString(input, header + "\n1,1," + (duringCdc ? exact : invalid) + "\n");
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
@@ -82,8 +93,8 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
             storage.loginAndAwaitBusiness(control);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(dir)));
             control.discoverSchema("src_orders", E2eConnectorJar.CONNECTOR_ID,
-                    Map.of("uri", source.toString(), "integer_field", "dict", "resume_offsets", true));
-            apply(control, source, target, "integer_field: dict, resume_offsets: true", shared,
+                    Map.of("uri", source.toString(), option, "dict", "resume_offsets", true));
+            apply(control, source, target, option + ": dict, resume_offsets: true", shared,
                     duringCdc ? "snapshot_and_cdc" : "snapshot_only");
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             if (duringCdc) {
@@ -94,8 +105,8 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
                 assertThat(Files.readAllLines(output)).containsExactly(header, "1,1," + exact);
                 Files.writeString(input, "2,2," + invalid + "\n", java.nio.file.StandardOpenOption.APPEND);
             }
-            var failure = Await.answered("the integer refusal", () -> control.failure(PIPELINE));
-            assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT.code());
+            var failure = Await.answered("the precision refusal", () -> control.failure(PIPELINE));
+            assertThat(failure.code()).isEqualTo(expected.code());
             assertThat(failure.params()).containsOnlyKeys("targetType").containsEntry("targetType", "Decimal128");
             assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
             if (duringCdc) {
