@@ -179,7 +179,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private final Set<String> completedObjectLookups = new LinkedHashSet<>();
     private Iterator<Object> snapshotWaiters;
     private boolean flushingSnapshotBatch;
-    private boolean referenceReleasePending;
+    private boolean boundReleasePending;
     private final Map<Object, Map<String, ChainPosition>> waitingPositions = new LinkedHashMap<>();
     // Bounded key observations, never root values. Only this processor creates state under its keys,
     // and the first touch consumes a remembered absence. Eviction and restart read durable state again.
@@ -612,6 +612,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
             owed.remove(entry.getKey());
             outstanding.remove();
+            // No new input is required after the last parked change was accepted by dead letter.
+            if (bounds != null) boundReleasePending = true;
         }
     }
 
@@ -3182,7 +3184,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private void releaseReferenceHold(Object key) {
-        if (waitingPositions.remove(key) != null && bounds != null) referenceReleasePending = true;
+        if (waitingPositions.remove(key) != null && bounds != null) boundReleasePending = true;
     }
 
     private boolean sendFolded(boolean onlyWhatHasRunOut) {
@@ -3510,11 +3512,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         if (rendered > 0) store.rendered(rendered);
         if (!outgoing.isEmpty()) return false;
-        // A reference wake can clear the last hold without another root watermark.
+        // A reference wake or an expired handover can clear the last hold without another watermark.
         // Retry a refused bound only after all preceding documents have left.
-        if (referenceReleasePending) {
+        if (boundReleasePending) {
             if (!bounds.release(this::offerBound)) return false;
-            referenceReleasePending = false;
+            boundReleasePending = false;
         }
         return true;
     }
