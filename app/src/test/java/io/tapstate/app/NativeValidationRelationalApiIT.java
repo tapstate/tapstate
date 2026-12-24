@@ -44,27 +44,51 @@ class NativeValidationRelationalApiIT {
     @Test
     @Timeout(180)
     void mysqlCustomerBalanceCanBeValidatedAfterCopyToAtlas() throws Exception {
+        customerBalance(false, false);
+    }
+
+    @Test @Timeout(240)
+    void runningCopyReportsOnlyObservedDeliveryIntervals() throws Exception {
+        customerBalance(true, false);
+    }
+
+    @Test @Timeout(240)
+    void postgresRunningCopyUsesTheSameMonitorWindow() throws Exception {
+        customerBalance(true, true);
+    }
+
+    private void customerBalance(boolean checkDelivery, boolean postgres) throws Exception {
+        String kind = postgres ? "postgres" : "mysql";
         String table = "bmsql_customer";
         String ddl = "CREATE TABLE bmsql_customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, "
                 + "c_id INT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_no BIGINT NOT NULL, "
                 + "PRIMARY KEY (c_w_id,c_d_id,c_id), UNIQUE KEY business_key (c_w_id,c_no))";
         var seeds = Files.createDirectory(work.resolve("seeds"));
-        for (var connector : List.of("mysql", "mongodb-atlas")) {
+        for (var connector : List.of(kind, "mongodb-atlas")) {
             Files.copy(artifact(connector), seeds.resolve(connector + "-connector.jar"));
         }
-        try (var mysql = new GenericContainer<>("mysql:8.0").withExposedPorts(3306)
-                .withEnv("MYSQL_ROOT_PASSWORD", PASSWORD).withEnv("MYSQL_DATABASE", DB)
-                .withCommand("--innodb-buffer-pool-size=64M", "--max-connections=20")
-                .waitingFor(Wait.forLogMessage(".*mysqld: ready for connections\\..*port: 3306.*\\n", 1))
-                .withStartupTimeout(Duration.ofSeconds(75))) {
-            mysql.start();
-            var seed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
-                    "--password=" + PASSWORD, DB, "-e", ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00,41),(1,1,2,-10.00,42)");
-            assertThat(seed.getExitCode()).as(seed.getStderr()).isZero();
-            var inputSettings = Map.<String, Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
-                    "database", DB, "username", "root", "password", PASSWORD, "timezone", "+00:00",
-                    "oldVersionTimezone", false, "addtionalString", "useSSL=false&allowPublicKeyRetrieval=true");
-            var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "customer_balance", "admin", PASSWORD);
+        try (var sql = new GenericContainer<>(postgres ? "postgres:16" : "mysql:8.0")
+                .withExposedPorts(postgres ? 5432 : 3306).withStartupTimeout(Duration.ofSeconds(75))) {
+            if (postgres) {
+                sql.withEnv("POSTGRES_PASSWORD", PASSWORD).withEnv("POSTGRES_DB", DB)
+                        .withCommand("postgres", "-c", "wal_level=logical")
+                        .waitingFor(Wait.forLogMessage(".*database system is ready to accept connections.*\n", 2));
+                ddl = ddl.replace("UNIQUE KEY business_key", "CONSTRAINT business_key UNIQUE")
+                        + "; ALTER TABLE bmsql_customer REPLICA IDENTITY FULL";
+            } else {
+                sql.withEnv("MYSQL_ROOT_PASSWORD", PASSWORD).withEnv("MYSQL_DATABASE", DB)
+                        .withCommand("--innodb-buffer-pool-size=64M", "--max-connections=20")
+                        .waitingFor(Wait.forLogMessage(".*mysqld: ready for connections\\..*port: 3306.*\n", 1));
+            }
+            sql.start();
+            balanceSql(sql, postgres, ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00,41),(1,1,2,-10.00,42)");
+            var inputSettings = postgres
+                    ? Map.<String, Object>of("host", sql.getHost(), "port", sql.getMappedPort(5432),
+                            "database", DB, "user", "postgres", "password", PASSWORD, "schema", "public")
+                    : Map.<String, Object>of("host", sql.getHost(), "port", sql.getMappedPort(3306),
+                            "database", DB, "username", "root", "password", PASSWORD, "timezone", "+00:00",
+                            "oldVersionTimezone", false, "addtionalString", "useSSL=false&allowPublicKeyRetrieval=true");
+            var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, postgres ? "pg_customer_balance" : "customer_balance", "admin", PASSWORD);
             try (var raw = MongoClients.create(storage.configurationUri())) {
                 prepareValidationStorage(storage, "customer-balance-fixture");
                 var collection = raw.getDatabase(storage.masterDatabase()).getCollection(table);
@@ -74,12 +98,13 @@ class NativeValidationRelationalApiIT {
                         "--tapstate.store.mongo.uri=" + storage.configurationUri(),
                         "--tapstate.connectors.seed-dir=" + seeds,
                         "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
+                        "--tapstate.metrics.history.sample-interval=" + (checkDelivery ? "5s" : "60s"),
                         "--tapstate.control.auth.jwt-secret=customer-balance-http-signing-key")) {
                     NativeAppStorage.awaitBusiness(app);
                     var child = NativeAppStorage.business(app);
                     var artifacts = child.getBean(ArtifactStore.class);
-                    assertThat(artifacts.create(new SourceResource("input", null, "mysql", inputSettings,
-                            SourceMode.SNAPSHOT, List.of(TableRef.literal(table)), null, null))).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(artifacts.create(new SourceResource("input", null, kind, inputSettings,
+                            postgres ? SourceMode.CDC : SourceMode.SNAPSHOT, List.of(TableRef.literal(table)), null, null))).isEqualTo(ArtifactMutation.CREATED);
                     assertThat(artifacts.create(new SourceResource("target", null, "mongodb-atlas",
                             Map.of("uri", storage.masterUri(), "database", storage.masterDatabase(), "isUri", true),
                             null, null, null, null))).isEqualTo(ArtifactMutation.CREATED);
@@ -92,7 +117,7 @@ class NativeValidationRelationalApiIT {
                     var http = RestClient.create("http://127.0.0.1:" + ((WebServerApplicationContext) app).getWebServer().getPort());
                     http.post().uri("/api/connections:discover-schema").header("Authorization", "Bearer " + write)
                             .contentType(MediaType.APPLICATION_JSON).body(Map.of(
-                                    "id", "input", "connectorId", "mysql", "settings", inputSettings))
+                                    "id", "input", "connectorId", kind, "settings", inputSettings))
                             .retrieve().toBodilessEntity();
                     http.post().uri("/api/pipelines/balance_flow:start").header("Authorization", "Bearer " + write)
                             .retrieve().toBodilessEntity();
@@ -104,6 +129,9 @@ class NativeValidationRelationalApiIT {
                                 + get(http, read, "/api/pipelines/balance_flow/status"), timedOut);
                     }
 
+                    var view = child.getBean(ViewCatalogService.class).list().stream()
+                            .filter(v -> v.pipelineId().equals("balance_flow")).findFirst().orElseThrow();
+                    String health = "/api/views/health?pipeline=balance_flow&view=" + view.id();
                     var selection = Map.of("pipelineId", "balance_flow", "taskId", "balance", "expectedRevision", "0",
                             "mappings", List.of(Map.of("mappingId", "customer", "outputId", "out", "sourceId", "input", "table", table)));
                     var input = new LinkedHashMap<String, Object>(selection);
@@ -123,7 +151,7 @@ class NativeValidationRelationalApiIT {
                                 .exchange((request, response) -> response.getStatusCode().value());
                         var connectors = child.getBean(io.tapstate.adapters.pdk.ConnectorProvisioner.class);
                         throw new AssertionError("Expected FULL_COLUMN evaluation of the copied customer balance. Runtime: "
-                                + get(http, read, "/version") + "; MySQL SHA-256 " + connectors.resolve("mysql").contentHash()
+                                + get(http, read, "/version") + "; " + kind + " SHA-256 " + connectors.resolve(kind).contentHash()
                                 + "; Atlas SHA-256 " + connectors.resolve("mongodb-atlas").contentHash() + "; DDL: " + ddl
                                 + "; BSON: " + collection.find().first().toJson() + "; live models: " + models
                                 + "; evaluate HTTP " + refused.getStatusCode().value() + ": " + refused.getResponseBodyAsString()
@@ -139,8 +167,26 @@ class NativeValidationRelationalApiIT {
                     var cleanRun = Map.of("context", task.get("context"), "pipeline", "balance_flow",
                             "task", "balance", "taskGeneration", task.get("taskGeneration"), "revision", task.get("revision"),
                             "sequence", "1", "command", UUID.randomUUID().toString());
-                    assertThat(run(http, write, read, cleanRun))
+                    if (checkDelivery) {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1))
+                                .untilAsserted(() -> assertThat((List<Map>) get(http, read, health).get("cdcDelivery")).isNotEmpty());
+                    }
+                    assertThat(run(http, write, read, cleanRun, Duration.ofSeconds(45)))
                             .containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+                    if (checkDelivery) {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(500))
+                                .untilAsserted(() -> assertThat(((List<Map>) get(http, read, health).get("history"))
+                                        .getFirst().get("monitorWindow")).isNotNull());
+                    }
+                    var previous = (List<Map>) get(http, read, health).get("history");
+                    assertThat(previous.getFirst().get("confirmation")).isNull();
+                    if (checkDelivery) {
+                        var monitor = (Map) previous.getFirst().get("monitorWindow");
+                        assertThat(monitor).as("Live monitor window for %s", previous.getFirst()).isNotNull()
+                                .containsEntry("checkedRoots", "2").containsEntry("sourceReads", "2").containsEntry("targetWrites", "2");
+                        assertThat(java.time.Instant.parse((String) monitor.get("through")))
+                                .isAfterOrEqualTo(java.time.Instant.parse((String) monitor.get("from")).plusSeconds(7));
+                    }
                     assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
                             new Document("c_balance", new Decimal128(new BigDecimal("-11.00"))))).getModifiedCount()).isEqualTo(1);
                     var driftRun = new LinkedHashMap<>(cleanRun);
@@ -148,6 +194,9 @@ class NativeValidationRelationalApiIT {
                     driftRun.put("command", UUID.randomUUID().toString());
                     var report = run(http, write, read, driftRun);
                     assertThat(report).containsEntry("result", "COMPLETE_WITH_OBSERVATIONS").containsEntry("rootCount", "1");
+                    var observations = (List<Map>) get(http, read, health).get("history");
+                    assertThat(observations.getFirst().get("monitorWindow")).isNull();
+                    assertThat(observations.get(1)).isEqualTo(previous.getFirst());
                     var reference = (Map<?, ?>) report.get("reference");
                     String rootsPath = taskPath + "/reports/" + reference.get("run") + "/roots";
                     String query = "?generation=" + reference.get("generation") + "&sequence=" + reference.get("sequence");
@@ -167,7 +216,20 @@ class NativeValidationRelationalApiIT {
                     });
                     assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
                             new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
-                    verifyStoppedKeyCorrespondence(http, write, read, collection, input);
+                    if (!checkDelivery) verifyStoppedKeyCorrespondence(http, write, read, collection, input);
+                    else {
+                        balanceSql(sql, postgres, "UPDATE bmsql_customer SET c_balance=12.00 WHERE c_id=1");
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(45)).pollInterval(Duration.ofSeconds(1))
+                                .untilAsserted(() -> {
+                                    assertThat(collection.countDocuments(new Document("c_balance", new Decimal128(new BigDecimal("12.00"))))).isOne();
+                                    var intervals = (List<Map>) get(http, read, health).get("cdcDelivery");
+                                    assertThat(intervals).anySatisfy(point -> {
+                                        assertThat(point).containsEntry("samples", "1");
+                                        assertThat(((Number) point.get("averageMillis")).doubleValue()).isNotNegative();
+                                    });
+                                });
+                        stopCopy(http, write, read);
+                    }
                 } finally {
                     for (String database : List.of(storage.configurationDatabase(), storage.cacheDatabase(), storage.masterDatabase())) {
                         raw.getDatabase(database).drop();
@@ -177,15 +239,26 @@ class NativeValidationRelationalApiIT {
         }
     }
 
-    // Reuse the copied table and real validation readers. The old and proposed keys share c_w_id.
-    private static void verifyStoppedKeyCorrespondence(RestClient http, String write, String read,
-            com.mongodb.client.MongoCollection<Document> collection, Map<String, Object> selection) {
+    private static void balanceSql(GenericContainer<?> sql, boolean postgres, String statement) throws Exception {
+        var result = postgres ? sql.execInContainer("psql", "-U", "postgres", "-d", DB, "-v", "ON_ERROR_STOP=1", "-c", statement)
+                : sql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
+                        "--password=" + PASSWORD, DB, "-e", statement);
+        assertThat(result.getExitCode()).as(result.getStderr()).isZero();
+    }
+
+    private static void stopCopy(RestClient http, String write, String read) {
         http.post().uri("/api/pipelines/balance_flow:stop").header("Authorization", "Bearer " + write)
                 .contentType(MediaType.APPLICATION_JSON).body(Map.of("purgeState", false)).retrieve().toBodilessEntity();
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
             var status = get(http, read, "/api/pipelines/balance_flow/status");
-            assertThat(status.getOrDefault("observedState", status.get("state"))).isEqualTo("STOPPED");
+            assertThat(status.getOrDefault("observedState", status.getOrDefault("state", status.get("displayState")))).isEqualTo("STOPPED");
         });
+    }
+
+    // Reuse the copied table and real validation readers. The old and proposed keys share c_w_id.
+    private static void verifyStoppedKeyCorrespondence(RestClient http, String write, String read,
+            com.mongodb.client.MongoCollection<Document> collection, Map<String, Object> selection) {
+        stopCopy(http, write, read);
         assertThat(collection.listIndexes().into(new ArrayList<>())).anySatisfy(index -> {
             assertThat(index.get("key")).isEqualTo(new Document("c_w_id", 1).append("c_no", 1));
             assertThat(index.get("unique")).isEqualTo(true);

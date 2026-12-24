@@ -47,13 +47,59 @@ class ViewControllerTest {
         }
     }
 
+    @Test
+    void healthUsesTheOpaqueOutputIdAndNeverOpensBusinessDataOrCreatesATask() throws Exception {
+        try (var context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(TestConfiguration.class, HealthConfiguration.class);
+            context.refresh();
+            var mvc = MockMvcBuilders.webAppContextSetup(context).build();
+            var result = mvc.perform(get("/api/views/health").param("pipeline", "copy")
+                            .param("view", "copy:sink:ACC_COMPOSITE"))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            assertThat(result.getHeader("Cache-Control")).isEqualTo("no-store");
+            var body = JsonMapper.builder().build().readTree(result.getContentAsString());
+            assertThat(body.path("state").asString()).isEqualTo("NOT_CONFIGURED");
+            assertThat(body.path("history").size()).isZero();
+            assertThat(context.getBean(java.util.concurrent.atomic.AtomicInteger.class).get()).isZero();
+            mvc.perform(get("/api/views/health").param("pipeline", "copy")
+                    .param("view", "other:sink:ACC_COMPOSITE")).andExpect(status().isNotFound());
+            assertThat(context.getBean(io.tapstate.core.validation.ValidationMetadataBudget.class).inUse()).isZero();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @Import(ValidationReportController.class)
+    static class HealthConfiguration {
+        @Bean io.tapstate.core.validation.ValidationMetadataBudget budget() {
+            return new io.tapstate.core.validation.ValidationMetadataBudget();
+        }
+        @Bean tools.jackson.databind.ObjectMapper mapper() { return JsonMapper.builder().build(); }
+        @Bean io.tapstate.control.core.ValidationReportService reports(io.tapstate.core.validation.ValidationMetadataBudget budget) {
+            var tasks = io.tapstate.spi.store.ValidationTaskStore.class;
+            var reports = io.tapstate.spi.store.ValidationReports.class;
+            var definitions = tasks.cast(java.lang.reflect.Proxy.newProxyInstance(tasks.getClassLoader(),
+                    new Class<?>[]{tasks}, (proxy, method, args) -> {
+                        if (!method.getName().equals("list")) throw new AssertionError(method);
+                        assertThat(args).containsExactly("copy", 0, 20);
+                        return new io.tapstate.spi.store.ValidationTaskStore.Page(List.of(), 0, 0, 20);
+                    }));
+            var history = reports.cast(java.lang.reflect.Proxy.newProxyInstance(reports.getClassLoader(),
+                    new Class<?>[]{reports}, (proxy, method, args) -> { throw new AssertionError(method); }));
+            return new io.tapstate.control.core.ValidationReportService(history, budget, () -> definitions);
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableWebMvc
     @Import({RestApiConfiguration.class, ViewController.class})
     static class TestConfiguration {
 
         @Bean
-        ViewCatalogService viewCatalogService() {
+        java.util.concurrent.atomic.AtomicInteger stats() { return new java.util.concurrent.atomic.AtomicInteger(); }
+
+        @Bean
+        ViewCatalogService viewCatalogService(java.util.concurrent.atomic.AtomicInteger stats) {
             var store = new PipelineApiTest.FakeArtifactStore();
             store.seed("""
                     version: tapstate/v1
@@ -86,7 +132,7 @@ class ViewControllerTest {
             var schemas = new EmptySchemaStore();
             var browser = new DataBrowserService(store, schemas,
                     config -> List.of("mysql_acc_composite_copy"),
-                    (config, collection) -> new DataBrowserTableInfo(7L, 42L, 6L),
+                    (config, collection) -> { stats.incrementAndGet(); return new DataBrowserTableInfo(7L, 42L, 6L); },
                     (config, query) -> { throw new AssertionError("Listing views must not read rows"); },
                     (config, request, listener) -> { throw new AssertionError("Listing views must not follow rows"); });
             return new ViewCatalogService(artifacts,

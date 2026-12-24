@@ -389,14 +389,13 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                         .map(snapshotPipeline -> snapshotPipeline.settings() != null
                                 && snapshotPipeline.settings().readMode() == io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
                         .orElse(false);
-                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING, () -> definition == null
+                String monitorDefinition = prepared.artifactSnapshot()
+                        .map(snapshot -> ValidationMonitor.definition(id(), snapshot)).orElse(null);
+                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING, () -> definition == null && monitorDefinition == null
                         ? engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
                                 prepared.capacity().settings(), manifest)
-                        : finiteSnapshot
-                                ? engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
-                                        prepared.capacity().settings(), manifest, definition, true)
                         : engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
-                                prepared.capacity().settings(), manifest, definition));
+                                prepared.capacity().settings(), manifest, definition, finiteSnapshot, monitorDefinition));
                 submissions.returned(manifest); require();
                 signal(PipelineRunStage.WAITING_FOR_ENGINE, PipelineRunProgressEvents.Edge.ENTERED);
                 PipelineDiagnostics.job(run.jobId());

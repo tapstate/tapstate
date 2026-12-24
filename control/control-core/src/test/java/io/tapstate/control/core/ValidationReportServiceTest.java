@@ -14,6 +14,12 @@ class ValidationReportServiceTest {
     private static final ValidationReportService.Reference ID=new ValidationReportService.Reference("flow","task",GENERATION.toString(),"1","run");
     private static class Reports implements ValidationReports {
         Snapshot row=snapshot();int writes,reads;boolean expireDuringRoots;
+        @Override public <T> List<T> recentFull(ValidationReportAdmission.Task task, int limit,
+                java.util.function.Function<Snapshot,T> project) {
+            assertThat(limit).isEqualTo(12);
+            reads++;
+            return row == null ? List.of() : List.of(project.apply(row));
+        }
         @Override public Page<Summary> history(String pipeline,String task,ValidationMode mode,Paging page){reads++;return new Page<>(List.of(),0,page);}
         @Override public Optional<Snapshot> find(Reference reference){reads++;return Optional.ofNullable(row);}
         @Override public Page<RootSummary> roots(Reference reference,Paging page){reads++;if(expireDuringRoots)row=null;return new Page<>(List.of(),0,page);}
@@ -108,11 +114,243 @@ class ValidationReportServiceTest {
         assertThatThrownBy(()->service.report(new ValidationReportService.Reference("flow","task",GENERATION.toString(),"01","run"))).isInstanceOf(TapstateException.class);
         assertThat(reports.reads).isZero();assertThat(pool.inUse()).isZero();
     }
+    private static final class Definitions implements ValidationTaskStore {
+        Snapshot value;
+        boolean current = true;
+        boolean truncated;
+        Definitions(ValidationReports.Snapshot report, Phase phase) {
+            value = new Snapshot(report.admission().task(), 1, GENERATION, report.specification().task(),
+                    Settings.defaults(report.specification().method(), 0), 1, GENERATION, false,
+                    new Mode(2, new Permission(report.admission(), phase)), new Mode(1, null));
+        }
+        public Page list(String pipeline, int offset, int limit) {
+            return new Page(value == null ? List.of() : List.of(value), truncated ? 21 : (value == null ? 0 : 1), offset, limit);
+        }
+        public Optional<Snapshot> read(String pipeline, String task) { return Optional.ofNullable(value); }
+        public Optional<Inputs> inputs(ValidationReportAdmission.Task task, long revision) {
+            return current ? Optional.of(new Inputs(value, 1, Map.of("flow","a","source","b","target","c"))) : Optional.empty();
+        }
+        public Write create(Create input) { throw new AssertionError(); }
+        public Write update(Update input) { throw new AssertionError(); }
+        public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task) { throw new AssertionError(); }
+    }
+
+    @Test void healthReadsOnlyOneBoundedPageAndDoesNotTurnCountsIntoProof() {
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var reports = new Reports();
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var result = ViewHealth.read(target, definitions, reports, null);
+        assertThat(result.state()).isEqualTo("OBSERVATIONS");
+        assertThat(result.history()).singleElement().satisfies(run -> {
+            assertThat(run.reference()).isEqualTo(ID);
+            assertThat(run.sourceCount()).isEqualTo("9007199254740993");
+            assertThat(run.targetCount()).isEqualTo("9007199254740992");
+            assertThat(run.retainedObservations()).isNull();
+        });
+        assertThat(reports.reads).isOne();
+        assertThat(reports.writes).isZero();
+        definitions.current = false;
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("DEFINITION_CHANGED");
+        definitions.value = null;
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("NOT_CONFIGURED");
+        assertThat(reports.reads).isEqualTo(2);
+    }
+
+    @Test void missingReportAndUnconfirmedStartDoNotFallbackToCleanResults() {
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var reports = new Reports();
+        var row = reports.row;
+        reports.row = null;
+        for (var phase : ValidationTaskStore.Phase.values()) {
+            var result = ViewHealth.read(target, new Definitions(row, phase), reports, "task");
+            assertThat(result.state()).isEqualTo(phase == ValidationTaskStore.Phase.OPEN
+                    ? "START_UNCONFIRMED" : "REPORT_UNAVAILABLE");
+            assertThat(result.history()).isEmpty();
+            assertThat(result.attempt()).isEqualTo("run");
+        }
+    }
+
+    private static ViewCatalogItem catalogView(String store, String collection) {
+        return new ViewCatalogItem("flow:opaque", "view",
+                new ViewCatalogItem.Location(store, null, collection), "flow", null, null, null, null);
+    }
+
+    @Test void directOutputBindingUsesElementAndDestinationEvenForViewKind() {
+        var report = snapshot();
+        var task = report.admission().task();
+        var spec = report.specification().task();
+        var view = catalogView("target", "checked_orders");
+        var result = ViewHealthReportScope.resolve(view, "out", task, spec, report);
+        assertThat(result.state()).isEqualTo(ViewHealthReportScope.State.OBSERVATIONS);
+        assertThat(result.mappingId()).isEqualTo("orders");
+        for (var other : List.of(catalogView("other", "checked_orders"), catalogView("target", "customers"))) {
+            assertThat(ViewHealthReportScope.resolve(other, "out", task, spec, report).state())
+                    .isEqualTo(ViewHealthReportScope.State.OUTPUT_NOT_COVERED);
+        }
+        assertThat(ViewHealthReportScope.resolve(view, "other", task, spec, report).mappingId()).isNull();
+    }
+
+    @Test void explicitDatabaseCannotMatchAnotherDatabaseWithTheSameCollection() {
+        var row = snapshot();
+        var old = row.specification().task();
+        var target = new ValidationTaskSpec.Table("out", "target", "finance", null, "checked_orders", null, null);
+        var mapping = new ValidationTaskSpec.Mapping("orders", ValidationTaskSpec.OutputKind.SYNC, "out",
+                old.mappings().getFirst().source(), target, null);
+        var spec = new ValidationRunSpec(new ValidationTaskSpec("flow", old.dependencyHashes(), 1,
+                old.comparisonRulesVersion(), List.of(mapping)), ValidationMode.FULL, ValidationMethod.COUNT);
+        var report = snapshot(spec);
+        var task = report.admission().task();
+        for (var db : List.of("finance", "other")) {
+            var view = new ViewCatalogItem("opaque", "replica",
+                    new ViewCatalogItem.Location("target", db, "checked_orders"), "flow", null, null, null, null);
+            assertThat(ViewHealthReportScope.resolve(view, "out", task, spec.task(), report).state())
+                    .isEqualTo(db.equals("finance") ? ViewHealthReportScope.State.OBSERVATIONS
+                            : ViewHealthReportScope.State.OUTPUT_NOT_COVERED);
+        }
+    }
+
+    @Test void foreignOrRecreatedTasksAndOldDefinitionsNeverSupplyCurrentMappings() {
+        var report = snapshot();
+        var task = report.admission().task();
+        var spec = report.specification().task();
+        var view = catalogView("target", "checked_orders");
+        for (var other : List.of(new ValidationReportAdmission.Task("other", "flow", "task", GENERATION),
+                new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID()),
+                new ValidationReportAdmission.Task("cluster", "flow", "other", GENERATION))) {
+            var result = ViewHealthReportScope.resolve(view, "out", other, spec, report);
+            assertThat(result.state()).isEqualTo(ViewHealthReportScope.State.UNRELATED);
+            assertThat(result.mappingId()).isNull();
+        }
+        var changed = new ValidationTaskSpec("flow", spec.dependencyHashes(), 2,
+                spec.comparisonRulesVersion(), spec.mappings());
+        assertThat(ViewHealthReportScope.resolve(view, "out", task, changed, report).state())
+                .isEqualTo(ViewHealthReportScope.State.DEFINITION_CHANGED);
+    }
+
+    @Test void bindingRespectsPublicationAndMappingFailuresWithoutInferringFromRootCount() {
+        var row = snapshot();
+        var view = catalogView("target", "checked_orders");
+        var task = row.admission().task();
+        var spec = row.specification().task();
+        for (var reason : ValidationControlStore.StopReason.values()) {
+            var stopped = new ValidationReports.Snapshot(row.admission(), row.specification(), true,
+                    ValidationRunState.STOPPED, Instant.EPOCH, Instant.EPOCH, null, null, 1000, 4000,
+                    List.of(), List.of(), reason);
+            var result = ViewHealthReportScope.resolve(view, "out", task, spec, stopped);
+            boolean limited = reason == ValidationControlStore.StopReason.PROBLEM_LIMIT;
+            assertThat(result.state()).isEqualTo(limited ? ViewHealthReportScope.State.PARTIAL
+                    : ViewHealthReportScope.State.UNPUBLISHED);
+            assertThat(result.mappingId()).isEqualTo(limited ? "orders" : null);
+        }
+        var failure = new ValidationTableFailure("orders", ValidationTableFailure.Side.TARGET,
+                ValidationError.READ_FAILED.code(), "Read failed");
+        var failed = new ValidationReports.Snapshot(row.admission(), row.specification(), true,
+                ValidationRunState.COMPLETED, Instant.EPOCH, Instant.EPOCH, row.window(), null, 0, 1,
+                List.of(), List.of(failure));
+        assertThat(ViewHealthReportScope.resolve(view, "out", task, spec, failed).state())
+                .isEqualTo(ViewHealthReportScope.State.MAPPING_FAILED);
+    }
+
+    @Test void explicitTaskAndInventoryGapsNeverFallBackToAnotherOutput() {
+        var reports = new Reports();
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "customers"), "out");
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("NOT_COVERED");
+        definitions.truncated = true;
+        assertThat(ViewHealth.read(target, definitions, reports, null).state()).isEqualTo("PARTIAL_INVENTORY");
+        assertThat(ViewHealth.read(target, definitions, reports, "task").state()).isEqualTo("TASK_UNAVAILABLE");
+        assertThat(reports.reads).isZero();
+        var active = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        assertThat(ViewHealth.read(active, definitions, reports, "task").history()).hasSize(1);
+        var original = definitions.value;
+        definitions.value = new ValidationTaskStore.Snapshot(original.task(), 1, GENERATION, original.comparison(),
+                original.settings(), 1, GENERATION, false, new ValidationTaskStore.Mode(1, null), original.incremental());
+        assertThat(ViewHealth.read(active, definitions, reports, null).state()).isEqualTo("NOT_RUN");
+    }
+
+    private static ValidationRunSpec directComparison() {
+        var base = snapshot().specification().task();
+        var mapping = base.mappings().getFirst();
+        var path = List.of(List.of("id"));
+        var keyed = new ValidationTaskSpec.Mapping("orders", ValidationTaskSpec.OutputKind.SYNC, "out",
+                mapping.source(), mapping.target(), ValidationTaskSpec.Keys.deferred("key", path, path));
+        return new ValidationRunSpec(new ValidationTaskSpec("flow", base.dependencyHashes(), 1, "direct-full-v1",
+                List.of(keyed)), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+    }
+
+    private static final Instant END = Instant.EPOCH.plusSeconds(10);
+    private static final ValidationReportMetadata.Window READ = new ValidationReportMetadata.Window(Instant.EPOCH, END);
+
+    private static ValidationReports.Snapshot reportWithProof(long roots, ValidationReports.Confirmation proof,
+            ValidationReports.MonitorWindow monitor) {
+        var report = snapshot(directComparison());
+        return new ValidationReports.Snapshot(report.admission(), report.specification(), true, ValidationRunState.COMPLETED,
+                END, END, READ, null, roots, 1, List.of(), List.of(), null, Set.of(), null, proof, monitor);
+    }
+
+    @Test void matchingWindowAndDirectDifferenceRemainDistinctAtTheReadBoundary() {
+        var reports = new Reports();
+        var target = new ViewCatalogService.HealthTarget(catalogView("target", "checked_orders"), "out");
+        var window = new ValidationReports.MonitorWindow(Instant.EPOCH, END, 9, 12, 11, 1, 2);
+        reports.row = reportWithProof(0, null, window);
+        var definitions = new Definitions(reports.row, ValidationTaskStore.Phase.CLOSED);
+        var monitor = ViewHealth.read(target, definitions, reports, null).history().getFirst();
+        assertThat(monitor.monitorWindow()).isEqualTo(
+                new ViewHealth.MonitorWindow(Instant.EPOCH.toString(), END.toString(), "9", "12", "11"));
+        assertThat(monitor.confirmation()).isNull();
+        var direct = new ValidationReports.Confirmation(Instant.EPOCH, END, 9, 1);
+        reports.row = reportWithProof(1, direct, null);
+        var confirmed = ViewHealth.read(target, definitions, reports, null).history().getFirst();
+        assertThat(confirmed.confirmation()).isEqualTo(
+                new ViewHealth.Confirmation(Instant.EPOCH.toString(), END.toString(), "9", "1"));
+        assertThat(confirmed.retainedObservations()).isEqualTo("1");
+        assertThat(confirmed.monitorWindow()).isNull();
+        assertThatThrownBy(() -> reportWithProof(1, null, window)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> reportWithProof(1, direct, window)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> reportWithProof(0, direct, null)).isInstanceOf(TapstateException.class);
+    }
+
+    @Test void evidenceIsRestrictedToACompletedFullColumnScanInsideItsReadingInterval() {
+        var spec = directComparison();
+        var complete = ValidationRunState.COMPLETED;
+        var monitor = new ValidationReports.MonitorWindow(Instant.EPOCH, END, 9, 12, 11, 1, 2);
+        assertThat(monitor.applies(spec, complete, READ)).isTrue();
+        assertThat(monitor.applies(snapshot().specification(), complete, READ)).isFalse();
+        assertThat(monitor.applies(spec, ValidationRunState.STOPPED, READ)).isFalse();
+        assertThat(monitor.applies(spec, complete, null)).isFalse();
+        assertThat(monitor.applies(spec, complete, new ValidationReportMetadata.Window(Instant.EPOCH, null))).isFalse();
+        assertThat(monitor.applies(spec, complete, new ValidationReportMetadata.Window(Instant.EPOCH.plusMillis(1), END))).isFalse();
+        assertThat(monitor.applies(spec, complete, new ValidationReportMetadata.Window(Instant.EPOCH, END.minusMillis(1)))).isFalse();
+    }
+
+    @Test void malformedEvidenceCannotAuthorizeVerification() {
+        var start = Instant.EPOCH;
+        for (var times : List.of(new Instant[]{null, END}, new Instant[]{start, null}, new Instant[]{END, start})) {
+            assertThatThrownBy(() -> new ValidationReports.MonitorWindow(times[0], times[1], 1, 1, 1, 1, 2))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> new ValidationReports.Confirmation(times[0], times[1], 1, 0))
+                    .isInstanceOf(TapstateException.class);
+        }
+        assertThatThrownBy(() -> new ValidationReports.Confirmation(start, END, 1, -1)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> new ValidationReports.Confirmation(start, END, 1, 2)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> new ValidationReports.MonitorWindow(start, start, 1, 1, 1, 1, 2)).isInstanceOf(TapstateException.class);
+        for (int field = 0; field < 5; field++) {
+            long[] values = {1, 1, 1, 1, 2};
+            values[field] = field < 3 ? -1 : 0;
+            assertThatThrownBy(() -> new ValidationReports.MonitorWindow(start, END,
+                    values[0], values[1], values[2], values[3], values[4])).isInstanceOf(TapstateException.class);
+        }
+    }
+
     private static ValidationReports.Snapshot snapshot(){
-        var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
         var table=new ValidationTaskSpec.Table("source","source",null,null,"orders",null,null);var target=new ValidationTaskSpec.Table("out","target",null,null,"checked_orders",null,null);
         var spec=new ValidationRunSpec(new ValidationTaskSpec("flow",Map.of("flow","a".repeat(64),"source","b".repeat(64),"target","c".repeat(64)),1,"direct-full-v1",
                 List.of(new ValidationTaskSpec.Mapping("orders",ValidationTaskSpec.OutputKind.SYNC,"out",table,target,null))),ValidationMode.FULL,ValidationMethod.COUNT);
+        return snapshot(spec);
+    }
+
+    private static ValidationReports.Snapshot snapshot(ValidationRunSpec spec) {
+        var task=new ValidationReportAdmission.Task("cluster","flow","task",GENERATION);var owner=new ValidationOwner("cluster","flow","node","boot",1,1,1);
         var identity=new ValidationRunIdentity(owner,"task","run",ValidationMode.FULL,spec.fingerprint(),1,"direct-full-v1");var start=new ValidationReportAdmission.Start(task,1,1,UUID.randomUUID().toString(),identity);
         var boundary=new ValidationCheckEvent.ReadBoundary("native-count","v1",Instant.EPOCH,Instant.EPOCH);
         return new ValidationReports.Snapshot(start,spec,true,ValidationRunState.COMPLETED,Instant.EPOCH,Instant.EPOCH,new ValidationReportMetadata.Window(Instant.EPOCH,Instant.EPOCH),null,0,1,
