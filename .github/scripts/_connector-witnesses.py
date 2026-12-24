@@ -29,7 +29,7 @@ LEDGER = Path('e2e/target/witness-ledger.txt')
 TIERS = ('IN_PROCESS', 'REAL_PROCESS')
 LEDGERS = Path('e2e/target/witness-ledgers')
 MARKER = 'tapstate.published-case='
-JOIN_TARGET_MARKER = 'tapstate.join-target-sha256='
+SIGNED_JOIN_MARKER = 'tapstate.signed-join-sha256='
 JOIN_CLASS = 'io.tapstate.e2e.AStoppedPipelineLetsGoOfItsJoinStateIT'
 # These witnesses stop at publication or exercise the original unsigned path.
 NO_SIGNED_TARGET = {
@@ -37,10 +37,22 @@ NO_SIGNED_TARGET = {
     'aColdMemberRecomputesExistingOrdersAfterADimensionUpdate',
     'aJoinRefusesFractionalMySqlOffsetsAtPublication',
 }
-MYSQL_TARGET = {
-    'caseInsensitiveTargetKeepsDistinctSqlCounts',
-    'aSignedJoinConfirmsLocalDateTimesUsingTheDestinationOffset',
-    'aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision',
+# The Mongo-only cases use MySQL as a JDBC reference, without a MySQL connector registration.
+MONGO_ONLY_JOIN = {
+    'aSignedJoinPreservesTypedBinaryAcrossCurrentRowUpdates',
+    'aSignedJoinConfirmsProjectedTimestampsBeforeAck',
+    'aSignedJoinPreservesBinaryPayloadsAndTheirSubtypes',
+    'theMissingFactIsRetractedBeforeTheOriginalConsumerCanAcknowledge',
+    'aSignedJoinKeepsNestedObjectIdsDistinctFromTheirText',
+    'oneFactSettlesMoreThanOneCandidatePageBeforeAck',
+    'aCountedJoinRestoresTypesAbsentFromTheLookup',
+    'mongoSourceAndTargetMatchSqlAcrossAColdProcess',
+    'aCountedJoinIgnoresUnprojectedBinarySamples',
+    'aCountedJoinKeepsDistinctArrayShapes',
+    'appendBlocksEveryJoinTargetBeforeTheFirstWrite',
+    'aSignedJoinConfirmsNonFiniteDoubles',
+    'aSavedKeyRetractsOnlyTheMissingFactsResults',
+    'anEarlierKeyOnlyDeleteCannotRetractTheReplacement',
 }
 SRS_RELEASE_MONGO_MARKER = 'tapstate.srs-release-mongodb-sha256='
 SRS_UPGRADE_CLASS = 'io.tapstate.e2e.SrsPublishedCaptureUpgradeIT'
@@ -157,10 +169,10 @@ def strict_reports(root, selected, nightly, lock):
             if (srs or join) and locked is None:
                 entries, _ = connector_inputs.stage.read_lock(lock)
                 locked = {entry['id']: entry['sha256'] for entry in entries}
-            target = 'mysql' if method in MYSQL_TARGET else 'mongodb'
-            expected_target = [target + ':' + locked[target]] if join else []
-            shards.require(receipt_values(case, JOIN_TARGET_MARKER) == expected_target,
-                           'Join target connector identity differs: ' + name + '#' + case.attrib['name'])
+            ids = ['mongodb'] if method in MONGO_ONLY_JOIN else ['mongodb', 'mysql']
+            expected_inputs = [key + ':' + locked[key] for key in ids] if join else []
+            shards.require(sorted(receipt_values(case, SIGNED_JOIN_MARKER)) == expected_inputs,
+                           'Signed Join connector identity differs: ' + name + '#' + case.attrib['name'])
             expected = [locked['mongodb']] if srs else []
             shards.require(receipt_values(case, SRS_RELEASE_MONGO_MARKER) == expected,
                            'SRS release MongoDB connector identity differs: ' + name + '#' + method)

@@ -274,23 +274,24 @@ with tempfile.TemporaryDirectory() as tmp:
     selected['tests'].append({'class': join})
     def target(name):
         sha = next(row['sha256'] for row in json.loads(lock.read_text())['connectors'] if row['id'] == name)
-        return 'tapstate.join-target-sha256=' + name + ':' + sha
+        return 'tapstate.signed-join-sha256=' + name + ':' + sha
     mongo = target('mongodb')
     mysql = target('mysql')
     def join_cases(first, second, generic=None):
-        write_cases(join, [('twoUpsertTargetsShareOneConfirmedChange', first),
+        write_cases(join, [('aSignedJoinPreservesTypedBinaryAcrossCurrentRowUpdates(BinaryShape)[1]', first),
                            ('aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision(boolean)[1]', second),
                            ('aColdMemberRecomputesExistingOrdersAfterADimensionUpdate(Path)', generic)])
-    join_cases(mongo, mysql)
+    pair = mysql + '\n' + mongo
+    join_cases(mongo, pair)
     witness['strict_reports'](root, selected, 'feature', lock)
-    for invalid in [(None, mysql), (mongo, mongo), (mongo + '\n' + mongo, mysql),
-                    (mongo, mysql, mongo), (mongo, 'tapstate.join-target-sha256=mysql:' + '0' * 64)]:
+    for invalid in [(None, pair), (mongo, mongo), (mongo, mysql), (mongo + '\n' + mongo, pair),
+                    (mongo, pair, mongo), (mongo, pair.replace(digest, '0' * 64))]:
         join_cases(*invalid)
         try:
             witness['strict_reports'](root, selected, 'feature', lock)
         except ValueError as failure:
-            assert 'Join target connector identity differs' in str(failure)
+            assert 'Signed Join connector identity differs' in str(failure)
         else:
-            raise AssertionError('admitted incorrect Join target evidence')
+            raise AssertionError('admitted incorrect signed Join evidence')
 print('connector-witnesses smoke: deferrals, Join and SRS inputs, XML preservation and adverse admission/run scenarios passed')
 PY

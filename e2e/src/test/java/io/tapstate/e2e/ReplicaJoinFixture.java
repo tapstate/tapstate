@@ -75,19 +75,13 @@ final class ReplicaJoinFixture implements AutoCloseable {
                 """.formatted(io.tapstate.core.common.JsonWriter.write(relationalTarget));
     }
 
-    // A source and destination with the same id share one registration.
-    private void registerJoinConnectors(String source) throws Exception {
-        String target = relationalTarget == null ? "mongodb" : "mysql";
-        if (!source.equals(target)) control.registerConnector(source, ConnectorJars.bytesFor(source));
-        control.registerConnector(target, ConnectorJars.joinTargetBytes(target));
-    }
-
     private void prepare(String query, boolean selected, String output) throws Exception {
         sql = query;
         try (var setup = InProcessServer.startPrepared(storage, List.of(trust))) {
             control = new ControlPlane(setup.baseUrl());
             storage.loginAndAwaitBusiness(control);
-            registerJoinConnectors("mysql");
+            control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
+            control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
             control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql), "join_output.tap.yml", destination()));
             control.discoverSchema("shop_db", "mysql", mysql);
             capture = (String) control.srsDetails("shop_db", "").get("capture");
@@ -150,7 +144,8 @@ final class ReplicaJoinFixture implements AutoCloseable {
         server = old;
         control = new ControlPlane(old.baseUrl());
         storage.loginAndAwaitBusiness(control);
-        registerJoinConnectors("mysql");
+        control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
+        control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
         control.apply(workspace(sql, ""));
         control.discoverSchema("shop_db", "mysql", mysql);
         capture = (String) control.srsDetails("shop_db", "").get("capture");
@@ -926,7 +921,8 @@ final class ReplicaJoinFixture implements AutoCloseable {
         execute(mysql, "CREATE TABLE customers (id INT PRIMARY KEY, code VARCHAR(16), hub INT, name VARCHAR(64))");
         copyFacts(reader.getDatabase(source).getCollection("orders"));
         launch();
-        registerJoinConnectors("mongodb");
+        control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
+        if (relationalTarget != null) control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
         sql = query;
         var definitions = new LinkedHashMap<>(workspace(sql, output));
         var sourceUri = SharedMongo.replicaSetUrl(source);

@@ -524,8 +524,8 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
             try (var server = InProcessServer.startPrepared(storage, java.util.List.of(trust))) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
-                control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
-                control.registerConnector("mongodb", ConnectorJars.joinTargetBytes("mongodb"));
+                control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
+                control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
                 execute(mysql, "ALTER TABLE customers ADD COLUMN match_id INT");
                 execute(mysql, "UPDATE customers SET match_id = IF(id = 3, 1, id)");
                 if (mixed || manual) {

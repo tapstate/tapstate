@@ -76,14 +76,14 @@ final class ConnectorJars {
         catch (IOException failure) { throw new UncheckedIOException("cannot read the managed Mongo connector at " + supplied, failure); }
     }
 
-    /** Use the verified release only for signed destinations. A local run can supply its own control. */
-    static byte[] joinTargetBytes(String id) throws IOException, NoSuchAlgorithmException {
+    /** Signed Join needs qualified capture images as well as a qualified destination. */
+    static byte[] signedJoinBytes(String id) throws IOException, NoSuchAlgorithmException {
         String release = System.getProperty("tapstate.test.cloud-release-dir",
                 System.getenv("TAPSTATE_TEST_CLOUD_RELEASE_DIR"));
         byte[] bytes = release == null ? bytesFor(id)
                 : Files.readAllBytes(Path.of(release, "connectors", id + "-connector.jar"));
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        System.out.println("tapstate.join-target-sha256=" + id + ":" + digest);
+        System.out.println("tapstate.signed-join-sha256=" + id + ":" + digest);
         return bytes;
     }
 
