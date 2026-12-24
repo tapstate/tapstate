@@ -234,27 +234,31 @@ If a record needs review, let replication catch up, pause writes if practical an
 run a full-column check from the validation task. Opening Data Health only reads
 saved results and monitoring data. It never starts a check or repairs a record.
 
-For a direct copy, distinguish two full-column results.
+For an eligible direct copy, **No differences observed** means a full-column
+check found no differences while Monitor saw no pipeline activity. Tapstate
+reads the two sides separately. Pipeline counters can miss direct writes to
+the target or late events. They cannot establish a shared snapshot, confirm
+a suspected difference or advance **Last verified**.
 
-- **No differences observed** means the values read from the source and view
-  matched. Tapstate reads each side separately. Even when Monitor detects no
-  pipeline activity, the comparison can miss direct writes to the target or
-  late events.
-- **Verified** requires independent confirmation that both sides were stable
-  over the same period. The check must cover the entire current definition.
-  All required records, fields and relationships must match, with no extra,
-  duplicate or unresolved records. **Verified as of** shows the end of that
-  confirmed period.
+Monitoring requires snapshot and CDC replication from one explicitly named
+table to one sync output. Use a single validation mapping with no operator.
+Pipelines with a view, transforms or push outputs are ineligible. After initial
+sync, the same execution must report unchanged input, output and CDC delivery
+counters with no pending writes from at least two seconds before the comparison
+until at least five seconds after it. Select the info icon beside
+**Monitoring period** to see the assumptions. Without monitoring evidence, a
+clean full-column check shows **No differences recorded**.
 
-Suppose the last confirmed match was at 09:00. A later check finishes at 10:00
-with **No differences observed**. **Last check** advances to 10:00 and
-**Last verified** stays at 09:00.
+**Verified** is reserved for reports that independently confirm both sides
+were stable over the same comparison period. A complete full-column check of
+the current mapping must match every row and field, with no missing, extra or
+duplicate rows. **Verified as of** shows the end of that confirmed period.
+The current runtime does not produce this confirmation.
 
-Select the info icon beside **Monitoring period** to see the assumptions.
-After initial sync, sampling must cover at least two seconds before the
-comparison and five seconds after it. The same execution must report unchanged
-input, output and CDC delivery counters with no pending writes. These samples
-alone cannot establish a shared snapshot or confirm a suspected difference.
+For example, suppose a retained report confirms a match at 09:00. A check
+at 10:00 has only Monitor evidence and shows **No differences observed**.
+**Last check** advances to 10:00. **Last verified** stays at 09:00 only while
+that report remains available in the task's 12 most recent full runs.
 
 Expand the four most recent reports to see up to twelve retained runs. Check the
 method, time and mapping before comparing runs. A new attempt may have an
