@@ -1144,6 +1144,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.ConcurrentRetainedStartupIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: A retained OP peer must admit business during a concurrent cluster history upgrade without a login."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.ControlPlaneAssemblyIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. assemblesAuthenticatedArtifactAndStructuredSourceFlowsOverTheSingletonStore, connectionTestIsWiredThroughToTheConnectorRegistryOverARealStore"
