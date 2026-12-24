@@ -1,0 +1,45 @@
+package io.tapstate.app;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.web.server.WebServer;
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.boot.web.server.servlet.context.ServletWebServerInitializedEvent;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class ImageHealthPortTest {
+    private record BoundServer(int port) implements WebServer {
+        @Override public int getPort() { return port; }
+        @Override public void start() {}
+        @Override public void stop() {}
+    }
+
+    @Test
+    void onlyTheMainListenerCanReplaceThePreviousPort(@TempDir Path directory) throws IOException {
+        Path stat = directory.resolve("stat");
+        Files.writeString(stat, "1 (java ) worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 456 20");
+        var publisher = new ImageHealthPort(directory, stat);
+        Path record = directory.resolve("health");
+        Files.writeString(record, "1 123 8080\n");
+        try (var main = new ServletWebServerApplicationContext();
+             var auxiliary = new ServletWebServerApplicationContext()) {
+            publisher.onApplicationEvent(new ServletWebServerInitializedEvent(new BoundServer(9090), main));
+            String expected = ProcessHandle.current().pid() + " 456 9090\n";
+            assertThat(Files.readString(record)).isEqualTo(expected);
+            assertThat(directory.resolve("health.new")).doesNotExist();
+
+            auxiliary.setServerNamespace("management");
+            var event = new ServletWebServerInitializedEvent(new BoundServer(9999), auxiliary);
+            publisher.onApplicationEvent(event);
+            assertThat(Files.readString(record)).isEqualTo(expected);
+            auxiliary.setServerNamespace(null);
+            auxiliary.setParent(main);
+            publisher.onApplicationEvent(event);
+            assertThat(Files.readString(record)).isEqualTo(expected);
+        }
+    }
+}

@@ -14,6 +14,7 @@ import org.springframework.boot.context.event.ApplicationPreparedEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
 import java.util.List;
 
 /**
@@ -73,6 +74,9 @@ public class Bootstrap {
             return;
         }
         SpringApplication app = new SpringApplication(Bootstrap.class);
+        if ("true".equals(System.getenv("TAPSTATE_OP_IMAGE"))) {
+            app.addListeners(new ImageHealthPort(Path.of("/run/tapstate"), Path.of("/proc/self/stat")));
+        }
         var exitStatus = new java.util.concurrent.atomic.AtomicInteger();
         app.addInitializers(context -> context.getBeanFactory().registerSingleton("singleMemberProcessExit",
                 (SingleMemberGuard.ProcessExit) () -> {

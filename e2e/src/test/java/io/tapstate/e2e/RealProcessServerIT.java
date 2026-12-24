@@ -40,6 +40,13 @@ class RealProcessServerIT {
     }
 
     @Test
+    void imageHealthFollowsTheMainListenerAcrossAPortChange() throws Exception {
+        var smoke = new ProcessBuilder("bash", "../deploy/docker/image-health-smoke.sh",
+                "--jar", RealProcessServer.bootJar().toString()).inheritIO().start();
+        assertThat(smoke.waitFor()).as("OP image liveness before and after restart").isZero();
+    }
+
+    @Test
     void launchesTheShippedJarAndServesTheSameSurfaceTheInProcessTierDoes() {
         try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.REAL_PROCESS.launch(storage)) {
             ControlPlane control = new ControlPlane(server.baseUrl());
