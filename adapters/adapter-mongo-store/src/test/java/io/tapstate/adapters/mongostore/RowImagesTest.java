@@ -61,6 +61,29 @@ class RowImagesTest {
     }
 
     @Test
+    void omitOnlyNullCarrierDescriptionsAndReadOlderExplicitNulls() {
+        String type = "__tapstate_typeDescription";
+        String temporal = "__tapstate_temporalDescription";
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        var text = new ConvertedValue("v", "varchar", "TapStringValue", "", null);
+        var time = new ConvertedValue(42L, null, "FutureKind", null, "");
+        var user = new Document(type, null).append(temporal, "");
+        Map<String, Object> row = Map.of("qty", narrow, "array", List.of(text), "object", Map.of("t", time),
+                "user", user, "untyped", new ConvertedValue("v", null, null, "descriptor", null));
+        var document = RowImages.toDocument(row);
+        assertThat(document.get("qty", Document.class)).doesNotContainKeys(type, temporal);
+        assertThat(document.getList("array", Document.class).getFirst()).containsEntry(type, "").doesNotContainKey(temporal);
+        assertThat(document.get("object", Document.class).get("t", Document.class))
+                .containsEntry(temporal, "").doesNotContainKey(type);
+        assertThat(document.get("user")).isEqualTo(user);
+        assertThat(overTheWire(row)).isEqualTo(row);
+
+        var legacy = new Document("__tapstate_carried", 25L).append("__tapstate_valueKind", "Int32")
+                .append(type, null).append(temporal, null);
+        assertThat(RowImages.toRow(new Document("qty", legacy))).containsEntry("qty", narrow);
+    }
+
+    @Test
     void distinctNestedMapKeysSurviveTheStoredRowImage() {
         Map<Object, Object> nested = new LinkedHashMap<>();
         nested.put(7, "number-key");

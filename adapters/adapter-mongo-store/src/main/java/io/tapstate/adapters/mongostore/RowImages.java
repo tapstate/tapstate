@@ -88,7 +88,11 @@ final class RowImages {
             }
             if (carrier.valueKind() != null) {
                 held.append(VALUE_KIND, carrier.valueKind());
+            }
+            if (carrier.typeDescription() != null) {
                 held.append(TYPE_DESCRIPTION, carrier.typeDescription());
+            }
+            if (carrier.temporalDescription() != null) {
                 held.append(TEMPORAL_DESCRIPTION, carrier.temporalDescription());
             }
             return held;

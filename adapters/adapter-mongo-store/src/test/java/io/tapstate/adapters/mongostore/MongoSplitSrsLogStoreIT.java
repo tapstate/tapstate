@@ -95,13 +95,18 @@ class MongoSplitSrsLogStoreIT {
     void eventsAndBoundsStaySeparateAndRetainPortableRowsAfterRestartAndFullTrim() {
         withCache(f -> {
             var row = Map.<String, Object>of("amount", new ConvertedValue(new BigDecimal("123.4500"), "DECIMAL128"),
-                    "bytes", new Bytes((byte) 0, new byte[]{1, 2, 3}));
+                    "bytes", new Bytes((byte) 0, new byte[]{1, 2, 3}),
+                    "qty", new ConvertedValue(25L, null, "Int32", null, null));
             var record = new SrsLogRecord("offset-1", Op.INSERT, 1, null, row, 3, f.fence(), 7);
             f.log().storeAll(RING, 10, List.of(record, record));
             assertThat(f.log().load(RING, 10)).contains(record);
             assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isEqualTo(2);
             assertThat(SystemCollections.SRS_EVENTS.on(f.database()).find().into(new ArrayList<>()))
-                    .allSatisfy(event -> assertThat(event.get("_id")).isInstanceOf(Document.class));
+                    .allSatisfy(event -> {
+                        assertThat(event.get("_id")).isInstanceOf(Document.class);
+                        assertThat(event.get("after", Document.class).get("qty", Document.class))
+                                .doesNotContainKeys("__tapstate_typeDescription", "__tapstate_temporalDescription");
+                    });
             assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().first().get("_id")).isInstanceOf(String.class);
             f.log().trim(RING, 100, f.fence());
             assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isZero();
