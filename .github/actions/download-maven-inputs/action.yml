@@ -14,6 +14,9 @@ inputs:
     description: Immutable artifact ID, when supplied by the preparation job
     required: false
     default: ''
+  same-run-first-attempt:
+    description: Use the Actions artifact service with a required immutable ID on attempt one
+    default: 'false'
 outputs:
   artifact-id:
     description: Matched artifact ID from the original run
@@ -28,10 +31,17 @@ runs:
         GH_TOKEN: ${{ github.token }}
         ORIGINAL_ID: ${{ inputs.artifact-id }}
         ARTIFACT_NAME: ${{ inputs.name }}
+        SAME_RUN_FIRST_ATTEMPT: ${{ inputs.same-run-first-attempt }}
       run: |
         set -euo pipefail
         id="$ORIGINAL_ID"
-        if [[ -z "$id" ]]; then
+        if [[ "$SAME_RUN_FIRST_ATTEMPT" == true ]]; then
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 || -z "$id" ]]; then
+            echo "::error::The same-run Maven download requires an immutable artifact ID from attempt one."
+            exit 1
+          fi
+          echo "Sealed Maven input transport: same-run Actions artifact service"
+        elif [[ -z "$id" ]]; then
           id="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
             -f name="$ARTIFACT_NAME" --jq '.artifacts[] | select(.expired == false) | .id')"
         fi
@@ -43,7 +53,7 @@ runs:
     - uses: actions/download-artifact@v4
       with:
         artifact-ids: ${{ steps.identity.outputs.id }}
-        github-token: ${{ inputs.release-seed != 'native-m2' && github.token || '' }}
+        github-token: ${{ inputs.same-run-first-attempt != 'true' && inputs.release-seed != 'native-m2' && github.token || '' }}
         run-id: ${{ github.run_id }}
         merge-multiple: true
         path: ${{ runner.temp }}/connector-maven/run
