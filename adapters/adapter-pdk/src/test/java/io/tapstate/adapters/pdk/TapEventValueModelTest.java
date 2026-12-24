@@ -101,15 +101,15 @@ class TapEventValueModelTest {
     void theNarrowerIntegralBoxesWidenTheSameWay() {
         Envelope env = insert(row("small", (short) 7, "tiny", (byte) 3));
 
-        assertThat(env.after().get("small")).isEqualTo(7L);
-        assertThat(env.after().get("tiny")).isEqualTo(3L);
+        assertThat(ConvertedValue.unwrap(env.after().get("small"))).isEqualTo(7L);
+        assertThat(ConvertedValue.unwrap(env.after().get("tiny"))).isEqualTo(3L);
     }
 
     @Test
     void aFloatArrivesAsTheDoubleItsTypeSaysItIs() {
         Envelope env = insert(row("rate", 1.5f));
 
-        assertThat(env.after().get("rate"))
+        assertThat(ConvertedValue.unwrap(env.after().get("rate")))
                 .as("a binary floating point column is one width in the namespace, as integers are")
                 .isEqualTo(1.5d)
                 .isInstanceOf(Double.class);
@@ -119,7 +119,7 @@ class TapEventValueModelTest {
     void aBigIntegerInsideTheRangeArrivesAsTheSixtyFourBitInteger() {
         Envelope env = insert(row("big", BigInteger.valueOf(Long.MAX_VALUE)));
 
-        assertThat(env.after().get("big")).isEqualTo(Long.MAX_VALUE);
+        assertThat(ConvertedValue.unwrap(env.after().get("big"))).isEqualTo(Long.MAX_VALUE);
     }
 
     @Test

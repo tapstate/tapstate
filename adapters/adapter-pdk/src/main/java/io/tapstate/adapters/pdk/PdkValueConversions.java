@@ -9,6 +9,7 @@ import io.tapdata.entity.schema.value.*;
 import io.tapdata.entity.utils.JsonParser;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -22,7 +23,6 @@ import java.util.function.Supplier;
 
 /** Runs the PDK conversion contract while keeping its objects inside the adapter. */
 final class PdkValueConversions {
-    static final String INT32 = "Int32";
     private static final Map<Integer, java.util.function.IntFunction<DateTime>> TIME_ORIGINS = timeOrigins();
     private static final Map<String, Supplier<TapValue<?, ?>>> VALUES = Map.ofEntries(
             Map.entry("TapArrayValue", TapArrayValue::new), Map.entry("TapBinaryValue", TapBinaryValue::new),
@@ -88,10 +88,7 @@ final class PdkValueConversions {
         if (value instanceof Collection<?> collection) {
             return carryList(collection, original, schemaPath, context);
         }
-        // Only a source box proves physical width. Expressions and keys still read a Long.
-        if (value instanceof Integer number) {
-            return new ConvertedValue(number.longValue(), null, INT32, null, null);
-        }
+        if (value instanceof Number number) return SourceNumbers.carry(number);
         return portableScalar(value);
     }
 
@@ -136,7 +133,7 @@ final class PdkValueConversions {
             return new Bytes(bytes.getType(), bytes.getValue());
         }
         // A connector-converted scalar already has its own carrier and reverse codec.
-        if (payload instanceof Integer number) return number.longValue();
+        if (payload instanceof Number number) return SourceNumbers.logical(number);
         return carry(payload, original, path, schemaPath, context);
     }
 
@@ -174,15 +171,6 @@ final class PdkValueConversions {
     }
 
     private static Object portableScalar(Object value) {
-        if (value instanceof Short || value instanceof Byte) {
-            return ((Number) value).longValue();
-        }
-        if (value instanceof Float number) {
-            return number.doubleValue();
-        }
-        if (value instanceof java.math.BigInteger number && number.bitLength() < Long.SIZE) {
-            return number.longValue();
-        }
         if (value instanceof java.time.ZonedDateTime time) {
             return time.toInstant();
         }
@@ -264,9 +252,7 @@ final class PdkValueConversions {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static Object restoreCarrier(ConvertedValue carrier,
             java.util.function.Function<ConvertedValue, Object> legacy) {
-        if (INT32.equals(carrier.valueKind())) {
-            return Math.toIntExact((Long) carrier.value());
-        }
+        if (SourceNumbers.marked(carrier)) return SourceNumbers.restore(carrier);
         if (carrier.valueKind() == null) {
             return legacy.apply(carrier);
         }

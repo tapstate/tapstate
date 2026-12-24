@@ -12,10 +12,10 @@ public final class DocumentIdentity {
     /** A BSON document's field order is part of its identity, including documents nested inside it. */
     public static boolean same(Object before, Object after) {
         if (before == after) return true;
-        if (before instanceof ConvertedValue left && "Int32".equals(left.valueKind())) {
+        if (before instanceof ConvertedValue left && SourceNumbers.marked(left)) {
             before = left.value();
         }
-        if (after instanceof ConvertedValue right && "Int32".equals(right.valueKind())) {
+        if (after instanceof ConvertedValue right && SourceNumbers.marked(right)) {
             after = right.value();
         }
         if (before instanceof Map<?, ?> left && after instanceof Map<?, ?> right) {

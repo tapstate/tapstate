@@ -8,6 +8,7 @@ import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import java.time.Instant;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,7 +39,7 @@ final class MongoIdentityKeys {
         String kind = carrier == null ? null : carrier.valueKind();
         if (value instanceof Instant instant) return instant(plan, carrier, instant);
         if (carrier != null && carrier.temporalDescription() != null) throw unsupported(plan);
-        if (value instanceof Long number && (kindMatches(kind, "TapNumberValue") || PdkValueConversions.INT32.equals(kind))) {
+        if (value instanceof Long number && (kindMatches(kind, "TapNumberValue") || carrier != null && SourceNumbers.marked(carrier))) {
             return Map.of("$numberLong", number.toString());
         }
         if (value instanceof Boolean bool && kindMatches(kind, "TapBooleanValue")) return bool;
@@ -128,8 +129,8 @@ final class MongoIdentityKeys {
             return objectId ? driverInstance("org.bson.types.ObjectId", encoded) && text.equals(encoded.toString())
                     : encoded instanceof String && text.equals(encoded);
         }
-        if (carried instanceof ConvertedValue carrier && PdkValueConversions.INT32.equals(carrier.valueKind())) {
-            return encoded instanceof Integer number && portable.equals(number.longValue());
+        if (carried instanceof ConvertedValue carrier && SourceNumbers.marked(carrier)) {
+            return SourceNumbers.restore(carrier).equals(encoded);
         }
         if (portable instanceof Long || portable instanceof Boolean) return portable.equals(encoded);
         if (portable instanceof Instant instant) {

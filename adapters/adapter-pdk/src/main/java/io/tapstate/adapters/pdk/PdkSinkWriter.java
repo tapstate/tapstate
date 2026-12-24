@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.spi.sink.internal.DocumentIdentity;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -1089,10 +1090,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private static Object normalizeKeyComponent(Object value) {
-        if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
-            return ((Number) value).longValue();
-        }
-        return value;
+        return value instanceof Number number ? SourceNumbers.logical(number) : value;
     }
 
     private static Set<String> removedAbsentFromAfter(Envelope row, Map<String, Object> after) {
