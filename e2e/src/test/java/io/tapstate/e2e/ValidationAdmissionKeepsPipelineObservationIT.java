@@ -351,9 +351,12 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                             .append("blockConnection", true).append("blockTimeMS", 6000)));
             admin.runCommand(new Document("waitForFailPoint", "failCommand")
                     .append("timesEntered", ((Number) gate.get("count")).longValue() + 1).append("maxTimeMS", 45000));
-            var task = Await.answered("the original scheduled count to obtain admission", Duration.ofSeconds(35), () ->
+            var task = Await.answered("admission and the first scheduled start observation", Duration.ofSeconds(35), () ->
                     Optional.of(request(http, endpoint, token, path, null))
-                            .filter(row -> "2".equals(row.get("nextStartSequence"))));
+                            .filter(row -> "2".equals(row.get("nextStartSequence"))
+                                    && row.get("scheduleObservation") instanceof Map<?, ?> scheduled
+                                    && "START_REQUESTED".equals(scheduled.get("state"))
+                                    && "1".equals(scheduled.get("sequence"))));
             @SuppressWarnings("unchecked")
             var observation = (Map<String, Object>) task.get("scheduleObservation");
             assertThat(observation).containsEntry("state", "START_REQUESTED").containsEntry("sequence", "1");
