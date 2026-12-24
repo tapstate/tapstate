@@ -27,6 +27,10 @@ FEISHU_RATE_LIMIT_CODES = {11232, 99991400}
 MAX_WEBHOOK_REPLY_BYTES = 32 * 1024
 
 
+class GroupWebhookRateLimited(ValueError):
+    """The webhook confirmed rejection of this HTTP 429 request."""
+
+
 def result(lane, run, batch_id, sha, conclusion):
     return {'status': 'completed', 'lane': lane, 'batch_id': batch_id,
             'run_id': run, 'attempt': 1, 'tested_sha': sha, 'conclusion': conclusion}
@@ -245,15 +249,18 @@ def webhook_code(response):
 def post_group(request):
     try:
         with urlopen(request, timeout=20) as response:
-            return webhook_code(response)
+            return webhook_code(response), None
     except HTTPError as error:
         with error:
             if error.code != 429:
                 raise
-            code = webhook_code(error)
+            try:
+                code = webhook_code(error)
+            except (HTTPException, OSError, ValueError) as parse_error:
+                raise parse_error from error
             if code not in FEISHU_RATE_LIMIT_CODES:
                 raise
-            return code
+            return code, error.code
 
 
 def claim_transport(repo, key, digest, sha):
@@ -315,10 +322,11 @@ def send_group(repo, message, sha, webhook):
         return canonical
     if not claim_transport(repo, key, digest, sha):
         return canonical
-    code = post_group(request)
+    code, http_status = post_group(request)
     if code != 0:
         batch.publish(repo, key + '-rejected', {'text_sha256': digest, 'code': code}, sha)
-        raise ValueError(f'Feishu rejected the scheduled Basic group webhook: {code}')
+        rejection = GroupWebhookRateLimited if http_status == 429 else ValueError
+        raise rejection(f'Feishu rejected the scheduled Basic group webhook: {code}')
     # A webhook response has no message identifier; confirm delivery from the group's inbox.
     batch.publish(repo, key + '-accepted', {'text_sha256': digest}, sha)
     batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
@@ -419,8 +427,12 @@ def reconcile_group(repo, event, webhook, destinations, now):
         except (HTTPException, OSError, ValueError, subprocess.SubprocessError) as error:
             run_id = message['results']['basic']['run_id'] if message is not None else None
             diagnostic = type(error).__name__
-            if isinstance(error, HTTPError) and type(error.code) is int and 100 <= error.code <= 599:
-                diagnostic += f' (HTTP {error.code})'
+            http_status = 429 if isinstance(error, GroupWebhookRateLimited) else None
+            http_error = error if isinstance(error, HTTPError) else error.__cause__
+            if isinstance(http_error, HTTPError):
+                http_status = http_error.code
+            if type(http_status) is int and 100 <= http_status <= 599:
+                diagnostic += f' (HTTP {http_status})'
             failures.append((slot, run_id, diagnostic))
     if failures:
         report_group_failures(repo, failures)

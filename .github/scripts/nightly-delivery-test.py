@@ -369,7 +369,7 @@ class TransportTest(DeliveryFixture):
                 error = HTTPError('https://example.test/webhook', status, 'Rate limit',
                                   response.headers, response) if status == 429 else None
                 with patch.object(notifier, 'urlopen', return_value=response, side_effect=error):
-                    self.assertEqual(code, notifier.post_group(object()))
+                    self.assertEqual((code, status if status == 429 else None), notifier.post_group(object()))
 
     def test_only_the_matching_transport_claim_may_post_after_losing_a_write_response(self):
         group = self.planned()[0]
@@ -605,6 +605,52 @@ class TransportTest(DeliveryFixture):
                 self.assertNotIn('unused-webhook', diagnostic)
             self.assertEqual(messages, [call.args[1] for call in send.call_args_list])
             self.assertEqual(3, send.call_count)
+
+    def test_reconciliation_preserves_rate_limit_status_and_retry_authority(self):
+        group = self.planned()[0]
+        slot, sha = group['batch_id'], self.context['tested_sha']
+        marker = f"nightly-control/delivery/{group['key']}"
+        secret = 'fixture-private-transport-detail'
+        webhook = f'https://example.test/{secret}'
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+
+        for body, missing, reject_code in ((b'{"code":11232}', 0, 11232),
+                                           (b'{"code":99991400}', 0, 99991400),
+                                           (b'<html>fixture-private-transport-detail</html>', 0, None),
+                                           (b'{"code":11232}', 10, None)):
+            with self.subTest(body=body, missing=missing), tempfile.TemporaryDirectory() as directory:
+                records = {notifier.batch.START_REF: ({'first_slot': slot}, sha)}
+                wire = self.wire_reply(429, body, missing=missing)
+                refusal = HTTPError(webhook, 429, secret, wire.headers, wire)
+                summary = Path(directory) / 'job-summary.md'
+                output = io.StringIO()
+                with patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                        patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))), \
+                        patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                        patch.object(notifier, 'exhausted_group_message', return_value=group), \
+                        patch.object(notifier, 'urlopen',
+                                     side_effect=[refusal, io.StringIO('{"code":0}')]) as request, \
+                        redirect_stdout(output):
+                    with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
+                        notifier.reconcile_group('o/r', {'repository': {}}, webhook, self.destinations, now)
+                    request.assert_called_once()
+                    rejected = records.get(marker + '-rejected')
+                    self.assertNotIn(marker + '-accepted', records)
+                    if reject_code is None:
+                        self.assertIsNone(rejected)
+                        with self.assertRaisesRegex(ValueError, 'unresolved'):
+                            notifier.send_group('o/r', group, sha, webhook)
+                        request.assert_called_once()
+                    else:
+                        self.assertEqual(({'text_sha256': group['text_sha256'], 'code': reject_code}, sha), rejected)
+                        self.assertEqual(group, notifier.send_group('o/r', group, sha, webhook))
+                        self.assertEqual(2, request.call_count)
+                        self.assertIn(marker + '-retry-2-accepted', records)
+                for diagnostic in (output.getvalue(), summary.read_text()):
+                    self.assertIn('(HTTP 429)', diagnostic)
+                    self.assertNotIn(secret, diagnostic)
 
     def test_receipt_listing_failure_preserves_accepted_dates(self):
         slot, sha = self.context['batch_id'], self.context['tested_sha']
