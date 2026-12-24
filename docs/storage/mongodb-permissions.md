@@ -6,9 +6,9 @@ target: https://tapstate.dev/docs/storage/mongodb-permissions
 
 # MongoDB privileges for three-layer storage
 
-These tables cover one Cluster on a MongoDB replica set. **Required** includes
+These tables cover one Cluster on a MongoDB replica set. **&#x2705; Required** includes
 every action needed by a supported storage operation, even one used only during
-recovery, maintenance, inspection or live viewing. **Not required** means the
+recovery, maintenance, inspection or live viewing. **&#x274C; Not required** means the
 account needs no separate grant for that action. Each database is dedicated to
 one layer. Database scope covers its non-system collections, including new ones.
 The grants distinguish the Cluster account from the offline history operator.
@@ -16,38 +16,38 @@ The grants distinguish the Cluster account from the offline history operator.
 ## CONFIG · Configuration
 
 | MongoDB action | Grant | Resource and reason |
-| --- | --- | --- |
-| `find` | Required | Database. Read identities, definitions, keys and recovery plans. |
-| `insert` | Required | Database. Initialize the installation and persist new resources. |
-| `update` | Required | Database. Commit revisions, bindings and recovery transitions. |
-| `remove` | Required | Database. Delete resources and retire their configuration records. |
-| `listCollections` | Required | Database. Inspect existing namespaces and collection options. |
-| `listIndexes` | Required | Database. Check actual index keys and options. |
-| `createIndex` | Required | Database. Prepare indexes during installation and upgrades. |
-| `changeStream` | Required | Only `pipeline_drafts`, `sources` and `pipelines`. Refresh draft models on committed changes. |
-| `createCollection` | Not required | The insert grant authorizes creating ordinary collections. |
-| `collMod`, `collStats`, `indexStats`, `dbStats` | Not required | Configuration inspection reads collection and index definitions. |
-| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | Not required | Configuration cleanup operates on records. |
-| `killCursors` | Not required | The account closes its own cursors. |
+| --- | :---: | --- |
+| `find` | &#x2705; | Database. Read identities, definitions, keys and recovery plans. |
+| `insert` | &#x2705; | Database. Initialize the installation and persist new resources. |
+| `update` | &#x2705; | Database. Commit revisions, bindings and recovery transitions. |
+| `remove` | &#x2705; | Database. Delete resources and retire their configuration records. |
+| `listCollections` | &#x2705; | Database. Inspect existing namespaces and collection options. |
+| `listIndexes` | &#x2705; | Database. Check actual index keys and options. |
+| `createIndex` | &#x2705; | Database. Prepare indexes during installation and upgrades. |
+| `changeStream` | &#x2705; | Only `pipeline_drafts`, `sources` and `pipelines`. Refresh draft models on committed changes. |
+| `createCollection` | &#x274C; | The insert grant authorizes creating ordinary collections. |
+| `collMod`, `collStats`, `indexStats`, `dbStats` | &#x274C; | Configuration inspection reads collection and index definitions. |
+| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | &#x274C; | Configuration cleanup operates on records. |
+| `killCursors` | &#x274C; | The account closes its own cursors. |
 
 ## CACHE · Durable cache
 
 | MongoDB action | Cluster account | Offline operator | Resource and reason |
-| --- | --- | --- | --- |
-| `find` | Required | Not required | Database. Read sessions, checkpoints, models and replay data. |
-| `insert` | Required | Not required | Database. Prepare collections and append state and events. |
-| `update` | Required | Not required | Database. Advance leases, checkpoints and recovery state. |
-| `remove` | Required | Not required | Database. Retire state and prune replay data. |
-| `listCollections` | Required | Not required | Database. Check initial emptiness and inspect managed collections. |
-| `listIndexes` | Required | Not required | Database. Check keys, options and retention. |
-| `createIndex` | Required | Not required | Database. Prepare runtime indexes, including those added during upgrades. |
-| `changeStream` | Required | Not required | Only `source_schemas`. Refresh draft models after source discovery publishes a generation. |
-| `collStats` | Required | Not required | Only `srs_events`. Report record count and size in shared log details. |
-| `collMod` | Not required | Required | Only `pipeline_rate_history`. Change its TTL index while all members are stopped. |
-| `createCollection` | Not required | Not required | The insert grant covers ordinary collections, including the preflight probe. |
-| `indexStats`, `dbStats` | Not required | Not required | Cache inspection reads declared index definitions and event collection statistics. |
-| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | Not required | Not required | Recovery prepares missing collections and retires records. |
-| `killCursors` | Not required | Not required | The account closes its own cursors. |
+| --- | :---: | :---: | --- |
+| `find` | &#x2705; | &#x274C; | Database. Read sessions, checkpoints, models and replay data. |
+| `insert` | &#x2705; | &#x274C; | Database. Prepare collections and append state and events. |
+| `update` | &#x2705; | &#x274C; | Database. Advance leases, checkpoints and recovery state. |
+| `remove` | &#x2705; | &#x274C; | Database. Retire state and prune replay data. |
+| `listCollections` | &#x2705; | &#x274C; | Database. Check initial emptiness and inspect managed collections. |
+| `listIndexes` | &#x2705; | &#x274C; | Database. Check keys, options and retention. |
+| `createIndex` | &#x2705; | &#x274C; | Database. Prepare runtime indexes, including those added during upgrades. |
+| `changeStream` | &#x2705; | &#x274C; | Only `source_schemas`. Refresh draft models after source discovery publishes a generation. |
+| `collStats` | &#x2705; | &#x274C; | Only `srs_events`. Report record count and size in shared log details. |
+| `collMod` | &#x274C; | &#x2705; | Only `pipeline_rate_history`. Change its TTL index while all members are stopped. |
+| `createCollection` | &#x274C; | &#x274C; | The insert grant covers ordinary collections, including the preflight probe. |
+| `indexStats`, `dbStats` | &#x274C; | &#x274C; | Cache inspection reads declared index definitions and event collection statistics. |
+| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | &#x274C; | &#x274C; | Recovery prepares missing collections and retires records. |
+| `killCursors` | &#x274C; | &#x274C; | The account closes its own cursors. |
 
 Keep the offline credential outside the Cluster. Changing an expiry on a live
 collection can permanently remove history. Before any restart, including after
@@ -63,29 +63,29 @@ statistics and history TTL remain in the bound CACHE database.
 ## VIEW · Application data (MASTER)
 
 | MongoDB action | Grant | Resource and reason |
-| --- | --- | --- |
-| `find` | Required | Database. Read target rows, check existing rows and follow changes. |
-| `insert` | Required | Database. Materialize new rows and create ordinary target collections. |
-| `update` | Required | Database. Apply upserts and incremental changes. |
-| `remove` | Required | Database. Propagate deletes and clear rows before a full reload. |
-| `listCollections` | Required | Database. Resolve target collections and inspect options. |
-| `listIndexes` | Required | Database. Check write keys and existing indexes. |
-| `createIndex` | Required | Database. Create target key indexes. |
-| `collStats` | Required | Database. Read collection statistics and verify target key metadata. |
-| `indexStats` | Required | Database. Inspect the primary index in the exact-copy fallback. |
-| `changeStream` | Required | Database. Live follow opens a database stream before filtering for the selected collection. |
-| `collMod` | Required | Database. Enable change stream images on target collections with a connector that prepares images. |
-| `createCollection` | Not required | The insert grant authorizes ordinary collection creation. |
-| `dbStats`, `killCursors` | Not required | The target uses collection statistics and closes its own cursors. |
-| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | Not required | Clearing a target removes documents and preserves collections and indexes. |
+| --- | :---: | --- |
+| `find` | &#x2705; | Database. Read target rows, check existing rows and follow changes. |
+| `insert` | &#x2705; | Database. Materialize new rows and create ordinary target collections. |
+| `update` | &#x2705; | Database. Apply upserts and incremental changes. |
+| `remove` | &#x2705; | Database. Propagate deletes and clear rows before a full reload. |
+| `listCollections` | &#x2705; | Database. Resolve target collections and inspect options. |
+| `listIndexes` | &#x2705; | Database. Check write keys and existing indexes. |
+| `createIndex` | &#x2705; | Database. Create target key indexes. |
+| `collStats` | &#x2705; | Database. Read collection statistics and verify target key metadata. |
+| `indexStats` | &#x2705; | Database. Inspect the primary index in the exact-copy fallback. |
+| `changeStream` | &#x2705; | Database. Live follow opens a database stream before filtering for the selected collection. |
+| `collMod` | &#x2705; | Database. Enable change stream images on target collections with a connector that prepares images. |
+| `createCollection` | &#x274C; | The insert grant authorizes ordinary collection creation. |
+| `dbStats`, `killCursors` | &#x274C; | The target uses collection statistics and closes its own cursors. |
+| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | &#x274C; | Clearing a target removes documents and preserves collections and indexes. |
 
 ## System resources and Cloud provisioning
 
 | MongoDB privilege | CONFIG | CACHE | VIEW |
-| --- | --- | --- | --- |
-| Direct `find` on `local.oplog.rs` or other system database data | Not required | Not required | Not required |
-| Unrestricted `listDatabases`, `serverStatus`, `inprog`, `killAnySession` | Not required | Not required | Not required |
-| Cluster-wide monitoring, catalog access and user administration | Not required | Not required | Not required |
+| --- | :---: | :---: | :---: |
+| Direct `find` on `local.oplog.rs` or other system database data | &#x274C; | &#x274C; | &#x274C; |
+| Unrestricted `listDatabases`, `serverStatus`, `inprog`, `killAnySession` | &#x274C; | &#x274C; | &#x274C; |
+| Cluster-wide monitoring, catalog access and user administration | &#x274C; | &#x274C; | &#x274C; |
 
 MongoDB serves [Change Streams](https://www.mongodb.com/docs/manual/changestreams/#access-control)
 using the oplog. The client needs `find` and `changeStream` on the watched
@@ -102,11 +102,11 @@ Check the resulting model, writes and live updates. Do not give the storage
 account system database access to silence these warnings.
 
 | Who provisions the storage account | CONFIG grants | CACHE grants | VIEW grants |
-| --- | --- | --- | --- |
-| OP installation owner | Required | Required | Required |
-| Cloud Control for hosted storage | Required | Required | Required |
-| Cloud Control for customer-managed storage | Required | Not required | Not required |
-| Customer for customer-managed Cloud storage | Not required | Required | Required |
+| --- | :---: | :---: | :---: |
+| OP installation owner | &#x2705; | &#x2705; | &#x2705; |
+| Cloud Control for hosted storage | &#x2705; | &#x2705; | &#x2705; |
+| Cloud Control for customer-managed storage | &#x2705; | &#x274C; | &#x274C; |
+| Customer for customer-managed Cloud storage | &#x274C; | &#x2705; | &#x2705; |
 
 Cloud Control supplies the CONFIG identity separately. For hosted storage,
 apply the CACHE and VIEW grants to the final database names chosen at setup.
