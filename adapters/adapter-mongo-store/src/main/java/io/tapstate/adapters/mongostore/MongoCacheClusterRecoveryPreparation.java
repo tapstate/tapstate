@@ -273,6 +273,11 @@ final class MongoCacheClusterRecoveryPreparation {
 
     static boolean published(Document schema) { return schema != null && Integer.valueOf(VERSION).equals(schema.get(VERSION_FIELD)); }
 
+    static boolean hasUpgradeJournal(Document schema, CacheBusinessScope scope) {
+        if (schema == null || !schema.containsKey(MARKER)) return false;
+        return requireMarker(schema, scope, published(schema) ? READY : PREPARING).containsKey("sourceVersion");
+    }
+
     static boolean hasPublishedLegacyOrigin(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {
         var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
         return published(schema) && requireMarker(schema, scope, READY).containsKey("sourceVersion");

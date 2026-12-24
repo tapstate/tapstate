@@ -30,6 +30,9 @@ class StorageRootActivationAuthorizationTest {
         final MockedStatic<MongoCacheDomain> caches = mockStatic(MongoCacheDomain.class);
         final StorageRoot root;
         Fixture() {
+            when(configuration.users()).thenReturn(mock(UserStore.class));
+            when(configuration.clusterIdentity()).thenReturn(mock(ClusterIdentityStore.class));
+            when(cache.sessions(PREPARATION.authScope())).thenReturn(mock(SessionStore.class));
             when(configuration.bindings()).thenReturn(bindings);
             when(configuration.setupStates()).thenReturn(states);
             when(configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
@@ -50,6 +53,37 @@ class StorageRootActivationAuthorizationTest {
             var bound = root.runtime().loadBound().orElseThrow(); bound.verifyAuthentication(); return bound;
         }
         @Override public void close() { try { root.close(); } finally { caches.close(); } }
+    }
+
+    @Test void retainedStartupRechecksEveryControlBeforeAssemblyAfterAnUpgradeFence() {
+        try (var f = new Fixture()) {
+            var scope = PREPARATION.businessScope();
+            var business = mock(StorageRuntime.Business.class);
+            when(business.available()).thenReturn(true);
+            when(f.cache.hasClusterUpgradeJournal(scope)).thenReturn(true);
+            doThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
+                    .doNothing().when(f.cache).prepareSrsReplicaControls(eq(scope), any());
+            f.root.loadExisting(bound -> {
+                var order = inOrder(f.cache);
+                order.verify(f.cache).hasClusterUpgradeJournal(scope);
+                order.verify(f.cache).prepareSrsLogManagement(eq(scope), any());
+                order.verify(f.cache).prepareSrsReplicaControls(eq(scope), any());
+                order.verify(f.cache).prepareJoinResults(eq(scope), any());
+                return business;
+            });
+            verify(business).start();
+            assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);
+        }
+    }
+
+    @Test void retainedStartupWithoutAnUpgradeJournalDoesNotBypassAFence() {
+        try (var f = new Fixture()) {
+            doThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
+                    .when(f.cache).prepareJoinResults(any(), any());
+            f.root.loadExisting(bound -> { throw new AssertionError("Unexpected business assembly"); });
+            verify(f.cache).hasClusterUpgradeJournal(PREPARATION.businessScope());
+            assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.AUTH_READY);
+        }
     }
 
     @Test void onlyTheOriginalUnreadyInstallationCanAuthorizeAnActivationRetry() {

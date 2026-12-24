@@ -625,10 +625,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** Only a scoped legacy history upgrade can defer startup checks until the recovery opener. */
     public boolean hasClusterUpgradeJournal(CacheBusinessScope expected) {
         businessActive();
-        var schema = clusterRecoverySchema();
-        if (schema == null || !schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)) return false;
-        String phase = MongoCacheClusterRecoveryPreparation.published(schema) ? "READY" : "PREPARING";
-        return MongoCacheClusterRecoveryPreparation.requireMarker(schema, expected, phase).containsKey("sourceVersion");
+        return MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(clusterRecoverySchema(), expected);
     }
 
     private Document clusterRecoverySchema() {

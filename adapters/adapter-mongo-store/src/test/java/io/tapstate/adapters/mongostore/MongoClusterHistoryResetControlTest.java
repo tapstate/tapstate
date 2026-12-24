@@ -29,6 +29,25 @@ class MongoClusterHistoryResetControlTest {
     private static final CachePreparation ORIGINAL = new CachePreparation("initial", scope(OLD, 1));
     private static final CachePreparation TARGET = new CachePreparation(RESET, scope(REPLACEMENT, 2));
 
+    @Test void onlyAnUpgradeForTheSameCacheCanDeferStartupChecks() {
+        var scope = ORIGINAL.businessScope();
+        var schema = new Document("installedVersion", 3).append("phase", "READY");
+        assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(null, scope)).isFalse();
+        assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope)).isFalse();
+        var marker = MongoCacheClusterRecoveryPreparation.resetMarker(scope, RESET, 1L);
+        schema.append(MongoCacheClusterRecoveryPreparation.MARKER, marker);
+        assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope)).isFalse();
+
+        marker.remove("origin");
+        marker.append("sourceVersion", 2);
+        assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope)).isTrue();
+        schema.append("installedVersion", 2).append("phase", "PREPARING");
+        marker.append("phase", "PREPARING");
+        assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope)).isTrue();
+        assertThatThrownBy(() -> MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, TARGET.businessScope()))
+                .isInstanceOf(TapstateException.class);
+    }
+
     @Test void allocationAndCompletionRequireTheirOwnAuthenticationPhase() {
         var allocated = state(Step.AUTH_ALLOCATED, 0L, 3L, TARGET);
         var complete = state(Step.COMPLETE, 0L, 3L, TARGET);

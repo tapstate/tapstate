@@ -561,6 +561,24 @@ final class StorageRoot implements AutoCloseable {
         original.cache().prepareJoinResults(original.preparation().businessScope(), original::requireActive);
     }
 
+    private static Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> prepareForAssembly(
+            StorageRuntime.Bound original, Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> assembly,
+            boolean initial) {
+        try {
+            prepareBusinessControls(original);
+            return assembly;
+        } catch (TapstateException failure) {
+            if (initial || failure.code() != IoError.CACHE_BUSINESS_FENCED
+                    || !original.cache().hasClusterUpgradeJournal(original.preparation().businessScope())) throw failure;
+            // A peer may have committed PREPARING between controls. The recovery opener must
+            // finish that journal before we recheck all controls and admit business.
+            return bound -> {
+                prepareBusinessControls(bound);
+                return assembly.apply(bound);
+            };
+        }
+    }
+
     private void startInitialBusiness(StorageRuntime.Bound original,
             Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> assembly) {
         startInitialBusiness(original, assembly, false);
@@ -578,19 +596,7 @@ final class StorageRoot implements AutoCloseable {
             runtime.requireConfiguration().requireValidationHandoffOnAdmission();
             runtime.requireConfiguration().prepareSrsReplicaSettings();
             boolean initial = awaitInitialReadiness || initialSourceTestPending;
-            try {
-                prepareBusinessControls(original);
-            } catch (TapstateException failure) {
-                if (initial || failure.code() != IoError.CACHE_BUSINESS_FENCED
-                        || !original.cache().hasClusterUpgradeJournal(original.preparation().businessScope())) throw failure;
-                // A peer may have committed PREPARING between any two controls. Let the existing
-                // opener validate and finish that journal, then require every control before assembly.
-                var delegate = assembly;
-                assembly = bound -> {
-                    prepareBusinessControls(bound);
-                    return delegate.apply(bound);
-                };
-            }
+            assembly = prepareForAssembly(original, assembly, initial);
             if (initial) runtime.startInitialBusiness(original, assembly);
             else runtime.startBusiness(original, assembly);
             if (tracked) {
