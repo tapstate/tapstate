@@ -121,6 +121,31 @@ class CopySourceValueWriterTest {
     }
 
     @Test
+    void rawNumberMarkersKeepNestedWidthsAndRespectCustomConversions() {
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (value, type) -> new TapRawValue(((DriverNumber) value).value()));
+        var wide = BigInteger.ONE.shiftLeft(63);
+        var input = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "explicit", new TapRawValue((short) 25), "custom", new DriverNumber((short) 25),
+                "nested", List.of(new TapRawValue(1), new DriverNumber(wide))));
+        var row = TapEventCodec.decodeChange(input, source, Map.of());
+        // An older reader recursively unwraps unknown kinds, but its TapRawValue path
+        // would expose a nested carrier as the connector's native value.
+        var explicit = (io.tapstate.core.event.ConvertedValue) row.after().get("explicit");
+        assertThat(explicit.valueKind()).isEqualTo("RawNumber");
+        var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, raw ->
+                raw.getValue().getClass().getSimpleName() + ":" + raw.getValue());
+        assertThat(((TapInsertRecordEvent) TapEventCodec.encode(row, target)).getAfter())
+                .containsEntry("explicit", "Short:25").containsEntry("custom", "Long:25")
+                .containsEntry("nested", List.of("Integer:1", "BigDecimal:" + wide));
+        var invalid = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "nested", List.of(new DriverNumber(BigInteger.TEN.pow(34).add(BigInteger.ONE)))));
+        assertThatThrownBy(() -> TapEventCodec.decodeSnapshotRow(invalid, source, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT));
+    }
+
+    @Test
     void aWideIntegerInALaterRowPreventsTheEntireWrite(@TempDir Path directory) {
         var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
         var invalid = Envelope.insert(2L, "orders", Map.of("nested", List.of(BigInteger.TEN.pow(34).add(BigInteger.ONE))), null);

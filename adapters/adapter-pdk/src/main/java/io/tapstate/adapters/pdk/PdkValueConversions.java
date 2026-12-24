@@ -121,10 +121,18 @@ final class PdkValueConversions {
         Object originalPayload = original instanceof TapValue<?, ?> previous ? payloadValue(previous) : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
         boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
-        Object portable = (rawBox || exact) && payload instanceof Number number ? SourceNumbers.carry(number)
+        boolean rawWideInteger = tap instanceof TapRawValue && payload instanceof java.math.BigInteger integer
+                && integer.bitLength() >= Long.SIZE;
+        Object portable = (rawBox || rawWideInteger || exact) && payload instanceof Number number
+                ? SourceNumbers.carry(number)
                 : portablePayload(payload, originalPayload, path, schemaPath, context);
         String kind = exact ? EXACT_NUMBER : CANONICAL_KINDS.get(tap.getClass());
         if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
+        // Older readers recursively unwrap unknown kinds. Their TapRawValue path would
+        // otherwise hand the inner physical-number carrier to a connector as a raw object.
+        if (tap instanceof TapRawValue && portable instanceof ConvertedValue inner && SourceNumbers.marked(inner)) {
+            kind = "RawNumber";
+        }
         // The PDK flattens array indexes when finding fields. An element must not inherit
         // the container's declared database type when the schema cannot name the element.
         TapField field = positionalElement(schemaPath) ? null
@@ -298,7 +306,11 @@ final class PdkValueConversions {
             return legacy.apply(carrier);
         }
         boolean exact = EXACT_NUMBER.equals(carrier.valueKind());
-        Supplier<TapValue<?, ?>> factory = exact ? TapNumberValue::new : VALUES.get(carrier.valueKind());
+        Supplier<TapValue<?, ?>> factory = switch (carrier.valueKind()) {
+            case EXACT_NUMBER -> TapNumberValue::new;
+            case "RawNumber" -> TapRawValue::new;
+            default -> VALUES.get(carrier.valueKind());
+        };
         if (factory == null) {
             Object time = switch (carrier.valueKind()) {
                 case "ZonedDateTime" -> ((Instant) carrier.value()).atZone(ZoneId.of(carrier.typeDescription()));
