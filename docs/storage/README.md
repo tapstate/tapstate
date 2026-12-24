@@ -29,11 +29,9 @@ separate deployments; their credentials and trust settings are independent. A st
 `mongod` is insufficient. Give each Cluster its own databases and credentials. The old platform
 `_operator` and `_views` databases are not required by a three-layer Cloud installation.
 
-Grant the storage accounts the read, write, collection and index operations needed on their
-named databases. A MongoDB `readWrite` role on each assigned database is the starting point;
-custom roles must pass the actual connection tests. Do not grant access to unrelated databases
-to bypass a failed test. A source connector may need additional source-specific permissions;
-a successful storage test does not certify that source's CDC prerequisites.
+Use the [MongoDB privilege tables and OP shell commands](mongodb-permissions.md)
+to provision the three databases. Setup probes do not exercise all runtime and
+maintenance operations. A separate source connector has its own CDC requirements.
 
 Database addresses, DNS and firewall rules must work **from every Cluster member**, not just
 from the browser or an administrator's laptop. Keep credentials out of command-line URIs,
@@ -86,7 +84,7 @@ its own ID; the default application target keeps its system-managed identity.
 ### Optional shared SRS evidence
 
 A node joining a retained CACHE prepares the optional `srs_cdc_capabilities` collection and its range index in the background.
-The CACHE account needs permission to create collections and indexes for this upgrade. Fresh CACHE initialization prepares both.
+The CACHE account uses `insert` to authorize ordinary collection creation and `createIndex` to build the index. Fresh CACHE initialization prepares both.
 Until preparation succeeds, a reader can continue with unknown capability coverage when its previous grant is absent or safely disabled.
 A later reader can record newly covered intervals. Preparation does not reconstruct evidence for earlier events.
 
