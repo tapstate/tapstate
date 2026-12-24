@@ -68,7 +68,7 @@ public final class MongoCachePipelineRunProgressStore {
             if (progress == null) return new Update(false, null);
             if (progress.unchanged() && attempt == null) return new Update(true, null);
             var checkpoint = access.state(session, true);
-            boolean running = attempt != null && StateJson.parse(checkpoint.getString("stateJson")) == PipelineState.RUNNING;
+            boolean running = canConfirmStartup(checkpoint, attempt);
             Instant first = running ? MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt) : null;
             boolean needsProof = running && first == null;
             if (progress.unchanged() && !needsProof) {
@@ -83,6 +83,10 @@ public final class MongoCachePipelineRunProgressStore {
             }
             return new Update(true, first);
         });
+    }
+
+    private static boolean canConfirmStartup(Document checkpoint, PipelineRunAttempt attempt) {
+        return attempt != null && StateJson.parse(checkpoint.getString("stateJson")) == PipelineState.RUNNING;
     }
 
     private record ProgressChange(PipelineRunProgress next, Document binding, boolean unchanged) {}

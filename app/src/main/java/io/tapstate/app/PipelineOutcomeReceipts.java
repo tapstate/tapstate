@@ -37,7 +37,7 @@ final class PipelineOutcomeReceipts {
 
     void terminal(PipelineIntentScope scope, String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.terminal(event, epoch, at, parameters);
+        if (history != null) history.recordTerminal(event, epoch, at, parameters);
     }
 
     void start(PipelineIntentScope scope, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
@@ -137,7 +137,7 @@ final class PipelineOutcomeReceipts {
             for (var occurrence : tasks.values()) offer(occurrence, now);
         }
 
-        void terminal(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
+        void recordTerminal(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
             Occurrence captured;
             synchronized (this) {
                 if (terminal != null && terminal.epoch > epoch) return;
