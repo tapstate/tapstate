@@ -179,7 +179,15 @@ public final class SrsReplicaBatch {
         var previous = key(rows.identity(before, Reason.UPDATE_OLD_KEY_MISSING));
         if (!requested.containsKey(previous) || present.containsKey(previous) || scanExits.containsKey(previous)) return;
         if (op == Op.DELETE) {
-            scanExits.put(previous, new ScanExit(sequence, Map.of()));
+            var deletedOwner = new LinkedHashMap<String, Object>();
+            for (String field : rows.sourceKey()) {
+                if (before.get(field) == null) {
+                    scanExits.put(previous, ScanExit.UNPROVEN);
+                    return;
+                }
+                deletedOwner.put(field, before.get(field));
+            }
+            scanExits.put(previous, new ScanExit(sequence, deletedOwner));
             return;
         }
         var next = rows.identity(after, Reason.UPDATE_AFTER_INCOMPLETE);

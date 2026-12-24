@@ -414,6 +414,10 @@ class NativeSrsReplicaCoordinatorTest {
         var stored = f.target.rows().snapshot(Envelope.read(1, TABLE, scanned, null)).after();
         when(f.controls.precedingRows(eq(scan), anyList())).thenAnswer(call ->
                 ((List<?>) call.getArgument(1)).contains(H8) ? List.of(stored) : List.of());
+        return scanTail(f, item, last);
+    }
+
+    private static String scanTail(Replay f, SrsItem item, long last) {
         var ring = SrsRingbuffer.ringName(CHAIN, TABLE);
         when(f.log.readBatch(eq(ring), anyLong(), anyInt())).thenAnswer(call -> {
             long first = call.getArgument(1);
@@ -422,7 +426,7 @@ class NativeSrsReplicaCoordinatorTest {
             assertThat(first + count - 1).isLessThanOrEqualTo(last);
             var records = new java.util.LinkedHashMap<Long, SrsLogRecord>();
             for (long i = first; i < first + count; i++) {
-                records.put(i, i == last ? new SrsLogRecord(null, Op.UPDATE, 1, item.before(), item.after(), 1, null, 1, item.rowDelta())
+                records.put(i, i == last ? new SrsLogRecord(null, item.op(), 1, item.before(), item.after(), 1, null, 1, item.rowDelta())
                         : new SrsLogRecord(null, Op.INSERT, 1, null, Map.of("patient", "P2", "hospital", "H" + i), 1, null, 1));
             }
             return new SrsLogBatch(new SrsLogBounds(last, -1), records);
@@ -487,6 +491,31 @@ class NativeSrsReplicaCoordinatorTest {
                     IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
         }
         verify(f.log, times((distance - 1 + 127) / 128)).readBatch(eq(ring), anyLong(), anyInt());
+        verify(f.controls, never()).replace(any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1,9", "130,9", "1,8", "130,8"})
+    void aScannedDeletionCannotCoverAnUpdateOfADifferentSourceOwner(int distance, int owner) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("patient", "other"));
+        long last = distance + 1L;
+        var scan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, last, 0, HOME);
+        var patch = change(1, Op.UPDATE, Map.of("patient", "P1", "hospital", "H7", "other", owner),
+                Map.of("note", "changed"));
+        var deleted = change(last, Op.DELETE, Map.of("patient", "P1", "hospital", "H7", "other", 9), null);
+        scanTail(f, deleted.item(), last);
+        var events = distance == 1 ? List.of(patch, deleted) : List.of(patch);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        if (owner == 9) {
+            var writes = f.table.replayBatch(scan, input, f.target.rows(), true, events);
+            assertThat(writes).hasSize(events.size());
+            assertThat(writes.getFirst()).isEmpty();
+            if (distance == 1) assertThat(writes.getLast()).extracting(Envelope::op).containsExactly(Op.DELETE);
+        } else {
+            rejected(() -> f.table.replayBatch(scan, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        }
         verify(f.controls, never()).replace(any(), any());
     }
 
