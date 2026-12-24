@@ -297,6 +297,22 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
                 .containsEntry("name", "name-" + (CHANGES - 1));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"0,6", "10000,2"})
+    void sharedMembershipUsesTheSameSendWindow(long window, int expected) {
+        var items = new Embed("item", Map.of("order_id", "account"), EmbedAs.ARRAY, "items",
+                List.of("item_id"), null, null, null);
+        var nest = new TransformBody.Nest(null, null,
+                new NestRoot("order", List.of("order_id"), null, null, List.of(items)));
+        var topology = NestTopology.compile("p", "order_doc", nest, tables()::get);
+        assertThat(topology.requiresMembership()).isTrue();
+        var settings = NestSettings.defaults().withSendWindow(topology.assembler().mapName(), window);
+        member.getJet().newJob(job(settings, nest)).join();
+        assertThat(WRITTEN).hasSize(expected);
+        assertThat(WRITTEN.getFirst().after()).containsEntry("name", "name-0");
+        assertThat(WRITTEN.getLast().after()).containsEntry("name", "name-" + (CHANGES - 1));
+    }
+
     @Test
     void anAppendRootCannotStartEvenWithAnExplicitWindow() {
         var settings = NestSettings.defaults().withSendWindow(documentNamespace(false), LONGER_THAN_THE_RUN);
@@ -333,10 +349,15 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
 
     /** Six changes to one order, each its own drain, with no items ever arriving. */
     private static DAG job(NestSettings settings, boolean append) {
+        return job(settings, body(append));
+    }
+
+    private static DAG job(NestSettings settings, TransformBody.Nest nest) {
         List<Map<String, Object>> orders = new ArrayList<>();
         for (int i = 0; i < CHANGES; i++) {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("order_id", 1);
+            row.put("account", 7);
             row.put("name", "name-" + i);
             orders.add(row);
         }
@@ -344,7 +365,7 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
         Map<String, FromRef> aliases = new LinkedHashMap<>();
         aliases.put("order", FromRef.literal("orders"));
         aliases.put("item", FromRef.literal("order_items"));
-        Step step = Step.inline("order_doc", FromClause.aliases(aliases), body(append), null);
+        Step step = Step.inline("order_doc", FromClause.aliases(aliases), nest, null);
 
         PipelineResource pipeline = new PipelineResource("p", null,
                 List.of(SourceRef.bare("orders"), SourceRef.bare("order_items")),

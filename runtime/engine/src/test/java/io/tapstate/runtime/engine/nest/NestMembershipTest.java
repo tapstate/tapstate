@@ -168,6 +168,11 @@ class NestMembershipTest {
     }
 
     private static NestRelations readers(Map<String, Map<String, Object>> current, List<String> calls, boolean ahead) {
+        return readers(TREE, current, calls, ahead);
+    }
+
+    private static NestRelations readers(NestTopology tree, Map<String, Map<String, Object>> current,
+            List<String> calls, boolean ahead) {
         var bindings = new LinkedHashMap<String, NestBinding.RowSource>();
         Map.of("cases", List.of("hospital", "case"), "patients", List.of("id"),
                 "payments", List.of("physical")).forEach((alias, key) -> bindings.put(alias, new NestBinding.RowSource() {
@@ -184,7 +189,7 @@ class NestMembershipTest {
                 return Map.of(identity, row);
             }
         }));
-        return new NestRelations(TREE, bindings);
+        return new NestRelations(tree, bindings);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -817,6 +822,55 @@ class NestMembershipTest {
                 .containsExactlyInAnyOrder(List.of(1, 2), List.of(2, 2));
         var move = Envelope.update(4, "payments", next.after(), payment(11, 16, 8), null).withOrder(at(44));
         assertThat(feed(open(), move)).hasSize(4);
+    }
+
+    @Test void aSelfJoinOnlyReleasesTheInsertOnItsLastOutput() throws Exception {
+        var colleagues = keyed(embed("employees", "team", "team", EmbedAs.ARRAY, "colleagues", null), List.of("id"));
+        var tree = NestTopology.compile("p", "doc", nest("employees", List.of("id"), colleagues),
+                alias -> new NestTable(alias, List.of("id")));
+        var step = new NestMembership(tree, rows, links, NestSettings.defaults(), lookup -> new HeapNestStore<>());
+        var assembler = new AssemblerProcessor(tree.assembler(), tree.slots(), assemblies, "doc");
+        assembler.init(output, new TestProcessorContext());
+        deliver(step, assembler, output, read("employees", row("id", 1, "team", "A")));
+        var change = Envelope.insert(1, "employees", row("id", 2, "team", "A"), null)
+                .withPosition(new ChainPosition(at(101), "insert"));
+        var writes = deliver(step, assembler, output, change);
+        assertThat(writes).hasSize(2);
+        assertThat(writes.getFirst().positions()).doesNotContainValue(change.position());
+        assertThat(writes.getLast().positions()).containsAllEntriesOf(change.positions());
+    }
+
+    @Test void aDeclaredKeyWithoutSourceIdentityNeedsPhysicalOwnerChecks() {
+        var tree = NestTopology.compile("p", "doc",
+                nest("cases", List.of("case"),
+                        keyed(embed("payments", "number", "case", EmbedAs.ARRAY, "payments", null),
+                                List.of("payment"))),
+                alias -> new NestTable(alias, alias.equals("payments") ? List.of() : List.of("case")));
+        assertThat(tree.requiresMembership()).isTrue();
+    }
+
+    @Test void manualReplicaKeysProveOwnershipAcrossTuplesAndRestarts() {
+        var tree = NestTopology.compile("p", "doc",
+                nest("cases", List.of("hospital", "case"),
+                        keyed(embed("payments", "number", "case", EmbedAs.ARRAY, "payments", null),
+                                List.of("payment"))),
+                alias -> new NestTable(alias, alias.equals("payments") ? List.of() : List.of("hospital", "case")));
+        var relations = readers(tree, Map.of(), new ArrayList<>(), false);
+        java.util.function.Supplier<NestMembership> create = () -> new NestMembership(tree, rows, links,
+                NestSettings.defaults(), lookup -> new HeapNestStore<>()).withRelations(relations);
+        var first = read("payments", payment(11, 10, 7));
+        var other = read("payments", payment(12, 10, 8));
+        var step = create.get();
+        feed(step, first);
+        feed(step, first);
+        var saved = new LinkedHashMap<>(rows.data);
+        var registered = new LinkedHashMap<>(links.data);
+        for (var attempt : List.of(step, create.get())) {
+            assertThatThrownBy(() -> feed(attempt, other)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(NestError.ROW_KEY_COLLISION));
+            assertThat(rows.data).containsExactlyEntriesOf(saved);
+            assertThat(links.data).containsExactlyEntriesOf(registered);
+        }
     }
 
     @Test void provenCollisionAcrossTuplesStopsBeforeOverwriteAndDeleteAllowsReuse() {

@@ -108,8 +108,11 @@ final class NestMembership {
 
     private List<Object> owner(NestStream stream, Map<String, Object> image) {
         var source = topology.sources().get(stream.alias());
-        if (source == null || source.fields().isEmpty() || image == null) return List.of();
-        var id = NestKeys.valuesOf(image, source.fields(), root.mapName());
+        if (image == null) return List.of();
+        var fields = source == null ? List.<String>of() : source.fields();
+        if (fields.isEmpty() && relations != null) fields = relations.replicaKey(stream.alias());
+        if (fields.isEmpty()) return List.of();
+        var id = NestKeys.valuesOf(image, fields, root.mapName());
         return id.contains(null) ? List.of() : id;
     }
 
@@ -253,9 +256,11 @@ final class NestMembership {
         var current = row(stream, key(stream, event.after()));
         if (!live(current)) return true;
         for (var edge : edges) {
-            var next = tuple(edge, event.after(), true);
-            if (next != null && (!next.equals(tuple(edge, current.relation(), true))
-                    || !next.equals(tuple(edge, event.before(), true)))) return true;
+            var fields = List.copyOf(edge.relation().on().values());
+            var next = NestKeys.valuesOf(event.after(), fields, root.mapName());
+            if (tuple(edge, event.after(), true) != null
+                    && (!next.equals(NestKeys.valuesOf(current.relation(), fields, root.mapName()))
+                    || event.before() == null || !next.equals(NestKeys.valuesOf(event.before(), fields, root.mapName())))) return true;
         }
         return false;
     }
@@ -285,8 +290,11 @@ final class NestMembership {
             for (var edge : children.getOrDefault(stream.pathId(), List.of())) register(edge, true, change);
         }
         // Look ahead by root key only. A blocked handoff must not materialize the next document.
+        // A direct root event carries the committable position. For a self-join, send
+        // the other roots as nonfinal touches before delivering that event.
+        var direct = changes.stream().filter(change -> change.stream().isRoot()).findFirst().orElse(null);
         Iterator<List<Object>> roots = expand(changes.iterator(), change -> {
-            if (change.stream().isRoot()) return List.of(change.key()).iterator();
+            if (change == direct) return Collections.emptyIterator();
             var keys = new LinkedHashSet<List<Object>>();
             keys.add(tuple(change.stream(), change.before(), false));
             keys.add(tuple(change.stream(), change.next().relation(), false));
@@ -298,12 +306,17 @@ final class NestMembership {
                         return List.of(route.key()).iterator();
                     }));
         });
-        boolean own = changes.stream().anyMatch(change -> change.stream().isRoot());
         return new Iterator<>() {
-            @Override public boolean hasNext() { return roots.hasNext(); }
+            private boolean pending = direct != null;
+
+            @Override public boolean hasNext() { return pending || roots.hasNext(); }
             @Override public Update next() {
+                if (pending && !roots.hasNext()) {
+                    pending = false;
+                    return build(direct.key(), true, true);
+                }
                 var key = roots.next();
-                return build(key, own, !roots.hasNext());
+                return build(key, false, !hasNext());
             }
         };
     }
@@ -365,7 +378,10 @@ final class NestMembership {
     // Canonical path per root instead of a growing set of all roots already handed off.
     private boolean firstRoute(Map<String, Object> rootImage, List<Change> changes, Change source, Route route) {
         for (var change : changes) {
-            if (change.stream().isRoot()) return false;
+            if (change.stream().isRoot()) {
+                if (change.key().equals(route.key())) return false;
+                continue;
+            }
             var path = new ArrayList<List<Object>>();
             if (find(rootImage, change, path)) return change == source && path.equals(route.parents());
         }

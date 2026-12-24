@@ -180,6 +180,136 @@ class RootStateBatchTest {
         });
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,16,3", "true,16,3", "true,1,33"})
+    void wideRootsAreIndependentOfTheNumberOfUpdatesInTheInbox(boolean combined, int roots, int mebibytes)
+            throws Exception {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var source = new java.util.LinkedHashMap<Integer, Map<String, Object>>();
+        var rootStore = new HeapNestStore<RootAssembly>();
+        var reads = new ArrayList<Integer>();
+        var readers = Map.<String, NestBinding.RowSource>of("orders", new NestBinding.RowSource() {
+            public Object scope() { return "orders"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                reads.add(selected.size());
+                var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                selected.forEach((key, fields) -> found.put(key, source.get(fields.get("id"))));
+                return found;
+            }
+        }, "items", new NestBinding.RowSource() {
+            public Object scope() { return "items"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                throw new AssertionError("the child update already carries its full row");
+            }
+        });
+        var relations = new NestRelations(tree, readers);
+        var wide = "x".repeat(mebibytes * 1024 * 1024);
+        for (int id = 1; id <= roots; id++) {
+            var fields = row("id", id, "note", wide);
+            source.put(id, fields);
+            var root = new RootAssembly();
+            root.applyRoot(fields, new SourceOrder(1, 0));
+            root.applyElement(new ElementRef(List.of("items"), null, List.of(id), null),
+                    row("id", id, "order_id", id, "amount", 0), new SourceOrder(1, 0), Map.of());
+            root.compact(relations);
+            rootStore.save(List.of(id), root);
+        }
+        var out = new TestOutbox(64);
+        var processor = new AssemblerProcessor(tree.assembler(), tree.slots(), rootStore, "doc")
+                .withRelations(relations);
+        processor.init(out, new TestProcessorContext());
+        var inbox = new TestInbox();
+        for (int id = 1; id <= roots; id++) {
+            inbox.add(Envelope.update(id, "items", row("id", id, "order_id", id, "amount", 0),
+                    row("id", id, "order_id", id, "amount", 1), null).withOrder(new SourceOrder(1, id)));
+            if (!combined) processor.process(1, inbox);
+        }
+        if (mebibytes > 32) {
+            assertThatThrownBy(() -> processor.process(1, inbox))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_TOO_LARGE));
+            assertThat(out.queue(0)).isEmpty();
+            return;
+        }
+        if (combined) processor.process(1, inbox);
+        assertThat(inbox).isEmpty();
+        if (combined) assertThat(reads).containsExactly(16, 8, 8);
+        else assertThat(reads).hasSize(16).allSatisfy(size -> assertThat(size).isOne());
+        assertThat(out.queue(0)).extracting(item -> ((Envelope) item).after().get("id"))
+                .containsExactlyElementsOf(java.util.stream.IntStream.rangeClosed(1, roots).boxed().toList());
+        assertThat(out.queue(0)).hasSize(roots).allSatisfy(item -> {
+            var document = ((Envelope) item).after();
+            assertThat(document).containsEntry("note", wide);
+            assertThat((List<?>) document.get("items")).singleElement().satisfies(child ->
+                    assertThat(((Map<?, ?>) child).get("amount")).isEqualTo(1));
+        });
+        for (int id = 1; id <= roots; id++) assertThat(new String(NestStateEncoding.encode(rootStore.load(List.of(id))),
+                java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("note", "amount", "xxxx");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void physicalHydrationPagesDeduplicateAndStopAtTheByteBudget(boolean wide) {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var calls = new ArrayList<Integer>();
+        var payload = "x".repeat(wide ? 3 * 1024 * 1024 : 3);
+        var reader = new NestBinding.RowSource() {
+            public Object scope() { return "orders"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                calls.add(selected.size());
+                var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                selected.forEach((key, fields) -> found.put(key, row("id", fields.get("id"), "note", payload)));
+                return found;
+            }
+        };
+        var batch = new NestRelations(tree, Map.of("orders", reader, "items", reader)).new Batch();
+        var delivered = new ArrayList<Map<String, Object>>();
+        for (int id = 1; id <= 33; id++) for (int copy = 0; copy < 2; copy++)
+            batch.add(List.of(), row("id", id), new SourceOrder(1, id), delivered::add);
+        assertThat(batch.resolveWithinBudget()).isEqualTo(!wide);
+        if (wide) {
+            assertThat(calls).containsExactly(16);
+            assertThat(delivered).isEmpty();
+        } else {
+            assertThat(calls).containsExactly(16, 16, 1);
+            assertThat(delivered).hasSize(66).allSatisfy(row -> assertThat(row).containsEntry("note", payload));
+        }
+    }
+
+    @Test void anOversizedHydrationBatchHasNoPartialDeliveryAcrossAliases() {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var reads = new ArrayList<String>();
+        var readers = new java.util.LinkedHashMap<String, NestBinding.RowSource>();
+        for (var alias : List.of("orders", "items")) readers.put(alias, new NestBinding.RowSource() {
+            public Object scope() { return alias; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                reads.add(alias);
+                return Map.of(List.of(1), row("id", 1, "order_id", 1, "note", "x".repeat(20 * 1024 * 1024)));
+            }
+        });
+        var batch = new NestRelations(tree, readers).new Batch();
+        var delivered = new ArrayList<Map<String, Object>>();
+        batch.add(List.of(), row("id", 1), new SourceOrder(1, 1), delivered::add);
+        batch.add(List.of("items"), row("id", 1, "order_id", 1), new SourceOrder(1, 1), delivered::add);
+        assertThat(batch.resolveWithinBudget()).isFalse();
+        assertThat(reads).containsExactly("orders", "items");
+        assertThat(delivered).isEmpty();
+    }
+
     @Test void aCompactGrandchildReplaysItsCommittedHistoryUnderAnUncompactedParent() {
         var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),
                 embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_id"),

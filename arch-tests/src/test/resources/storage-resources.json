@@ -1121,7 +1121,7 @@
         "Loss does not mint creation rights; isolate old writers and confirm source, model, target and scope before rebuilding.",
         "Each sparse missing-reference entry contains its stable slot path, lookup namespace and composite key, stored alongside the root emitted state.",
         "Snapshot completion is scoped to the source generation and all producers and lookup partitions; an old generation cannot settle a new load.",
-        "Only ordinary format 4 payloads may resume. Reserved binary target delete receipts retain their independent format. Incompatible cache detection does not alter the DSL, checkpoint or target."
+        "Only ordinary format 5 payloads may resume. Formats 3 and 4 require an explicit state reset and rebuild. Reserved binary target delete receipts retain their independent format. Incompatible cache detection does not alter the DSL, checkpoint or target."
       ]
     },
     "legacy-observation-retained-v2": {

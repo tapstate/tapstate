@@ -209,7 +209,7 @@ public final class NestDag {
         var incoming = Map.of(0, List.copyOf(carried));
         var processor = new NestVertexSupplier(root, topology, stores, binding.deadLetter(), nodeId,
                 outputStream, axes, incoming, binding.replayFloor(), settings, binding.clock(),
-                NestSendPolicy.everyChange(), topology.lookups(), binding.settleMissingReferencesOnComplete(),
+                sendPolicy(root, topology, settings), topology.lookups(), binding.settleMissingReferencesOnComplete(),
                 lookupSnapshots(topology, binding, frontier), replicas,
                 binding.compiledPlan().map(plan -> plan.steps().get(outputStream)).orElse(null));
         var assembler = width.sized(dag.newVertex(root.name(), width.metaSupplier(root.name(), processor, axes, incoming)));
@@ -586,21 +586,25 @@ public final class NestDag {
         }
     }
 
+    private static NestSendPolicy sendPolicy(NestVertex spec, NestTopology topology, NestSettings settings) {
+        // The window is named per namespace in the settings, which is where everything a deployment sets
+        // about a nest is named. A zero window must send every change, including
+        // changes arriving in the same drain.
+        long windowMillis = settings.sendWindowIn(spec.mapName());
+        return topology.foldingAllowed() && windowMillis > 0
+                ? NestSendPolicy.within(windowMillis)
+                : NestSendPolicy.everyChange();
+    }
+
     private static ProcessorSupplier processorsFor(NestVertex spec, NestTopology topology,
             NestBinding binding, String nodeId, String outputStream, NestFrontier frontier,
             Map<Integer, List<String>> chainsByOrdinal) {
         NestBinding.NestStores stores = binding.stores();
         NestDeadLetter deadLetter = binding.deadLetter();
         ChainAxes axes = frontier == null ? null : frontier.axes();
-        // The window is named per namespace in the settings, which is where everything a deployment sets
-        // about a nest is named. A zero window must send every change, including
-        // changes arriving in the same drain.
-        long windowMillis = binding.settings().sendWindowIn(spec.mapName());
-        NestSendPolicy sending = topology.foldingAllowed() && windowMillis > 0
-                ? NestSendPolicy.within(windowMillis)
-                : NestSendPolicy.everyChange();
         return new NestVertexSupplier(spec, topology, stores, deadLetter, nodeId, outputStream,
-                axes, chainsByOrdinal, binding.replayFloor(), binding.settings(), binding.clock(), sending,
+                axes, chainsByOrdinal, binding.replayFloor(), binding.settings(), binding.clock(),
+                sendPolicy(spec, topology, binding.settings()),
                 topology.lookups(), binding.settleMissingReferencesOnComplete(),
                 lookupSnapshots(topology, binding, frontier), replicaLookups(topology, binding),
                 binding.compiledPlan().map(plan -> plan.steps().get(outputStream)).orElse(null));

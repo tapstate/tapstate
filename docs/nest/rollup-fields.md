@@ -169,9 +169,9 @@ narrowed.
 | unknown | refused at apply: `TS0490032` | refused at apply |
 
 - `avg` is the only rounding, and its scale and rounding mode are part of its type.
-- The types come from discovery. A level read from a `map` or `union` step takes the types those steps
-  work out from their own inputs, so a signed amount computed per source table and merged into one level
-  sums exactly. A column nothing typed - an undiscovered source, a schemaless field, a computed decimal -
+- The types come from discovery. A level read from a replayable `map` step uses the types inferred
+  from its input. Each Nest alias must trace back to a single table. See
+  [combining movements from several tables](several-tables-one-array.md). A column nothing typed - an undiscovered source, a schemaless field, a computed decimal -
   cannot be summed or averaged; `count`, `min`, `max`, `first` and `last` still work on it.
 - A value whose type differs from its column's declared type (a double in a decimal column) stops the
   document with `TS0490034` rather than being coerced.

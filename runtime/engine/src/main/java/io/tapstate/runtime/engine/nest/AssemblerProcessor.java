@@ -102,11 +102,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private void loadRows(Collection<RootAssembly> roots) {
-        if (relations == null || roots.isEmpty()) return;
+        if (!loadRowsWithinBudget(roots)) throw new TapstateException(
+                io.tapstate.spi.store.IoError.DOCUMENT_TOO_LARGE, Map.of("id", vertex.mapName()), null);
+    }
+
+    private boolean loadRowsWithinBudget(Collection<RootAssembly> roots) {
+        if (relations == null || roots.isEmpty()) return true;
         relations.check();
         var batch = relations.new Batch();
         roots.forEach(root -> root.requestRows(batch));
-        batch.resolve();
+        return batch.resolveWithinBudget();
     }
 
     private NestSnapshotBatch prepared;
@@ -2599,8 +2604,19 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
-        if (relations != null) loadRows(touched.values().stream().map(document -> document.assembly).toList());
-        else if (replicaSnapshotRows != null) {
+        if (relations != null) {
+            if (!loadRowsWithinBudget(touched.values().stream().map(document -> document.assembly).toList())) {
+                if (touched.size() <= 1) throw new TapstateException(
+                        io.tapstate.spi.store.IoError.DOCUMENT_TOO_LARGE, Map.of("id", vertex.mapName()), null);
+                var first = new LinkedHashMap<Object, Touched>();
+                var rest = new LinkedHashMap<Object, Touched>();
+                int half = touched.size() / 2;
+                touched.forEach((key, document) -> (first.size() < half ? first : rest).put(key, document));
+                settleRoots(first, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+                settleRoots(rest, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+                return;
+            }
+        } else if (replicaSnapshotRows != null) {
             resolveChildren(touched.values().stream().map(document -> document.assembly).toList(), null, false);
         }
         Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null

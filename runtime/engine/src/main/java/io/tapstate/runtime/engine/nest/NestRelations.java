@@ -38,6 +38,10 @@ final class NestRelations {
         }
     }
 
+    List<String> replicaKey(String alias) {
+        return sources.get(alias).key();
+    }
+
     void check() {
         var checked = new LinkedHashSet<>();
         for (var reader : sources.values()) if (checked.add(reader.scope())) reader.check();
@@ -66,6 +70,7 @@ final class NestRelations {
 
     /** Coalesce physical reads before applying each alias's projection and membership test. */
     final class Batch {
+        private static final int READ_KEYS = 16;
         private final Map<Object, Group> groups = new LinkedHashMap<>();
         private long bytes;
 
@@ -92,14 +97,31 @@ final class NestRelations {
         }
 
         void resolve() {
+            if (!resolveWithinBudget())
+                throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", namespace), null);
+        }
+
+        boolean resolveWithinBudget() {
             for (var group : groups.values()) {
-                var found = group.reader.readPhysical(group.keys);
-                for (var row : found.values()) {
-                    bytes += PayloadBytes.ofRow(row);
-                    if (bytes > 32L * 1024 * 1024)
-                        throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", namespace), null);
+                group.found = new LinkedHashMap<>();
+                var keys = group.keys.entrySet().iterator();
+                while (keys.hasNext()) {
+                    var selected = new LinkedHashMap<Object, Map<String, Object>>();
+                    while (keys.hasNext() && selected.size() < READ_KEYS) {
+                        var key = keys.next();
+                        selected.put(key.getKey(), key.getValue());
+                    }
+                    var found = group.reader.readPhysical(selected);
+                    for (var row : found.values()) {
+                        bytes += PayloadBytes.ofRow(row);
+                        if (bytes > 32L * 1024 * 1024) return false;
+                    }
+                    group.found.putAll(found);
                 }
-                group.deliveries.forEach(deliver -> deliver.accept(found));
+            }
+            // No assembly sees a partial hydration when the caller must split independent roots.
+            for (var group : groups.values()) {
+                group.deliveries.forEach(deliver -> deliver.accept(group.found));
                 group.required.forEach((proof, order) -> {
                     if (!sources.get(proof.alias()).advancedBeyond(order))
                         throw NestStateEncoding.unreadable(namespace, "replica-row");
@@ -107,6 +129,7 @@ final class NestRelations {
                 group.missing.forEach(accept -> accept.accept(Map.of()));
             }
             groups.clear();
+            return true;
         }
     }
 
@@ -115,6 +138,7 @@ final class NestRelations {
     private static final class Group {
         final Map<Proof, SourceOrder> required = new LinkedHashMap<>();
         final List<Consumer<Map<String, Object>>> missing = new ArrayList<>();
+        Map<Object, Map<String, Object>> found;
         final NestBinding.RowSource reader;
         final Map<Object, Map<String, Object>> keys = new LinkedHashMap<>();
         final List<Consumer<Map<Object, Map<String, Object>>>> deliveries = new ArrayList<>();
