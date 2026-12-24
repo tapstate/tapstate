@@ -459,6 +459,8 @@ public class CsvConnector implements TapConnector {
      * tail that outlived its cancel would hold the connector's loader open behind it.
      */
     private void tail(TapConnectionContext context, List<String> tables, Object offset, StreamReadConsumer consumer) {
+        // Count the stream invocation even when it never produces a nonempty batch.
+        noteWitness(context, "tail_witness", "open", String.join(",", tables), 0);
         Map<String, Long> delivered = new LinkedHashMap<>();
         var connection = context.getConnectionConfig();
         boolean resumeOffsets = connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(RESUME_OFFSETS)));
@@ -1276,9 +1278,13 @@ public class CsvConnector implements TapConnector {
      * this connector is untouched.
      */
     private static void noteRead(TapConnectionContext context, String phase, String table, long value) {
+        noteWitness(context, READ_WITNESS, phase, table, value);
+    }
+
+    private static void noteWitness(TapConnectionContext context, String setting, String phase, String table, long value) {
         Object configured = context.getConnectionConfig() == null
                 ? null
-                : context.getConnectionConfig().getObject(READ_WITNESS);
+                : context.getConnectionConfig().getObject(setting);
         if (configured == null || String.valueOf(configured).isBlank()) {
             return;
         }
