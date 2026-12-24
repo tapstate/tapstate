@@ -285,7 +285,8 @@ def check(text):
     install, = (step for step in steps if '-DskipTests install' in step)
     run, = (step for step in steps if 'id: selected-tests\n' in step)
     other, = (step for step in steps if 'id: selected-tests-other\n' in step)
-    assert "timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}" in witness
+    assert "CONNECTOR_SHARD_TIMEOUT_MINUTES: &connector-shard-timeout ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}" in text
+    assert 'timeout-minutes: *connector-shard-timeout' in witness
     assert "        if: inputs.nightly-lane == 'feature'" in run.splitlines()
     assert "        if: inputs.nightly-lane != 'feature'" in other.splitlines()
     assert 'timeout-minutes:' not in run and 'timeout-minutes: 45\n' in other

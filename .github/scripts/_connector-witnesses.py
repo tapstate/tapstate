@@ -199,7 +199,7 @@ def feature_balance(root, plan):
                              seed=lambda test: 'example' in test)
     for worker, (tests, total) in zip(plan['shards'], groups):
         worker.update(tests=tests, estimated_seconds=round(total, 3), required_exec=shards.execs(tests))
-    # Includes preparation and report steps. Kept separate from the selection and deadline.
+    # Estimate the whole job, including preparation and reports. The workflow sets the enforced cap.
     plan['job_budget'] = dict(limit_seconds=120 * 60,
                               estimated_overhead_seconds=210, new_witness_seconds=180)
 

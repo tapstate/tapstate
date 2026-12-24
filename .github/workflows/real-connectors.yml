@@ -52,12 +52,14 @@ jobs:
           ref: ${{ inputs.source-sha }}
       - name: Plan active connector witnesses and record deferred acceptance
         id: plan
+        env:
+          CONNECTOR_SHARD_TIMEOUT_MINUTES: &connector-shard-timeout ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}
         run: |
           .github/scripts/connector-witnesses.sh plan ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
           # The active workflow owns the deadline, including when planning a historical checkout.
           if [[ "$NIGHTLY_LANE" == feature ]]; then
             plan="$RUNNER_TEMP/connector-shards.json"
-            jq --argjson limit_seconds "$((120 * 60))" '
+            jq --argjson limit_seconds "$((CONNECTOR_SHARD_TIMEOUT_MINUTES * 60))" '
               if .job_budget then
                 .job_budget |= (del(.target_seconds) | .limit_seconds = $limit_seconds)
               else . end
@@ -68,8 +70,8 @@ jobs:
             .job_budget as $budget | select($budget != null) | .shards[] |
             (.estimated_seconds + $budget.estimated_overhead_seconds | ceil) as $seconds |
             "- " + .id + ": " + ($seconds | tostring) + "s estimated whole job (" +
-            (if $seconds > $budget.limit_seconds then "over the 120-minute job cap"
-             else "within the 120-minute job cap" end) + ")"
+            (if $seconds > $budget.limit_seconds then "over" else "within" end) +
+            " the " + ($budget.limit_seconds / 60 | tostring) + "-minute job cap)"
           ' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
           echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
           echo "matrix=$(jq -c '{shard: [.shards[].id]}' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
@@ -271,7 +273,7 @@ jobs:
       actions: read
     needs: [connector-plan, connector-jars]
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}
+    timeout-minutes: *connector-shard-timeout
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.connector-plan.outputs.matrix) }}
