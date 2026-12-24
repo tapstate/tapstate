@@ -54,6 +54,29 @@ MONGO_ONLY_JOIN = {
     'aSavedKeyRetractsOnlyTheMissingFactsResults',
     'anEarlierKeyOnlyDeleteCannotRetractTheReplacement',
 }
+PAIRED_JOIN = {
+    'signedReplicaSnapshotSettlesEveryOccurrenceBeforePublishingEitherInput',
+    'interruptedReplicaSnapshotReconcilesAnAbsentFactBeforeAck',
+    'interruptedSnapshotReplacesAReinsertedFactBeforeAck',
+    'twoUpsertTargetsShareOneConfirmedChange',
+    'anExplicitProjectedKeyOnTheOnlyDestinationIsAppliedAfterJoinProjection',
+    'aLostDeletionReceiptKeepsExactlyOneOfTwoEqualSqlRows',
+    'overlappingBranchesMatchSqlAfterTheLastCustomerLeaves',
+    'oneSelectedReplicaKeyCanRetainOnlyTheLastOfSeveralSourceRows',
+    'oneExplicitRebuildReplacesLegacyFirstMatchAndResumesAtTheNewPosition',
+    'aCompositeMatchExcludesNullAndRecomputesAcrossIntegerWidths',
+    'aManualKeyCollisionDuringLoadPreservesTheFirstBatch',
+    'aManualKeyCollisionDuringChangePreservesBothResults',
+    'highFanoutResumesWithinTheRemainingGenerationBudget',
+    'anotherJoinCannotClaimTheSamePhysicalRows',
+    'aRebuildingJoinCannotBorrowTheFasterReadersPosition',
+    'aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision',
+    'aSignedJoinConfirmsLocalDateTimesUsingTheDestinationOffset',
+    'aSignedJoinRejectsLossyTimestampsBeforeWriting',
+    'caseInsensitiveTargetKeepsDistinctSqlCounts',
+    'aDeletedDimensionRetractsAnInterruptedKeyBeforeCleanupFinishes',
+    'aDelayedDeleteAndInterruptedMoveAgreeWithUninterruptedDelivery',
+}
 SRS_RELEASE_MONGO_MARKER = 'tapstate.srs-release-mongodb-sha256='
 SRS_UPGRADE_CLASS = 'io.tapstate.e2e.SrsPublishedCaptureUpgradeIT'
 SRS_SWITCH_CLASS = 'io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT'
@@ -81,6 +104,18 @@ def external_atlas_input(source):
     return ATLAS_INPUT.search(text) is not None
 
 
+def check_join_methods(source):
+    # This fixture uses @Test and @ParameterizedTest with a separate provider annotation.
+    annotation = r'(?m)^\s*@(?:[\w.]+\.)?(?:Test|ParameterizedTest)\b'
+    methods = re.findall(annotation + r'\s*(?:@[\w.]+[^\n]*\n\s*)*(?:public\s+)?void\s+(\w+)\s*\(', source)
+    shards.require(len(methods) == len(re.findall(annotation, source)), 'Unrecognized Join test declaration')
+    groups = (NO_SIGNED_TARGET, MONGO_ONLY_JOIN, PAIRED_JOIN)
+    assigned = Counter(method for group in groups for method in group)
+    declared = Counter(methods)
+    invalid = sorted(name for name in assigned.keys() | declared.keys() if assigned[name] != 1 or declared[name] != 1)
+    shards.require(not invalid, 'Join receipt classification must match each test once: ' + ', '.join(invalid))
+
+
 def inventory(root):
     patterns = SELECTOR.split(',')
     result = []
@@ -92,6 +127,8 @@ def inventory(root):
         source = root / 'e2e/src/test/java' / (test['class'].replace('.', '/') + '.java')
         if not named and not GATE_CALL.search(source.read_text()):
             continue
+        if test['class'] == JOIN_CLASS:
+            check_join_methods(source.read_text())
         if test['class'].endswith('.PublishedExamplesIT'):
             examples = sorted((root / 'e2e/examples').rglob('*.e2e.yml'))
             shards.require(examples, 'no published example specifications discovered')
@@ -165,6 +202,9 @@ def strict_reports(root, selected, nightly, lock):
             latency = name == SRS_SWITCH_CLASS and method == SRS_LATENCY_METHOD
             observed_latencies += int(latency)
             srs = name == SRS_UPGRADE_CLASS or latency
+            if name == JOIN_CLASS:
+                shards.require(method in NO_SIGNED_TARGET | MONGO_ONLY_JOIN | PAIRED_JOIN,
+                               'Unknown Join receipt method: ' + method)
             join = name == JOIN_CLASS and method not in NO_SIGNED_TARGET
             if (srs or join) and locked is None:
                 entries, _ = connector_inputs.stage.read_lock(lock)

@@ -62,8 +62,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       written before the stop, so nothing but a rebuilt index can carry it.
  * </ul>
  *
+ * Signed Join needs the locked release pair alongside the ordinary connector bundle.
+ * Run from the repository root with a fresh output directory.
  * <pre>
- *   mvn -pl e2e -am verify -Dapi.version=1.44 \
+ *   release=$(mktemp -d)
+ *   python3 deploy/cloud/prepare-test-inputs.py --mongodb-only --include-connector mysql \
+ *     --output "$release/connectors"
+ *   TAPSTATE_TEST_CLOUD_RELEASE_DIR="$release" ./mvnw -pl e2e -am verify -Dapi.version=1.44 \
  *     -Dtapstate.e2e.connectors-dir=/path/to/connectors \
  *     -Dit.test=AStoppedPipelineLetsGoOfItsJoinStateIT \
  *     -Dfailsafe.failIfNoSpecifiedTests=false

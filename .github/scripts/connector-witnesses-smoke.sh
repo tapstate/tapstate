@@ -242,6 +242,23 @@ with tempfile.TemporaryDirectory() as tmp:
     # The normal bundle identity cannot attest a testcase's separately supplied release JAR.
     script = pathlib.Path(os.environ['WITNESS_GATE']).resolve().with_name('_connector-witnesses.py')
     witness = runpy.run_path(str(script))
+    join_path = 'e2e/src/test/java/' + witness['JOIN_CLASS'].replace('.', '/') + '.java'
+    join_source = (script.parents[2]/join_path).read_text()
+    put(join_path, join_source)
+    call('plan', '--output', root/'join-plan.json')
+    put(join_path, join_source.replace('aSignedJoinConfirmsProjectedTimestampsBeforeAck', 'renamedJoin'))
+    rejected = call('plan', '--output', root/'join-plan.json', ok=False)
+    assert 'Join receipt classification' in rejected.stderr and 'renamedJoin' in rejected.stderr
+    overlap = 'aSignedJoinConfirmsProjectedTimestampsBeforeAck'
+    witness['NO_SIGNED_TARGET'].add(overlap)
+    try:
+        witness['check_join_methods'](join_source)
+    except ValueError as failure:
+        assert 'Join receipt classification' in str(failure) and overlap in str(failure)
+    else:
+        raise AssertionError('accepted overlapping Join receipt groups')
+    finally:
+        witness['NO_SIGNED_TARGET'].remove(overlap)
     lock = script.parents[2]/'deploy/cloud/connectors.lock.json'
     digest = next(entry['sha256'] for entry in json.loads(lock.read_text())['connectors'] if entry['id'] == 'mongodb')
     release_marker = witness['SRS_RELEASE_MONGO_MARKER'] + digest
@@ -284,6 +301,13 @@ with tempfile.TemporaryDirectory() as tmp:
     pair = mysql + '\n' + mongo
     join_cases(mongo, pair)
     witness['strict_reports'](root, selected, 'feature', lock)
+    write_cases(join, [('renamedJoin', pair)])
+    try:
+        witness['strict_reports'](root, selected, 'feature', lock)
+    except ValueError as failure:
+        assert 'Unknown Join receipt method: renamedJoin' in str(failure)
+    else:
+        raise AssertionError('accepted an unclassified Join method')
     for invalid in [(None, pair), (mongo, mongo), (mongo, mysql), (mongo + '\n' + mongo, pair),
                     (mongo, pair, mongo), (mongo, pair.replace(digest, '0' * 64))]:
         join_cases(*invalid)

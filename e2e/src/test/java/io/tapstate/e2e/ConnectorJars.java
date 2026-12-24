@@ -77,14 +77,24 @@ final class ConnectorJars {
     }
 
     /** Signed Join needs qualified capture images as well as a qualified destination. */
-    static byte[] signedJoinBytes(String id) throws IOException, NoSuchAlgorithmException {
+    static byte[] signedJoinBytes(String id) throws NoSuchAlgorithmException {
         String release = System.getProperty("tapstate.test.cloud-release-dir",
                 System.getenv("TAPSTATE_TEST_CLOUD_RELEASE_DIR"));
-        byte[] bytes = release == null ? bytesFor(id)
-                : Files.readAllBytes(Path.of(release, "connectors", id + "-connector.jar"));
+        byte[] bytes = release == null ? bytesFor(id) : releaseBytes(release, id);
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         System.out.println("tapstate.signed-join-sha256=" + id + ":" + digest);
         return bytes;
+    }
+
+    private static byte[] releaseBytes(String release, String id) {
+        String setting = "tapstate.test.cloud-release-dir or TAPSTATE_TEST_CLOUD_RELEASE_DIR";
+        if (release.isBlank()) throw new EnvelopeException(setting + " must not be blank");
+        Path jar = Path.of(release, "connectors", id + "-connector.jar");
+        try {
+            return Files.readAllBytes(jar);
+        } catch (IOException failure) {
+            throw new EnvelopeException("Cannot read signed Join connector at " + jar + ". Check " + setting, failure);
+        }
     }
 
     /** SRS release witnesses can use the locked connector without replacing the shard's upstream input. */
