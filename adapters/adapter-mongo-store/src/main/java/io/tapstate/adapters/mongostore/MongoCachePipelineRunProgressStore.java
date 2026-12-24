@@ -7,6 +7,9 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import java.time.Instant;
@@ -40,19 +43,18 @@ public final class MongoCachePipelineRunProgressStore {
     /** The original claim touch and the projection change commit together. A no-op does not touch the claim. */
     public boolean update(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change) {
-        return update(startRevision, seed, execution, change, null, null, null);
+        return update(startRevision, seed, execution, change, null, null).accepted();
     }
 
     public Optional<Instant> confirmStartup(long startRevision, PipelineRunProgress seed, Execution execution,
-            UnaryOperator<PipelineRunProgress> change, io.tapstate.spi.store.PipelineRunAttempt attempt, Instant observedAt) {
-        var confirmed = new java.util.concurrent.atomic.AtomicReference<Instant>();
-        boolean written = update(startRevision, seed, execution, change, attempt, observedAt, confirmed);
-        return written ? Optional.ofNullable(confirmed.get()) : Optional.empty();
+            UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
+        return Optional.ofNullable(update(startRevision, seed, execution, change, attempt, observedAt).confirmed());
     }
 
-    private boolean update(long startRevision, PipelineRunProgress seed, Execution execution,
-            UnaryOperator<PipelineRunProgress> change, io.tapstate.spi.store.PipelineRunAttempt attempt, Instant observedAt,
-            java.util.concurrent.atomic.AtomicReference<Instant> confirmed) {
+    private record Update(boolean accepted, Instant confirmed) {}
+
+    private Update update(long startRevision, PipelineRunProgress seed, Execution execution,
+            UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
         var writer = java.util.Objects.requireNonNull(claim, "writer claim");
         var authority = new Document("generation", writer.executionGeneration())
                 .append("claim", writer.claimGeneration()).append("topology", writer.topologyRevision())
@@ -62,15 +64,23 @@ public final class MongoCachePipelineRunProgressStore {
             var preparation = MongoPipelinePreparationFacts.scope(access.scope);
             var saved = rows().find(session, new Document("_id", id)).first();
             var progress = prepareChange(saved, preparation, startRevision, seed, execution, change, authority);
-            if (progress == null) return false;
-            if (progress.unchanged() && attempt == null) return true;
+            if (progress == null) return new Update(false, null);
+            if (progress.unchanged() && attempt == null) return new Update(true, null);
             var checkpoint = access.state(session, true);
+            boolean running = attempt != null && StateJson.parse(checkpoint.getString("stateJson")) == PipelineState.RUNNING;
+            Instant first = running ? MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt) : null;
+            boolean needsProof = running && first == null;
+            if (progress.unchanged() && !needsProof) {
+                access.verifyOriginalClaim(session, true);
+                return new Update(true, first);
+            }
             access.proveClaim(session, true);
-            if (attempt != null && !recordStartup(session, checkpoint, attempt, observedAt, confirmed)) return false;
+            if (needsProof) first = recordStartup(session, checkpoint, attempt, observedAt);
+            // A terminal checkpoint closes startup confirmation, not a validated display milestone.
             if (!progress.unchanged()) {
                 saveProgress(session, saved, id, preparation, startRevision, progress.next(), progress.binding());
             }
-            return true;
+            return new Update(true, first);
         });
     }
 
@@ -92,20 +102,11 @@ public final class MongoCachePipelineRunProgressStore {
         return new ProgressChange(next, nextBinding, unchanged);
     }
 
-    private boolean recordStartup(ClientSession session, Document checkpoint, io.tapstate.spi.store.PipelineRunAttempt attempt,
-            Instant observedAt, java.util.concurrent.atomic.AtomicReference<Instant> confirmed) {
-        var state = io.tapstate.core.lifecycle.StateJson.parse(checkpoint.getString("stateJson"));
-        // Do not turn a stale progress callback into a successful start after a terminal write.
-        if (state != io.tapstate.core.lifecycle.PipelineState.RUNNING) return false;
-        var first = MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt);
-        if (first == null) {
-            var proof = new Document("attemptId", attempt.attemptId().toString())
-                    .append("observedMillis", observedAt.toEpochMilli());
-            access.updateState(session, checkpoint, new Document(MongoPipelineRunAttempt.START_PROOF, proof), false);
-            first = Instant.ofEpochMilli(observedAt.toEpochMilli());
-        }
-        confirmed.set(first);
-        return true;
+    private Instant recordStartup(ClientSession session, Document checkpoint, PipelineRunAttempt attempt, Instant observedAt) {
+        var proof = new Document("attemptId", attempt.attemptId().toString())
+                .append("observedMillis", observedAt.toEpochMilli());
+        access.updateState(session, checkpoint, new Document(MongoPipelineRunAttempt.START_PROOF, proof), false);
+        return Instant.ofEpochMilli(observedAt.toEpochMilli());
     }
 
     private void saveProgress(ClientSession session, Document saved, Document id, Document preparation, long startRevision,

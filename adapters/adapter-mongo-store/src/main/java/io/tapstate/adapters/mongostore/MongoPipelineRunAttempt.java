@@ -96,6 +96,8 @@ final class MongoPipelineRunAttempt {
         var confirmed = confirmedAt(current, attempt);
         // A completed bounded job ran, even when no RUNNING sample survived.
         if (confirmed == null && completed) confirmed = at;
+        // A clock offset cannot reverse event order or erase positive proof of RUNNING.
+        if (confirmed != null && confirmed.isAfter(at)) confirmed = at;
         terminal.append("failurePhase", startupPhase(confirmed, attempt));
         if (confirmed != null) terminal.append("startedRunningMillis", confirmed.toEpochMilli());
     }

@@ -268,7 +268,7 @@ class NativePipelineRunProgressPublisherTest {
             publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.ENGINE_RUNNING,
                     PipelineRunProgressEvents.Edge.REACHED, at, 4));
             assertThat(checked.await(5, TimeUnit.SECONDS)).isTrue();
-            if (committed) verify(receipts, timeout(5000)).startedRunning(scope, attempt, original);
+            if (committed) verify(receipts, timeout(5000)).startedRunning(scope, attempt, original, Map.of());
         }
         if (!committed) org.mockito.Mockito.verifyNoInteractions(receipts);
     }

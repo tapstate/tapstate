@@ -14,6 +14,7 @@ import java.util.function.Supplier;
 
 /** One business runtime's first activation and bounded recent occurrences per live pipeline. */
 final class PipelineOutcomeReceipts {
+    private static final String START_FAILED = "pipeline_start_failed";
     private static final Duration REPORTING_WINDOW = Duration.ofHours(72);
     private static final int RETAINED_OCCURRENCES = 8;
     private final CloudProductOutcomes sender;
@@ -45,14 +46,18 @@ final class PipelineOutcomeReceipts {
     }
 
     void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at) {
+        startedRunning(scope, attempt, at, Map.of());
+    }
+
+    void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Map<String, Object> dimensions) {
         var history = history(scope);
         if (history != null) history.task("pipeline_start_success", attempt, at,
-                () -> CloudProductOutcomes.startResult(attempt, Map.of(), at));
+                () -> CloudProductOutcomes.startResult(attempt, dimensions, at));
     }
 
     void rejectedStart(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.task("pipeline_start_failed", attempt, at, parameters);
+        if (history != null) history.task(START_FAILED, attempt, at, parameters);
     }
 
     void retain(Set<String> pipelineIds) {
@@ -75,6 +80,7 @@ final class PipelineOutcomeReceipts {
         final PipelineRunAttempt attempt;
         private final Supplier<Map<String, Object>> readParameters;
         private Map<String, Object> parameters;
+        private RuntimeException captureFailure;
         Instant nextAttempt = Instant.MIN;
 
         Occurrence(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
@@ -89,8 +95,22 @@ final class PipelineOutcomeReceipts {
             this.readParameters = parameters;
         }
 
-        // The single sender freezes the payload before the first HTTP request and reuses it for transport retries.
+        // The checkpoint and its claim may have been replaced by the time the sender runs.
+        void captureParameters() {
+            try {
+                parameters = Map.copyOf(readParameters.get());
+            } catch (RuntimeException unavailable) {
+                // Report through the normal delivery retry path, never fail a committed transition.
+                captureFailure = unavailable;
+            }
+        }
+
         Map<String, Object> parameters() {
+            if (captureFailure != null) {
+                var failure = captureFailure;
+                captureFailure = null;
+                throw failure;
+            }
             if (parameters == null) parameters = Map.copyOf(readParameters.get());
             return parameters;
         }
@@ -117,21 +137,54 @@ final class PipelineOutcomeReceipts {
             for (var occurrence : tasks.values()) offer(occurrence, now);
         }
 
-        synchronized void terminal(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
-            if (terminal != null && terminal.epoch > epoch) return;
-            if (terminal == null || terminal.epoch < epoch) {
-                terminal = new Occurrence(event, epoch, at, parameters);
-                terminals.put(epoch, terminal);
+        void terminal(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
+            Occurrence captured;
+            synchronized (this) {
+                if (terminal != null && terminal.epoch > epoch) return;
+                if (terminal != null && terminal.epoch == epoch) {
+                    offer(terminal, clock.instant());
+                    return;
+                }
+                if (at.isBefore(clock.instant().minus(REPORTING_WINDOW))) return;
+                captured = new Occurrence(event, epoch, at, parameters);
+                captured.nextAttempt = Instant.MAX;
+                terminal = captured;
+                terminals.put(epoch, captured);
                 if (terminals.size() > RETAINED_OCCURRENCES) terminals.pollFirstEntry();
             }
-            offer(terminal, clock.instant());
+            captureAndOffer(captured);
         }
 
-        synchronized void task(String event, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
+        void task(String event, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
             var key = new TaskOccurrence(event, attempt.attemptId());
-            var occurrence = tasks.computeIfAbsent(key, ignored -> new Occurrence(event, 0, at, attempt, parameters));
-            if (tasks.size() > RETAINED_OCCURRENCES) tasks.pollFirstEntry();
-            offer(occurrence, clock.instant());
+            Occurrence captured;
+            synchronized (this) {
+                var previous = tasks.get(key);
+                if (previous != null) {
+                    offer(previous, clock.instant());
+                    return;
+                }
+                if (at.isBefore(clock.instant().minus(REPORTING_WINDOW))) return;
+                captured = new Occurrence(event, 0, at, attempt, parameters);
+                tasks.put(key, captured);
+                if (tasks.size() > RETAINED_OCCURRENCES) tasks.pollFirstEntry();
+                if (!START_FAILED.equals(event)) {
+                    offer(captured, clock.instant());
+                    return;
+                }
+                // A new Start can replace the rejected revision's execution bindings.
+                captured.nextAttempt = Instant.MAX;
+            }
+            captureAndOffer(captured);
+        }
+
+        private void captureAndOffer(Occurrence captured) {
+            // Only the first observer reads the evidence. Keep storage I/O outside the history lock.
+            captured.captureParameters();
+            synchronized (this) {
+                captured.nextAttempt = Instant.MIN;
+                offer(captured, clock.instant());
+            }
         }
 
         private void offer(Occurrence occurrence, Instant now) {

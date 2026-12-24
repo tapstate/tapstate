@@ -230,10 +230,12 @@ class PipelineOutcomeReceiptsTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
             "false,starting", "true,starting", "false,running", "true,running",
-            "false,unknown", "true,unknown", "false,completed", "true,completed"})
+            "false,unknown", "true,unknown", "false,completed", "true,completed", "true,skew", "false,skew"})
     void terminalAndRestartUseTheSameAttemptAndNeverInventStartup(boolean replay, String phase) {
         var at = Instant.parse("2026-12-01T00:00:10Z");
-        var runningAt = at.minusSeconds(2);
+        boolean skew = phase.equals("skew");
+        var runningAt = skew ? at.plusSeconds(2) : at.minusSeconds(2);
+        String expectedPhase = skew ? "running" : phase;
         var attempt = PipelineRunAttempt.started(at.minusSeconds(8), null, PipelineRunAttempt.Dimensions.EMPTY,
                 "67f123456789abcdef012345");
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
@@ -242,8 +244,8 @@ class PipelineOutcomeReceiptsTest {
         var completed = phase.equals("completed");
         var checkpoint = new CheckpointDoc("orders", StateJson.of(completed ? PipelineState.COMPLETED : PipelineState.FAILED), 8, at);
         var cache = mock(MongoCacheDomain.class);
-        var persisted = new MongoCacheDomain.PipelineTerminalAnalytics(attempt, null, completed ? "running" : phase,
-                phase.equals("running") ? runningAt : null);
+        var persisted = new MongoCacheDomain.PipelineTerminalAnalytics(attempt, null, completed ? "running" : expectedPhase,
+                expectedPhase.equals("running") ? runningAt : null);
         when(cache.pipelineTerminalAnalytics(eq(scope), eq(checkpoint), any())).thenReturn(Optional.of(persisted));
         var member = mock(HazelcastInstance.class);
         when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
@@ -258,18 +260,56 @@ class PipelineOutcomeReceiptsTest {
             verify(state).observeCheckpoints(written.capture(), read.capture());
             if (replay) read.getValue().accept(checkpoint);
             else written.getValue().accept(checkpoint, null);
+            // A retry replaces the original state before the queued HTTP payload is evaluated.
+            when(cache.pipelineTerminalAnalytics(eq(scope), eq(checkpoint), any())).thenReturn(Optional.empty());
             verify(sender).pipeline(eq(completed ? "pipeline_run_completed" : "pipeline_run_failed"),
                     eq(scope), eq(8L), eq(at), emitted.capture(), any());
             var fields = emitted.getValue().get();
             assertThat(fields).containsEntry("attempt_id", attempt.attemptId().toString());
             if (completed) assertThat(fields).doesNotContainKey("failure_phase");
-            else assertThat(fields).containsEntry("failure_phase", phase);
+            else assertThat(fields).containsEntry("failure_phase", expectedPhase);
             assertThat(fields).doesNotContainKey("analytics_actor_id");
-            if (completed || phase.equals("running")) {
-                verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(completed ? at : runningAt), any(), any());
+            if (completed || expectedPhase.equals("running")) {
+                verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(completed || skew ? at : runningAt), any(), any());
             } else {
                 verify(sender, never()).task(eq("pipeline_start_success"), any(), any(), any(), any());
             }
+        }
+    }
+
+    @Test void startupResultsUseOnlyTheMatchingExecutionBindingsWhenTheAttemptHasNoCategories() {
+        var at = Instant.parse("2026-12-01T00:00:10Z");
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var desired = new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64));
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(5), null);
+        var intent = new PipelineIntentSnapshot(scope, 4, desired, attempt);
+        var intents = mock(PipelineIntentStore.class);
+        var bound = new ConnectorRunBindings(scope, 4, List.of(
+                connector(scope, "documents", PipelineNode.Purpose.CAPTURE, "mongodb-atlas")), null);
+        when(intents.executionBindings(scope)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(bound, 4)));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var store = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<BiConsumer<CheckpointDoc, ObservationFailure>> written = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
+        try (var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), intents, () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC)))) {
+            publisher.observeTransitions(intent, store);
+            verify(store).observeCheckpoints(written.capture(), any());
+            written.getValue().accept(new CheckpointDoc("orders", StateJson.of(PipelineState.COMPLETED), 8, at), null);
+            verify(sender).pipeline(eq("pipeline_run_completed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
+            payload.getValue().get();
+            verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(at), payload.capture(), any());
+            var success = payload.getValue().get();
+            var refused = PipelineRunAttempt.started(at, null);
+            publisher.rejectedStart(new PipelineIntentSnapshot(scope, 4, desired, refused), "test.failure", at);
+            verify(sender).task(eq("pipeline_start_failed"), eq(refused), eq(at), payload.capture(), any());
+            // Delivery may be queued until after the rejected revision has been replaced.
+            when(intents.executionBindings(scope)).thenReturn(Optional.empty());
+            assertThat(List.of(success, payload.getValue().get())).allSatisfy(result -> assertThat(result)
+                    .containsEntry("connector_type", "mongodb-atlas").containsEntry("source_type", "mongodb")
+                    .doesNotContainKey("analytics_actor_id"));
         }
     }
 

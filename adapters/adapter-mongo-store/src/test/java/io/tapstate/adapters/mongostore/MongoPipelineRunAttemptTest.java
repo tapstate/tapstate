@@ -51,6 +51,16 @@ class MongoPipelineRunAttemptTest {
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(null, null, "unknown", null));
     }
 
+    @Test void clockSkewCannotPlaceStartupAfterTheTerminalEvent() {
+        var attempt = PipelineRunAttempt.started(AT.minusSeconds(1), null);
+        var current = new Document(MongoPipelineRunAttempt.START_PROOF,
+                new Document("attemptId", attempt.attemptId().toString()).append("observedMillis", AT.plusSeconds(1).toEpochMilli()));
+        var terminal = new Document();
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, current, attempt, false, AT);
+        assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
+                .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "running", AT));
+    }
+
     @Test void terminalProofStaysWithItsAttemptAndHandlesOlderCheckpoints() {
         var attempt = PipelineRunAttempt.started(AT, null);
         var retry = PipelineRunAttempt.started(AT.plusSeconds(4), attempt);
