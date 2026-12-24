@@ -210,18 +210,20 @@ test('a seed refusal requires the unavailable business code while retaining the 
 });
 
 
-test('the executable probe preserves safe current and historical refusal codes without leaking payload text', async (t) => {
+test('the executable probe checks the seven-day cookie and reports storage refusals safely', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'runtime-probe-code-'));
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const html = '<html><script src="/assets/runtime.js"></script></html>', asset = 'export const runtime = true;';
   const sha = value => createHash('sha256').update(value).digest('hex');
   const metadata = join(root, 'metadata.json');
   writeFileSync(metadata, JSON.stringify({webFiles: {'index.html': sha(html), 'assets/runtime.js': sha(asset)}}));
+  const valid = 'Path=/; Max-Age=604800; Expires=Wed, 1 Jan 2031 00:00:00 GMT; Secure; HttpOnly; SameSite=Lax';
+  let attributes = valid;
   let code;
   const server = createServer((req, res) => {
     if (req.url.startsWith('/auth/exchange?')) {
       res.writeHead(302, {Location: '/', 'Cache-Control': 'no-store',
-        'Set-Cookie': '__Host-tapstate-cloud-session=private-cookie-sentinel; Path=/; Secure; HttpOnly; SameSite=Lax'});
+        'Set-Cookie': `__Host-tapstate-cloud-session=private-cookie-sentinel; ${attributes}`});
       return res.end();
     }
     if (req.url === '/auth/storage-entry') {res.setHeader('Content-Type', 'application/json');return res.end(JSON.stringify({mode: 'CLOUD', entry: 'SETUP_REQUIRED'}));}
@@ -232,15 +234,26 @@ test('the executable probe preserves safe current and historical refusal codes w
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}`;
+  const runProbe = async () => {
+    const failure = await promisify(execFile)(process.execPath, [fileURLToPath(new URL('./image-runtime-probe.mjs', import.meta.url)),
+      'verify', 'cloud', base, base, metadata, join(root, 'state.json')], {timeout: 10000}).catch(error => error);
+    assert.equal(failure.code, 1);
+    for (const secret of [CODE, 'private-message-sentinel', 'private-uri-sentinel', 'private-cookie-sentinel'])
+      assert(!failure.stderr.includes(secret));
+    return failure.stderr;
+  };
   for (const [input, expected] of [['TS0210015', 'TS0210015'], ['TS0210021', 'TS0210021'],
     ['control.audit-blocked', 'control.audit-blocked'], ['TS0000001', 'unavailable'],
     ['TS0210000', 'unavailable'], ['TS0210021-secret', 'unavailable'], ['private uri value', 'unavailable']]) {
     code = input;
-    const failure = await promisify(execFile)(process.execPath, [fileURLToPath(new URL('./image-runtime-probe.mjs', import.meta.url)),
-      'verify', 'cloud', base, base, metadata, join(root, 'state.json')], {timeout: 10000}).catch(error => error);
-    assert.equal(failure.code, 1);
-    assert.match(failure.stderr, new RegExp(`HTTP 503, code ${expected}\\)`));
-    for (const secret of ['private-message-sentinel', 'private-uri-sentinel', 'private-cookie-sentinel'])
-      assert(!failure.stderr.includes(secret));
+    const stderr = await runProbe();
+    assert.match(stderr, new RegExp(`HTTP 503, code ${expected}\\)`));
+    assert.match(stderr, /storage status before setup/);
+  }
+  for (const invalid of [valid.replace('604800', '0'), valid.replace('Secure; ', ''),
+    valid.replace(/Expires=[^;]+; /, ''), valid.replace(/Expires=[^;]+/, 'Expires=invalid GMT'),
+    valid + '; Domain=example.test', valid + '; Max-Age=604800']) {
+    attributes = invalid;
+    assert.match(await runProbe(), /temporary SDK exchange \(HTTP 302\) cookie attributes/);
   }
 });
