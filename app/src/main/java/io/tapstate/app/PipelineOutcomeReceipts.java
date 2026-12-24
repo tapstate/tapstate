@@ -168,11 +168,7 @@ final class PipelineOutcomeReceipts {
                 captured = new Occurrence(event, 0, at, attempt, parameters);
                 tasks.put(key, captured);
                 if (tasks.size() > RETAINED_OCCURRENCES) tasks.pollFirstEntry();
-                if (!START_FAILED.equals(event)) {
-                    offer(captured, clock.instant());
-                    return;
-                }
-                // A new Start can replace the rejected revision's execution bindings.
+                // A retry can replace the execution bindings before the sender reads this attempt.
                 captured.nextAttempt = Instant.MAX;
             }
             captureAndOffer(captured);

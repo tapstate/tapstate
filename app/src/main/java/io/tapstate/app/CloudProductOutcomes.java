@@ -349,11 +349,9 @@ final class CloudProductOutcomes implements AutoCloseable {
                 Delivery delivery = Delivery.RETRYABLE;
                 try {
                     var payload = parameters.get();
-                    // Resolve the checkpoint's classification on the sender, never on the scheduler thread.
+                    // A classification change must retain the original checkpoint identity across versions.
                     String wireEvent = "pipeline_run_failed".equals(event) && "starting".equals(payload.get("failure_phase"))
                             ? START_FAILED : event;
-                    var wireOccurrence = START_FAILED.equals(wireEvent)
-                            ? payload.getOrDefault(ATTEMPT_ID, occurrence).toString() : occurrence;
                     // Keep the opaque occurrence ID stable for unchanged events emitted by mixed runtime versions.
                     String keyNamespace = switch (wireEvent) {
                         case "pipeline_run_start" -> "task_run_start";
@@ -361,7 +359,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                         case "pipeline_run_failed", START_FAILED -> "task_run_failed";
                         default -> wireEvent;
                     };
-                    String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + keyNamespace + "/" + wireOccurrence)
+                    String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + keyNamespace + "/" + occurrence)
                             .getBytes(StandardCharsets.UTF_8)).toString();
                     var body = new ClusterEventRequest().type("cluster.product." + wireEvent)
                             .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(payload);

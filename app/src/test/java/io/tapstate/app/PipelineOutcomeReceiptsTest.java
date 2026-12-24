@@ -307,7 +307,9 @@ class PipelineOutcomeReceiptsTest {
             verify(sender).task(eq("pipeline_start_failed"), eq(refused), eq(at), payload.capture(), any());
             // Delivery may be queued until after the rejected revision has been replaced.
             when(intents.executionBindings(scope)).thenReturn(Optional.empty());
-            assertThat(List.of(success, payload.getValue().get())).allSatisfy(result -> assertThat(result)
+            var rejected = payload.getValue().get();
+            verify(sender).task(eq("pipeline_run_start"), eq(refused), eq(at), payload.capture(), any());
+            assertThat(List.of(success, rejected, payload.getValue().get())).allSatisfy(result -> assertThat(result)
                     .containsEntry("connector_type", "mongodb-atlas").containsEntry("source_type", "mongodb")
                     .doesNotContainKey("analytics_actor_id"));
         }
@@ -426,6 +428,12 @@ class PipelineOutcomeReceiptsTest {
             if (replayed) replay.getValue().accept(failed);
             else written.getValue().accept(failed, new ObservationFailure(ConnectorErrorDefinitions.READ_TIMEOUT.code(), Map.of()));
             verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
+            if (!replayed) {
+                assertThat(payload.getValue().get()).containsEntry("attempt_id", attempt.attemptId().toString())
+                        .containsEntry("error_code", ConnectorErrorDefinitions.READ_TIMEOUT.code())
+                        .containsEntry("failure_phase", "unknown");
+                return;
+            }
             assertThatThrownBy(() -> payload.getValue().get()).isSameAs(unavailable);
             delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
             now.set(at.plusSeconds(30));

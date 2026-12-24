@@ -532,8 +532,8 @@ class MongoCachePipelineStoresIT {
             var bind = MongoCachePipelineRunProgressStore.Execution.BIND;
             var bound = MongoCachePipelineRunProgressStore.Execution.REQUIRE_BOUND;
             assertThat(progress.update(4, seed, bind, x -> x)).isTrue();
-            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT)).contains(AT);
-            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(1))).contains(AT);
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT)).isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(1))).isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
             var failure = new ObservationFailure("test.failed", Map.of());
             assertThat(state.fail("orders", 1, AT.plusSeconds(2), failure)).isInstanceOf(CasOutcome.Applied.class);
             assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE))
@@ -541,10 +541,12 @@ class MongoCachePipelineStoresIT {
             var claimRows = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database());
             var filter = new Document("_id", MongoWorkloadClaimStore.id(KEY));
             var before = claimRows.find(filter).first();
-            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(3))).isEmpty();
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(3)))
+                    .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, null));
             var after = claimRows.find(filter).first();
             var stage = io.tapstate.core.lifecycle.PipelineRunStage.ENGINE_RUNNING;
-            assertThat(progress.confirmStartup(4, seed, bound, x -> x.reach(stage, AT), attempt, AT.plusSeconds(3))).isEmpty();
+            assertThat(progress.confirmStartup(4, seed, bound, x -> x.reach(stage, AT), attempt, AT.plusSeconds(3)))
+                    .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, null));
             org.assertj.core.api.SoftAssertions.assertSoftly(soft -> {
                 soft.assertThat(after).as("a refused no-op leaves the claim untouched").isEqualTo(before);
                 soft.assertThat(progress.latest().orElseThrow().progress().milestones())
@@ -554,10 +556,23 @@ class MongoCachePipelineStoresIT {
                     .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure.code(), "running", AT));
 
             var retry = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(4), attempt);
+            // An old observation must not be inherited by a later attempt.
+            f.domain().observePipelineRunning(SCOPE, fence, attempt, AT);
             var next = f.domain().pipelineStates(SCOPE, fence, ACTIVE, retry);
             assertThat(next.fail("orders", 2, AT.plusSeconds(5), failure)).isInstanceOf(CasOutcome.Applied.class);
             assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, next.read("orders").orElseThrow(), ACTIVE))
                     .contains(new MongoCacheDomain.PipelineTerminalAnalytics(retry, failure.code(), "starting", null));
+
+            var fast = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(6), retry);
+            var writer = f.domain().pipelineStates(SCOPE, fence, ACTIVE, fast);
+            assertThat(writer.compareAndSwap("orders", 3, "RUNNING", AT.plusSeconds(6))).isInstanceOf(CasOutcome.Applied.class);
+            f.domain().observePipelineRunning(SCOPE, fence, fast, AT.plusSeconds(7));
+            f.domain().observePipelineRunning(SCOPE, fence, fast, AT.plusSeconds(8));
+            // Failure wins the race against the progress writer. Reopen the state view as a new pass would.
+            var failing = f.domain().pipelineStates(SCOPE, fence, ACTIVE, fast);
+            assertThat(failing.fail("orders", 4, AT.plusSeconds(9), failure)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, failing.read("orders").orElseThrow(), ACTIVE))
+                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(fast, failure.code(), "running", AT.plusSeconds(7)));
         });
     }
 

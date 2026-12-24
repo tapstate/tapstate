@@ -145,7 +145,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         var attempt = intent.runAttempt();
         boolean tracked = attempt != null && !attempt.stoppedAfterFailure();
         Optional<PipelineTerminalAnalytics> evidence = tracked
-                ? terminalEvidence(intent.scope(), checkpoint).filter(value -> attempt.equals(value.attempt()))
+                ? terminalEvidence(intent.scope(), checkpoint, false).filter(value -> attempt.equals(value.attempt()))
                 : Optional.empty();
         var source = sourceDimensionsFor(intent);
         var parameters = new LinkedHashMap<>(source);
@@ -171,7 +171,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
 
     private Map<String, Object> replayedFailureParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint) {
         var pipeline = intent.scope();
-        var persisted = terminalEvidence(pipeline, checkpoint);
+        var persisted = terminalEvidence(pipeline, checkpoint, true);
         if (persisted.isEmpty()) return unknownPhase(checkpoint);
         var terminal = persisted.orElseThrow();
         var attempt = terminal.attempt();
@@ -194,12 +194,12 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     private Optional<PipelineTerminalAnalytics> terminalEvidence(
-            PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+            PipelineIntentScope pipeline, CheckpointDoc checkpoint, boolean replay) {
         try {
             return cache.pipelineTerminalAnalytics(pipeline, checkpoint, active)
                     .map(terminal -> boundedStartupTime(terminal, checkpoint.touchTime()));
         } catch (RuntimeException unavailable) {
-            if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
+            if (replay && unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
                 throw unavailable;
             }
             LOG.debug("Could not verify the terminal checkpoint for analytics");
@@ -263,6 +263,10 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         // Timestamp that observation for analytics before queuing it; keep the progress milestone time unknown.
         Instant activationObservedAt = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
                 ? Objects.requireNonNullElseGet(event.at(), Instant::now) : null;
+        var attempt = event.intent().runAttempt();
+        if (outcomes != null && activationObservedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
+            cache.observePipelineRunning(event.intent().scope(), event.claim(), attempt, activationObservedAt);
+        }
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
                         engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false, activationObservedAt));
@@ -394,9 +398,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         var attempt = intent.runAttempt();
 
         if (outcomes != null && activatedAt != null && attempt != null && !attempt.stoppedAfterFailure()) {
-            var first = store.confirmStartup(start, seed, mode, transition, attempt, activatedAt);
-            first.ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at, sourceDimensionsFor(intent, bindings)));
-            return first.isPresent();
+            var update = store.confirmStartup(start, seed, mode, transition, attempt, activatedAt);
+            if (update.confirmed() != null) {
+                outcomes.startedRunning(intent.scope(), attempt, update.confirmed(), sourceDimensionsFor(intent, bindings));
+            }
+            return update.accepted();
         }
         return store.update(start, seed, mode, transition);
     }

@@ -1,6 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
 import io.tapstate.spi.store.PipelineRunAttempt;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import org.bson.Document;
@@ -16,6 +17,22 @@ final class MongoPipelineRunAttempt {
     private static final Pattern CATEGORY = Pattern.compile("[a-z0-9_-]{1,32}");
 
     private MongoPipelineRunAttempt() {}
+
+    /** Domain-local bridge from a synchronous engine signal to the original fenced checkpoint transaction. */
+    static final class Observations {
+        private record Key(PipelineIntentScope scope, WorkloadClaimFence fence, UUID attemptId) {}
+        private final java.util.LinkedHashMap<Key, Instant> pending = new java.util.LinkedHashMap<>();
+        private static final int MAX_PENDING = 2048;
+
+        synchronized void observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
+            pending.putIfAbsent(new Key(scope, fence, attempt.attemptId()), at);
+            if (pending.size() > MAX_PENDING) pending.pollFirstEntry();
+        }
+
+        synchronized Instant first(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
+            return pending.get(new Key(scope, fence, attempt.attemptId()));
+        }
+    }
 
     static Document document(PipelineRunAttempt attempt) {
         var doc = new Document("operationId", attempt.operationId().toString())
@@ -91,9 +108,15 @@ final class MongoPipelineRunAttempt {
     }
 
     static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed, Instant at) {
+        writeTerminalProof(terminal, current, attempt, completed, at, null);
+    }
+
+    static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed,
+            Instant at, Instant observed) {
         // Without an attempt there is no startup evidence to attach to this checkpoint.
         if (attempt == null) return;
         var confirmed = confirmedAt(current, attempt);
+        if (confirmed == null) confirmed = observed;
         // A completed bounded job ran, even when no RUNNING sample survived.
         if (confirmed == null && completed) confirmed = at;
         // A clock offset cannot reverse event order or erase positive proof of RUNNING.

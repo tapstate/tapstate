@@ -47,12 +47,12 @@ public final class MongoCachePipelineRunProgressStore {
         return update(startRevision, seed, execution, change, null, null).accepted();
     }
 
-    public Optional<Instant> confirmStartup(long startRevision, PipelineRunProgress seed, Execution execution,
+    public Update confirmStartup(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
-        return Optional.ofNullable(update(startRevision, seed, execution, change, attempt, observedAt).confirmed());
+        return update(startRevision, seed, execution, change, attempt, observedAt);
     }
 
-    private record Update(boolean accepted, Instant confirmed) {}
+    public record Update(boolean accepted, Instant confirmed) {}
 
     private Update update(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {

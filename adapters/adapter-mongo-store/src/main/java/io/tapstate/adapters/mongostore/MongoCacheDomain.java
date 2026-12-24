@@ -1190,6 +1190,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return pipelineTerminalAnalytics(scope, expected, active).map(PipelineTerminalAnalytics::errorCode);
     }
 
+    private final MongoPipelineRunAttempt.Observations observedStarts = new MongoPipelineRunAttempt.Observations();
+
+    /** Preserve the first engine observation while its fenced progress projection is queued. */
+    public void observePipelineRunning(PipelineIntentScope scope, WorkloadClaimFence fence,
+            PipelineRunAttempt attempt, java.time.Instant at) {
+        observedStarts.observe(scope, fence, attempt, at);
+    }
+
     public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode, String failurePhase, java.time.Instant startedRunningAt) {
         public PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) { this(attempt, errorCode, "unknown", null); }
     }
@@ -1296,7 +1304,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     @Override public io.tapstate.spi.store.StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original,
             Runnable requireActive, PipelineRunAttempt attempt) {
         return new MongoCachePipelineStateStore(pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive),
-                claimOperations.structures, attempt);
+                claimOperations.structures, attempt, observedStarts);
     }
 
     /** Read observations and their existing checkpoint and claim fences in one CACHE snapshot. */

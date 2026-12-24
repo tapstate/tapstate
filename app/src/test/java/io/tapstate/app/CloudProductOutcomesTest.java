@@ -268,6 +268,9 @@ class CloudProductOutcomesTest {
             assertThat(requests).extracting(x -> x.path("type").asText()).containsExactly(
                     "cluster.product.pipeline_run_start", "cluster.product.pipeline_start_failed",
                     "cluster.product.pipeline_run_start", "cluster.product.pipeline_start_success", "cluster.product.pipeline_run_failed");
+            var previousKey = java.util.UUID.nameUUIDFromBytes((settings.clusterId()
+                    + "/task_run_failed/cache/1/1/1/private-pipeline").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertThat(requests.get(1).path("dedupeKey").asText()).isEqualTo(previousKey.toString());
             assertThat(requests.get(1).at("/payload/attempt_id").asText()).isEqualTo(first.attemptId().toString());
             assertThat(requests.get(3).at("/payload/attempt_id").asText()).isEqualTo(retry.attemptId().toString());
             assertThat(requests.get(3).at("/payload/duration_ms").asLong()).isEqualTo(1000);

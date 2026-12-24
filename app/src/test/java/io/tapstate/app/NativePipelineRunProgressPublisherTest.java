@@ -241,8 +241,8 @@ class NativePipelineRunProgressPublisherTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void onlyACommittedEngineFactReportsSuccessForAnAcceptedAttempt(boolean committed) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,false"})
+    void onlyACommittedEngineFactReportsSuccessForAnAcceptedAttempt(boolean accepted, boolean committed) throws Exception {
         var at = Instant.parse("2026-12-01T10:08:00Z");
         var original = at.minusSeconds(3);
         var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(at.minusSeconds(8), null);
@@ -261,16 +261,18 @@ class NativePipelineRunProgressPublisherTest {
         var checked = new CountDownLatch(1);
         when(store.confirmStartup(eq(4L), any(), eq(Execution.REQUIRE_BOUND), any(), eq(attempt), eq(at))).thenAnswer(call -> {
             checked.countDown();
-            return committed ? Optional.of(original) : Optional.empty();
+            return new MongoCachePipelineRunProgressStore.Update(accepted, committed ? original : null);
         });
         var receipts = mock(PipelineOutcomeReceipts.class);
         try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), intents, () -> {}, member, mock()).withOutcomes(receipts)) {
             publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.ENGINE_RUNNING,
                     PipelineRunProgressEvents.Edge.REACHED, at, 4));
             assertThat(checked.await(5, TimeUnit.SECONDS)).isTrue();
-            if (committed) verify(receipts, timeout(5000)).startedRunning(scope, attempt, original, Map.of());
+            if (accepted) verify(receipts, timeout(5000)).activate(scope, at);
+            if (committed) verify(receipts).startedRunning(scope, attempt, original, Map.of());
+            verify(cache).observePipelineRunning(scope, claim, attempt, at);
         }
-        if (!committed) org.mockito.Mockito.verifyNoInteractions(receipts);
+        org.mockito.Mockito.verifyNoMoreInteractions(receipts);
     }
 
     @ParameterizedTest

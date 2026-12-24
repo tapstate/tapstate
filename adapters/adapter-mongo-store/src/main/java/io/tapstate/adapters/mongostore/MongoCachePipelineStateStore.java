@@ -128,12 +128,15 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
     private final MongoCachePipelineAccess access;
     private final MongoStructureProof structures;
     private final PipelineRunAttempt runAttempt;
+    private final MongoPipelineRunAttempt.Observations observedStarts;
 
     MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures) {
-        this(access, structures, null);
+        this(access, structures, null, null);
     }
 
-    MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures, PipelineRunAttempt runAttempt) {
+    MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures,
+            PipelineRunAttempt runAttempt, MongoPipelineRunAttempt.Observations observedStarts) {
+        this.observedStarts = observedStarts;
         this.access = access;
         this.structures = structures;
         this.runAttempt = runAttempt;
@@ -334,7 +337,8 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
     private void recordTerminal(Document current, Document values, long epoch, Instant touchTime, boolean failed, boolean completed) {
         if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
             var terminal = MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim());
-            MongoPipelineRunAttempt.writeTerminalProof(terminal, current, runAttempt, completed, touchTime);
+            var observed = observedStarts.first(access.scope, access.originalClaim(), runAttempt);
+            MongoPipelineRunAttempt.writeTerminalProof(terminal, current, runAttempt, completed, touchTime, observed);
             values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, terminal);
         } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
             values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
