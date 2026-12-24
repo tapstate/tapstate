@@ -137,6 +137,18 @@ class ConnectorClassLoaderTest {
     }
 
     @Test
+    void aTrimmedJarWithoutDirectoryEntriesKeepsItsOwnLibrary(@TempDir Path dir) throws Exception {
+        String type = "org.bouncycastle.util.Strings";
+        Path jar = SyntheticJar.compileToJar(dir, type,
+                "package org.bouncycastle.util; public class Strings { public static int marker() { return 42; } }");
+        try (var loader = ConnectorClassLoader.open(List.of(jar))) {
+            assertThat(loader.load(type).getMethod("marker").invoke(null)).isEqualTo(42);
+            assertThatThrownBy(() -> loader.load("org.bouncycastle.jce.provider.BouncyCastleProvider"))
+                    .isInstanceOf(ClassNotFoundException.class);
+        }
+    }
+
+    @Test
     void aPrivateProviderCannotMixWithHostPkix() throws Exception {
         String name = "org.bouncycastle.jce.provider.BouncyCastleProvider";
         Class<?> host = Class.forName(name);

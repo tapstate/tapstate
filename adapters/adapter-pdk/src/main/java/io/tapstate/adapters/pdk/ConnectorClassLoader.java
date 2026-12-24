@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.jar.JarFile;
 
 /**
  * A live, isolated class loader for one connector.
@@ -162,7 +163,7 @@ public final class ConnectorClassLoader implements AutoCloseable {
         URL[] urls = classpath.stream().map(ConnectorClassLoader::toUrl).toArray(URL[]::new);
         ClassLoader host = ConnectorClassLoader.class.getClassLoader();
         ClassLoader sharedContract = new SharedContractClassLoader(host);
-        return new ConnectorJarLoader(urls, sharedContract, host);
+        return new ConnectorJarLoader(urls, sharedContract, host, List.copyOf(classpath));
     }
 
     /** Loads {@code className} in isolation (from the connector jar or the shared PDK contract). */
@@ -249,17 +250,33 @@ public final class ConnectorClassLoader implements AutoCloseable {
 
         private final ClassLoader host;
         private final boolean bundledLog4j;
-        private final boolean bundledBouncyCastle;
+        private final List<Path> classpath;
+        private Boolean bundledBouncyCastle;
 
-        private ConnectorJarLoader(URL[] urls, ClassLoader parent, ClassLoader host) {
+        private ConnectorJarLoader(URL[] urls, ClassLoader parent, ClassLoader host, List<Path> classpath) {
             super(urls, parent);
             this.host = host;
-            // Some shaded jars omit directory entries. Check each supplied module as well.
-            bundledBouncyCastle = findResource("org/bouncycastle/") != null
-                    || findResource("org/bouncycastle/jce/provider/BouncyCastleProvider.class") != null
-                    || findResource("org/bouncycastle/openssl/PEMParser.class") != null
-                    || findResource("org/bouncycastle/asn1/cms/ContentInfo.class") != null;
+            this.classpath = classpath;
             bundledLog4j = findResource("org/apache/logging/log4j/LogManager.class") != null;
+        }
+
+        // Inspect only on first use. Shading can remove directory entries and any individual marker class.
+        private synchronized boolean bundlesBouncyCastle() {
+            if (bundledBouncyCastle == null) {
+                bundledBouncyCastle = classpath.stream().anyMatch(ConnectorJarLoader::hasBouncyCastle);
+            }
+            return bundledBouncyCastle;
+        }
+
+        private static boolean hasBouncyCastle(Path path) {
+            if (Files.isDirectory(path)) return Files.isDirectory(path.resolve("org/bouncycastle"));
+            try (var jar = new JarFile(path.toFile(), false, JarFile.OPEN_READ, JarFile.runtimeVersion())) {
+                return jar.versionedStream().anyMatch(entry -> entry.getName().startsWith("org/bouncycastle/")
+                        && entry.getName().endsWith(".class"));
+            } catch (IOException unreadable) {
+                // Never substitute host classes when the connector's contents cannot be determined.
+                return true;
+            }
         }
 
         @Override
@@ -268,7 +285,7 @@ public final class ConnectorClassLoader implements AutoCloseable {
                 // Thin connectors use the host facade as a whole; never mix in connector fallbacks.
                 return host.loadClass(name);
             }
-            if (!bundledBouncyCastle && name.startsWith("org.bouncycastle.")) {
+            if (name.startsWith("org.bouncycastle.") && !bundlesBouncyCastle()) {
                 return host.loadClass(name);
             }
             int separator = name.lastIndexOf('.');
