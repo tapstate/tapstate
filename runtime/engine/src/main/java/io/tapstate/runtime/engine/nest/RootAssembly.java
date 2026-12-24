@@ -1153,6 +1153,21 @@ public final class RootAssembly implements Serializable {
         return new LinkedHashMap<>(fromRoot.highest);
     }
 
+    /** Only pending input positions travel with the root. Each child stays under its own foreign key. */
+    List<NestElement> pendingRootMove() {
+        var pending = new ArrayList<NestElement>();
+        for (var held : heldElements) {
+            if (!held.departure() && !held.positions().isEmpty()) {
+                pending.add(new NestElement(held.ref(), Map.of(), held.order(), held.positions()));
+            }
+        }
+        return pending;
+    }
+
+    void rootMoveHandedOver() {
+        heldElements.clear();
+    }
+
     /**
      * Records that a document carrying everything absorbed so far has gone downstream, releasing it. What
      * is still waiting for an ancestor was in no document and keeps holding the frontier back.

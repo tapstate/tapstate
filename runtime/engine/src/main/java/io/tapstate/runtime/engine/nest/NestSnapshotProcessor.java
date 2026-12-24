@@ -80,10 +80,16 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         rows = replicas.bindSnapshot(context.hazelcastInstance(), topology.assembler());
     }
 
+    private boolean needsDiscovery(Envelope event) {
+        if (event.op() == Op.READ || event.op() == Op.INSERT) return true;
+        var root = topology.assembler();
+        return root.inbound().getFirst().tracksKeyChanges() && RootMoveDispatcher.changesRootKey(root, event);
+    }
+
     @Override public void process(int ordinal, Inbox inbox) {
         if (!pump()) return;
         while (!inbox.isEmpty()) {
-            if (!(inbox.peek() instanceof Envelope event) || event.op() != Op.READ && event.op() != Op.INSERT) {
+            if (!(inbox.peek() instanceof Envelope event) || !needsDiscovery(event)) {
                 if (!tryEmit(0, inbox.peek())) return;
                 inbox.remove();
                 continue;
@@ -93,7 +99,8 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
             long size = 0;
             var root = topology.assembler();
             for (var item : inbox) {
-                if (!(item instanceof Envelope row) || row.op() != event.op() || batch.size() == NestSnapshotBatch.MAX_ROOTS) break;
+                if (!(item instanceof Envelope row) || row.op() != event.op() || !needsDiscovery(row)
+                        || batch.size() == NestSnapshotBatch.MAX_ROOTS) break;
                 long bytes = PayloadBytes.of(row);
                 if (!batch.isEmpty() && size + bytes > 8L * 1024 * 1024) break;
                 if (!keys.add(NestKeys.stateKeyOf(row.after(), root.partitionKey(), root.mapName(), row.src(), "root identity"))) break;

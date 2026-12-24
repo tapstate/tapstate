@@ -109,7 +109,7 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
                 .filter(key -> lane.applyAsInt(key) != lane.applyAsInt("C1")).findFirst().orElseThrow();
         runPrepared(next, 50);
         assertThat(WRITTEN.getLast().after()).containsEntry("order_id", next)
-                .containsEntry("items", List.of(Prepared.child()));
+                .containsEntry("items", List.of(Prepared.replacement(next)));
         assertThat(WRITTEN).anySatisfy(row -> {
             assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.DELETE);
             assertThat(row.before()).containsEntry("order_id", "C1");
@@ -176,6 +176,7 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
 
     private record Prepared(NestTopology topology) implements NestBinding.ReplicaLookups {
         static Map<String, Object> child() { return Map.of("order_id", "C1", "item_id", 7, "amount", 37); }
+        static Map<String, Object> replacement(String next) { return Map.of("order_id", next, "item_id", 8, "amount", 91); }
         @Override public int snapshotWidth(String owner) { return 2; }
         @Override public NestBinding.ReplicaLookup bind(HazelcastInstance member,
                 io.tapstate.runtime.engine.nest.NestLookup lookup) { throw new AssertionError(); }
@@ -188,11 +189,16 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
                     if (roots.getFirst().op() == io.tapstate.core.event.Op.INSERT) {
                         LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(600));
                     }
+                    String current = (String) roots.getFirst().after().get("order_id");
+                    var selected = "C1".equals(current) ? child() : replacement(current);
                     return java.util.Optional.of(List.of(new NestBinding.SnapshotChild(1,
-                            Envelope.read(0, "items", child(), null).withOrder(SourceOrder.snapshotRow(1)))));
+                            Envelope.read(0, "items", selected, null).withOrder(SourceOrder.snapshotRow(1)))));
                 }
                 @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
-                    return Map.of(List.of(7), child());
+                    var result = new LinkedHashMap<Object, Map<String, Object>>();
+                    keys.forEach((id, fields) -> result.put(id, fields.get("item_id").equals(7)
+                            ? child() : replacement((String) fields.get("order_id"))));
+                    return result;
                 }
             };
         }

@@ -606,6 +606,36 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
     }
 
     @Test
+    void aSweepAfterTheMoveKeepsLiveChildrenForTheOriginalKey() throws Exception {
+        startMember();
+        var roots = stores.forAssembler(TOPOLOGY.assembler());
+        var floor = new java.util.concurrent.atomic.AtomicReference<SourceOrder>();
+        var oldOwner = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), roots,
+                "doc", AXES, CHAINS, chain -> java.util.Optional.ofNullable(floor.get()),
+                NestSettings.defaults(), NestClock.SYSTEM, NestSendPolicy.within(0), stores.forParking(TOPOLOGY.assembler()));
+        oldOwner.withRootHandoverTransport(member);
+        oldOwner.init(outbox, new TestProcessorContext());
+        givenACustomerHoldingAPolicy("C1", oldOwner);
+        var routed = new TestOutbox(8);
+        var dispatch = dispatcher(routed);
+        try {
+            dispatch.process(0, new TestInbox(List.of(renamed("C1", "C2"))));
+            var halves = new ArrayList<Object>();
+            routed.drainQueueAndReset(0, halves, false);
+            feed(oldOwner, ROOT_ROWS, halves.getFirst());
+            feed(assembler(roots), ROOT_ROWS, halves.getLast());
+            assertThat(dispatch.complete()).isTrue();
+            floor.set(at(MOVED_AT + 1));
+            oldOwner.tryProcess();
+            feed(oldOwner, ROOT_ROWS, customer(MOVED_AT + 2, "C1"));
+            assertThat(roots.load(List.of("C1")).render(TOPOLOGY.slots()).orElseThrow().toString())
+                    .contains("PN-P1");
+        } finally {
+            dispatch.close();
+        }
+    }
+
+    @Test
     void aRootHandoverTransfersTheOriginalOutputOnceBeforeTheOldKeyCanBeReused() throws Exception {
         startMember();
         var roots = stores.forAssembler(TOPOLOGY.assembler());
@@ -614,6 +644,8 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         var oldOwner = assembler(roots).withOutputTargets(List.of(target));
         var newOwner = assembler(roots).withOutputTargets(List.of(target));
         givenACustomerHoldingAPolicy("C1", oldOwner);
+        feed(newOwner, FROM_POLICIES, Envelope.insert(3, POLICIES,
+                row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2"), null).withOrder(at(3)));
         var move = Envelope.update(MOVED_AT, "customer", row("customer_id", "C1", "name", "n"),
                 row("customer_id", "C2", "name", "next"), null).withOrder(at(MOVED_AT));
         var out = new TestOutbox(8);
@@ -634,11 +666,13 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
             assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.UPDATE);
             assertThat(row.before()).containsEntry("customer_id", "C1").containsEntry("name", "n");
             assertThat(row.after()).containsEntry("customer_id", "C2").containsEntry("name", "next");
-            assertThat(row.after().toString()).contains("PN-P1");
+            assertThat(row.after().toString()).contains("PN-P2").doesNotContain("PN-P1");
             assertThat(dispatch.complete()).isTrue();
             assertThat(roots.load(List.of("C1")).outputHistory().outputs().get(target).visible()).isFalse();
             oldOwner.process(ROOT_ROWS, new TestInbox(List.of(customer(MOVED_AT + 1, "C1"))));
-            assertThat(((Envelope) drained().getFirst()).op()).isEqualTo(io.tapstate.core.event.Op.INSERT);
+            var reused = (Envelope) drained().getFirst();
+            assertThat(reused.op()).isEqualTo(io.tapstate.core.event.Op.INSERT);
+            assertThat(reused.after().toString()).contains("PN-P1").doesNotContain("PN-P2");
         } finally {
             dispatch.close();
         }
@@ -694,6 +728,8 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         var oldOwner = assembler(roots);
         var newOwner = assembler(roots);
         givenACustomerHoldingAPolicy("C1", oldOwner);
+        feed(newOwner, FROM_POLICIES, Envelope.insert(3, POLICIES,
+                row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2"), null).withOrder(at(3)));
         var move = renamed("C1", "C2");
         var updated = Envelope.update(201, "customer", row("customer_id", "C2", "name", "n"),
                 row("customer_id", "C2", "name", "updated"), null).withOrder(at(201));
@@ -736,9 +772,9 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         feed(assembler(roots), ROOT_ROWS, halves.get(1));
         assertThat(reopened.complete()).isTrue();
         assertThat(roots.load(List.of("C1")).render(TOPOLOGY.slots()).orElseThrow().toString())
-                .doesNotContain("PN-P1");
+                .contains("PN-P1").doesNotContain("PN-P2");
         assertThat(roots.load(List.of("C2")).render(TOPOLOGY.slots()).orElseThrow().toString())
-                .contains("updated", "PN-P1");
+                .contains("updated", "PN-P2").doesNotContain("PN-P1");
         reopened.close();
     }
 

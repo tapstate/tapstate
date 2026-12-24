@@ -22,7 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** One ordered root input. Only conflicting root changes wait for a subtree to reach its new owner. */
+/** One ordered root input. Conflicting changes wait for the previous root handover to finish. */
 final class RootMoveDispatcher extends AbstractProcessor implements Staged {
     private StageTimer timer = StageTimer.none(Stage.NEST);
     private static final int CAPACITY = DrainFolding.MAX_KEYS_HELD;
@@ -78,13 +78,15 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
 
     @Override protected boolean tryProcess(int ordinal, Object item) {
         if (!pump()) return false;
-        Object source = item instanceof Tuple2<?, ?> pair && pair.f1() instanceof NestMembership.Update update
-                && update.root() ? pair.f0() : item;
+        Object source = item instanceof Tuple2<?, ?> pair
+                && (pair.f1() instanceof NestMembership.Update update && update.root()
+                        || pair.f1() instanceof NestSnapshotProcessor.Tree && pair.f0() instanceof Envelope prepared
+                                && prepared.op() == Op.UPDATE) ? pair.f0() : item;
         if (!(source instanceof Envelope event)) {
             if (!moving.isEmpty() || !waiting.isEmpty()) return false;
             return pass(item);
         }
-        boolean mayMove = changesRootKey(event);
+        boolean mayMove = changesRootKey(vertex, event);
         if (moving.isEmpty() && waiting.isEmpty() && !mayMove) return pass(item);
         if (waiting.size() + moving.size() >= CAPACITY) return false;
         List<Object> to = key(NestKeys.rowOf(event), event.src());
@@ -108,7 +110,7 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
         return NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), source, "root identity");
     }
 
-    private boolean changesRootKey(Envelope event) {
+    static boolean changesRootKey(NestVertex vertex, Envelope event) {
         if (event.op() != Op.UPDATE || event.before() == null || event.after() == null) return false;
         for (String field : vertex.partitionKey()) {
             if (!event.before().containsKey(field) || !event.after().containsKey(field)) return false;

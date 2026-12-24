@@ -24,20 +24,9 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * The last of the structural key families: the row that changes key is the <b>root</b>, so the document
- * itself changes identity and the whole tree goes with it.
- *
- * <p>It is not a bigger version of an element moving. An element leaves a document that goes on existing;
- * a root leaves nothing behind at all - the key it was filed under names a row the source no longer has,
- * so that document has to be removed downstream, and everything it held belongs to a key that has never
- * been seen. The rows beneath are exactly the ones nothing will ever send again: the source edited one
- * row and considers the rest untouched.
- *
- * <p><b>The two halves are on different partitions by construction.</b> Old key and new key are different
- * values of the vertex's own partition key, so the instance holding the document being emptied and the
- * instance holding the one being filled are, in the normal case, two different instances - which is why
- * the pair is driven here as two processors sharing their stores rather than as one. A single-instance
- * test cannot tell "the tree was carried across" from "the tree happened to already be local".
+ * A root key change removes the old document and rebuilds the new document from its declared relations.
+ * The handover preserves the delivery history while children remain attached to the keys their foreign
+ * keys actually name. Old and new owners share stores and run independently, including after replay.
  */
 class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
 
@@ -76,19 +65,35 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void aReplicaChildFollowsTheRootWithoutLosingItsBusinessFields(boolean cold) throws Exception {
-        var policy = row("policy_id", "P1", "customer_id", "C1", "policy_no", "PN-P1", "amount", 37);
+    void theNewRootReadsTheMatchingReplicaChildWithItsBusinessFields(boolean cold) throws Exception {
+        var oldPolicy = row("policy_id", "P1", "customer_id", "C1", "policy_no", "PN-P1", "amount", 37);
+        var newPolicy = row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2", "amount", 91);
+        var policies = Map.of("P1", oldPolicy, "P2", newPolicy);
+        var discovered = new ArrayList<Object>();
         var rows = new NestBinding.ReplicaSnapshotRows() {
             @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
-                return java.util.Optional.of(List.of(new NestBinding.SnapshotChild(POLICIES,
-                        Envelope.read(1, "policy", policy, null).withOrder(at(1)))));
+                var matches = new ArrayList<NestBinding.SnapshotChild>();
+                for (var root : roots) {
+                    var parent = root.after().get("customer_id");
+                    discovered.add(parent);
+                    for (var policy : policies.values()) if (parent.equals(policy.get("customer_id")))
+                        matches.add(new NestBinding.SnapshotChild(POLICIES,
+                                Envelope.read(1, "policy", policy, null).withOrder(at(1))));
+                }
+                return java.util.Optional.of(matches);
             }
             @Override public java.util.Set<Integer> coveredOrdinals() { return java.util.Set.of(POLICIES); }
             @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
             @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
-                assertThat(keys.values()).singleElement().satisfies(key -> assertThat(key)
-                        .containsEntry("policy_id", "P1").doesNotContainKey("amount"));
-                return Map.of(keys.keySet().iterator().next(), policy);
+                assertThat(keys).hasSize(1);
+                var selected = new LinkedHashMap<Object, Map<String, Object>>();
+                keys.forEach((id, key) -> {
+                    assertThat(key).containsKey("policy_id").doesNotContainKey("amount");
+                    var policy = policies.get(key.get("policy_id"));
+                    assertThat(policy).isNotNull();
+                    selected.put(id, policy);
+                });
+                return selected;
             }
         };
         var original = assembler().withReplicaSnapshotRows(rows);
@@ -100,7 +105,12 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         }
         var emitted = renamed(assembler().withReplicaSnapshotRows(rows), assembler().withReplicaSnapshotRows(rows), "C1", "C2");
         assertThat(emitted).anyMatch(item -> item instanceof Envelope event && event.after() != null
-                && "C2".equals(keyOf(event)) && List.of(policy).equals(event.after().get("policies")));
+                && "C2".equals(keyOf(event)) && List.of(newPolicy).equals(event.after().get("policies")));
+        assertThat(discovered).contains("C1", "C2");
+        var reused = feed(assembler().withReplicaSnapshotRows(rows), OWN_ROWS, Envelope.insert(10, "customer",
+                row("customer_id", "C1", "name", "replacement"), null).withOrder(at(10)));
+        assertThat(reused).anyMatch(item -> item instanceof Envelope event && event.after() != null
+                && "C1".equals(keyOf(event)) && List.of(oldPolicy).equals(event.after().get("policies")));
     }
 
     @Test
@@ -130,7 +140,7 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
      * only that C2 exists would be green on an implementation that leaves C1 sitting there whole.
      */
     @Test
-    void theKeyItLeftHoldsNothingAfterwards() throws Exception {
+    void theOldKeyStopsRenderingAndCanMatchItsChildrenAgainOnReuse() throws Exception {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = assembler();
         customer(losing, "C1");
@@ -145,47 +155,54 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
                         assembly -> assertThat(assembly.render(TOPOLOGY.slots()))
                                 .describedAs("nothing renders under the key the source no longer has")
                                 .isEmpty());
+        feed(losing, OWN_ROWS, Envelope.insert(10, "customer",
+                row("customer_id", "C1", "name", "replacement"), null).withOrder(at(10)));
+        assertThat(policiesOf("C1")).extracting(policy -> policy.get("policy_no")).containsExactly("PN-P1");
     }
 
     @Test
-    void theNewKeyGainsTheWholeTree() throws Exception {
+    void theNewKeySelectsOnlyItsOwnChildren() throws Exception {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = assembler();
         customer(losing, "C1");
         policy(losing, "P1", "C1");
+        policy(gaining, "P2", "C2", 3);
 
         renamed(losing, gaining, "C1", "C2");
 
         assertThat(policiesOf("C2"))
-                .describedAs("the rows beneath the root travelled; nothing will ever send them again")
-                .hasSize(1);
+                .extracting(policy -> policy.get("policy_no"))
+                .describedAs("the new root selects its existing matches and excludes children still naming C1")
+                .containsExactly("PN-P2");
     }
 
     /**
      * The arriving half may perfectly well run before anything has been parked for it - the two are routed
      * by different keys and worked by different members, so neither chooses. Looking once would leave the
-     * tree sitting in the parking area and the document that should have it never asking again.
+     * handover pending and the replacement document waiting indefinitely.
      */
     @Test
-    void theTreeStillLandsWhenTheNewKeyIsFilledFirst() throws Exception {
+    void anEarlyArrivalKeepsItsNewMatchesUntilHandover() throws Exception {
         AssemblerProcessor losing = assembler();
         AssemblerProcessor gaining = assembler();
         customer(losing, "C1");
         policy(losing, "P1", "C1");
+        policy(gaining, "P2", "C2", 3);
 
         Envelope moved = customerRenamed(9, "C1", "C2");
-        feed(gaining, OWN_ROWS, moved);
-        assertThat(policiesOf("C2"))
-                .describedAs("nothing had been parked when the root row arrived")
+        assertThat(feed(gaining, OWN_ROWS, moved))
+                .describedAs("the new matches cannot leave before the old owner's handover arrives")
                 .isEmpty();
 
         feed(losing, DEPARTURES, moved);
         gaining.tryProcess();
 
-        assertThat(policiesOf("C2"))
-                .describedAs("the second look is what makes it land when the halves are worked in the "
-                        + "order neither of them chose")
-                .hasSize(1);
+        assertThat(policiesOf("C2")).extracting(policy -> policy.get("policy_no"))
+                .describedAs("the late handover preserves the members selected for C2")
+                .containsExactly("PN-P2");
+        assertThat(out.queue(0)).anyMatch(item -> item instanceof Envelope event
+                && event.after() != null && "C2".equals(keyOf(event))
+                && event.positions().entrySet().containsAll(moved.positions().entrySet()));
     }
 
     /**
@@ -262,7 +279,7 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         customer(losing, "C1");
         renamed(losing, gaining, "C1", "C2");
 
-        policy(gaining, "P2", "C2");
+        policy(gaining, "P2", "C2", 3);
 
         assertThat(policiesOf("C2")).hasSize(1);
     }
@@ -304,14 +321,16 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         AssemblerProcessor arriving = assembler();
         customer(leaving, "C1");
         policy(leaving, "P1", "C1");
+        policy(arriving, "P2", "C2", 3);
         renamed(leaving, arriving, "C1", "C2");
-        assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P1");
+        assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P2");
 
         feed(leaving, OWN_ROWS, Envelope.insert(10, "customer",
                 row("customer_id", "C1", "name", "replacement"), null).withOrder(at(10)));
         feed(leaving, POLICIES, Envelope.insert(11, "policy",
-                row("policy_id", "P2", "customer_id", "C1", "policy_no", "PN-P2"), null).withOrder(at(11)));
-        assertThat(policiesOf("C1")).extracting(row -> row.get("policy_no")).containsExactly("PN-P2");
+                row("policy_id", "P3", "customer_id", "C1", "policy_no", "PN-P3"), null).withOrder(at(11)));
+        assertThat(policiesOf("C1")).extracting(row -> row.get("policy_no"))
+                .containsExactlyInAnyOrder("PN-P1", "PN-P3");
 
         AssemblerProcessor reopened = assembler();
         Envelope moved = customerRenamed(9, "C1", "C2");
@@ -325,8 +344,8 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
 
                 () -> assertThat(policiesOf("C1")).extracting(row -> row.get("policy_no"))
                         .as("the old departure cannot detach children from the replacement root")
-                        .containsExactly("PN-P2"),
-                () -> assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P1"),
+                        .containsExactlyInAnyOrder("PN-P1", "PN-P3"),
+                () -> assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P2"),
                 () -> assertThat(replay).noneMatch(item -> item instanceof Envelope event
                         && event.op() == Op.DELETE && "C1".equals(keyOf(event))),
                 () -> assertThat(stores.forParking(TOPOLOGY.assembler()).count())
@@ -335,10 +354,11 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
     }
 
     @Test
-    void anArrivalReplayedBeforeTheDepartureStillWaitsForItsTree() throws Exception {
+    void anArrivalReplayedBeforeTheDepartureStillWaitsForHandover() throws Exception {
         var leaving = assembler();
         customer(leaving, "C1");
         policy(leaving, "P1", "C1");
+        policy(assembler(), "P2", "C2", 3);
         var moved = customerRenamed(9, "C1", "C2");
         assertThat(feed(assembler(), OWN_ROWS, moved)).isEmpty();
 
@@ -346,7 +366,7 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         assertThat(feed(reopened, OWN_ROWS, moved)).isEmpty();
         feed(leaving, DEPARTURES, moved);
         reopened.tryProcess();
-        assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P1");
+        assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P2");
     }
 
     @Test
@@ -354,17 +374,19 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
         var leaving = assembler();
         customer(leaving, "C1");
         policy(leaving, "P1", "C1");
+        policy(assembler(), "P2", "C2", 3);
         renamed(leaving, assembler(), "C1", "C2");
 
         feed(leaving, POLICIES, Envelope.insert(10, "policy",
-                row("policy_id", "P2", "customer_id", "C1", "policy_no", "PN-P2"), null).withOrder(at(10)));
+                row("policy_id", "P3", "customer_id", "C1", "policy_no", "PN-P3"), null).withOrder(at(10)));
         var reopened = assembler();
         feed(reopened, DEPARTURES, customerRenamed(9, "C1", "C2"));
         feed(reopened, OWN_ROWS, Envelope.insert(11, "customer",
                 row("customer_id", "C1", "name", "replacement"), null).withOrder(at(11)));
 
-        assertThat(policiesOf("C1")).extracting(row -> row.get("policy_no")).containsExactly("PN-P2");
-        assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P1");
+        assertThat(policiesOf("C1")).extracting(row -> row.get("policy_no"))
+                .containsExactlyInAnyOrder("PN-P1", "PN-P3");
+        assertThat(policiesOf("C2")).extracting(row -> row.get("policy_no")).containsExactly("PN-P2");
         assertThat(stores.forParking(TOPOLOGY.assembler()).count()).isZero();
     }
 
@@ -400,9 +422,13 @@ class ARootRowThatChangesItsKeyTakesItsDocumentWithItTest {
     }
 
     private void policy(AssemblerProcessor processor, String policyId, String customerId) {
-        feed(processor, POLICIES, Envelope.insert(2, "policy",
+        policy(processor, policyId, customerId, 2);
+    }
+
+    private void policy(AssemblerProcessor processor, String policyId, String customerId, long sequence) {
+        feed(processor, POLICIES, Envelope.insert(sequence, "policy",
                 row("policy_id", policyId, "customer_id", customerId, "policy_no", "PN-" + policyId), null)
-                .withOrder(at(2)));
+                .withOrder(at(sequence)));
     }
 
     private static Envelope customerRenamed(long seq, String was, String is) {

@@ -113,7 +113,7 @@
     "io.tapstate.e2e.NestRootFanoutLimitFailsTheJobIT": 77.98,
     "io.tapstate.e2e.NestSaysWhenItIsServedFromTheColdLayerIT": 87.159,
     "io.tapstate.e2e.NestSharedSubtreeIT": 457.816,
-    "io.tapstate.e2e.NestSiblingRelationsIT": 581.743,
+    "io.tapstate.e2e.NestSiblingRelationsIT": 827.243,
     "io.tapstate.e2e.NestStateOutlivesARunAndIsDiscardedBetweenThemIT": 239.877,
     "io.tapstate.e2e.NestThrottleCoalescesHotRootIT": 310.392,
     "io.tapstate.e2e.NestTrackingRefusesASourceWithoutBeforeImagesIT": 68.157,
