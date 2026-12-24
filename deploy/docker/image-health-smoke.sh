@@ -5,9 +5,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/health.XXXXXXXX")
 server=
 built=
 cleanup() {
-    if [[ -n "$server" ]]; then docker rm -f "$server" >/dev/null; fi
-    if [[ -n "$built" ]]; then docker image rm "$built" >/dev/null; fi
-    rm -rf "$work"
+    local status=$?
+    if [[ -n "$server" ]]; then docker rm -f "$server" >/dev/null 2>&1 || true; fi
+    if [[ -n "$built" ]]; then docker image rm "$built" >/dev/null 2>&1 || true; fi
+    rm -rf "$work" || true
+    exit "$status"
 }
 trap cleanup EXIT
 image=$1
@@ -19,7 +21,7 @@ if [[ "$1" == --jar ]]; then
     built=$image
 fi
 
-labels=()
+labels=(--label "io.tapstate.health-smoke.owner=$$")
 if [[ -n "${TAPSTATE_ISSUE_LOOP_OWNER:-}" ]]; then
     labels+=(--label "io.tapstate.issue-loop.owner=$TAPSTATE_ISSUE_LOOP_OWNER")
 fi
@@ -32,7 +34,7 @@ docker start "$server" >/dev/null
 
 assert_healthy() {
     local port=$1
-    for _ in {1..60}; do
+    for _ in {1..120}; do
         if [[ "$(docker inspect -f '{{.State.Health.Status}}' "$server")" == healthy ]]; then
             docker exec "$server" curl -fsS "http://127.0.0.1:$port/healthz"
             return

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.concurrent.TimeUnit;
 import java.util.jar.JarFile;
 import java.util.List;
 import java.util.Map;
@@ -43,7 +44,11 @@ class RealProcessServerIT {
     void imageHealthFollowsTheMainListenerAcrossAPortChange() throws Exception {
         var smoke = new ProcessBuilder("bash", "../deploy/docker/image-health-smoke.sh",
                 "--jar", RealProcessServer.bootJar().toString()).inheritIO().start();
-        assertThat(smoke.waitFor()).as("OP image liveness before and after restart").isZero();
+        if (!smoke.waitFor(30, TimeUnit.MINUTES)) {
+            smoke.destroyForcibly();
+            throw new AssertionError("OP image liveness before and after restart timed out");
+        }
+        assertThat(smoke.exitValue()).as("OP image liveness before and after restart").isZero();
     }
 
     @Test
