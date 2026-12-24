@@ -33,6 +33,7 @@ import java.util.Optional;
 
 /** Writes the native checkpoint within each caller's original CACHE transaction. */
 final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader, StateStore.StopReservations {
+    private static final String TOUCH_MILLIS = "touchMillis";
     private static final String STATE_JSON = "stateJson";
     private static final int MAX_CALLERS = 1024;
     private static final class Lane {
@@ -227,7 +228,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
             var closed = new StopReservation(permit, held.subject(), held.rebuildStamp(), true);
             var next = StateJson.of(PipelineState.STOPPED);
-            var values = new Document(STATE_JSON, next).append("touchMillis", at.toEpochMilli())
+            var values = new Document(STATE_JSON, next).append(TOUCH_MILLIS, at.toEpochMilli())
                     .append(MongoStopReservation.RESERVATION, MongoStopReservation.encode(closed));
             if (row.get(MongoTerminalFailure.FIELD) != null) values.append(MongoTerminalFailure.FIELD, null);
             if (current.checkpoint().leaseRecovery() != null) values.append("leaseRecovery", null);
@@ -255,7 +256,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             var current = stopReading(row);
             if (!expected.equals(current.reservation())) return new CasOutcome.Fenced(current.checkpoint().epoch());
             var next = StateJson.of(PipelineState.RUNNING);
-            var values = new Document(STATE_JSON, next).append("touchMillis", at.toEpochMilli());
+            var values = new Document(STATE_JSON, next).append(TOUCH_MILLIS, at.toEpochMilli());
             MongoResumeMetrics.keepOnlyRevision(row, values, expected.permit().intentRevision());
             access.retireStopReservation(session, row, values, true);
             return new CasOutcome.Applied(new CheckpointDoc(pipelineId, next, current.checkpoint().epoch() + 1,
@@ -299,7 +300,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) return new CasOutcome.Fenced(epoch);
-            var values = new Document(STATE_JSON, nextStateJson).append("touchMillis", touchTime.toEpochMilli());
+            var values = new Document(STATE_JSON, nextStateJson).append(TOUCH_MILLIS, touchTime.toEpochMilli());
             recordResume(pipelineId, current, epoch, values, resume);
             if (failure != null) {
                 values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));

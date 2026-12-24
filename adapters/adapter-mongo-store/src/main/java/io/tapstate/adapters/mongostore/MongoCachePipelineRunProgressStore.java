@@ -22,6 +22,7 @@ import org.bson.Document;
 public final class MongoCachePipelineRunProgressStore {
     public enum Execution { KEEP, BIND, REQUIRE_BOUND }
     public record Snapshot(long startRevision, PipelineRunProgress progress) {}
+    private static final String SCOPE = "scope";
     private static final String START_REVISION = "startRevision";
     private static final SystemCollections TABLE = SystemCollections.CACHE_PIPELINE_RUN_PROGRESS;
     private final MongoCachePipelineAccess access;
@@ -88,7 +89,7 @@ public final class MongoCachePipelineRunProgressStore {
 
     private ProgressChange prepareChange(Document saved, Document preparation, long startRevision,
             PipelineRunProgress seed, Execution execution, UnaryOperator<PipelineRunProgress> change, Document authority) {
-        boolean sameScope = saved != null && preparation.equals(saved.get("scope"));
+        boolean sameScope = saved != null && preparation.equals(saved.get(SCOPE));
         if (sameScope && startRevision < saved.getLong(START_REVISION)) return null;
         boolean same = sameScope && Long.valueOf(startRevision).equals(saved.get(START_REVISION));
         var bound = same ? saved.get("execution", Document.class) : null;
@@ -111,7 +112,7 @@ public final class MongoCachePipelineRunProgressStore {
 
     private void saveProgress(ClientSession session, Document saved, Document id, Document preparation, long startRevision,
             PipelineRunProgress next, Document nextBinding) {
-        var replacement = encode(next).append("_id", id).append("scope", preparation)
+        var replacement = encode(next).append("_id", id).append(SCOPE, preparation)
                 .append(START_REVISION, startRevision).append("execution", nextBinding);
         if (saved == null) rows().insertOne(session, replacement);
         else if (rows().replaceOne(session, new Document("_id", id), replacement).getMatchedCount() != 1)
@@ -129,7 +130,7 @@ public final class MongoCachePipelineRunProgressStore {
     }
 
     private static Document filter(PipelineIntentScope scope) {
-        return new Document("_id", key(scope)).append("scope", MongoPipelinePreparationFacts.scope(scope));
+        return new Document("_id", key(scope)).append(SCOPE, MongoPipelinePreparationFacts.scope(scope));
     }
 
     private static Document encode(PipelineRunProgress progress) {
