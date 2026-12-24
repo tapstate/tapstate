@@ -44,7 +44,18 @@ class MongoClusterHistoryResetControlTest {
         schema.append("installedVersion", 2).append("phase", "PREPARING");
         marker.append("phase", "PREPARING");
         assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope)).isTrue();
+        assertThat(MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, TARGET.businessScope())).isFalse();
+        marker.remove("operationId");
         assertThatThrownBy(() -> MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, TARGET.businessScope()))
+                .isInstanceOf(TapstateException.class);
+        marker.append("operationId", RESET).append("scope", new Document());
+        assertThatThrownBy(() -> MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("id", "cluster-recovery-preparation");
+                });
+        schema.append(MongoCacheClusterRecoveryPreparation.MARKER, "invalid");
+        assertThatThrownBy(() -> MongoCacheClusterRecoveryPreparation.hasUpgradeJournal(schema, scope))
                 .isInstanceOf(TapstateException.class);
     }
 

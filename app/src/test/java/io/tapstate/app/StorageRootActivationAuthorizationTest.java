@@ -11,6 +11,7 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -58,17 +59,26 @@ class StorageRootActivationAuthorizationTest {
         @Override public void close() { try { root.close(); } finally { caches.close(); } }
     }
 
-    @Test void retainedStartupRechecksEveryControlBeforeAssemblyAfterAnUpgradeFence() {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2, 3})
+    void retainedStartupRechecksEveryControlBeforeAssemblyAfterAnUpgradeFence(int step) {
         try (var f = new Fixture()) {
             var scope = PREPARATION.businessScope();
             var business = mock(StorageRuntime.Business.class);
             when(business.available()).thenReturn(true);
             when(f.cache.hasClusterUpgradeJournal(scope)).thenReturn(true);
-            doThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
-                    .doNothing().when(f.cache).prepareSrsReplicaControls(eq(scope), any());
+            var firstFailure = doThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null))
+                    .doNothing().when(f.cache);
+            switch (step) {
+                case 1 -> firstFailure.prepareSrsLogManagement(eq(scope), any());
+                case 2 -> firstFailure.prepareSrsReplicaControls(eq(scope), any());
+                case 3 -> firstFailure.prepareJoinResults(eq(scope), any());
+                default -> throw new AssertionError(step);
+            }
             f.root.loadExisting(bound -> {
-                var order = inOrder(f.cache);
+                var order = inOrder(f.cache, f.configuration);
                 order.verify(f.cache).hasClusterUpgradeJournal(scope);
+                order.verify(f.configuration).openClusterRecoveryStorage(eq(PREPARATION), same(f.cache), any());
                 order.verify(f.cache).prepareSrsLogManagement(eq(scope), any());
                 order.verify(f.cache).prepareSrsReplicaControls(eq(scope), any());
                 order.verify(f.cache).prepareJoinResults(eq(scope), any());
@@ -76,6 +86,36 @@ class StorageRootActivationAuthorizationTest {
             });
             verify(business).start();
             assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);
+        }
+    }
+
+    @Test void aFailedRecoveryOpenerRetainsTheTriggeringFence() {
+        try (var f = new Fixture()) {
+            var fence = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            doThrow(fence).when(f.cache).prepareJoinResults(any(), any());
+            when(f.cache.hasClusterUpgradeJournal(PREPARATION.businessScope())).thenReturn(true);
+            doThrow(failure).when(f.configuration).openClusterRecoveryStorage(any(), any(), any());
+            f.root.loadExisting(bound -> { throw new AssertionError("Unexpected assembly"); });
+            assertThat(f.root.phase()).isEqualTo(StorageRoot.Phase.AUTH_READY);
+            assertThat(failure.getSuppressed()).containsExactly(fence);
+            assertThat(f.root.initializationProgress().snapshot(SETUP).orElseThrow().milestones())
+                    .filteredOn(stage -> stage.id() == StorageInitializationProgress.Stage.START_RUNTIME)
+                    .singleElement().satisfies(stage -> assertThat(stage.errorCode()).isEqualTo(failure.code().code()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unexpectedLookupFailuresRetainTheFenceWithoutChangingTheirType(boolean error) {
+        try (var f = new Fixture()) {
+            var fence = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+            Throwable failure = error ? new AssertionError("lookup failed") : new IllegalStateException("lookup failed");
+            doThrow(fence).when(f.cache).prepareJoinResults(any(), any());
+            when(f.cache.hasClusterUpgradeJournal(PREPARATION.businessScope())).thenThrow(failure);
+            assertThatThrownBy(() -> f.root.loadExisting(bound -> { throw new AssertionError("Unexpected assembly"); }))
+                    .isSameAs(failure);
+            assertThat(failure.getSuppressed()).containsExactly(fence);
         }
     }
 

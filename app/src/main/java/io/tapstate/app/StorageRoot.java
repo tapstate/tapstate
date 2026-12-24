@@ -561,31 +561,33 @@ final class StorageRoot implements AutoCloseable {
         original.cache().prepareJoinResults(original.preparation().businessScope(), original::requireActive);
     }
 
-    private static boolean hasUpgradeJournal(StorageRuntime.Bound original, TapstateException fence) {
-        try {
-            return original.cache().hasClusterUpgradeJournal(original.preparation().businessScope());
-        } catch (TapstateException lookup) {
-            // Keep the actionable lookup code (including quota) visible to initialization progress.
-            if (lookup != fence) lookup.addSuppressed(fence);
-            throw lookup;
-        }
-    }
-
-    private static Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> prepareForAssembly(
-            StorageRuntime.Bound original, Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> assembly,
-            boolean initial) {
+    private void startWithBusinessControls(StorageRuntime.Bound original,
+            Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> assembly, boolean initial) {
         try {
             prepareBusinessControls(original);
-            return assembly;
-        } catch (TapstateException failure) {
-            if (initial || failure.code() != IoError.CACHE_BUSINESS_FENCED
-                    || !hasUpgradeJournal(original, failure)) throw failure;
-            // A peer may have committed PREPARING between controls. The recovery opener must
-            // finish that journal before we recheck all controls and admit business.
-            return bound -> {
+        } catch (TapstateException fence) {
+            if (initial || fence.code() != IoError.CACHE_BUSINESS_FENCED) throw fence;
+            resumeAfterFence(original, assembly, fence);
+            return;
+        }
+        if (initial) runtime.startInitialBusiness(original, assembly);
+        else runtime.startBusiness(original, assembly);
+    }
+
+    private void resumeAfterFence(StorageRuntime.Bound original,
+            Function<StorageRuntime.Bound, ? extends StorageRuntime.Business> assembly, TapstateException fence) {
+        try {
+            if (!original.cache().hasClusterUpgradeJournal(original.preparation().businessScope())) throw fence;
+            // A peer may publish READY between the fence and our lookup. Always open and recheck
+            // every control before assembly, even when this journal has already been published.
+            runtime.startBusiness(original, bound -> {
                 prepareBusinessControls(bound);
                 return assembly.apply(bound);
-            };
+            });
+        } catch (RuntimeException | Error failure) {
+            // Keep the actionable failure (including quota) and its cause visible to progress.
+            if (failure != fence) failure.addSuppressed(fence);
+            throw failure;
         }
     }
 
@@ -606,9 +608,7 @@ final class StorageRoot implements AutoCloseable {
             runtime.requireConfiguration().requireValidationHandoffOnAdmission();
             runtime.requireConfiguration().prepareSrsReplicaSettings();
             boolean initial = awaitInitialReadiness || initialSourceTestPending;
-            assembly = prepareForAssembly(original, assembly, initial);
-            if (initial) runtime.startInitialBusiness(original, assembly);
-            else runtime.startBusiness(original, assembly);
+            startWithBusinessControls(original, assembly, initial);
             if (tracked) {
                 initializationProgress.completed(scope, StorageInitializationProgress.Stage.START_RUNTIME);
                 initializationProgress.started(scope, StorageInitializationProgress.Stage.PUBLISH_READY);

@@ -275,7 +275,17 @@ final class MongoCacheClusterRecoveryPreparation {
 
     static boolean hasUpgradeJournal(Document schema, CacheBusinessScope scope) {
         if (schema == null || !schema.containsKey(MARKER)) return false;
-        return requireMarker(schema, scope, published(schema) ? READY : PREPARING).containsKey("sourceVersion");
+        if (!(schema.get(MARKER) instanceof Document marker)) throw unreadable(MARKER);
+        CacheBusinessScope recorded;
+        try {
+            recorded = MongoValidationSchema.scope(marker);
+        } catch (TapstateException malformed) {
+            var failure = unreadable(MARKER);
+            failure.addSuppressed(malformed);
+            throw failure;
+        }
+        var validated = requireMarker(schema, recorded, published(schema) ? READY : PREPARING);
+        return scope.equals(recorded) && validated.containsKey("sourceVersion");
     }
 
     static boolean hasPublishedLegacyOrigin(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {

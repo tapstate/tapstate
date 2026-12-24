@@ -38,13 +38,14 @@ class ColdClusterRecoveryIT {
             var schemas = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(client.getDatabase(storage.cacheDatabase()));
             var key = new Document("_id", "business");
             var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
-            // Leave a real committed journal. No member has joined yet, so A needs B before the
-            // harness can log into B. A retry triggered by B's login cannot satisfy this witness.
+            // Commit the journal before the first page. Only a resumed migration can advance its cursor.
             class InterruptedUpgrade extends RuntimeException {}
             try (var config = MongoConfigurationDomain.openForBusinessStartup(settings, storage.clusterId());
                  var cache = MongoCacheDomain.connect(config.bindings().load().orElseThrow().cache(),
                          Duration.ofSeconds(5), "interrupted-upgrade")) {
                 var original = config.bindings().cachePreparation().orElseThrow();
+                config.artifacts().create(new io.tapstate.core.dsl.DslParser().parse(
+                        "version: tapstate/v1\nkind: pipeline\nid: upgrade_probe\nsource: [views]\n"));
                 config.requireValidationHandoffOnAdmission();
                 config.prepareSrsReplicaSettings();
                 cache.prepareSrsLogManagement(original.businessScope(), () -> {});
@@ -57,11 +58,17 @@ class ColdClusterRecoveryIT {
                         })).isInstanceOf(InterruptedUpgrade.class);
             }
             var journal = schemas.find(key).first().get("clusterRecoveryPreparation", Document.class);
-            assertThat(journal).containsEntry("phase", "PREPARING");
-            try (var cluster = TwoMemberCluster.startPrepared(storage)) {
+            assertThat(journal).containsEntry("phase", "PREPARING").containsEntry("cursor", null);
+            var membership = SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(client.getDatabase(storage.cacheDatabase()));
+            var both = new Document("_id", storage.clusterId()).append("phase", "COMMITTED")
+                    .append("activeNodeIds", new Document("$all", List.of(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B)));
+            try (var cluster = TwoMemberCluster.startPreparedWithLoginBarrier(storage, () ->
+                    Await.until("both members to publish membership before any login", WAIT,
+                            () -> membership.countDocuments(both) == 1, () -> String.valueOf(membership.find().first())))) {
                 assertThat(cluster.awaitBothMembers()).containsExactlyInAnyOrder(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B);
                 assertThat(schemas.find(key).first().get("clusterRecoveryPreparation", Document.class))
-                        .containsEntry("phase", "READY").containsEntry("operationId", journal.getString("operationId"));
+                        .containsEntry("phase", "READY").containsEntry("cursor", "upgrade_probe")
+                        .containsEntry("operationId", journal.getString("operationId"));
             }
         }
     }
