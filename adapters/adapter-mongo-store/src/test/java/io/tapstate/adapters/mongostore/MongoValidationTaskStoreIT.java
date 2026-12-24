@@ -1572,6 +1572,28 @@ class MongoValidationTaskStoreIT {
         }
     }
 
+    @Test void successHandoffKeepsTheLatestFullReceiptOfAnOpenTaskWithoutAReport() {
+        try (var f = new Fixture()) {
+            var original = handoffOwner(f);
+            var task = handoffTask(f, null);
+            var run = original.run(task, "protected");
+            completeHandoffRun(original.access(), run);
+            var receipt = retireHandoff(original, run);
+            assertThat(f.read(task.task()).full().permission().start()).isEqualTo(run.admission());
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(
+                    new Document("_id", MongoValidationAdmissionStore.reportId(run.identity()))).getDeletedCount()).isOne();
+            var key = new Document("_id", MongoValidationSuccessHandoffStore.key(run.admission()));
+            var pending = handoffRows(f).find(key).first();
+            assertThat(pending).isNotNull();
+            var control = original.access().control();
+            assertThat(control.expire(new ValidationControlStore.Expiration(original.owner(), receipt)))
+                    .isEqualTo(ValidationControlStore.Mutation.STALE);
+            assertThat(control.read(original.owner(), run)).contains(receipt);
+            assertThat(handoffRows(f).find(key).first()).isEqualTo(pending);
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+        }
+    }
+
     @Test void successHandoffExpiresCacheOnlyAfterCopyingTheOriginalRetiredSuccess() {
         try (var f = new Fixture()) {
             var original = handoffOwner(f);
@@ -1582,6 +1604,7 @@ class MongoValidationTaskStoreIT {
             assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.COMPLETED)))
                     .isEqualTo(ValidationControlStore.Mutation.APPLIED);
             var receipt = control.read(original.owner(), run).orElseThrow();
+            assertThat(f.tasks.close(run.admission().task())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
             // Model a closed report already absent at the cleanup boundary.
             SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(run.identity())));
             assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
@@ -1681,12 +1704,18 @@ class MongoValidationTaskStoreIT {
                         .isEqualTo(ValidationControlStore.Mutation.APPLIED);
             } else completeHandoffRun(original.access(), run);
             var receipt = retireHandoff(original, run);
+            assertThat(f.tasks.close(run.admission().task())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
             // Leave the quota and schema intact, but make the exact original transfer proof unreadable.
-            handoffRows(f).deleteOne(new Document("_id", MongoValidationSuccessHandoffStore.key(run.admission())));
-            SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(run.identity())));
+            assertThat(handoffRows(f).deleteOne(new Document("_id",
+                    MongoValidationSuccessHandoffStore.key(run.admission()))).getDeletedCount()).isOne();
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(
+                    new Document("_id", MongoValidationAdmissionStore.reportId(run.identity()))).getDeletedCount()).isOne();
             var control = original.access().control();
             assertThatThrownBy(() -> control.expire(new ValidationControlStore.Expiration(original.owner(), receipt)))
-                    .isInstanceOf(TapstateException.class);
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("field", "success-handoff-reservation");
+                    });
             assertThat(control.read(original.owner(), run)).contains(receipt);
             assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
         }
@@ -1699,6 +1728,7 @@ class MongoValidationTaskStoreIT {
             var run = legacy.run(handoffTask(f, null), "before-prepare");
             completeHandoffRun(legacy.access(), run);
             var receipt = retireHandoff(legacy, run);
+            assertThat(f.tasks.close(run.admission().task())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
             assertThat(legacy.access().claims().release(legacy.claim())).isTrue();
             var claims = f.cache.workloadClaims(f.scope);
             var nodeKey = new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node");

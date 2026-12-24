@@ -593,9 +593,24 @@ class MongoSrsModelStoreIT {
 
     @Test
     void trimmingHistoricalModelsRequiresTheNewCapturesExplicitEpochBinding() {
+        verifyEpochTrim(true);
+    }
+
+    @Test
+    void trimmingHistoricalModelsCannotCrossAnUnprovenLeadingGap() {
+        verifyEpochTrim(false);
+    }
+
+    private static SrsLogRecord unknownTimeEvent(Fixture f) {
+        return new SrsLogRecord("initial", Op.INSERT, 0, null, Map.of("id", 0), 0, f.fence(), 7);
+    }
+
+    private static void verifyEpochTrim(boolean contiguous) {
         withBusiness(f -> {
             f.models().publish(model(0, table("id", null)), f.fence());
-            var log = modelLog(f); log.store(RING, 1, event(0, 7, f.fence()));
+            var log = modelLog(f);
+            if (contiguous) log.store(RING, 0, unknownTimeEvent(f));
+            log.store(RING, 1, event(0, 7, f.fence()));
             var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
             assertThat(claims.release(f.claim())).isTrue();
             var next = claims.acquire(f.claim().key(), new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30)).claim();
@@ -608,8 +623,14 @@ class MongoSrsModelStoreIT {
             assertThat(new MongoSrsChainStore(f.client(), f.database(), SCOPE)
                     .openEpoch(CHAIN, 7, WorkloadClaimFence.from(next))).hasValue(8);
             log.trim(RING, 1, WorkloadClaimFence.from(next));
-            assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1, 1, false));
-            assertThat(log.load(RING, 1)).isEmpty();
+            if (contiguous) {
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1, 1, false));
+                assertThat(log.load(RING, 0)).isEmpty();
+                assertThat(log.load(RING, 1)).isEmpty();
+            } else {
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, -1, 0, true));
+                assertThat(log.load(RING, 1)).contains(event(0, 7, f.fence()));
+            }
             assertThat(f.models().require(key(0))).isEqualTo(model(0, table("id", null)));
         });
     }
@@ -884,7 +905,11 @@ class MongoSrsModelStoreIT {
     void modelAwareReadsAndWritesRefuseLostBoundsEvenWhenAllEventsWereTrimmed() {
         withBusiness(f -> {
             f.models().publish(model(0, table("id", null)), f.fence()); var log = modelLog(f);
-            log.store(RING, 1, event(0, 7, f.fence())); log.trim(RING, 1, f.fence());
+            log.store(RING, 0, unknownTimeEvent(f));
+            log.store(RING, 1, event(0, 7, f.fence()));
+            log.trim(RING, 1, f.fence());
+            assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1, 1, false));
+            assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isZero();
             SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteMany(new Document());
             assertThatThrownBy(() -> log.bounds(RING)).satisfies(MongoSrsModelStoreIT::eventUnavailable);
             assertThatThrownBy(() -> log.readBatch(RING, 1, 2)).satisfies(MongoSrsModelStoreIT::eventUnavailable);

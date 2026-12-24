@@ -124,16 +124,87 @@ with tempfile.TemporaryDirectory(prefix='ci-pr-work-') as temporary:
         for field, value in [('ref', 'other'), ('repo', {'full_name': 'foreign/repo'}), ('sha', 'bad')]:
             changed = live(); changed[role][field] = value
             rejected(lambda: w.live_identity(changed, expected), 'live repository/ref/SHA is scoped')
+    def http_reply(status, body='', headers='', exit_code=0):
+        return subprocess.CompletedProcess([], exit_code, f'HTTP/2.0 {status}\n{headers}\n{body}', '')
+
+    def http_observations(replies, count):
+        original_run = w.subprocess.run
+        calls = []
+        pending = iter(replies)
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return next(pending)
+
+        w.subprocess.run = fake_run
+        try:
+            cache = {}
+            observations = [w.probe(expected, cache) for _ in range(count)]
+        finally:
+            w.subprocess.run = original_run
+        check(next(pending, None) is None, 'each canned HTTP response was consumed')
+        validators = [call[call.index('-H')+1] if '-H' in call else None for call in calls]
+        return observations, validators
+
+    def conditional_controls():
+        observations, validators = http_observations([
+            http_reply('200 OK', json.dumps(live()), 'etag: "same"\n'),
+            http_reply('304 Not Modified', headers='etag: "same"\n', exit_code=1),
+            http_reply('200 OK', json.dumps(live(base_sha='f'*40)), 'ETag: W/"base"\n'),
+            http_reply('200 OK', json.dumps(live(head_sha='f'*40)), 'ETag: "obsolete"\n'),
+            http_reply('200 OK', json.dumps(live(head_sha='f'*40))),
+        ], 4)
+        check([item['state'] for item in observations] == ['current', 'current', 'current', 'obsolete'],
+              'validated 304, base advance and independently confirmed replacement preserve outcomes')
+        check([item['http_statuses'] for item in observations]
+              == [[200], [304], [200], [200, 200]], 'telemetry distinguishes conditional reuse and confirmation')
+        check(validators == [None, 'If-None-Match: "same"', 'If-None-Match: "same"', 'If-None-Match: W/"base"', None],
+              'an obsolete observation must be confirmed by an unconditional read')
+
+    conditional_controls()
+
+    observations, validators = http_observations([
+        http_reply('304 Not Modified', headers='ETag: "same"\n', exit_code=1),
+        http_reply('200 OK', json.dumps(live()), 'ETag: "same"\n'),
+        http_reply('304 Not Modified', headers='ETag: "different"\n', exit_code=1),
+        http_reply('304 Not Modified', headers='ETag: "same"\n', exit_code=1),
+        http_reply('200 OK', json.dumps(live(head_sha='f'*40)), 'ETag: "obsolete"\n'),
+        http_reply('304 Not Modified', headers='ETag: "obsolete"\n', exit_code=1),
+    ], 5)
+    check([item['state'] for item in observations] == ['unknown', 'current', 'unknown', 'unknown', 'unknown'],
+          'an unsolicited or mismatched 304 never establishes freshness or confirms obsolescence')
+    check([item['http_statuses'] for item in observations] == [[304], [200], [304], [304], [200, 304]],
+          'rejected 304 responses remain visible in the HTTP counts')
+    check(validators == [None, None, 'If-None-Match: "same"', None, None, None],
+          'an invalid 304 clears the old validator and a possible replacement never becomes its own validator')
+
+    observations, validators = http_observations([
+        http_reply('200 OK', json.dumps(live()), 'ETag: "same"\n'),
+        http_reply('200 OK', json.dumps(live(head_sha='f'*40)), 'ETag: "obsolete"\n'),
+        http_reply('429 Too Many Requests', 'private response', 'Retry-After: 45\n', exit_code=1),
+        http_reply('403 Forbidden', 'API rate limit exceeded for installation', exit_code=1),
+        http_reply('403 Forbidden', 'Permission denied', exit_code=1),
+    ], 4)
+    check([item['state'] for item in observations] == ['current', 'unknown', 'unknown', 'unknown'],
+          'a rate-limited confirmation never authorizes stopping work')
+    check([item['http_statuses'] for item in observations] == [[200], [200, 429], [403], [403]],
+          'rate-limited and forbidden reads keep their HTTP status')
+    check([item.get('retry_after', 0) for item in observations] == [0, 45, 60, 0],
+          'observe Retry-After and installation throttling without treating permission errors as throttling')
+    check(validators == [None, 'If-None-Match: "same"', None, None, None]
+          and 'private response' not in json.dumps(observations), 'throttling clears the validator without disclosing the API response')
+
     original_query = w.query
-    for values, state in [([{'head_sha': head, 'base_sha': base}] * 2, 'current'),
+    for values, state in [([{'head_sha': head, 'base_sha': base}], 'current'),
                           ([{'head_sha': 'f'*40, 'base_sha': base}] * 2, 'obsolete'),
-                          ([{'head_sha': head, 'base_sha': 'f'*40}] * 2, 'current'),
-                          ([{'head_sha': head, 'base_sha': base}, {'head_sha': 'f'*40, 'base_sha': base}], 'unknown')]:
-        iterator = iter(values)
-        w.query = lambda _: next(iterator)
+                          ([{'head_sha': head, 'base_sha': 'f'*40}], 'current'),
+                          ([{'head_sha': 'f'*40, 'base_sha': base}, {'head_sha': head, 'base_sha': base}], 'unknown')]:
+        iterator = iter(w.PullResponse(200, identity) for identity in values)
+        w.query = lambda *_: next(iterator)
         check(w.probe(expected)['state'] == state, 'two reads must agree before obsolete work may stop')
-    w.query = lambda _: (_ for _ in ()).throw(OSError('private response must not escape'))
-    check(w.probe(expected) == {'state': 'unknown', 'reason': 'live PR identity unavailable'}, 'API failure is unknown without raw diagnostics')
+    w.query = lambda *_: (_ for _ in ()).throw(OSError('private response must not escape'))
+    check(w.probe(expected) == {'state': 'unknown', 'reason': 'live PR identity unavailable',
+                               'http_statuses': [], 'retry_after': 0}, 'API failure stays unknown without raw diagnostics')
     check(w.probe(None)['state'] == 'not-eligible', 'ineligible scope performs no API read')
     w.query = original_query
     prior_environment = dict(os.environ)
@@ -153,29 +224,29 @@ with tempfile.TemporaryDirectory(prefix='ci-pr-work-') as temporary:
     try:
         marker = root / 'started'
         argv = [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).write_text("ran")', str(marker)]
-        w.probe = lambda _: {'state': 'obsolete', 'head_sha': 'f'*40, 'base_sha': base}
+        w.probe = lambda *_: {'state': 'obsolete', 'head_sha': 'f'*40, 'base_sha': base}
         out = root / 'stale-before.json'
         check(w.supervise(argv, repo, expected, out, 'prepare', interval=0.02) == w.OBSOLETE
               and not marker.exists(), 'delayed old admission never starts its command or touches the newer worker')
         check(json.loads(out.read_text())['status'] == 'obsolete-before-start', 'pre-start rejection is explicit')
         rejected(lambda: w.supervise(argv, repo, expected, out, 'prepare', interval=0.02), 'previous work receipt cannot be reused')
-        w.probe = lambda _: {'state': 'unknown'}
+        w.probe = lambda *_: {'state': 'unknown'}
         check(w.supervise(argv, repo, expected, root / 'unknown.json', 'prepare', interval=0.02) == 0
               and marker.read_text() == 'ran', 'unknown API state never terminates work')
         # Observe a base-only advance while a real owned command is active.
         base_started, base_observed = root/'base-started', root/'base-observed'
-        def base_while_running(_):
+        def base_while_running(*_):
             if base_started.exists():
                 base_observed.touch()
-                return {'head_sha':head,'base_sha':'f'*40}
-            return {'head_sha':head,'base_sha':base}
+                return w.PullResponse(200, {'head_sha': head, 'base_sha': 'f'*40})
+            return w.PullResponse(200, {'head_sha': head, 'base_sha': base})
         w.query=base_while_running;w.probe=original_probe
         code='from pathlib import Path; import sys,time; a,b=map(Path,sys.argv[1:]); a.touch(); deadline=time.monotonic()+5\nwhile not b.exists() and time.monotonic()<deadline: time.sleep(0.01)\nassert b.exists()'
         check(w.supervise([sys.executable,'-c',code,str(base_started),str(base_observed)],repo,expected,
                           root/'base-during.json','verify',interval=0.01)==0 and base_observed.exists(),
               'a base-only update preserves an already running current-head command')
         w.query=original_query
-        w.probe = lambda _: {'state': 'current'}
+        w.probe = lambda *_: {'state': 'current'}
         check(w.supervise([sys.executable, '-c', 'raise SystemExit(23)'], repo, expected,
                            root / 'failed.json', 'verify', interval=0.02) == 23, 'original command failure is preserved')
         child = root / 'owned-child.py'
@@ -187,20 +258,25 @@ while not Path(os.environ['LEAF_READY']).exists(): time.sleep(0.01)
 Path(sys.argv[1]).write_text(str(os.getpid()))
 time.sleep(30)
 ''')
-        def after_start(_):
-            return {'state': 'obsolete' if marker.exists() else 'current'}
+        def after_start(*_):
+            if marker.exists():
+                return w.PullResponse(200, {'head_sha': 'f'*40, 'base_sha': base})
+            return w.PullResponse(200, {'head_sha': head, 'base_sha': base})
         marker.unlink()
         leaf_ready = root / 'leaf-ready'
         os.environ['LEAF_READY'] = str(leaf_ready)
-        w.probe = after_start
+        w.query = after_start
+        w.probe = original_probe
         before = time.monotonic()
         out = root / 'stale-during.json'
         check(w.supervise([sys.executable, str(child), str(marker)], repo, expected, out, 'verify', interval=0.02) == w.OBSOLETE,
               'a fresh obsolete-head observation stops active owned work')
         check(time.monotonic() - before < 5, 'owned process cleanup is bounded')
         saved = json.loads(out.read_text())
-        check(saved['status'] == 'obsolete-during-work' and saved['command_exit_code'] == 0,
+        check(saved['status'] == 'obsolete-during-work' and saved['command_exit_code'] == 0
+              and saved['last_observation']['http_statuses'] == [200, 200],
               'obsolete worker remains failure even if its command handles interrupt and exits zero')
+        w.query = original_query
         check(saved['github_job_cancelled'] is False and saved['ability_proven'] is False,
               'process interruption is not reported as native job cancellation or capability proof')
         leaf_pid = int(leaf_ready.read_text())
@@ -212,7 +288,7 @@ time.sleep(30)
         os.environ['LEAF_READY'] = str(leaf)
         child.write_text(child.read_text().replace('time.sleep(30)\n', 'time.sleep(30)\n', 1).rsplit('time.sleep(30)\n',1)[0] + 'Path(sys.argv[2]).touch()\n')
         query_count = 0
-        def stale_after_command_exit(_):
+        def stale_after_command_exit(*_):
             global query_count
             query_count += 1
             if query_count == 1: return {'state': 'current'}
@@ -242,10 +318,33 @@ time.sleep(30)
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
                 return 0
         try:
-            w.OwnedCommand = FinishedAtBoundary
             w.stop_owned = lambda process: None
             w.receipt.git = lambda *_: merge
-            w.probe = lambda _: {'state': 'current'}
+            polls = []
+            clock = [0]
+            real_monotonic = w.time.monotonic
+            class FinishesAfterThrottling(FinishedAtBoundary):
+                def wait(self, timeout=None):
+                    clock[0] += 15
+                    if clock[0] == 120:
+                        self.returncode = 0
+                    return self.returncode
+            def limited_probe(*_):
+                polls.append(clock[0])
+                delay = {1: 30, 3: 60}.get(len(polls))
+                return {'state': 'unknown', 'retry_after': delay} if delay else {'state': 'current'}
+            try:
+                w.OwnedCommand = FinishesAfterThrottling
+                w.probe = limited_probe
+                w.time.monotonic = lambda: clock[0]
+                out = root / 'rate-limited-worker.json'
+                check(w.supervise(['owned-fixture'], repo, expected, out, 'verify') == 0
+                      and json.loads(out.read_text())['status'] == 'success' and polls == [0, 30, 45, 105],
+                      'initial and active throttle delays preserve work and the ordinary 15-second cadence')
+            finally:
+                w.time.monotonic = real_monotonic
+            w.OwnedCommand = FinishedAtBoundary
+            w.probe = lambda *_: {'state': 'current'}
             out = root / 'interrupt-exit-zero.json'
             check(w.supervise(['owned-fixture'], repo, expected, out, 'verify', interval=1) == 128 + signal.SIGTERM,
                   'interruption dominates an exit-zero child at the end of wait')
@@ -263,7 +362,7 @@ time.sleep(30)
             check(json.loads(out.read_text())['status'] == 'interrupted', 'release interruption is recorded as interrupted')
             w.OwnedCommand = FinishedAtBoundary
             calls = 0
-            def obsolete_at_exit(_):
+            def obsolete_at_exit(*_):
                 global calls
                 calls += 1
                 if calls > 1:
@@ -290,7 +389,7 @@ time.sleep(30)
                     signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
                     raise OSError('original supervisor failure')
             w.OwnedCommand = FailedAfterInterrupt
-            w.probe = lambda _: {'state': 'current'}
+            w.probe = lambda *_: {'state': 'current'}
             out = root / 'failure-and-interrupted.json'
             try:
                 w.supervise(['owned-fixture'], repo, expected, out, 'verify', interval=1)
@@ -309,7 +408,7 @@ time.sleep(30)
             return command
         w.OwnedCommand = capture_owned
         probe_count = 0
-        def lose_leader_after_status(_):
+        def lose_leader_after_status(*_):
             global probe_count
             probe_count += 1
             if probe_count > 1:
@@ -332,7 +431,7 @@ time.sleep(30)
         # Credentials are available to the read-only API client, not the supervised command.
         os.environ['GH_TOKEN'] = 'fixture-private-token'
         os.environ['GITHUB_TOKEN'] = 'fixture-private-token'
-        w.probe = lambda _: {'state': 'current'}
+        w.probe = lambda *_: {'state': 'current'}
         token_check = 'import os; assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ'
         out = root / 'tokens.json'
         check(w.supervise([sys.executable, '-c', token_check], repo, expected, out, 'verify', interval=0.02) == 0,
@@ -416,34 +515,76 @@ time.sleep(30)
     api_file.write_text(json.dumps(live()))
     gh = root / 'gh'
     gh.write_text('#!' + sys.executable + '\nimport json,os,sys\nfrom pathlib import Path\n'
-                  'with open(os.environ["FAKE_API_LOG"],"a") as out: out.write(json.dumps(sys.argv[1:])+"\\n")\n'
+                  'log = Path(os.environ["FAKE_API_LOG"])\n'
+                  'previous = len(log.read_text().splitlines()) if log.exists() else 0\n'
+                  'with log.open("a") as out: out.write(json.dumps(sys.argv[1:])+"\\n")\n'
                   'if os.environ.get("FAKE_API_FAIL") == "true": raise SystemExit(5)\n'
-                  'print(Path(os.environ["FAKE_API_FILE"]).read_text())\n')
+                  'if os.environ.get("FAKE_API_THROTTLE") == "true":\n'
+                  '    print("HTTP/2.0 429 Too Many Requests\\nRetry-After: 45\\n")\n'
+                  '    raise SystemExit(1)\n'
+                  'print("HTTP/2.0 200 OK\\nETag: \\"fixture\\"\\n")\n'
+                  'replies = json.loads(Path(os.environ["FAKE_API_FILE"]).read_text())\n'
+                  'print(json.dumps(replies[min(previous, len(replies)-1)]))\n')
     gh.chmod(0o755)
     event_file = root / 'original.json'
     event_file.write_text(json.dumps(original))
     api_log = root / 'api.log'
     cli_env = {**environment, 'PATH': str(root) + os.pathsep + os.environ['PATH'],
                'FAKE_API_LOG': str(api_log), 'FAKE_API_FILE': str(api_file), 'GH_TOKEN': 'fixture-only-secret'}
-    for name, data, extra, expected_exit in [
-        ('current', live(), {}, 0),
-        ('obsolete', live(head_sha='f'*40), {}, w.OBSOLETE),
-        ('base-advanced', live(base_sha='f'*40), {}, 0),
-        ('unavailable', live(), {'FAKE_API_FAIL': 'true'}, 0),
-        ('malformed', {'private_body': 'must-not-leak'}, {}, 0),
-    ]:
-        api_file.write_text(json.dumps(data))
+    calls = []
+    closed = {**live(), 'state': 'closed'}
+    replacement = live(head_sha='f'*40)
+
+    def run_cli(name, phase, extra):
         marker = root / ('cli-marker-' + name)
         command = [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).touch()', str(marker)]
         out = root / ('cli-' + name + '.json')
         result = subprocess.run(['bash', str(HERE / 'ci-pr-work.sh'), '--root', str(repo),
-                                 '--event-inputs', str(event_file), '--output', str(out), '--phase', 'prepare',
+                                 '--event-inputs', str(event_file), '--output', str(out), '--phase', phase,
                                  '--', *command], env={**cli_env, **extra}, capture_output=True, text=True, timeout=10)
-        check(result.returncode == expected_exit and marker.exists() == (expected_exit == 0),
+        return result, marker.exists(), out.read_text()
+
+    for name, replies, extra, expected_exit, state, statuses in [
+        ('current', [live()], {}, 0, 'current', [200]),
+        ('obsolete', [replacement], {}, w.OBSOLETE, 'obsolete', [200, 200]),
+        ('base-advanced', [live(base_sha='f'*40)], {}, 0, 'current', [200]),
+        ('unavailable', [live()], {'FAKE_API_FAIL': 'true'}, 0, 'unknown', []),
+        ('malformed', [{'private_body': 'must-not-leak'}], {}, 0, 'unknown', [200]),
+        ('closed', [closed], {}, 0, 'unknown', [200]),
+        ('closed-during-confirmation', [replacement, closed], {}, 0, 'unknown', [200, 200]),
+    ]:
+        api_log.unlink(missing_ok=True)
+        api_file.write_text(json.dumps(replies))
+        result, ran, output = run_cli(name, 'prepare', extra)
+        check(result.returncode == expected_exit and ran == (expected_exit == 0),
               'actual CLI preserves current, obsolete and unknown API behavior: '+name+' exit='+str(result.returncode)+' '+result.stdout+' '+result.stderr)
-        check('fixture-only-secret' not in result.stdout + result.stderr + out.read_text()
-              and 'must-not-leak' not in result.stdout + result.stderr + out.read_text(), 'CLI logs and artifact contain no raw API body/token')
-    calls = [json.loads(line) for line in api_log.read_text().splitlines()]
-    check(calls and all(row == ['api', '--method', 'GET', 'repos/sample/repo/pulls/12'] for row in calls),
+        check('fixture-only-secret' not in result.stdout + result.stderr + output
+              and 'must-not-leak' not in result.stdout + result.stderr + output, 'CLI logs and artifact contain no raw API body/token')
+        observation = json.loads(output)['last_observation']
+        check((observation['state'], observation['http_statuses']) == (state, statuses)
+              and 'CI_PR_WORK_JSON ' + json.dumps({'phase': 'prepare', **observation}, sort_keys=True) in result.stdout.splitlines(),
+              'CLI log and receipt retain every HTTP status without authorizing unknown work to stop: ' + name)
+        calls.extend(json.loads(line) for line in api_log.read_text().splitlines())
+    check(calls and all(row == ['api', '--include', '--method', 'GET', 'repos/sample/repo/pulls/12'] for row in calls),
           'actual GH client performs only scoped read-only PR calls')
+
+    api_log.unlink()
+    api_file.write_text(json.dumps([live()]))
+    env_file = root / 'workflow-env'
+    prepare, ran, output = run_cli('throttled-prepare', 'prepare', {'GITHUB_ENV': str(env_file), 'FAKE_API_THROTTLE': 'true'})
+    check(prepare.returncode == 0 and ran and json.loads(output)['last_observation']['http_statuses'] == [429],
+          'rate-limited prepare still completes its command')
+    job_environment = dict(line.split('=', 1) for line in env_file.read_text().splitlines()) if env_file.exists() else {}
+    requests = api_log.read_text()
+    verify, ran, output = run_cli('deferred-verify', 'verify', {**job_environment, 'FAKE_API_THROTTLE': 'true'})
+    observation = json.loads(output)['last_observation']
+    check(verify.returncode == 0 and ran and api_log.read_text() == requests,
+          'verify starts the command without requesting GitHub before the inherited deadline')
+    check(float(job_environment['CI_PR_WORK_RETRY_UNTIL']) > time.time(), 'prepare publishes a future deadline')
+    check(observation['state'] == 'unknown' and not observation['http_statuses'] and observation['retry_after'] > 0
+          and 'CI_PR_WORK_JSON ' + json.dumps({'phase': 'verify', **observation}, sort_keys=True) in verify.stdout.splitlines(),
+          'verify reports the inherited delay in both its log and receipt without counting a request')
+    verify, ran, output = run_cli('expired-verify', 'verify', {'CI_PR_WORK_RETRY_UNTIL': '1'})
+    check(verify.returncode == 0 and ran and json.loads(output)['last_observation']['http_statuses'] == [200]
+          and len(api_log.read_text().splitlines()) == 2, 'verify resumes its ordinary probe after the deadline expires')
 print('CI owned PR work controls passed:', checks)
