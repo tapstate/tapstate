@@ -98,7 +98,7 @@ final class PdkValueConversions {
             return carryList(collection, original, schemaPath, context);
         }
         if (value instanceof Number number) return SourceNumbers.carry(number);
-        return value instanceof java.time.temporal.Temporal time ? carryTime(time, null) : value;
+        return value instanceof java.time.temporal.Temporal time ? carryTime(time, null, false) : value;
     }
 
     // The legacy getter of a standard exact number exposes only its approximate Double view.
@@ -148,7 +148,7 @@ final class PdkValueConversions {
         if (tap instanceof TapRawValue && payload instanceof java.time.temporal.Temporal time
                 && !(time instanceof Instant) && (rawBox || payload == original
                 && context.codecs().getCustomToTapValueCodec(time.getClass()) == null)) {
-            Object carried = carryTime(time, declared);
+            Object carried = carryTime(time, declared, rawBox && type == null);
             if (carried instanceof ConvertedValue) return carried;
         }
         return new ConvertedValue(portable, TapEventCodec.portableOriginType(originalPayload, portable, declared), kind,
@@ -205,10 +205,12 @@ final class PdkValueConversions {
     }
 
     // Keep the comparison instant separate from the source zone. Local values have no instant.
-    private static Object carryTime(java.time.temporal.Temporal value, String origin) {
+    private static Object carryTime(java.time.temporal.Temporal value, String origin, boolean untypedRaw) {
         return switch (value) {
-            case ZonedDateTime t -> new ConvertedValue(t.toInstant(), origin, "ZonedDateTime", t.getZone().getId(), null);
-            case OffsetDateTime t -> new ConvertedValue(t.toInstant(), origin, "OffsetDateTime", t.getOffset().getId(), null);
+            case ZonedDateTime t -> new ConvertedValue(t.toInstant(), origin,
+                    untypedRaw ? "RawZonedDateTime" : "ZonedDateTime", t.getZone().getId(), null);
+            case OffsetDateTime t -> new ConvertedValue(t.toInstant(), origin,
+                    untypedRaw ? "RawOffsetDateTime" : "OffsetDateTime", t.getOffset().getId(), null);
             case LocalDateTime t -> new ConvertedValue(t, origin, "LocalDateTime", null, null);
             case LocalDate t -> new ConvertedValue(t, origin, "LocalDate", null, null);
             case LocalTime t -> new ConvertedValue(t, origin, "LocalTime", null, null);
@@ -313,8 +315,10 @@ final class PdkValueConversions {
         };
         if (factory == null) {
             Object time = switch (carrier.valueKind()) {
-                case "ZonedDateTime" -> ((Instant) carrier.value()).atZone(ZoneId.of(carrier.typeDescription()));
-                case "OffsetDateTime" -> ((Instant) carrier.value()).atOffset(ZoneOffset.of(carrier.typeDescription()));
+                case "ZonedDateTime", "RawZonedDateTime" ->
+                        ((Instant) carrier.value()).atZone(ZoneId.of(carrier.typeDescription()));
+                case "OffsetDateTime", "RawOffsetDateTime" ->
+                        ((Instant) carrier.value()).atOffset(ZoneOffset.of(carrier.typeDescription()));
                 case "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> carrier.value();
                 default -> null;
             };

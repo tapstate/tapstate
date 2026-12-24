@@ -6,7 +6,9 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.type.TapDateTime;
+import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.DocumentIdentity;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -37,6 +39,33 @@ class CopySourceTimeTest {
                 "offset", new TapField("offset", "ts").tapType(new TapDateTime().withTimeZone(false)));
         var result = (TapInsertRecordEvent) TapEventCodec.encode(image, new PdkValueConversions(codecs), fields);
         assertThat(result.getAfter()).containsEntry("first", first).containsEntry("offset", offset);
+    }
+
+    @Test
+    void identityUsesTheOriginalInstantWhileWritesRetainEachZone() {
+        var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var same = first.withZoneSameInstant(java.time.ZoneId.of("Asia/Kathmandu"));
+        var later = first.withLaterOffsetAtOverlap();
+        for (boolean boxed : List.of(false, true)) {
+            assertThat(DocumentIdentity.same(key(first, boxed), key(same, boxed))).isTrue();
+            assertThat(DocumentIdentity.same(key(first.toOffsetDateTime(), boxed), key(same.toOffsetDateTime(), boxed))).isTrue();
+            assertThat(DocumentIdentity.same(key(first, boxed), key(same.toOffsetDateTime(), boxed))).isTrue();
+            assertThat(DocumentIdentity.same(key(first, boxed), key(later, boxed))).isFalse();
+        }
+        assertThat(DocumentIdentity.same(key(first, false), key(first.toLocalDateTime(), false))).isFalse();
+        assertThat(DocumentIdentity.same(key(first, true), key(first.toInstant(), true))).isTrue();
+        assertThat(DocumentIdentity.same(key(first, false), key(first.toInstant(), false))).isFalse();
+        assertThat(DocumentIdentity.same(key(first, false), key(same, true))).isFalse();
+        var source = (ConvertedValue) key(first, false);
+        var other = new ConvertedValue(source.value(), "different", source.valueKind(), source.typeDescription(), null);
+        assertThat(DocumentIdentity.same(source, other)).isFalse();
+    }
+
+    private Object key(Object value, boolean boxed) {
+        var input = TapInsertRecordEvent.create().table("t").after(Map.of("_id", boxed ? new TapRawValue(value) : value));
+        var row = TapEventCodec.decodeChange(input, codecs, Map.of());
+        assertThat(((TapInsertRecordEvent) TapEventCodec.encode(row, codecs)).getAfter()).containsEntry("_id", value);
+        return row.after().get("_id");
     }
 
     @Test

@@ -10,7 +10,9 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapDouble;
 import io.tapdata.entity.schema.type.TapFloat;
 import io.tapdata.entity.schema.type.TapNumber;
+import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapstate.spi.sink.internal.DocumentIdentity;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.sink.TargetTable;
@@ -91,6 +93,31 @@ class CopyNumericTypeTest {
             MongoIdentityKeys.verifyEncoded(new PdkValueConversions(codecs), plan, change, result);
             assertThat(result.getBefore()).containsEntry("original", number);
         }
+    }
+
+    @Test
+    void numericWrappersCompareExactlyWithinTheirOriginalMetadata() {
+        for (Number n : List.<Number>of((byte) 25, (short) 25, 25, BigInteger.valueOf(25))) {
+            assertThat(DocumentIdentity.same(key(new TapRawValue(n)), key(new TapRawValue(25L)))).isTrue();
+        }
+        assertThat(DocumentIdentity.same(key(new TapRawValue(1.5f)), key(new TapRawValue(1.5d)))).isTrue();
+        assertThat(DocumentIdentity.same(key(new TapRawValue(1)), key(new TapRawValue(2L)))).isFalse();
+        assertThat(DocumentIdentity.same(key(new TapRawValue(1)), key(TapNumberValue.ofNumber(1L)))).isFalse();
+        var exact = key(TapNumberValue.ofNumber(25L));
+        assertThat(DocumentIdentity.same(exact, key(TapNumberValue.ofNumber(BigInteger.valueOf(25))))).isTrue();
+        assertThat(DocumentIdentity.same(exact, key(TapNumberValue.ofNumber(new BigDecimal("25.00"))))).isTrue();
+        assertThat(DocumentIdentity.same(exact, key(new TapNumberValue(25d)))).isTrue();
+        var large = key(TapNumberValue.ofNumber(9007199254740993L));
+        assertThat(DocumentIdentity.same(large, key(TapNumberValue.ofNumber(9007199254740992L)))).isFalse();
+        assertThat(DocumentIdentity.same(large, key(new TapNumberValue(9007199254740992d)))).isFalse();
+        assertThat(DocumentIdentity.same(key(TapNumberValue.ofNumber(new BigDecimal("0.1"))),
+                key(new TapNumberValue(0.1d)))).isFalse();
+        assertThat(DocumentIdentity.same(key(TapNumberValue.ofNumber(0L)), key(new TapNumberValue(-0.0d)))).isFalse();
+    }
+
+    private Object key(Object value) {
+        var input = TapInsertRecordEvent.create().table("t").after(Map.of("_id", value));
+        return TapEventCodec.decodeChange(input, codecs, Map.of()).after().get("_id");
     }
 
     @Test
