@@ -12,8 +12,12 @@ import static org.assertj.core.api.Assertions.*;
 
 class ViewCatalogServiceTest {
     static final Instant T=Instant.parse("2026-10-29T00:00:00Z");
-    record Fixture(ViewCatalogService service,AtomicInteger reads) { }
+    record Fixture(ViewCatalogService service, AtomicInteger reads, List<ViewDeliveryHistory.Selection> deliveryRequests) { }
     Fixture fixture(Instant now,Observation sample) {
+        return fixture(now, sample, null, null);
+    }
+
+    Fixture fixture(Instant now, Observation sample, String input, String sink) {
         var parser=new DslParser();
         var pipeline=parser.parse("""
                 version: tapstate/v1
@@ -31,6 +35,23 @@ class ViewCatalogServiceTest {
                 tables: [orders, unrelated]
                 """);
         var values=new HashMap<String,Resource>();values.put(pipeline.id(),pipeline);values.put(source.id(),source);
+        if (input != null) {
+            values.put("pipeline", parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: pipeline
+                    source: src
+                    serve:
+                      from: orders
+                      sync:
+                        - source: views
+                    """));
+            values.put("src", new io.tapstate.core.model.SourceResource("src", null, input, Map.of(),
+                    io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("orders")),
+                    null, null));
+            if (sink != null) values.put("views", new io.tapstate.core.model.SourceResource(
+                    "views", null, sink, Map.of(), null, null, null, null));
+        }
         ArtifactStore store=new ArtifactStore() {
             public void saveAll(List<Resource> resources){resources.forEach(r->values.put(r.id(),r));}
             public Optional<Resource> get(String id){return Optional.ofNullable(values.get(id));}
@@ -64,8 +85,42 @@ class ViewCatalogServiceTest {
                         new io.tapstate.core.dsl.PipelineInputs.Input("src", "orders"))));
             }
         };
-        return new Fixture(new ViewCatalogService(artifacts,new PipelineObservationQueryService(artifacts,observations),browser,outputs,Clock.fixed(now,ZoneOffset.UTC)),reads);
+        var requests = new ArrayList<ViewDeliveryHistory.Selection>();
+        return new Fixture(new ViewCatalogService(artifacts,new PipelineObservationQueryService(artifacts,observations),browser,outputs,
+                Clock.fixed(now,ZoneOffset.UTC), id -> {
+                    requests.add(id);
+                    reads.incrementAndGet();
+                    return List.of(new ViewHealth.Delivery(now.toString(), "1", 75.0));
+                }), reads, requests);
     }
+    @Test void deliveryIsReadOnlyForAnEligibleDirectOutputWithBothConnections() {
+        var direct = fixture(T, null, "postgres", "mongodb-atlas");
+        var view = "pipeline:order_state";
+        assertThat(direct.service().healthTarget("src", view)).isEmpty();
+        assertThat(direct.service().healthTarget("pipeline", "other:order_state")).isEmpty();
+        assertThat(direct.reads()).hasValue(0);
+        assertThat(direct.service().healthTarget("pipeline", view).orElseThrow().delivery())
+                .containsExactly(new ViewHealth.Delivery(T.toString(), "1", 75.0));
+        assertThat(direct.reads()).hasValue(1);
+        for (var other : List.of(fixture(T, null), fixture(T, null, "postgres", null),
+                fixture(T, null, "postgres", "mysql"), fixture(T, null, "mongodb", "mongodb-atlas"))) {
+            assertThat(other.service().healthTarget("pipeline", view).orElseThrow().delivery()).isEmpty();
+            assertThat(other.reads()).hasValue(0);
+        }
+    }
+
+    @Test void reusingAPipelineNameCannotReuseThePreviousDeliverySelection() {
+        var first = fixture(T, null, "postgres", "mongodb-atlas");
+        var replacement = fixture(T, null, "mysql", "mongodb-atlas");
+        var sinkChange = fixture(T, null, "postgres", "mongodb");
+        for (var f : List.of(first, replacement, sinkChange)) {
+            assertThat(f.service().healthTarget("pipeline", "pipeline:order_state")).isPresent();
+            assertThat(f.deliveryRequests()).hasSize(1);
+        }
+        assertThat(first.deliveryRequests()).isNotEqualTo(replacement.deliveryRequests())
+                .isNotEqualTo(sinkChange.deliveryRequests());
+    }
+
     static MetricPoint point(String table,long seconds,Instant observed) {
         return MetricPoint.reading(Map.of(MetricAttributes.TABLE_ID,table,MetricAttributes.PIPELINE_ID,"pipeline"),observed,seconds);
     }

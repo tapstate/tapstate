@@ -244,6 +244,7 @@ class EngineRunHandleTest {
         job.config.setArgument(Engine.NODE_METRICS_DEFINITION, new PipelineNodeMetrics.Definition(
                 "definition", List.of(new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM)),
                 List.of(), 2, Map.of()));
+        job.config.setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, new OperatorRunManifest("p", "run-a", List.of()));
         var run = new Fixture(job).engine.captureRun("p").orElseThrow();
         var metrics = new HashMap<String, List<Measurement>>();
         job.metrics = () -> JobMetrics.of(metrics);
@@ -351,6 +352,21 @@ class EngineRunHandleTest {
         first.onStatus = () -> fixture.named.set(second);
         fixture.engine.submit("p", new DAG());
         assertThat(first.futures.get()).isOne(); assertThat(second.futures.get()).isZero();
+    }
+
+    @Test void monitorRejectsAnUnboundJobOrAnUnavailableLiveExecutionBeforeCollectingMetrics() {
+        var job = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        job.config.setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, new OperatorRunManifest("p", "run-a", List.of()));
+        var run = new Fixture(job).engine.captureRun("p").orElseThrow();
+        assertThat(run.movement(null)).isEmpty();
+        assertThat(run.movement("current")).isEmpty();
+        job.config.setArgument("tapstate.monitor-definition", "current");
+        assertThat(run.movement("other")).isEmpty();
+        job.status.set(JobStatus.SUSPENDED);
+        assertThat(run.movement("current")).isEmpty();
+        job.status.set(JobStatus.RUNNING);
+        assertThat(run.movement("current")).isEmpty();
+        assertThat(job.metricReads).hasValue(0);
     }
 
     static final class Fixture {
