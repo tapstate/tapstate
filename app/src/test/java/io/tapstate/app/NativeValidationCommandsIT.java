@@ -131,47 +131,97 @@ class NativeValidationCommandsIT {
                     public boolean drained(){return closed.get()&&allowDrain.get();}public void close(){closed.set(true);}
                 };};
             var commands=new NativeValidationCommands(f.owners,runs,f.member,processors,f.process,factory);
-            try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,commands,()->{},Duration.ofSeconds(5))){
+            var ownerGone = new AtomicBoolean();
+            Commands route = command -> ownerGone.get() ? commandUnavailable(command, Outcome.REJECTED, null) : commands.execute(command);
+            try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,route,()->{},Duration.ofSeconds(5))){
                 try{
                 var request=f.request("FULL",1);var reservation=router.reserve(request);assertThat(reservation.outcome()).isEqualTo(Outcome.ACCEPTED);
-                var owner=owner(reservation);var activate=Command.of(Action.ACTIVATE,request,owner);
-                try(var concurrent=java.util.concurrent.Executors.newFixedThreadPool(4)){
-                    var replies=new ArrayList<java.util.concurrent.Future<CommandReply>>();
-                    for(int index=0;index<4;index++)replies.add(concurrent.submit(()->router.command(activate)));
-                    var outcomes=new ArrayList<Outcome>();for(var reply:replies)outcomes.add(reply.get(8,java.util.concurrent.TimeUnit.SECONDS).outcome());
-                    assertThat(outcomes).contains(Outcome.ACCEPTED).allSatisfy(value->assertThat(value).isIn(Outcome.ACCEPTED,Outcome.UNKNOWN));
-                }
-                await(()->router.command(Command.of(Action.STATUS,request,owner)).waiting());
-                assertThat(router.command(Command.of(Action.STATUS,request,owner)).tables()).singleElement().satisfies(table->assertThat(table.phase()).isEqualTo(ValidationRunLifecycle.ReadPhase.PENDING));
-                for(int retry=0;retry<3;retry++)assertThat(router.command(activate).outcome()).isEqualTo(Outcome.ACCEPTED);
-                assertThat(router.command(Command.of(Action.CANCEL_UNUSED,request,owner)).outcome()).isEqualTo(Outcome.ACCEPTED);
-                assertThat(router.command(Command.of(Action.STATUS,request,owner)).waiting()).isTrue();
-                assertThat(prepared).hasValue(0);assertThat(f.member.getJet().getJobs()).isEmpty();
-                var wrong=new Request(request.pipeline(),request.task(),request.taskGeneration(),1,1,"FULL",UUID.randomUUID(),request.run());
-                assertThat(router.command(Command.of(Action.ACTIVATE,wrong,owner)).outcome()).isEqualTo(Outcome.UNKNOWN);
-                assertThat(f.tasks.read("flow","task").orElseThrow().full().nextStartSequence()).isEqualTo(2);
+                var owner=owner(reservation);
+                verifyRepeatedActivation(f, router, request, owner, prepared);
                 ready.set(true);var reference=new ValidationReports.Reference("flow","task",ValidationMode.FULL,request.run(),f.task.generation(),1);
                 var reports=f.configuration.validationReports(()->{});
                 assertThat(counting.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
                 assertThat(router.command(Command.of(Action.STATUS,request,owner)).tables()).singleElement().satisfies(table->assertThat(table.phase()).isEqualTo(ValidationRunLifecycle.ReadPhase.READING));
                 releaseCount.countDown();await(()->router.command(Command.of(Action.STATUS,request,owner)).tables().stream().anyMatch(table->table.phase()==ValidationRunLifecycle.ReadPhase.READ_COMPLETE));
-                assertThat(reports.find(reference).orElseThrow().terminal()).isNull();assertThat(f.resources.snapshot().processReserved().isEmpty()).isFalse();allowDrain.set(true);
+                assertThat(reports.find(reference).orElseThrow().terminal()).isNull();assertThat(f.resources.snapshot().processReserved().isEmpty()).isFalse();
+                var original = f.tasks.read("flow", "task").orElseThrow().full().permission().start();
+                try (var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+                    assertThat(coordinator.closedPermissionDrained(original)).isFalse();
+                    ownerGone.set(true);
+                    assertThat(coordinator.closedPermissionDrained(original)).isFalse();
+                    ownerGone.set(false);
+                    allowDrain.set(true);
+                    await(() -> coordinator.closedPermissionDrained(original));
+                }
                 await(()->reports.find(reference).map(value->value.terminal()==ValidationRunState.COMPLETED).orElse(false));
                 await(()->f.resources.snapshot().metadataFrames()==0);assertThat(prepared).hasValue(1);assertThat(counts).hasValue(2);assertThat(f.member.getJet().getJobs()).hasSize(1);
                 assertThat(reports.find(reference).orElseThrow().counts()).singleElement().satisfies(value->{assertThat(value.sourceCount()).isEqualTo(9007199254740993L);assertThat(value.targetCount()).isEqualTo(9007199254740992L);});
-                ready.set(false);var next=f.request("FULL",2);var nextReservation=router.reserve(next);assertThat(nextReservation.outcome()).isEqualTo(Outcome.ACCEPTED);var nextOwner=owner(nextReservation);
-                assertThat(router.command(Command.of(Action.ACTIVATE,next,nextOwner)).outcome()).isEqualTo(Outcome.ACCEPTED);
-                await(()->router.command(Command.of(Action.STATUS,next,nextOwner)).waiting());
-                assertThat(router.command(Command.of(Action.STOP,request,owner)).outcome()).isEqualTo(Outcome.REJECTED);
-                assertThat(router.command(Command.of(Action.STATUS,next,nextOwner)).waiting()).isTrue();
-                assertThat(router.command(Command.of(Action.STOP,next,nextOwner)).outcome()).isEqualTo(Outcome.ACCEPTED);
-                var second=new ValidationReports.Reference("flow","task",ValidationMode.FULL,next.run(),f.task.generation(),2);
-                await(()->reports.find(second).map(value->value.terminal()==ValidationRunState.STOPPED).orElse(false));
-                await(()->f.resources.snapshot().metadataFrames()==0);assertThat(f.member.getJet().getJobs()).hasSize(1);
+                ready.set(false);
+                verifySuccessorIsolation(f, router, request, owner, original, ownerGone, reports);
                 }finally{releaseCount.countDown();allowDrain.set(true);}
             }
         }
     }
+
+    private static void verifyRepeatedActivation(NativeValidationOwnerReservationsIT.Fixture f,
+            ValidationOwnerRouter router, Request request, ValidationOwner owner, AtomicInteger prepared) throws Exception {
+        var activate=Command.of(Action.ACTIVATE,request,owner);
+        try(var concurrent=java.util.concurrent.Executors.newFixedThreadPool(4)){
+            var replies=new ArrayList<java.util.concurrent.Future<CommandReply>>();
+            for(int index=0;index<4;index++)replies.add(concurrent.submit(()->router.command(activate)));
+            var outcomes=new ArrayList<Outcome>();for(var reply:replies)outcomes.add(reply.get(8,java.util.concurrent.TimeUnit.SECONDS).outcome());
+            assertThat(outcomes).contains(Outcome.ACCEPTED).allSatisfy(value->assertThat(value).isIn(Outcome.ACCEPTED,Outcome.UNKNOWN));
+        }
+        await(()->router.command(Command.of(Action.STATUS,request,owner)).waiting());
+        assertThat(router.command(Command.of(Action.STATUS,request,owner)).tables()).singleElement().satisfies(table->assertThat(table.phase()).isEqualTo(ValidationRunLifecycle.ReadPhase.PENDING));
+        for(int retry=0;retry<3;retry++)assertThat(router.command(activate).outcome()).isEqualTo(Outcome.ACCEPTED);
+        assertThat(router.command(Command.of(Action.CANCEL_UNUSED,request,owner)).outcome()).isEqualTo(Outcome.ACCEPTED);
+        assertThat(router.command(Command.of(Action.STATUS,request,owner)).waiting()).isTrue();
+        assertThat(prepared).hasValue(0);assertThat(f.member.getJet().getJobs()).isEmpty();
+        var wrong=new Request(request.pipeline(),request.task(),request.taskGeneration(),1,1,"FULL",UUID.randomUUID(),request.run());
+        assertThat(router.command(Command.of(Action.ACTIVATE,wrong,owner)).outcome()).isEqualTo(Outcome.UNKNOWN);
+        assertThat(f.tasks.read("flow","task").orElseThrow().full().nextStartSequence()).isEqualTo(2);
+    }
+
+    private static void verifySuccessorIsolation(NativeValidationOwnerReservationsIT.Fixture f,
+            ValidationOwnerRouter router, Request request, ValidationOwner owner, ValidationReportAdmission.Start original,
+            AtomicBoolean ownerGone, ValidationReports reports) throws Exception {
+        var next=f.request("FULL",2);var nextReservation=router.reserve(next);assertThat(nextReservation.outcome()).isEqualTo(Outcome.ACCEPTED);var nextOwner=owner(nextReservation);
+        assertThat(router.command(Command.of(Action.ACTIVATE,next,nextOwner)).outcome()).isEqualTo(Outcome.ACCEPTED);
+        await(()->router.command(Command.of(Action.STATUS,next,nextOwner)).waiting());
+        assertThat(router.command(Command.of(Action.STOP,request,owner)).outcome()).isEqualTo(Outcome.REJECTED);
+        try (var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+            assertThat(coordinator.closedPermissionDrained(original)).isTrue();
+            ownerGone.set(true);
+            assertThat(coordinator.closedPermissionDrained(original)).isTrue();
+            ownerGone.set(false);
+        }
+        assertThat(router.command(Command.of(Action.STATUS,next,nextOwner)).waiting()).isTrue();
+        assertThat(router.command(Command.of(Action.STOP,next,nextOwner)).outcome()).isEqualTo(Outcome.ACCEPTED);
+        var second=new ValidationReports.Reference("flow","task",ValidationMode.FULL,next.run(),f.task.generation(),2);
+        await(()->reports.find(second).map(value->value.terminal()==ValidationRunState.STOPPED).orElse(false));
+        await(()->f.resources.snapshot().metadataFrames()==0);assertThat(f.member.getJet().getJobs()).hasSize(1);
+        verifyStoppedCloseAfterOwnerLoss(f, router, ownerGone, next);
+    }
+
+    private static void verifyStoppedCloseAfterOwnerLoss(NativeValidationOwnerReservationsIT.Fixture f,
+            ValidationOwnerRouter router, AtomicBoolean ownerGone, Request next) {
+        var saved = f.tasks.read("flow", "task").orElseThrow();
+        var stopped = saved.full().permission();
+        assertThat(stopped.phase()).isEqualTo(ValidationTaskStore.Phase.CLOSED);
+        assertThat(stopped.start().run().runId()).isEqualTo(next.run());
+        ownerGone.set(true);
+        try (var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+            var start = stopped.start();
+            assertThat(coordinator.closedPermissionDrained(start)).isTrue();
+            var different = new ValidationReportAdmission.Start(start.task(), start.configurationRevision(),
+                    start.sequence(), UUID.randomUUID().toString(), start.run());
+            assertThat(coordinator.closedPermissionDrained(different)).isFalse();
+        } finally {
+            ownerGone.set(false);
+        }
+    }
+
     @Test void stoppingAnUnusedOriginalReservationNeverCreatesAPermissionOrJob()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
                 var processors=new ValidationProcessorRegistry(f.member,()->{})){
@@ -238,6 +288,60 @@ class NativeValidationCommandsIT {
             }
         }
     }
+
+    @Test void prebirthReleaseAfterOwnerLoss() throws Exception {
+        verifyReleaseAfterOwnerLoss(true);
+    }
+
+    @Test void failedReleaseAfterOwnerLoss() throws Exception {
+        verifyReleaseAfterOwnerLoss(false);
+    }
+
+    private static void verifyReleaseAfterOwnerLoss(boolean prebirth) throws Exception {
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var processors = new ValidationProcessorRegistry(f.member, () -> {})) {
+            NativeValidationFullJob.Factory factory = original -> {
+                if (prebirth) throw new AssertionError("a refused report must not launch a reader");
+                throw new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED, Map.of("table", "orders"), null);
+            };
+            var commands = new NativeValidationCommands(f.owners, runs, f.member, processors, f.process, factory);
+            var gone = new AtomicBoolean();
+            Commands route = command -> gone.get() ? commandUnavailable(command, Outcome.REJECTED, null) : commands.execute(command);
+            try (var router = new ValidationOwnerRouter(f.member, f.gate, () -> WorkloadClaimFence.from(f.node),
+                    f.owners::readOwner, f.owners, route, () -> {}, Duration.ofSeconds(5));
+                 var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources, f.process, () -> {})) {
+                var request = f.request("FULL", 1);
+                var owner = owner(router.reserve(request));
+                var start = f.owners.original(request, owner);
+                if (prebirth) {
+                    stopBeforeBirth(f, runs, router, request, owner);
+                } else {
+                    router.command(Command.of(Action.ACTIVATE, request, owner));
+                    await(() -> runs.original(request, owner).isEmpty()
+                            && f.tasks.read("flow", "task").orElseThrow().full().permission() != null);
+                }
+                var status = router.command(Command.of(Action.STATUS, request, owner));
+                assertThat(status.state()).isEqualTo(prebirth ? "STOPPED" : "FAILED");
+                assertThat(status.drained()).isTrue();
+                assertThat(status.retired()).isTrue();
+                var report = f.configuration.validationReports(() -> {}).find(new ValidationReports.Reference(
+                        "flow", "task", ValidationMode.FULL, request.run(), f.task.generation(), 1));
+                if (prebirth) assertThat(report).isEmpty();
+                else {
+                    assertThat(report.orElseThrow().terminal()).isEqualTo(ValidationRunState.FAILED);
+                    assertThat(report.orElseThrow().drainedAt()).isNotNull();
+                }
+                assertThat(coordinator.closedPermissionDrained(start)).isTrue();
+                gone.set(true);
+                assertThat(coordinator.closedPermissionDrained(start)).as("confirmed release after original boot loss").isTrue();
+                var other = new ValidationReportAdmission.Start(start.task(), start.configurationRevision(), start.sequence(),
+                        UUID.randomUUID().toString(), start.run());
+                assertThat(coordinator.closedPermissionDrained(other)).isFalse();
+            }
+        }
+    }
+
     @Test void stoppingBeforeReportBirthKeepsTheKnownOriginalTerminalAfterActorRemoval()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
                 var processors=new ValidationProcessorRegistry(f.member,()->{})){
@@ -444,6 +548,11 @@ class NativeValidationCommandsIT {
                     try(var stopped=coordinator.stop(operations.get("flow"))){assertThat(stopped.value().original()).isEqualTo(operations.get("flow"));}
                     await(()->stopAttempts.get()>=2&&f.tasks.read("flow","task").orElseThrow().full().permission().phase()==ValidationTaskStore.Phase.CLOSED);
                     try(var foreground=coordinator.read(operations.get("count-b"))){assertThat(foreground.value().state()).isEqualTo("RUNNING");}
+                    var start = f.tasks.read("flow", "task").orElseThrow().full().permission().start();
+                    var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL,
+                            start.run().runId(), start.task().generation(), start.sequence());
+                    var reports = f.configuration.validationReports(() -> {});
+                    assertThat(reports.find(ref).orElseThrow().drainedAt()).isNull();
                     // Keep the original native frame until the first drain observation has contended.
                     await(()->f.resources.snapshot().metadataFrames()==3);
                     try(var contention=f.resources.admitControl()){
@@ -460,6 +569,7 @@ class NativeValidationCommandsIT {
                             finally{releaseControl.countDown();allowDrain.set(true);}});
                         assertThat(refusals).isGreaterThanOrEqualTo(1);
                     }
+                    await(() -> reports.find(ref).orElseThrow().drainedAt() != null);
                     for(String id:tasks.keySet())assertThat(f.tasks.read(id,"task").orElseThrow().full().nextStartSequence()).isEqualTo(2);
                 }finally{
                     releaseControl.countDown();allowDrain.set(true);

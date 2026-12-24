@@ -1,5 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.MongoOperationTimeoutException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.client.ClientSession;
@@ -104,16 +105,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         this.clusterId = clusterId;
         MongoDatabase database = connection.database();
         OpeningFacts facts = openingFacts(connection.client(), database);
-        Document identity = facts.identity();
-        if (identity == null || !clusterId.equals(identity.get("clusterId"))
-                || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
-                || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0) {
-            throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
-        }
         Document schema = facts.schema();
-        if (schema == null || !(schema.get("installedVersion") instanceof Integer installed) || installed < 1) {
-            throw unreadable("config", "installedVersion");
-        }
+        int installed = verifiedSchemaVersion(facts.identity(), schema, clusterId);
         if (installed > SCHEMA_VERSION) {
             throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
                     Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
@@ -150,6 +143,45 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 SystemCollections.CONFIGURATION_VERSION.on(database));
         this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
+    }
+
+    private static int verifiedSchemaVersion(Document identity, Document schema, String clusterId) {
+        if (identity == null || !clusterId.equals(identity.get("clusterId"))
+                || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
+                || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0) {
+            throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
+        }
+        if (schema == null || !(schema.get("installedVersion") instanceof Integer installed) || installed < 1) {
+            throw unreadable("config", "installedVersion");
+        }
+        return installed;
+    }
+
+    public record SchemaVersions(int installed, int supported) { }
+
+    /** Offline inspection reads only the original cluster identity and CONFIG marker in one snapshot. */
+    public static SchemaVersions inspectSchema(MongoConnectionSettings settings, String clusterId) {
+        Objects.requireNonNull(clusterId, "expectedClusterId");
+        if (clusterId.isBlank()) throw new IllegalArgumentException("expected Cluster identity must not be blank");
+        try (var connection = MongoConnection.forConfiguration(settings)) {
+            var timeout = settings.serverSelectionTimeout();
+            if (!timeout.isPositive()) {
+                throw StoreIo.coded(new MongoOperationTimeoutException("read budget exhausted"));
+            }
+            var budget = new MongoReadBudget(timeout);
+            connection.verifyConnectivity(budget);
+            var database = connection.database();
+            return budget.transaction(connection.client(), session -> {
+                var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database)
+                        .find(session, new Document("_id", CLUSTER_ROW_ID)).first();
+                var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                        .find(session, new Document("_id", "config")).first();
+                int installed = verifiedSchemaVersion(identity, schema, clusterId);
+                // Only interpret feature markers for schema versions this build understands.
+                if (installed <= SCHEMA_VERSION) MongoFirstClearingStopSchema.enabled(schema, clusterId);
+                return new SchemaVersions(installed, SCHEMA_VERSION);
+            });
+        }
     }
 
     record OpeningFacts(Document identity, Document schema, Document version, Document key) { }

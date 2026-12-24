@@ -230,11 +230,20 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         }
 
         @Override public Page list(String pipeline,int offset,int limit){
+            return list(pipeline,offset,limit,true);
+        }
+        @Override public Page list(String pipeline,int offset,int limit,boolean includeClosed){
             identifier(pipeline);if(offset<0||offset>MAX_TASKS_PER_PIPELINE||limit<1||limit>20)throw taskLimit("validation.taskPage");
             return call(session->{
-                var filter=new Document("_id.clusterId",owner.clusterId).append("_id.pipelineId",pipeline);var result=new java.util.ArrayList<Snapshot>();
+                boolean covered=MongoValidationSchema.scheduledReady(owner.database,session);
+                var filter=MongoValidationListQuery.tasks(owner.clusterId,pipeline,includeClosed);
+                var result=new java.util.ArrayList<Snapshot>();
                 try(var cursor=owner.tasks.find(session,filter).sort(new Document("_id.taskId",1)).skip(offset).limit(limit).iterator()){
-                    while(cursor.hasNext()){var row=cursor.next();MongoValidationSchema.requireTaskCoverage(owner.database,session,row);result.add(MongoValidationTaskCodec.snapshot(row,owner.clusterId));}
+                    while(cursor.hasNext()){
+                        var row=cursor.next();
+                        MongoValidationSchema.requireTaskCoverage(covered,row);
+                        result.add(MongoValidationTaskCodec.snapshot(row,owner.clusterId));
+                    }
                 }
                 long total=owner.tasks.countDocuments(session,filter);if(total>MAX_TASKS_PER_PIPELINE)throw taskLimit("validation.taskCount");
                 return new Page(result,total,offset,limit);
@@ -387,14 +396,20 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         }
 
         @Override public Closure close(Task task) {
+            return closeWhere(task, new Document("_id", taskId(task)));
+        }
+        @Override public Closure closeIfCurrent(Snapshot observed, long revision) {
+            var task = observed.task();
+            return closeWhere(task, MongoValidationListQuery.closeFence(taskId(task), observed, revision));
+        }
+        private Closure closeWhere(Task task, Document filter) {
             Objects.requireNonNull(task); scope(task);
             return call(session -> {
-                var row = owner.tasks.find(session, new Document("_id", taskId(task))).projection(taskHeader()).first();
+                var row = owner.tasks.find(session, filter).projection(taskHeader()).first();
                 if (row == null || validateTask(row, task, true) == null) return Closure.STALE;
                 MongoValidationSchema.requireTaskCoverage(owner.database, session, row);
                 boolean wasClosed = Boolean.TRUE.equals(row.get("closed"));
-                boolean pending = false;
-                for (var selected : ValidationMode.values()) { var permission = permission(mode(row, selected)); if (permission != null && !phase(permission).equals("CLOSED")) pending = true; }
+                boolean pending = hasPendingPermission(row);
                 if (wasClosed && !pending) return Closure.ALREADY_CLOSED;
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(owner.database), owner.client);
                 if (owner.tasks.updateOne(session, new Document("_id", row.get("_id")).append("taskGeneration", row.get("taskGeneration"))
@@ -402,6 +417,16 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 for (var selected : ValidationMode.values()) { var permission = permission(mode(row, selected)); if (permission != null) owner.closeInTransaction(session, decodeIdentity(permission.get("identity", Document.class))); }
                 return Closure.CLOSED;
             });
+        }
+
+        private static boolean hasPendingPermission(Document row) {
+            // Validate every mode before advancing the configuration version.
+            boolean pending = false;
+            for (var selected : ValidationMode.values()) {
+                var held = permission(mode(row, selected));
+                if (held != null && !Phase.CLOSED.name().equals(phase(held))) pending = true;
+            }
+            return pending;
         }
 
         private boolean currentResources(ClientSession session, io.tapstate.core.validation.ValidationTaskSpec comparison) {
@@ -837,6 +862,11 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     }
     Document requireOriginalInTransaction(ClientSession session, Start start, boolean closed) {
         return requireOriginalTask(task(session, start), start, closed);
+    }
+
+    static boolean protectsCurrentFull(Document task, Start start) {
+        return start.run().mode() == ValidationMode.FULL && !Boolean.TRUE.equals(task.get(MongoValidationTerminalFields.CLOSED))
+                && matching(mode(task, ValidationMode.FULL), start) != null;
     }
 
     private static Document requireOriginalTask(Document task, Start start, boolean closed) {

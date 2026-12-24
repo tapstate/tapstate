@@ -63,6 +63,10 @@ public final class ControlOperations {
             "Read one retained root observation without truncating its exact values or claiming physical drain.", REST_ONLY);
     public static final Operation VALIDATION_GET = new Operation("validation.get", Scope.READ, false, null,
             "Read one saved full validation definition without allocating execution state.", REST_ONLY);
+    public static final Operation VALIDATION_LIST = new Operation("validation.list", Scope.READ, false, null,
+            "List saved full validation definitions for a pipeline with bounded latest report summaries.", REST_ONLY);
+    public static final Operation VALIDATION_CLOSE = new Operation("validation.close", Scope.WRITE, true, null,
+            "Close one saved validation task definition after stopping any active run, preserving historical reports read-only.", REST_ONLY);
     public static final Operation VALIDATION_SCHEDULE_PREVIEW = new Operation("validation.schedule-preview", Scope.READ, false, null,
             "Preview five future full validation occurrences in the selected time zone.", REST_ONLY);
 
@@ -313,6 +317,9 @@ public final class ControlOperations {
                     + "when no authoring draft exists. Refused if the Pipeline is not stopped, is still "
                     + "referenced, or if the stored artifact hash or draft revision has moved on.",
             Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
+    public static final Operation VIEW_HEALTH = new Operation(
+            "view.health", Scope.READ, false, null,
+            "Read validation evidence for one configured output without initiating a check.", REST_ONLY);
     public static final Operation VIEW_LIST = new Operation(
             "view.list", Scope.READ, false, null,
             "List materialized views and replicas with their location, maintaining pipeline, and freshness.",
@@ -529,7 +536,7 @@ public final class ControlOperations {
 
     private static final List<Operation> ALL = List.of(
             RETRY_SETTINGS_GET, RETRY_SETTINGS_REPLACE,
-            VALIDATION_EVALUATE, VALIDATION_SAVE, VALIDATION_GET, VALIDATION_SCHEDULE_PREVIEW, VALIDATION_START, VALIDATION_PROGRESS, VALIDATION_STOP, VALIDATION_HISTORY, VALIDATION_REPORT, VALIDATION_ROOTS, VALIDATION_ROOT, VALIDATION_SCHEDULE_DISABLE,
+            VALIDATION_EVALUATE, VALIDATION_SAVE, VALIDATION_GET, VALIDATION_LIST, VALIDATION_CLOSE, VALIDATION_SCHEDULE_PREVIEW, VALIDATION_START, VALIDATION_PROGRESS, VALIDATION_STOP, VALIDATION_HISTORY, VALIDATION_REPORT, VALIDATION_ROOTS, VALIDATION_ROOT, VALIDATION_SCHEDULE_DISABLE,
             ALERT_RULE_PREVIEW, ALERT_ROUTE_PREVIEW, ALERT_RESOURCES, ALERT_CATALOG, ALERT_CENTER, ALERT_DETAIL, ALERT_DELIVERIES, ALERT_HEALTH, ALERT_CONFIGURATION_LIST, ALERT_CONFIGURATION_SAVE, ALERT_CONFIGURATION_RETIRE, ALERT_PREVIEW, ALERT_TEST, ALERT_TEST_RESULT, ALERT_RETRY,
             AI_PROVIDER_GET,
             AI_PROVIDER_REPLACE,
@@ -578,7 +585,7 @@ public final class ControlOperations {
             PIPELINE_LIST,
             PIPELINE_CATALOG,
             PIPELINE_DELETE,
-            VIEW_LIST,
+            VIEW_LIST, VIEW_HEALTH,
             PIPELINE_GET,
             PIPELINE_LAYOUT_GET,
             PIPELINE_LAYOUT_UPDATE,

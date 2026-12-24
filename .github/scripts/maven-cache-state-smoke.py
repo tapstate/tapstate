@@ -4,10 +4,14 @@ import copy
 import importlib.util
 import hashlib
 import json
+from io import BytesIO
+from urllib.error import HTTPError
 import os
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('maven_state', Path(__file__).with_name('maven-cache-state.py'))
@@ -16,6 +20,24 @@ spec.loader.exec_module(state)
 
 
 class StateTest(unittest.TestCase):
+    def test_optional_seed_only_tolerates_temporary_read_failures(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'test/repo'}), patch.object(state, 'outputs') as output:
+            for error in (subprocess.TimeoutExpired(['gh'], 30),
+                          subprocess.CalledProcessError(1, ['gh'], stderr='unavailable (HTTP 503)')):
+                with patch.object(state, 'read', side_effect=error):
+                    with patch('sys.argv', ['state.py', 'read', '--optional-seed']):
+                        state.main()
+                        self.assertEqual(output.call_args.args[0]['current-key'], '')
+                        self.assertEqual(output.call_args.args[0]['previous-key'], '')
+                    for command in (['read'], ['promote', '--optional-seed']):
+                        with patch('sys.argv', ['state.py', *command]), self.assertRaises(type(error)):
+                            state.main()
+            for error in (ValueError('invalid digest'),
+                          subprocess.CalledProcessError(1, ['gh'], stderr='response mentions timeout (HTTP 403)')):
+                with patch.object(state, 'read', side_effect=error), patch(
+                        'sys.argv', ['state.py', 'read', '--optional-seed']), self.assertRaises(type(error)):
+                    state.main()
+
     def test_corruption_and_untracked_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -155,6 +177,69 @@ class StateTest(unittest.TestCase):
         with patch.dict(os.environ, environment), patch.object(state, 'read', return_value=('a' * 40, saved)), patch.object(state.chain, 'api', return_value={'default_branch': 'main'}), patch('sys.argv', args):
             with self.assertRaisesRegex(ValueError, 'withdrawn'):
                 state.main()
+
+
+class ConnectorReleaseTest(unittest.TestCase):
+    def test_public_release_round_trip(self):
+        spec = importlib.util.spec_from_file_location(
+            'releases', Path(__file__).with_name('nightly-maven-releases.py'))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / 'settings.xml'
+            settings.write_text(
+                '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"><mirrors>'
+                '<mirror><id>blocker</id><mirrorOf>external:http:*</mirrorOf></mirror>'
+                '<mirror><id>stale</id><mirrorOf>central</mirrorOf></mirror>'
+                '</mirrors></settings>')
+            helper.configure(settings, settings)
+            mirrors = ET.parse(settings).findall('.//{*}mirror')
+            self.assertEqual([(m.findtext('{*}id'), m.findtext('{*}mirrorOf')) for m in mirrors],
+                             [('central', 'central'), ('blocker', 'external:http:*')])
+            self.assertEqual(mirrors[0].findtext('{*}url'), helper.URL)
+            empty = root / 'empty.json'
+            empty.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'Missing connector release'):
+                helper.publish(empty, root / 'empty', None)
+            local = root / 'local'
+            item = Path('org/example/tool/1/tool-1.pom')
+            for name, origin in [
+                    (item, 'central'), ('io/tapdata/pdk/1/pdk-1.jar', 'central'),
+                    ('org/example/tool/1/tool-1.jar', 'private'),
+                    ('org/example/tool/1/tool-1-installed.jar', ''),
+                    ('org/example/tool/1-SNAPSHOT/tool-1-20261221.001100-1.jar', 'central')]:
+                path = local / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'release')
+                with (path.parent / '_remote.repositories').open('a') as marker:
+                    print(f'{path.name}>{origin}=', file=marker)
+            receipt = root / 'receipt'
+            helper.inventory(local, receipt)
+            self.assertEqual(list(json.loads(receipt.read_text())), [str(item)])
+            url = helper.URL + str(item)
+
+            class Response(BytesIO):
+                headers = {'Content-Length': '7'}
+
+                def geturl(self):
+                    return url
+
+            store = root / 'store'
+            with patch.object(helper, 'urlopen', side_effect=[
+                    HTTPError(url, 429, 'limited', {}, None), Response(b'short'), Response(b'release')
+            ]) as download, patch.object(helper.time, 'sleep'):
+                helper.publish(receipt, store, None)
+                self.assertEqual(download.call_count, 3)
+            with patch.object(helper, 'urlopen', side_effect=AssertionError('unexpected transfer')):
+                helper.publish(receipt, root / 'warm', store)
+            with patch.object(helper, 'urlopen', return_value=Response(b'corrupt')):
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
+                    helper.publish(receipt, root / 'bad', None)
+            self.assertEqual(list(helper.releases(store, helper.KEY)), [item])
+            helper.copy_release(store, root / 'seed', item, 'central')
+            self.assertEqual((root / 'seed' / item).read_bytes(), b'release')
+            self.assertEqual(list(helper.releases(root / 'seed', 'central')), [item])
 
 
 if __name__ == '__main__':

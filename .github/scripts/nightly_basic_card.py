@@ -21,7 +21,10 @@ COMPLETED = '\u5b8c\u6210\uff08\u5317\u4eac\u65f6\u95f4\uff09'
 ELAPSED = '\u81ea\u6279\u6b21\u542f\u52a8\u7ea6 {minutes} \u5206\u949f'
 REGRESSION_PARTIAL = '\u56de\u5f52\u7edf\u8ba1\u4e0d\u5168'
 CONNECTOR_PARTIAL = '\u8fde\u63a5\u5668\u7edf\u8ba1\u4e0d\u5168'
+PARTIAL = '\u4ec5\u7edf\u8ba1\u5df2\u6838\u5b9e\u7684\u7528\u4f8b'
 UNAVAILABLE = '\u6682\u65e0\u53ef\u7528\u7684\u7528\u4f8b\u7edf\u8ba1'
+NOT_STARTED = ('\u91cd\u8bd5\u8017\u5c3d\uff08\u5171 {generations} \u8f6e\uff09'
+               '\uff0cBasic \u6d4b\u8bd5\u672a\u542f\u52a8')
 CANCELLED = '\u6267\u884c\u5df2\u53d6\u6d88'
 TIMED_OUT = '\u6267\u884c\u8d85\u65f6'
 DETAILS = '\u67e5\u770b\u672c\u6b21\u6267\u884c'
@@ -53,8 +56,11 @@ def card(repo, result, terminal, counts, gaps):
         timing.append(interruption)
 
     totals = sum(counts.values(), Counter())
-    if counts and not gaps:
-        headline = DOT.join([heading] + [f'{label} **{totals[key]:,}**' for key, label in OUTCOMES])
+    if 'exhausted_generations' in terminal:
+        elements = [markdown(DOT.join((heading, NOT_STARTED.format(generations=terminal['exhausted_generations']))))]
+    elif counts:
+        headline = [heading, PARTIAL] if gaps else [heading]
+        headline = DOT.join(headline + [f'{label} **{totals[key]:,}**' for key, label in OUTCOMES])
         columns = [{'name': 'category', 'display_name': CATEGORY, 'width': '40%',
                     'data_type': 'text', 'horizontal_align': 'left'}]
         columns.extend({'name': key, 'display_name': label, 'width': '20%',
@@ -67,10 +73,10 @@ def card(repo, result, terminal, counts, gaps):
         elements = [markdown(headline), table]
     else:
         elements = [markdown(DOT.join((heading, UNAVAILABLE)))]
-        if 'reactor-regression' in gaps:
-            timing.append(REGRESSION_PARTIAL)
-        if 'connector' in gaps:
-            timing.append(CONNECTOR_PARTIAL)
+
+    for family, label in (('reactor-regression', REGRESSION_PARTIAL), ('connector', CONNECTOR_PARTIAL)):
+        if family in gaps:
+            timing.append(f"{label} ({', '.join(sorted(gaps[family]))})")
 
     if timing:
         elements.append(markdown(DOT.join(timing), text_size='notation'))

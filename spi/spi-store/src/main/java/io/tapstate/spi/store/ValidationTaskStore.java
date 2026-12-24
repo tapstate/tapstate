@@ -166,6 +166,7 @@ public interface ValidationTaskStore {
     }
     /** Bounded CONFIG browsing; these descriptors confer no execution or model-reading authority. */
     default Page list(String pipelineId,int offset,int limit){throw invalid("task.listUnsupported");}
+    default Page list(String pipelineId,int offset,int limit,boolean includeClosed){return list(pipelineId,offset,limit);}
     default java.util.List<String> pipelines(String afterPipeline,int limit){throw invalid("task.pipelineListUnsupported");}
     /** Identity-only cursor lets maintenance preserve a damaged definition without starving later tasks. */
     default java.util.List<String> taskIds(String pipelineId,String afterTask,int limit){throw invalid("task.idListUnsupported");}
@@ -184,6 +185,11 @@ public interface ValidationTaskStore {
     default Write disableSchedule(DisableSchedule command){throw invalid("task.scheduleDisableUnsupported");}
     /** CONFIG only: blocks new starts and seals original permissions/reports; CACHE termination remains separate. */
     ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task);
+
+    /** Close only the observed admissions and effective revision. Unsupported stores fail closed. */
+    default ValidationReportAdmission.Closure closeIfCurrent(Snapshot observed, long revision) {
+        return ValidationReportAdmission.Closure.STALE;
+    }
 
     private static void selectionId(String value,String field){
         if(value==null||value.isBlank())throw invalid(field);ValidationError.fieldName(value,field);

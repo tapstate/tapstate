@@ -29,11 +29,27 @@ final class ValidationMemberResources implements AutoCloseable {
     ValidationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget metadata){this.metadata=Objects.requireNonNull(metadata); }
     private final Map<Key, State> members = new HashMap<>();
     private final Set<Probe> probes=new HashSet<>();
+    private final Set<Run> outstandingRuns = ConcurrentHashMap.newKeySet();
+
+    // A business context can disappear while its native readers or processors are still exiting.
+    boolean hasOutstandingRun(ValidationOwnerRouter.Command command) {
+        var owner = command.owner();
+        var request = command.request();
+        return outstandingRuns.stream().map(run -> run.budget.identity()).anyMatch(identity ->
+                identity.owner().equals(owner) && identity.taskId().equals(request.task())
+                && identity.runId().equals(request.run()) && identity.mode().name().equals(request.mode()));
+    }
     private ValidationLocalBudget.Amount reserved = new ValidationLocalBudget.Amount(0, 0, 0, 0);
     private int processors, processorCapacity = Integer.MAX_VALUE;
     private final ExecutorService queries = pool("validation-query", 16, 64);
     private final ExecutorService decoders = pool("validation-decode", 16, 64);
     private final ExecutorService checks = pool("validation-check", 4, 32);
+    // A member invocation may ignore interruption. Never queue it or share check, query or cleanup workers.
+    private final ExecutorService monitorReads = new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), Thread.ofPlatform().daemon(true).name("validation-monitor-", 0).factory());
+
+    void executeMonitor(Runnable read) { monitorReads.execute(read); }
+
     private final ExecutorService controls = pool("validation-control-io", 4, 64);
     private final ExecutorService cleanup = pool("validation-cleanup", 4, 32);
     private final ScheduledThreadPoolExecutor controlTicks = ticks();
@@ -460,6 +476,8 @@ final class ValidationMemberResources implements AutoCloseable {
         private boolean retired;
         private Run(ValidationLocalBudget.Run budget, Unbound reservation) {
             this.budget = budget; this.reservation = reservation;
+            outstandingRuns.add(this);
+            fullyReleased.thenRun(() -> outstandingRuns.remove(this));
             budget.released().whenComplete((ignored, failure) -> {
                 reservation.returnData();
                 if (failure == null) released.complete(null); else released.completeExceptionally(failure);
@@ -594,12 +612,12 @@ final class ValidationMemberResources implements AutoCloseable {
         // Original metadata handles still need bounded retry dispatch after native pool shutdown.
         originals.forEach(Probe::close);
         // Queued wrappers still run/exit their own original bodies. Removing them would lose ownership.
-        queries.shutdown(); decoders.shutdown(); checks.shutdown(); controls.shutdown();
+        queries.shutdown(); decoders.shutdown(); checks.shutdown(); controls.shutdown(); monitorReads.shutdown();
         boolean stopCleanup;synchronized(this){stopCleanup=probes.isEmpty();}
         if(stopCleanup){controlTicks.shutdown();cleanup.shutdown();}
     }
     void awaitStopped(long deadline) {
-        for (var worker : List.of(queries, decoders, checks, controls, controlTicks, cleanup)) {
+        for (var worker : List.of(queries, decoders, checks, controls, controlTicks, cleanup, monitorReads)) {
             ShutdownAwait.executor(worker, deadline);
         }
     }

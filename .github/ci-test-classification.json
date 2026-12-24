@@ -2692,6 +2692,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.FilterRetractionRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: MongoDB pre-image loss during shared capture must stop Filter before live and replay acknowledgements pass an uncertain retraction."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.FirstClearingStopIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aClearingStopAfterARejectedFirstStartAllowsTheNextStart, aRetainedObservationAloneLeavesTheFirstClearUnproven"
@@ -4235,6 +4241,12 @@
       "class": "io.tapstate.e2e.ValidationHintsSettleWhileCaptureContinuesIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. bothCaptureBatchesReachCandidateAdmission"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ValidationMultiTaskApiIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Real-connector REST witness covering multi-task validation listing, stale revision conflict, schedule disable on close, and includeClosed filtering."
     },
     {
       "module": "e2e",

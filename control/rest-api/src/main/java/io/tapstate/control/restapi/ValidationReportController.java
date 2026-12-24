@@ -18,6 +18,20 @@ class ValidationReportController {
     private final ObjectProvider<ValidationReportService> services;private final ObjectMapper json;
     ValidationReportController(ObjectProvider<ValidationReportService> services,ObjectMapper json,io.tapstate.messages.MessageCatalog catalog){this.services=services;this.json=json;this.catalog=catalog;}
     private final io.tapstate.messages.MessageCatalog catalog;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ViewCatalogService views;
+
+    @Verb("view.health")
+    @GetMapping("/views/health")
+    void health(@RequestParam("pipeline") String pipeline, @RequestParam("view") String view,
+            @RequestParam(value = "task", required = false) String task, HttpServletResponse response) throws IOException {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        if (views == null) throw new TapstateException(ControlError.STORAGE_UNAVAILABLE, Map.of(), null);
+        try (var result = input(() -> service().health(views, pipeline, view, task))) {
+            write(response, result.value());
+        }
+    }
+
     @Verb("validation.history") @GetMapping("/pipelines/{pipeline}/validation-tasks/{task}/reports")
     void history(@PathVariable("pipeline") String pipeline,@PathVariable("task") String task,
             @RequestParam(value="offset",defaultValue="0") String offset,@RequestParam(value="limit",defaultValue="10") String limit,HttpServletResponse response)throws IOException{

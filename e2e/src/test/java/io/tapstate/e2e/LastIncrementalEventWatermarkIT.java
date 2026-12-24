@@ -27,7 +27,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -163,28 +166,55 @@ class LastIncrementalEventWatermarkIT {
             assertThat(retainedStatus).containsEntry("lastIncrementalEvent", runningWatermark);
 
             // Clear-state stop rebuild preserves lastIncrementalEvent and keeps status read at zero extra commands.
-            control.stop("multi_watermark", true);
-            Await.until("multi_watermark cleared stop",
-                    () -> "CLEARED".equals(control.pipelineStatus("multi_watermark").get("stopState")),
-                    () -> String.valueOf(control.pipelineStatus("multi_watermark").get("stopState")));
-            READINGS.clear();
-            Map<String, Object> clearedStatus = control.pipelineStatus("multi_watermark");
-            Map<String, Object> clearedReading = requestReading();
-            assertThat(clearedStatus).containsEntry("stopState", "CLEARED");
-            assertThat(clearedStatus).containsEntry("lastIncrementalEvent", runningWatermark);
+            String window = System.getProperty("tapstate.e2e.watermarkClaimWindow", "");
+            var entered = new CountDownLatch(1);
+            var release = new CompletableFuture<Void>();
+            try (var barrier = window.isEmpty() ? null : server.aroundPipelineClaim((scope, acquired) -> {
+                if (scope.pipelineId().equals("multi_watermark") && scope.stateGeneration() == 2
+                        && window.equals(acquired ? "after" : "before")) {
+                    System.out.println("Watermark claim " + window + " " + scope);
+                    entered.countDown();
+                    release.orTimeout(15, TimeUnit.SECONDS).join();
+                }
+            })) {
+                control.stop("multi_watermark", true);
+                Await.until("multi_watermark cleared stop",
+                        () -> "CLEARED".equals(control.pipelineStatus("multi_watermark").get("stopState")),
+                        () -> String.valueOf(control.pipelineStatus("multi_watermark").get("stopState")));
+                if (barrier != null && !entered.await(10, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("The cleared generation did not reach the claim barrier");
+                }
+                READINGS.clear();
+                Map<String, Object> clearedStatus = control.pipelineStatus("multi_watermark");
+                Map<String, Object> clearedReading = requestReading();
+                assertThat(clearedStatus).containsEntry("stopState", "CLEARED");
+                assertThat(clearedStatus).containsEntry("lastIncrementalEvent", runningWatermark);
 
-            long clearedObsCommands = collectionCommands(clearedReading, storage.cacheDatabase(),
-                    SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());
-            long clearedTotalCommands = totalCommands(clearedReading);
-            assertThat(clearedObsCommands)
-                    .as("status read with lastIncrementalEvent must not issue extra observation collection commands")
-                    .isLessThanOrEqualTo(baselineObsCommands);
-            assertThat(clearedTotalCommands)
-                    .as("status read with lastIncrementalEvent must stay within baseline total MongoDB commands")
-                    .isLessThanOrEqualTo(baselineTotalCommands);
+                long clearedObsCommands = collectionCommands(clearedReading, storage.cacheDatabase(),
+                        SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());
+                long clearedTotalCommands = totalCommands(clearedReading);
+                if (barrier != null) {
+                    System.out.println("Baseline receipt " + baselineReading);
+                    System.out.println("Cleared receipt " + clearedReading);
+                }
+                assertThat(clearedObsCommands)
+                        .as("status read with lastIncrementalEvent must not issue extra observation collection commands")
+                        .isLessThanOrEqualTo(baselineObsCommands);
+                assertThat(clearedTotalCommands)
+                        .as("status read with lastIncrementalEvent must stay within baseline total MongoDB commands")
+                        .isLessThanOrEqualTo(baselineTotalCommands);
 
-            // Deleting the pipeline reclaims its CACHE observation and lastIncrementalEvent.
-            control.deleteArtifact("multi_watermark", control.contentHash("multi_watermark"));
+                // Deleting the pipeline reclaims its CACHE observation and lastIncrementalEvent.
+                String hash = control.contentHash("multi_watermark");
+                if (barrier != null) {
+                    // Let a waiting DELETE proceed within its local pass budget, without a second request.
+                    CompletableFuture.delayedExecutor(1200, TimeUnit.MILLISECONDS).execute(() -> release.complete(null));
+                    System.out.println("Deleting multi_watermark with hash " + hash);
+                }
+                control.deleteArtifact("multi_watermark", hash);
+            } finally {
+                release.complete(null);
+            }
             try (var cacheClient = MongoClients.create(storage.cacheUri())) {
                 var obsCollection = SystemCollections.CACHE_PIPELINE_OBSERVATION
                         .on(cacheClient.getDatabase(storage.cacheDatabase()));

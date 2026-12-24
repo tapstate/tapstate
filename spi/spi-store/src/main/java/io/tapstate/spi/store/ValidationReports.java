@@ -34,10 +34,58 @@ public interface ValidationReports {
             if(rootCount<0||retainedBytes<0||countedTables<0||mismatchedTables<0||mismatchedTables>countedTables
                     ||terminal!=null&&(!closed||!terminal.terminal()||terminalKnownAt==null))throw invalid("report.summary");}
     }
+    /** Original, complete comparison while both committed images were stable. Never inferred from samples. */
+    record Confirmation(Instant from, Instant through, long checkedRoots, long differentRoots) {
+        public Confirmation {
+            if (from == null || through == null || through.isBefore(from)
+                    || differentRoots < 0 || checkedRoots < differentRoots) throw invalid("report.confirmation");
+        }
+        public boolean applies(ValidationRunSpec spec, ValidationRunState state, ValidationReportMetadata.Window window) {
+            return directFullColumn(spec, state, window, from, through);
+        }
+    }
+
+    private static boolean directFullColumn(ValidationRunSpec spec, ValidationRunState state,
+            ValidationReportMetadata.Window window, Instant from, Instant through) {
+            return state == ValidationRunState.COMPLETED && spec.mode() == ValidationMode.FULL
+                    && spec.method() == ValidationMethod.FULL_COLUMN && spec.task().mappings().size() == 1
+                    && spec.task().mappings().getFirst().operator() == null
+                    && spec.task().mappings().getFirst().outputKind() == ValidationTaskSpec.OutputKind.SYNC
+                    && window != null && window.finishedAt() != null
+                    && !from.isBefore(window.startedAt()) && !through.isAfter(window.finishedAt());
+    }
+    /** Unchanged live pipeline counters around a clean scan. Never a database snapshot assertion. */
+    record MonitorWindow(Instant from, Instant through, long checkedRoots, long sourceReads, long targetWrites,
+                         long jobId, long executionId) {
+        public MonitorWindow {
+            if (from == null || through == null || !through.isAfter(from) || checkedRoots < 0
+                    || sourceReads < 0 || targetWrites < 0 || jobId == 0 || executionId == 0)
+                throw invalid("report.monitorWindow");
+        }
+        public boolean applies(ValidationRunSpec spec, ValidationRunState state, ValidationReportMetadata.Window window) {
+            return directFullColumn(spec, state, window, from, through);
+        }
+    }
+
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
             long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
-            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds){
+            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow){
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason,Set<String> generatedRootIds,
+                Instant drainedAt){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,
+                    counts,tableFailures,stopReason,generatedRootIds,drainedAt,null,null);
+        }
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason,Set<String> generatedRootIds){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,
+                    counts,tableFailures,stopReason,generatedRootIds,null,null,null);
+        }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
@@ -57,8 +105,15 @@ public interface ValidationReports {
             this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,List.of());
         }
         public Snapshot{
+            if (monitorWindow != null && (confirmation != null || !monitorWindow.applies(specification,terminal,window)
+                    || rootCount != 0 || !tableFailures.isEmpty() || failure != null || stopReason != null || !counts.isEmpty()))
+                throw invalid("report.monitorScope");
+            if (confirmation != null && (!confirmation.applies(specification,terminal,window)
+                    || confirmation.differentRoots() != rootCount || !tableFailures.isEmpty() || failure != null
+                    || stopReason != null || !counts.isEmpty())) throw invalid("report.confirmationScope");
             generatedRootIds = Set.copyOf(generatedRootIds);
             Objects.requireNonNull(admission);Objects.requireNonNull(specification);counts=List.copyOf(counts);tableFailures=List.copyOf(tableFailures);
+            checkDrain(drainedAt, terminal, admission.run().mode());
             if(!admission.run().specHash().equals(specification.fingerprint())||rootCount<0||retainedBytes<0
                     ||terminal!=null&&(!terminal.terminal()||!closed||terminalKnownAt==null)||terminal==null&&terminalKnownAt!=null
                     ||counts.size()+tableFailures.size()>specification.task().mappings().size())
@@ -78,9 +133,20 @@ public interface ValidationReports {
     /**
      * Caller supplies a known original CACHE retirement, never a request DTO or a cross-store commit
      * claim. CONFIG verifies its exact sealed report identity; this cannot reopen publication or birth.
+     * This is a trusted internal SPI. The store checks identity and state, but cannot observe physical
+     * release. Only the original execution may supply drainedAt after all readers and processors have
+     * released. Never populate it from external input, history replay or an observed terminal status.
      */
     record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
-                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds){
+                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt, Confirmation confirmation, MonitorWindow monitorWindow){
+        public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
+                              ValidationReportMetadata.Failure failure, Set<String> generatedRootIds) {
+            this(known,knownAt,window,failure,generatedRootIds,null,null,null);
+        }
+        public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
+                              ValidationReportMetadata.Failure failure, Set<String> generatedRootIds, Instant drainedAt) {
+            this(known,knownAt,window,failure,generatedRootIds,drainedAt,null,null);
+        }
         public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
                               ValidationReportMetadata.Failure failure) {
             this(known,knownAt,window,failure,Set.of());
@@ -89,7 +155,17 @@ public interface ValidationReports {
             generatedRootIds = Set.copyOf(generatedRootIds);
             Objects.requireNonNull(known);Objects.requireNonNull(knownAt);
             if(!known.retired()||!known.state().terminal()||known.run().admission()==null||known.run().snapshot()==null)
-                throw invalid("report.terminalMirror");}
+                throw invalid("report.terminalMirror");
+            checkDrain(drainedAt, known.state(), known.run().identity().mode());
+        }
+    }
+    static boolean supportsDrain(ValidationRunState state, ValidationMode mode) {
+        return mode == ValidationMode.FULL && (state == ValidationRunState.STOPPED || state == ValidationRunState.FAILED);
+    }
+    /** Validate both new and retained evidence before it can be applied to a terminal report. */
+    static void checkDrain(Instant drainedAt, ValidationRunState terminal, ValidationMode mode) {
+        if (drainedAt != null && !supportsDrain(terminal, mode))
+            throw invalid("report.drainedAt");
     }
     /** Original in-progress observation facts; this carries no terminal claim or publication reopening. */
     record Observation(ValidationResultStore.Report report,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure){
@@ -108,6 +184,13 @@ public interface ValidationReports {
         public Cleanup{if(removed<0||retained<0)throw invalid("report.cleanup");}
     }
     Page<Summary> history(String pipelineId,String taskId,ValidationMode mode,Paging page);
+    /** Stream a single generation, newest admission first. Project before advancing the cursor.
+     * Projections must be pure (the transaction can retry) and must not retain snapshots. Null projections are omitted. */
+    default <T> List<T> recentFull(ValidationReportAdmission.Task task, int limit,
+            java.util.function.Function<Snapshot,T> project) {
+        throw invalid("report.recentFullUnsupported");
+    }
+    default Map<String,Summary> latestSummaries(String pipelineId,java.util.Collection<String> taskIds,ValidationMode mode){return Map.of();}
     Optional<Snapshot> find(Reference reference);
     Page<RootSummary> roots(Reference reference,Paging page);
     Optional<RootDetail> root(Reference reference,String rootHash);

@@ -197,8 +197,20 @@ response, an operator with repository tag write access runs
 `consume-nightly-delivery.py --confirm-basic-receipt --run RUN_ID` with the
 configured group and ledger. The command verifies the existing message in
 that group and records the matching reservation without sending another
-message. The webhook
-also serves already-started legacy batches.
+message. Add `--basic-slot YYYY-MM-DD` to look up one dated report directly,
+including when a scheduled health run owns several reports or its historical
+tag listing is unavailable.
+
+If Basic delivery remains unresolved, the health job reports the affected
+date and, when known, the report run in its Actions error annotation and step
+summary. Use that pair for the exact inbox check. Keep the reservation and its
+transport claim if the inbox has no exact match. An empty search cannot
+establish that the webhook rejected the request. Record the date, run, and
+transport evidence for the Nightly maintainer. If the maintainer independently
+confirms non-delivery, they can authorize a separately identified corrective
+notice. Keep the original claim for audit and avoid deleting or changing tags
+to force a retry. The sender retries only a definitive rejection it can verify.
+The webhook also serves already-started legacy batches.
 Performance notifications use their existing channel.
 
 ## Nightly Maven prewarm

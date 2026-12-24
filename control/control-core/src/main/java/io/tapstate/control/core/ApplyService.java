@@ -2,6 +2,8 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.AggregateErrorDefinitions;
+import io.tapstate.core.common.CaptureErrorDefinitions;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.StoreErrorDefinitions;
 import io.tapstate.core.common.TapstateErrorCode;
@@ -9,11 +11,13 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.CapabilityRules;
 import io.tapstate.core.dsl.DiscoveredTable;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.NestTopologyRules;
 import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.RowExpressionTypeRules;
+import io.tapstate.core.dsl.SharedReplicaInputs;
 import io.tapstate.core.dsl.TargetConnectorRules;
 import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
@@ -388,14 +392,7 @@ public final class ApplyService {
             }
         }
         var managedSource = publication == null ? store.managedDefaultSourceId() : publication.managedSource();
-        managedSource.ifPresent(managed -> {
-            for (Resource resource : submitted) {
-                if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
-                        || resource instanceof SourceResource source && storeMarked(source))
-                    throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                            Map.of(REASON, "the managed default target is not an authored input source"), null);
-            }
-        });
+        validateManagedInputs(submitted, managedSource);
         Set<String> submittedIds = submitted.stream().map(Resource::id).collect(java.util.stream.Collectors.toSet());
         List<Resource> storedResources = publication == null ? store.listReadable()
                 : publication.inventory().resources();
@@ -524,7 +521,7 @@ public final class ApplyService {
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
         prepared.stream().map(PreparedArtifact::resource).filter(PipelineResource.class::isInstance)
                 .map(PipelineResource.class::cast)
-                .forEach(pipeline -> io.tapstate.core.dsl.SharedReplicaInputs.requireSharedReading(pipeline, candidateById));
+                .forEach(pipeline -> SharedReplicaInputs.requireSharedReading(pipeline, candidateById));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
@@ -912,6 +909,81 @@ public final class ApplyService {
         }
         List<ArtifactOutcome> outcomes = planned.artifacts().stream().map(this::outcome).toList();
         return new ArtifactValidationResult(true, outcomes, List.of(), planned.warnings());
+    }
+
+    record DraftDefinitionCheck(Map<String, String> dependencyVersions, List<ValidationDiagnostic> findings) {}
+
+    private static final Set<String> DRAFT_CONFIGURATION_CONFLICTS = Set.of(
+            DslError.UNWIND_NEEDS_AN_UPSERT_TARGET.code(),
+            AggregateErrorDefinitions.REBUILD_NEEDS_CLEAR.code(),
+            CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED.code(),
+            CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED.code());
+
+    private static void validateManagedInputs(List<Resource> submitted, Optional<String> managedSource) {
+        managedSource.ifPresent(managed -> {
+            for (Resource resource : submitted) {
+                if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
+                        || resource instanceof SourceResource source && storeMarked(source))
+                    throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                            Map.of(REASON, "the managed default target is not an authored input source"), null);
+            }
+        });
+    }
+
+    /** Uses the authored dependency slice without deriving schemas or requesting runtime proof. */
+    DraftDefinitionCheck checkDraftDefinition(PipelineResource pipeline, PipelineResource previous) {
+        var inventory = store.draftPublicationInventory(pipeline);
+        var dependencies = inventory.map(ArtifactStore.ReadableInventory::resources)
+                .orElseGet(() -> readDraftDependencies(pipeline));
+        List<Resource> candidate = new ArrayList<>();
+        candidate.add(pipeline);
+        dependencies.stream().filter(resource -> !resource.id().equals(pipeline.id()))
+                .forEach(candidate::add);
+        List<Resource> inputs = validationResources(candidate, List.of(pipeline), ValidationScope.ONLINE_SOURCE);
+        Map<String, String> versions = new LinkedHashMap<>();
+        Map<String, SourceResource> sources = new LinkedHashMap<>();
+        Map<String, Resource> definitions = new LinkedHashMap<>();
+        for (Resource resource : inputs) {
+            definitions.put(resource.id(), resource);
+            if (resource instanceof SourceResource source) sources.put(source.id(), source);
+            if (!resource.id().equals(pipeline.id())) versions.put(resource.id(), storedHash(resource));
+        }
+        // Refuse malformed overrides even if the workspace also has a reportable configuration conflict.
+        for (SourceRef ref : pipeline.sources()) {
+            if (!ref.nodeConfig().isEmpty()) {
+                SourceNodeConfigRules.validate(sources.get(ref.id()), ref.nodeConfig(), connectorDetail);
+            }
+        }
+        validateManagedInputs(List.of(pipeline), store.managedDefaultSourceId());
+        stateDatabasePolicy.validate(inputs);
+        var liveCatalog = inventory.flatMap(ArtifactStore.ReadableInventory::connectorCatalog).orElseGet(catalog);
+        try {
+            Workspace.of(inputs, liveCatalog);
+            var effective = withOwnSrsSwitches(pipeline, sources, previous);
+            SharedReplicaInputs.requireSharedReading(effective, definitions);
+        } catch (TapstateException refusal) {
+            String code = refusal.code().code();
+            if (!DRAFT_CONFIGURATION_CONFLICTS.contains(code)) {
+                throw PipelineDraftService.invalidDefinition(pipeline.id(), refusal);
+            }
+            return new DraftDefinitionCheck(Map.copyOf(versions), List.of(new ValidationDiagnostic(code, refusal.args())));
+        }
+        TargetConnectorRules.validate(List.of(pipeline), candidate, liveCatalog, deploymentProfile == DeploymentProfile.CLOUD);
+        return new DraftDefinitionCheck(Map.copyOf(versions), List.of());
+    }
+
+    private List<Resource> readDraftDependencies(PipelineResource pipeline) {
+        Set<String> directIds = new LinkedHashSet<>();
+        ReferenceGraph.declaredReferences(pipeline).forEach(reference -> directIds.add(reference.id()));
+        Map<String, Resource> direct = store.getAll(directIds);
+        // A named Serve can refer to additional destination Sources.
+        Set<String> targetIds = new LinkedHashSet<>();
+        direct.values().forEach(resource -> ReferenceGraph.declaredReferences(resource)
+                .forEach(reference -> targetIds.add(reference.id())));
+        targetIds.removeAll(directIds);
+        List<Resource> resources = new ArrayList<>(direct.values());
+        if (!targetIds.isEmpty()) resources.addAll(store.getAll(targetIds).values());
+        return resources;
     }
 
     /** Validates and materializes one typed resource against the stored workspace without writing it. */

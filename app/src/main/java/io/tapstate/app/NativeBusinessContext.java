@@ -992,14 +992,18 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 NativeValidationStartCoordinator coordinator,MemoryValidationSchedules observations){
             var entry=coordinator.context();var origin=new io.tapstate.spi.store.ValidationScheduleObservations.Origin(entry.node(),entry.boot(),entry.member(),entry.incarnation());
             return new io.tapstate.control.core.ValidationConfigurationService(owner.configuration.clusterId(),
-                    owner.configuration.validationTasks(owner.memberStorage::requireNode),evaluations,new ValidationScheduleCalculator(),audit,clock,entry,observations.view(origin),coordinator::permissionOwnerLease);
+                    owner.configuration.validationTasks(owner.memberStorage::requireNode),evaluations,new ValidationScheduleCalculator(),audit,clock,
+                    new io.tapstate.control.core.ValidationConfigurationService.Dependencies(entry,observations.view(origin),coordinator::permissionOwnerLease,
+                            owner.configuration.validationReports(owner.memberStorage::requireNode),coordinator::stop,
+                            coordinator::closedPermissionDrained));
         }
         @Bean io.tapstate.runtime.probe.ValidationEvaluationProbe validationEvaluationProbe(NativeValidationMetadata metadata,org.springframework.beans.factory.ObjectProvider<NativeValidationStartCoordinator> controls){
             return new NativeValidationEvaluation(metadata,()->controls.getObject().context());
         }
         @Bean @Lazy io.tapstate.control.core.ValidationReportService validationReportService(NativeBusinessContext owner,
                 io.tapstate.core.validation.ValidationMetadataBudget budget){
-            return new io.tapstate.control.core.ValidationReportService(owner.configuration.validationReports(owner.memberStorage::requireNode),budget);
+            return new io.tapstate.control.core.ValidationReportService(owner.configuration.validationReports(owner.memberStorage::requireNode),
+                    budget, () -> owner.configuration.validationTasks(owner.memberStorage::requireNode));
         }
         @Bean(destroyMethod="close") @Lazy NativeValidationStartCoordinator nativeValidationStartCoordinator(NativeBusinessContext owner,HazelcastInstance member,
                 ValidationOwnerRouter router,ValidationMemberResources.Member resources,ValidationMemberResources process,Clock clock,
@@ -1044,8 +1048,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new io.tapstate.runtime.engine.validation.ValidationProcessorRegistry(member,owner.memberStorage::requireNode);
         }
         @Bean(destroyMethod="close") NativeValidationRuns nativeValidationRuns(NativeValidationOwnerReservations owners,ValidationMemberResources.Member resources,
-                ValidationMemberResources process,ValidationOwnerTimers timers,Clock clock,io.tapstate.core.logging.SecretRedactor redactor) {
-            return new NativeValidationRuns(owners,resources,process,timers,clock,redactor);
+                ValidationMemberResources process,ValidationOwnerTimers timers,Clock clock,io.tapstate.core.logging.SecretRedactor redactor,
+                Engine engine, ValidationPipelineInitials initials) {
+            return new NativeValidationRuns(owners,resources,process,timers,clock,redactor,new ValidationMonitor(engine,initials,clock));
         }
         @Bean NativeValidationFullJob.Factory nativeValidationFullPlans(ConnectorProvisioner provisioner,Clock clock){
             return new NativeValidationPdkPlans(provisioner,clock);

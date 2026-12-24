@@ -800,13 +800,18 @@ class ValidationMemberResourcesTest {
             var original = process.bind("cluster", "node", "boot", 8, () -> {}); var metadata = original.admitMetadata();
             var old = original.admit(identity("old"), amount(64L * 1024 * 1024, 8), 1, () -> {});
             var nativeRead = old.budget().reserve(new ValidationLocalBudget.Amount(1024, 0, 1, 1));
+            var request = new ValidationOwnerRouter.Request("pipeline", "task", java.util.UUID.randomUUID(),
+                    1, 1, "FULL", java.util.UUID.randomUUID(), "old");
+            var status = ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.STATUS, request, identity("old").owner());
             original.close(); old.close(); old.processorsExited();
+            assertThat(process.hasOutstandingRun(status)).isTrue();
             assertThat(old.released().toCompletableFuture()).isNotDone();
             var next = process.bind("cluster", "node", "boot", 8, () -> {});
             assertThat(next.snapshot().processReserved().bytes()).isEqualTo(64L * 1024 * 1024); assertThat(next.snapshot().metadataFrames()).isOne();
             var fresh = next.admit(identity("new"), amount(64L * 1024 * 1024, 8), 1, () -> {});
             assertThat(next.snapshot().processReserved().bytes()).isEqualTo(128L * 1024 * 1024);
             nativeRead.close(); old.released().toCompletableFuture().get(2, TimeUnit.SECONDS); metadata.close();
+            assertThat(process.hasOutstandingRun(status)).isFalse();
             assertThat(next.snapshot().processReserved().bytes()).isEqualTo(64L * 1024 * 1024); assertThat(next.snapshot().metadataFrames()).isZero();
             fresh.close(); fresh.released().toCompletableFuture().get(2, TimeUnit.SECONDS);
             assertThat(next.snapshot().processors()).isOne(); fresh.processorsExited();

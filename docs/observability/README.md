@@ -219,6 +219,52 @@ cursor sample, CDC calculations resume once the continuation has its own observa
 Points without confirmed CDC samples omit `cdcDelivery`. Old retained samples remain readable.
 A measured average of zero is present with a positive `sampleCount`.
 
+## Check a view while replication is running
+
+Open **Views**, select the output and choose **Data Health**. The sync card shows
+whether the pipeline is running. For a direct copy, the CDC chart uses measured
+delivery intervals from the current execution. A gap means there was no usable
+measurement. The chart keeps earlier points when its latest sample expires.
+Check the sample time before using a latency value.
+
+The validation card answers a separate question. For example, a running copy
+can acknowledge changes quickly while a target balance differs from the source.
+Open **View report**, select the affected key and compare the saved field values.
+If a record needs review, let replication catch up, pause writes if practical and
+run a full-column check from the validation task. Opening Data Health only reads
+saved results and monitoring data. It never starts a check or repairs a record.
+
+For an eligible direct copy, **No differences observed** means a full-column
+check found no differences while Monitor saw no pipeline activity. Tapstate
+reads the two sides separately. Pipeline counters can miss direct writes to
+the target or late events. They cannot establish a shared snapshot, confirm
+a suspected difference or advance **Last verified**.
+
+Monitoring requires snapshot and CDC replication from one explicitly named
+table to one sync output. Use a single validation mapping with no operator.
+Pipelines with a view, transforms or push outputs are ineligible. After initial
+sync, the same execution must report unchanged input, output and CDC delivery
+counters with no pending writes from at least two seconds before the comparison
+until at least five seconds after it. Select the info icon beside
+**Monitoring period** to see the assumptions. Without monitoring evidence, a
+clean full-column check shows **No differences recorded**.
+
+**Verified** is reserved for reports that independently confirm both sides
+were stable over the same comparison period. A complete full-column check of
+the current mapping must match every row and field, with no missing, extra or
+duplicate rows. **Verified as of** shows the end of that confirmed period.
+The current runtime does not produce this confirmation.
+
+For example, suppose a retained report confirms a match at 09:00. A check
+at 10:00 has only Monitor evidence and shows **No differences observed**.
+**Last check** advances to 10:00. **Last verified** stays at 09:00 only while
+that report remains available in the task's 12 most recent full runs.
+
+Expand the four most recent reports to see up to twelve retained runs. Check the
+method, time and mapping before comparing runs. A new attempt may have an
+unconfirmed start, incomplete results or an unavailable report. Older reports
+without monitoring evidence remain readable.
+
 ## Window and resolution
 
 `from` and `to` are required RFC 3339 timestamps with `Z` or a UTC offset. The window is half-open:

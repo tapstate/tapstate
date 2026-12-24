@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.function.LongSupplier;
@@ -122,6 +123,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         // Routing observes the claim; the selected member prepares and proves its own authority.
         var reading = configuration.routeValidationClaim(pipeline, scope, cache, node.get(), this::requireActive);
         requireActive(); return reading;
+    }
+    @Override public boolean reportlessDrained(ValidationReportAdmission.Start start) {
+        requireActive();
+        var access = configuration.loadValidationAccess(start.task().pipelineId(), scope, cache, this::requireActive);
+        return access.history().reportlessDrained(node.get(), start);
     }
     Optional<WorkloadClaimReading> readPreparedOwner(String pipeline) {
         requireActive();var existing=configuration.loadValidationAccess(pipeline,scope,cache,this::requireActive);
@@ -786,6 +792,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         }
         // Only original mapping identifiers, bounded by the saved task's mapping count.
         final Set<String> generatedRootIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        final AtomicReference<ValidationReports.MonitorWindow> monitorWindow = new AtomicReference<>();
         private boolean directFull;
         private boolean manualOperator;
         boolean manualDirectFull() { requireReserved(); return directFull; }

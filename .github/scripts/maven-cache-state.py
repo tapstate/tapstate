@@ -119,12 +119,28 @@ def main():
     parser.add_argument('--verified-key')
     parser.add_argument('--verified-digest')
     parser.add_argument('--root')
+    parser.add_argument('--optional-seed', action='store_true')
     args = parser.parse_args()
     if args.command == 'verify':
         verify(args.root, args.digest)
         return
     repository = os.environ['GITHUB_REPOSITORY']
-    head, state = read(repository)
+    try:
+        head, state = read(repository)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if args.command != 'read' or not args.optional_seed:
+            raise
+        if isinstance(error, subprocess.CalledProcessError):
+            message = (error.stderr or '').strip()
+            status = re.search(r'\(HTTP ([0-9]{3})\)$', message)
+            if status:
+                code = int(status.group(1))
+                if code not in (408, 429) and not 500 <= code <= 599:
+                    raise
+            elif 'timeout' not in message.lower():
+                raise
+        print('::warning::Maven generation read temporarily unavailable. Starting with an empty seed.')
+        head, state = '', {}
     if args.command == 'read':
         values = {'head': head}
         for name in ('current', 'previous'):

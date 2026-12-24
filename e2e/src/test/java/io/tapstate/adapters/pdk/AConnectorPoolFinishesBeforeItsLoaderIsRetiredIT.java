@@ -14,8 +14,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** Exercises the driver's late pool-event linkage through the original connector loader. */
 class AConnectorPoolFinishesBeforeItsLoaderIsRetiredIT {
-    @Test
-    void poolInvalidationCanFinishBeforeItsLoaderIsRetired() throws Exception {
+    private static Path mongoJar() throws Exception {
         String configured = System.getProperty("tapstate.pdk.it.mongodb-jar",
                 System.getProperty("tapstate.e2e.managed-mongo-jar"));
         String directory = System.getProperty("tapstate.e2e.connectors-dir");
@@ -35,6 +34,30 @@ class AConnectorPoolFinishesBeforeItsLoaderIsRetiredIT {
                 jar = matches.getFirst();
             }
         }
+        return jar;
+    }
+
+    @Test
+    void theMongoConnectorCanLoadItsTlsProviderAndTrustTheSuppliedCa() throws Exception {
+        Path ca = Path.of(System.getProperty("basedir"), "../app/src/test/resources/tls/ca.pem");
+        var certificates = java.security.cert.CertificateFactory.getInstance("X.509");
+        java.security.cert.Certificate expected;
+        try (var input = java.nio.file.Files.newInputStream(ca)) {
+            expected = certificates.generateCertificate(input);
+        }
+        try (var loader = ConnectorClassLoader.open(List.of(mongoJar()))) {
+            var utility = loader.load("io.tapdata.mongodb.util.SSLUtil");
+            var managers = (javax.net.ssl.TrustManager[]) utility.getMethod("createTrustManagers", List.class, String.class)
+                    .invoke(null, List.of(java.util.Base64.getEncoder().encodeToString(expected.getEncoded())), "");
+            assertThat(managers).hasSize(1);
+            var trust = (javax.net.ssl.X509TrustManager) managers[0];
+            assertThat(trust.getAcceptedIssuers()).containsExactly((java.security.cert.X509Certificate) expected);
+        }
+    }
+
+    @Test
+    void poolInvalidationCanFinishBeforeItsLoaderIsRetired() throws Exception {
+        Path jar = mongoJar();
         var entered = new CountDownLatch(1);
         var invalidate = new CountDownLatch(1);
         var failure = new AtomicReference<Throwable>();
