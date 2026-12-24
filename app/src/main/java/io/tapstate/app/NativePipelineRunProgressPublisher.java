@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -147,49 +148,53 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             if (failedAt != null) parameters.put(FAILURE_PHASE, UNKNOWN);
             return Map.copyOf(parameters);
         }
+        var evidence = terminalEvidence(intent.scope(), checkpoint)
+                .filter(value -> attempt.equals(value.attempt()));
+        var runningAt = evidence.map(MongoCacheDomain.PipelineTerminalAnalytics::startedRunningAt);
         if (failedAt == null) {
-            // Bounded completion itself proves startup. The collector will suppress this if already observed.
-            outcomes.startedRunning(intent.scope(), attempt, checkpoint.touchTime());
+            // A bounded job can finish before the progress writer reports its committed startup.
+            outcomes.startedRunning(intent.scope(), attempt, runningAt.orElse(checkpoint.touchTime()));
             outcomes.activate(intent.scope(), checkpoint.touchTime());
         } else {
-            // Obtain the phase attached atomically to this exact terminal checkpoint, never from a later intent.
-            var evidence = cache.pipelineTerminalAnalytics(intent.scope(), checkpoint, active)
-                    .filter(value -> attempt.equals(value.attempt()));
             String phase = evidence.map(MongoCacheDomain.PipelineTerminalAnalytics::failurePhase).orElse(UNKNOWN);
             parameters.put(FAILURE_PHASE, phase);
-            evidence.map(MongoCacheDomain.PipelineTerminalAnalytics::startedRunningAt)
-                    .ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
+            runningAt.ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at));
             if (phase.equals(STARTING)) return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
         }
         return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
     }
 
     private Map<String, Object> replayedFailureParameters(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        var persisted = terminalEvidence(pipeline, checkpoint);
+        if (persisted.isEmpty()) return unknownPhase(checkpoint);
+        var terminal = persisted.orElseThrow();
+        var attempt = terminal.attempt();
+        if (attempt != null) {
+            outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, Map.of(), null));
+        }
+        var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
+        var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()));
+        if (attempt != null && terminal.startedRunningAt() != null) {
+            outcomes.startedRunning(pipeline, attempt, terminal.startedRunningAt());
+        } else if (attempt != null && failedAt == null) {
+            outcomes.startedRunning(pipeline, attempt, checkpoint.touchTime());
+        }
+        if (failedAt != null) parameters.put(FAILURE_PHASE, terminal.failurePhase());
+        if (attempt != null && STARTING.equals(terminal.failurePhase()) && failedAt != null)
+            return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
+        return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
+    }
+
+    private Optional<MongoCacheDomain.PipelineTerminalAnalytics> terminalEvidence(
+            PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
         try {
-            var persisted = cache.pipelineTerminalAnalytics(pipeline, checkpoint, active);
-            if (persisted.isEmpty()) return unknownPhase(checkpoint);
-            var terminal = persisted.orElseThrow();
-            var attempt = terminal.attempt();
-            if (attempt != null) {
-                outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, Map.of(), null));
-            }
-            var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
-            var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()));
-            if (attempt != null && terminal.startedRunningAt() != null) {
-                outcomes.startedRunning(pipeline, attempt, terminal.startedRunningAt());
-            } else if (attempt != null && failedAt == null) {
-                outcomes.startedRunning(pipeline, attempt, checkpoint.touchTime());
-            }
-            if (failedAt != null) parameters.put(FAILURE_PHASE, terminal.failurePhase());
-            if (attempt != null && STARTING.equals(terminal.failurePhase()) && failedAt != null)
-                return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
-            return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
+            return cache.pipelineTerminalAnalytics(pipeline, checkpoint, active);
         } catch (RuntimeException unavailable) {
-            LOG.debug("Could not verify the persisted task error code for analytics");
             if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
                 throw unavailable;
             }
-            return unknownPhase(checkpoint);
+            LOG.debug("Could not verify the terminal checkpoint for analytics");
+            return Optional.empty();
         }
     }
 

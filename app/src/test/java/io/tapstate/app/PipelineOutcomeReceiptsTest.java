@@ -273,6 +273,69 @@ class PipelineOutcomeReceiptsTest {
         }
     }
 
+    @Test void completionBeforeTheProgressCallbackUsesTheCommittedStartupTimeOnce() {
+        var at = Instant.parse("2026-12-01T00:00:10Z");
+        var runningAt = at.minusSeconds(6);
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(8), null);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(scope, 4,
+                new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)), attempt);
+        var completed = new CheckpointDoc("orders", StateJson.of(PipelineState.COMPLETED), 8, at);
+        var cache = mock(MongoCacheDomain.class);
+        when(cache.pipelineTerminalAnalytics(eq(scope), eq(completed), any())).thenReturn(Optional.of(
+                new MongoCacheDomain.PipelineTerminalAnalytics(attempt, null, "running", runningAt)));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var receipts = new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC));
+        var store = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<BiConsumer<CheckpointDoc, ObservationFailure>> written = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
+                .withOutcomes(receipts)) {
+            publisher.observeTransitions(intent, store);
+            verify(store).observeCheckpoints(written.capture(), any());
+            written.getValue().accept(completed, null);
+            verify(sender).pipeline(eq("pipeline_run_completed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
+            assertThat(payload.getValue().get()).containsEntry("attempt_id", attempt.attemptId().toString());
+            receipts.startedRunning(scope, attempt, runningAt);
+            verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(runningAt), payload.capture(), any());
+            assertThat(payload.getValue().get()).containsEntry("duration_ms", 2000L);
+            verify(sender).task(eq("pipeline_start_success"), eq(attempt), any(), any(), any());
+        }
+    }
+
+    @Test void aFencedLiveFailureKeepsTheCapturedAttemptAndErrorWithUnknownPhase() {
+        var at = Instant.parse("2026-12-01T00:00:10Z");
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(scope, 4,
+                new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)), attempt);
+        var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
+        var cache = mock(MongoCacheDomain.class);
+        when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any()))
+                .thenThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var store = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<BiConsumer<CheckpointDoc, ObservationFailure>> written = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC)))) {
+            publisher.observeTransitions(intent, store);
+            verify(store).observeCheckpoints(written.capture(), any());
+            String timeout = ConnectorErrorDefinitions.READ_TIMEOUT.code();
+            written.getValue().accept(failed, new ObservationFailure(timeout, Map.of()));
+            verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
+            assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read", "failure_phase", "unknown",
+                    "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
+                    "retry_count", 0, "duration_ms", 3000L));
+            verify(sender, never()).task(any(), any(), any(), any(), any());
+        }
+    }
+
     @Test void aRetryWithAnEarlierClockStillReportsItsOwnStartAndCapturedCategories() {
         var at = Instant.now();
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
@@ -292,17 +355,20 @@ class PipelineOutcomeReceiptsTest {
                 "retry_count", 1, "operation_id", first.operationId().toString()));
     }
 
-    @Test void aTemporaryReplayLookupCanRecoverBeforeThePayloadIsFrozen() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aTemporaryLookupCanRecoverBeforeThePayloadIsFrozen(boolean replayed) {
         var at = Instant.now();
         var now = new AtomicReference<>(at);
         var clock = mock(Clock.class);
         when(clock.instant()).thenAnswer(ignored -> now.get());
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
-        var intent = new PipelineIntentSnapshot(scope, 5, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)));
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null);
+        var intent = new PipelineIntentSnapshot(scope, 5, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)),
+                replayed ? null : attempt);
         var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
         var cache = mock(MongoCacheDomain.class);
         var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "fixture"), null);
-        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null);
         when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any())).thenThrow(unavailable)
                 .thenReturn(Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, ConnectorErrorDefinitions.READ_TIMEOUT.code())));
         var member = mock(HazelcastInstance.class);
@@ -315,8 +381,10 @@ class PipelineOutcomeReceiptsTest {
         try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
                 .withOutcomes(new PipelineOutcomeReceipts(sender, clock))) {
             publisher.observeTransitions(intent, store);
-            verify(store).observeCheckpoints(any(), replay.capture());
-            replay.getValue().accept(failed);
+            ArgumentCaptor<BiConsumer<CheckpointDoc, ObservationFailure>> written = ArgumentCaptor.captor();
+            verify(store).observeCheckpoints(written.capture(), replay.capture());
+            if (replayed) replay.getValue().accept(failed);
+            else written.getValue().accept(failed, new ObservationFailure(ConnectorErrorDefinitions.READ_TIMEOUT.code(), Map.of()));
             verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
             assertThatThrownBy(() -> payload.getValue().get()).isSameAs(unavailable);
             delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
