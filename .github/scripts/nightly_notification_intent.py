@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+from contextlib import suppress
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -140,7 +141,10 @@ def reserved_group_message(message, saved, *, repo=None):
     if card is not None and not isinstance(card, dict):
         raise ValueError('Basic report reservation has an invalid card')
     if card is not None:
-        replay = with_group_card(message, card)
+        try:
+            replay = with_group_card(message, card)
+        except (KeyError, TypeError) as error:
+            raise ValueError('Basic report reservation has an invalid card') from error
     elif 'card' in message:
         if repo is None:
             return None
@@ -270,13 +274,17 @@ def post_group(request):
     try:
         response = urlopen(request, timeout=20)
     except HTTPError as error:
-        with error:
+        try:
             if error.code == 429:
                 code = read_webhook_code(error, error.code)
                 if code in FEISHU_RATE_LIMIT_CODES:
                     return code, error.code
             raise GroupWebhookFailure('The scheduled Basic group webhook returned an HTTP error',
                                       kind='HTTPError', status=error.code) from error
+        finally:
+            # Cleanup must not replace the bounded response evidence.
+            with suppress(OSError):
+                error.close()
     with response:
         status = getattr(response, 'status', None)
         return read_webhook_code(response, status), status

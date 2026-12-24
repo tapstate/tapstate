@@ -369,8 +369,12 @@ class TransportTest(DeliveryFixture):
                 response = self.wire_reply(status, json.dumps({'code': code}).encode())
                 error = HTTPError('https://example.test/webhook', status, 'Rate limit',
                                   response.headers, response) if status == 429 else None
+                if error is not None:
+                    error.close = Mock(side_effect=OSError('close failed after reading the reply'))
                 with patch.object(notifier, 'urlopen', return_value=response, side_effect=error):
                     self.assertEqual((code, status), notifier.post_group(object()))
+                if error is not None:
+                    error.close.assert_called_once_with()
 
     def test_only_the_matching_transport_claim_may_post_after_losing_a_write_response(self):
         group = self.planned()[0]
@@ -579,18 +583,22 @@ class TransportTest(DeliveryFixture):
     def test_reconciliation_preserves_http_status_without_exposing_transport_details(self):
         group = self.planned()[0]
         sha = self.context['tested_sha']
-        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01']
+        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01', '2026-11-30']
         messages = [dict(group, batch_id=slot, key=f"{group['key']}-{slot}") for slot in slots]
         records = {
             notifier.batch.START_REF: ({'first_slot': slots[-1]}, sha),
             f"nightly-control/delivery/{messages[0]['key']}": (
                 {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256']}, sha),
             f"nightly-control/delivery/{messages[0]['key']}-rejected": ({'code': 11232}, sha),
+            f"nightly-control/delivery/{messages[1]['key']}": (
+                {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256'],
+                 'card': {}}, sha),
         }
         secret = 'fixture-secret'
         errors = [HTTPError(f'https://example.test/{secret}', status, secret,
                             {'Authorization': secret}, io.BytesIO(secret.encode()))
                   for status in (403, 503)]
+        errors[-1].close = Mock(side_effect=OSError(secret))
         now = datetime.fromisoformat('2026-12-04T08:00:00+08:00')
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / 'job-summary.md'
@@ -603,16 +611,18 @@ class TransportTest(DeliveryFixture):
                     patch.object(notifier, 'exhausted_group_message', side_effect=messages), \
                     patch.object(notifier, 'urlopen', side_effect=[*errors, io.StringIO('{"code":0}')]) as send, \
                     redirect_stdout(output):
-                with self.assertRaisesRegex(ValueError, 'attention for 2026-12-04, 2026-12-03, 2026-12-02$'):
+                with self.assertRaisesRegex(ValueError, 'attention for ' + ', '.join(slots[:-1]) + '$'):
                     notifier.reconcile_group('o/r', {'repository': {}}, 'https://example.test/unused-webhook',
                                              self.destinations, now)
             for diagnostic in (output.getvalue(), summary.read_text()):
-                self.assertRegex(diagnostic, rf'{slots[0]}`?: ValueError')
-                for slot, status in zip(slots[1:], (403, 503)):
+                for slot in slots[:2]:
+                    self.assertRegex(diagnostic, rf'{slot}`?: ValueError')
+                for slot, status in zip(slots[2:], (403, 503)):
                     self.assertRegex(diagnostic, rf'{slot}`?: HTTPError \(HTTP {status}\)')
                 self.assertNotIn(secret, diagnostic)
                 self.assertNotIn('Authorization', diagnostic)
                 self.assertNotIn('unused-webhook', diagnostic)
+            errors[-1].close.assert_called_once_with()
             self.assertEqual(3, send.call_count)
             self.assertIn(f'{notifier.BASIC_WEBHOOK_RECEIPTS}/{slots[-1]}', records)
 
