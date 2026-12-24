@@ -46,6 +46,21 @@ class RowImagesTest {
     private static final String OID = "650f1a2b3c4d5e6f70819200";
 
     @Test
+    void exactLongCoefficientsNearTheMinimumExponentFitTheBsonWire() {
+        for (int sign : List.of(-1, 1)) {
+            var value = new BigDecimal(java.math.BigInteger.TEN.pow(55).multiply(java.math.BigInteger.valueOf(sign)), 6177);
+            var exact = new ConvertedValue(value, null, "ExactNumber", null, null);
+            var normal = new BigDecimal("1.2300");
+            var row = RowImages.toDocument(Map.of("n", value, "nested", List.of(exact), "normal", normal));
+            var stored = new org.bson.RawBsonDocument(row, new DocumentCodec());
+            var read = RowImages.toRow(stored.decode(new DocumentCodec()));
+            var expected = value.setScale(6155, java.math.RoundingMode.UNNECESSARY);
+            assertThat(read).containsEntry("n", expected).containsEntry("normal", normal)
+                    .containsEntry("nested", List.of(new ConvertedValue(expected, null, "ExactNumber", null, null)));
+        }
+    }
+
+    @Test
     void refusesAnInexactDecimalBeforeBsonCanDiscloseItsValue() {
         for (String text : List.of("1E6145", "1E-6177", "12345678901234567890123456789012345.678")) {
             var decimal = new BigDecimal(text);

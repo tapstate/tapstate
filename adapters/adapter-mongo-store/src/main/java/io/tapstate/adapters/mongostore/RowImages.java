@@ -88,7 +88,16 @@ final class RowImages {
     }
 
     private static Object encoded(Object value) {
-        if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
+        if (value instanceof BigDecimal decimal) {
+            RowDecimals.requireExact(decimal);
+            // The BSON driver adjusts scales above 6176 without also limiting the
+            // coefficient. Only remove the extra zeroes needed to fit 34 digits.
+            int extra = decimal.precision() - 34;
+            if (decimal.scale() > 6176 && extra > decimal.scale() - 6176) {
+                return decimal.setScale(decimal.scale() - extra, java.math.RoundingMode.UNNECESSARY);
+            }
+            return decimal;
+        }
         if (value instanceof ConvertedValue carrier) {
             Object payload = carrier.value();
             // Keep the BSON date older readers saw, alongside the exact local clock for replay.
