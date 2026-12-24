@@ -26,6 +26,9 @@ public final class TransformErrorDefinitions {
     public static final ProductErrorDefinition ROW_EXPANSION_LIMIT =
             DEFINITIONS.define(9, Severity.ERROR, Set.of("limit"));
 
+    public static final ProductErrorDefinition FILTER_RETRACTION_MISSING_BEFORE =
+            DEFINITIONS.define(10, Severity.ERROR, Set.of("fields"));
+
     private TransformErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
