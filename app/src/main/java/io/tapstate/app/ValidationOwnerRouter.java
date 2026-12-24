@@ -224,59 +224,110 @@ final class ValidationOwnerRouter implements AutoCloseable {
     }
 
     Attempt reserveAttempt(Request request, ManualStart start) {
-        Objects.requireNonNull(request); var before = roster(); long deadline = nanoTime.getAsLong() + timeoutNanos;
-        var tried = new HashSet<Identity>();
-        Attempt lastCapacity = null;
-        try {
-            for (int candidateAttempt = 0; candidateAttempt <= before.members.size(); candidateAttempt++) {
-                requireActive(); if (!before.same(roster()) || nanoTime.getAsLong() - deadline >= 0) return uncertain(request,null,null,lastCapacity);
-                var reading = Objects.requireNonNull(readOwner.apply(request.pipeline()));
-                reading.ifPresent(value -> {
-                    var key = value.claim().key();
-                    if (!key.equals(ValidationClaims.key(before.cluster, request.pipeline())))
-                        throw invalid("routing.claim");
-                });
-                boolean owned = reading.filter(WorkloadClaimReading::leased).isPresent();
-                Identity selected;
-                if (owned) {
-                    var claim = reading.orElseThrow().claim();
-                    selected = before.identities.get(claim.owner().nodeId());
-                    if (selected == null || !selected.boot.equals(claim.owner().bootId()) || tried.contains(selected)) return uncertain(request,selected,null,lastCapacity);
-                } else {
-                    selected = ValidationOwnerRanking.rank(before.cluster, request.pipeline(), before.identities.keySet()).stream()
-                            .map(before.identities::get).filter(value -> !tried.contains(value)).findFirst().orElse(null);
-                    if (selected == null) return lastCapacity != null ? lastCapacity
-                            : new Attempt(new Reply(Outcome.CAPACITY,request.command(),null,0,0,0,null),null,false);
-                }
-                tried.add(selected);
-                var destination = before.members.get(selected.node);
-                // The full-column shortcuts rely on a single local member. With multiple members,
-                // even a local destination uses the regular fenced RPC. Only COUNT has a wire hint.
-                var attempt = before.members.size() == 1 && destination.localMember()
-                        ? invokeLocal(request, selected, before.revision, start)
-                        : invoke(request, selected, before.revision, destination, deadline, start == ManualStart.COUNT);
-                var reply=attempt.reply();
-                var retained = attempt.dispatched() ? attempt : lastCapacity;
-                try { requireActive(); if (!before.same(roster())) return uncertain(request,selected,reply.reasonCode(),retained); }
-                catch (TapstateException unavailable) { return uncertain(request,selected,unavailable.code().code(),retained); }
-                catch (CancellationException | RejectedExecutionException | HazelcastInstanceNotActiveException
-                        | TargetDisconnectedException | TargetNotMemberException | OperationTimeoutException unavailable) {
-                    return uncertain(request, selected, null, retained);
-                }
-                if (reply.outcome() == Outcome.CAPACITY && !owned) {
-                    // The original receiver still owns the cleanup receipt after the candidate list is exhausted.
-                    lastCapacity = attempt;
-                    continue;
-                }
-                if (reply.outcome() == Outcome.REDIRECT && !owned) continue;
-                if (!attempt.dispatched() && lastCapacity != null) return uncertain(request,selected,reply.reasonCode(),lastCapacity);
-                return attempt;
-            }
-        } catch (TapstateException unavailable) {
-            if (lastCapacity == null) throw unavailable;
-            return uncertain(request,null,unavailable.code().code(),lastCapacity);
+        return reserveAttempt(request, start, timeoutNanos);
+    }
+
+    // A remote reservation includes native metadata preparation. Keep ordinary command,
+    // stop and receipt RPCs on their shorter routing timeout.
+    Attempt reserveAttempt(Request request, ManualStart start, long preparationTimeoutNanos) {
+        Objects.requireNonNull(request);
+        var before = roster();
+        long deadline = nanoTime.getAsLong() + preparationTimeoutNanos;
+        return new ReservationRoute(request, before, deadline).reserve(start);
+    }
+
+    /** Keep the original roster, deadline and cleanup receipt across capacity retries. */
+    private final class ReservationRoute {
+        private final Request request;
+        private final Roster before;
+        private final long deadline;
+        private final Set<Identity> tried = new HashSet<>();
+        private Attempt lastCapacity;
+
+        ReservationRoute(Request request, Roster before, long deadline) {
+            this.request = request;
+            this.before = before;
+            this.deadline = deadline;
         }
-        return uncertain(request,null,null,lastCapacity);
+
+        Attempt reserve(ManualStart start) {
+            try {
+                for (int index = 0; index <= before.members.size(); index++) {
+                    requireActive();
+                    if (!before.same(roster()) || nanoTime.getAsLong() - deadline >= 0) break;
+                    var result = tryCandidate(start);
+                    if (result.isPresent()) return result.get();
+                }
+            } catch (TapstateException unavailable) {
+                if (lastCapacity == null) throw unavailable;
+                return uncertain(request, null, unavailable.code().code(), lastCapacity);
+            }
+            return uncertain(request, null, null, lastCapacity);
+        }
+
+        private Optional<WorkloadClaimReading> currentOwner() {
+            var reading = Objects.requireNonNull(readOwner.apply(request.pipeline()));
+            reading.ifPresent(value -> {
+                if (!value.claim().key().equals(ValidationClaims.key(before.cluster, request.pipeline())))
+                    throw invalid("routing.claim");
+            });
+            return reading.filter(WorkloadClaimReading::leased);
+        }
+
+        // An empty result allows another candidate only for an unowned pipeline.
+        private Optional<Attempt> tryCandidate(ManualStart start) {
+            var owner = currentOwner();
+            Identity selected;
+            if (owner.isPresent()) {
+                var claim = owner.get().claim();
+                selected = before.identities.get(claim.owner().nodeId());
+                if (selected == null || !selected.boot.equals(claim.owner().bootId()) || tried.contains(selected))
+                    return Optional.of(uncertain(request, selected, null, lastCapacity));
+            } else {
+                selected = ValidationOwnerRanking.rank(before.cluster, request.pipeline(), before.identities.keySet()).stream()
+                        .map(before.identities::get).filter(value -> !tried.contains(value)).findFirst().orElse(null);
+                if (selected == null) return Optional.of(capacity());
+            }
+            tried.add(selected);
+            var attempt = dispatchReservation(selected, start);
+            return checkReply(selected, attempt, owner.isPresent());
+        }
+
+        private Attempt capacity() {
+            if (lastCapacity != null) return lastCapacity;
+            return new Attempt(new Reply(Outcome.CAPACITY, request.command(), null, 0, 0, 0, null), null, false);
+        }
+
+        private Attempt dispatchReservation(Identity selected, ManualStart start) {
+            var destination = before.members.get(selected.node);
+            // Full-column shortcuts require a single local member. Only COUNT has a wire hint.
+            return before.members.size() == 1 && destination.localMember()
+                    ? invokeLocal(request, selected, before.revision, start)
+                    : invoke(request, selected, before.revision, destination, deadline, start == ManualStart.COUNT);
+        }
+
+        private Optional<Attempt> checkReply(Identity selected, Attempt attempt, boolean owned) {
+            var reply = attempt.reply();
+            var retained = attempt.dispatched() ? attempt : lastCapacity;
+            try {
+                requireActive();
+                if (!before.same(roster())) return Optional.of(uncertain(request, selected, reply.reasonCode(), retained));
+            } catch (TapstateException unavailable) {
+                return Optional.of(uncertain(request, selected, unavailable.code().code(), retained));
+            } catch (CancellationException | RejectedExecutionException | HazelcastInstanceNotActiveException
+                    | TargetDisconnectedException | TargetNotMemberException | OperationTimeoutException unavailable) {
+                return Optional.of(uncertain(request, selected, null, retained));
+            }
+            if (reply.outcome() == Outcome.CAPACITY && !owned) {
+                // The original receiver owns the cleanup receipt after the candidate list is exhausted.
+                lastCapacity = attempt;
+                return Optional.empty();
+            }
+            if (reply.outcome() == Outcome.REDIRECT && !owned) return Optional.empty();
+            if (!attempt.dispatched() && lastCapacity != null)
+                return Optional.of(uncertain(request, selected, reply.reasonCode(), lastCapacity));
+            return Optional.of(attempt);
+        }
     }
 
     private static Attempt uncertain(Request request,Identity target,String reason,Attempt retained) {

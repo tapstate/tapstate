@@ -15,20 +15,26 @@ import java.util.function.Supplier;
 /** Future FULL occurrences only. Discovery, observation loss and process restart never resume an old run. */
 final class NativeValidationScheduler implements AutoCloseable {
     private static final int MAX_TASKS=128;
-    static final Duration LATENESS=Duration.ofSeconds(5);
+    // Only an on-time occurrence may enter preparation. Its admission deadline remains
+    // anchored to the planned instant, even across owner routing and transaction retries.
+    private static final Duration LATENESS = Duration.ofSeconds(5);
+    static final Duration ADMISSION_WINDOW = Duration.ofSeconds(30);
     private record Key(String pipeline,String task){}
     private static final class Entry {
         final ValidationReportAdmission.Task task;final long revision;final ValidationSchedule schedule;Instant next;boolean pending;
         Entry(ValidationTaskStore.Snapshot saved,Instant next){task=saved.task();revision=saved.revision();schedule=saved.settings().full().schedule();this.next=next;}
     }
     private record Due(Entry entry,Instant at,UUID command){}
+    private record Triggered(ValidationOperation operation, ValidationOwner previous) {}
     private final MongoConfigurationDomain configuration;private final ValidationMemberResources.Member resources;private final ValidationMemberResources process;
     private final Supplier<NativeValidationStartCoordinator> coordinators;private final MemoryValidationSchedules observations;private final Clock clock;
     private final ValidationSchedule.Calculator calculator;private final Runnable active;
     private final java.util.function.LongSupplier nanoTime;
     private final NativeValidationAlertFacts alertFacts;
     private final Map<Key,Entry> entries=new LinkedHashMap<>();private final AtomicBoolean discovering=new AtomicBoolean();
-    private ScheduledFuture<?> polling;private ValidationMemberResources.Unbound allocation;private ThreadPoolExecutor starts;
+    private ScheduledFuture<?> polling;
+    private ThreadPoolExecutor starts;
+    private ThreadPoolExecutor preparations;
     private NativeValidationStartCoordinator coordinator;private MemoryValidationSchedules.Writer writer;private ValidationScheduleObservations.Origin origin;
     private String pipeline,afterPipeline,afterTask;private volatile boolean closed;private boolean started;private Instant highWater;private volatile long nextDiscovery;
     private Long scanRevision, completedRevision;
@@ -114,15 +120,27 @@ final class NativeValidationScheduler implements AutoCloseable {
         nextDiscovery=nanoTime.getAsLong()+TimeUnit.SECONDS.toNanos(1);
     }
     private void ensureRegistry(){
-        if(starts!=null)return;require();var reserved=resources.reserve(new ValidationLocalBudget.Amount(8L*1024*1024,1,0,0),0);
+        if (starts != null) return;
+        require();
+        var reserved = resources.reserve(new ValidationLocalBudget.Amount(8L * 1024 * 1024, 2, 0, 0), 0);
         MemoryValidationSchedules.Writer created=null;
         try{
             coordinator=coordinators.get();var entry=coordinator.context();origin=new ValidationScheduleObservations.Origin(entry.node(),entry.boot(),entry.member(),entry.incarnation());
-            created=observations.open(origin);writer=created;allocation=reserved;
-            starts=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(16),task->{var thread=new Thread(task,"validation-schedule-start");thread.setDaemon(true);return thread;},new ThreadPoolExecutor.AbortPolicy()){
-                @Override protected void terminated(){reserved.close();}
-            };
+            created=observations.open(origin);writer=created;
+            // Keep connector I/O off the trigger worker. One preparation at a time leaves room
+            // for a response, a retained definition, a native probe and the next trigger read.
+            preparations = worker("validation-schedule-prepare", reserved::close);
+            starts = worker("validation-schedule-start", preparations::shutdown);
         }catch(RuntimeException|Error failed){if(created!=null)created.close();reserved.close();throw failed;}
+    }
+    private static ThreadPoolExecutor worker(String name, Runnable onExit) {
+        return new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(16), task -> {
+            var thread = new Thread(task, name);
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.AbortPolicy()) {
+            @Override protected void terminated() { onExit.run(); }
+        };
     }
     private synchronized void sendDue(){
         require();var now=clock.instant();
@@ -133,53 +151,106 @@ final class NativeValidationScheduler implements AutoCloseable {
             entry.next=calculator.nextAfter(entry.schedule,now,ValidationSchedule.SearchBudget.DEFAULT);
             if(Duration.between(due,now).compareTo(LATENESS)>0){publish(entry.task,entry.revision,entry.next,due,ValidationScheduleObservations.State.SKIPPED_LATE,null,null,null);continue;}
             var request=new Due(entry,due,command(entry.task,entry.revision,due));entry.pending=true;
-            try{starts.execute(()->fire(request));}
+            try{starts.execute(() -> runStage(request, null));}
             catch(RejectedExecutionException full){entry.pending=false;publish(entry.task,entry.revision,entry.next,due,ValidationScheduleObservations.State.FAILED,ValidationError.VALUE_LIMIT_EXCEEDED.code(),request.command(),null);}
         }
     }
-    private void fire(Due due){
-        try{
-            require();if(late(due)){publish(due.entry(),due,ValidationScheduleObservations.State.SKIPPED_LATE,null,null);return;}
-            final long sequence;
-            // Materialize the definition inside its own frame and relinquish it before opening the coordinator response.
-            try(var frame=resources.admitMetadata()){
-                frame.requireRetained(resources);var saved=configuration.validationTasks(this::require).read(due.entry().task.pipelineId(),due.entry().task.taskId()).orElse(null);
-                require();
-                if(saved==null||saved.closed()||!saved.task().equals(due.entry().task)||saved.revision()!=due.entry().revision||!saved.settings().full().scheduleEnabled())return;
-                var mode=saved.full();var permission=mode.permission();var watermark=mode.scheduledAdmission();
-                // This is only an early refusal; the original CONFIG transaction arbitrates the ticket again.
-                if(watermark!=null&&watermark.lastDue()!=null&&!due.at().isAfter(watermark.lastDue()))return;
-                if(permission!=null&&permission.start().commandId().equals(due.command().toString()))return;
-                if(permission!=null&&permission.phase()!=ValidationTaskStore.Phase.CLOSED
-                        &&coordinator.permissionOwnerLease(saved)!=ValidationOperation.OwnerLease.NOT_LIVE){
-                    publish(due.entry(),due,ValidationScheduleObservations.State.SKIPPED_BUSY,null,null);return;
-                }
-                sequence=mode.nextStartSequence();
+    private void runStage(Due due, Triggered triggered) {
+        boolean handedOff = false;
+        try {
+            require();
+            if (triggered != null) {
+                prepare(due, triggered);
+                return;
             }
-            require();if(late(due)){publish(due.entry(),due,ValidationScheduleObservations.State.SKIPPED_LATE,null,null);return;}
-            var task=due.entry().task;var operation=new ValidationOperation(coordinator.context(),task.pipelineId(),task.taskId(),task.generation(),due.entry().revision,sequence,due.command());
-            try(var result=coordinator.startScheduled(operation,due.at().plus(LATENESS))){
-                if (NativeValidationStartCoordinator.skippedLate(result)) {
-                    publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_LATE, null, null);
-                    return;
-                }
-                var value=result.value();var state=switch(value.outcome()){
-                    case PENDING,ACCEPTED->ValidationScheduleObservations.State.START_REQUESTED;
-                    case BUSY->ValidationScheduleObservations.State.SKIPPED_BUSY;
-                    case UNKNOWN->ValidationScheduleObservations.State.UNKNOWN;
-                    case CAPACITY,REJECTED->ValidationScheduleObservations.State.FAILED;
-                };
-                publish(task,due.entry().revision,due.entry().next,due.at(),state,value.reason(),due.command(),value.run(),sequence);
-            }
-        }catch(TapstateException failed){
-            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),ValidationScheduleObservations.State.FAILED,failed.code().code(),due.command(),null,0,failed);
-        }catch(RuntimeException|Error defect){
-            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),ValidationScheduleObservations.State.FAILED,null,due.command(),null,0,defect);
+            var request = fire(due);
+            handedOff = request != null && enqueuePreparation(due, request);
+        } catch (TapstateException failed) {
+            publish(due.entry().task, due.entry().revision, due.entry().next, due.at(),
+                    ValidationScheduleObservations.State.FAILED, failed.code().code(), due.command(), null, 0, failed);
+        } catch (RuntimeException | Error defect) {
+            publish(due.entry().task, due.entry().revision, due.entry().next, due.at(),
+                    ValidationScheduleObservations.State.FAILED, null, due.command(), null, 0, defect);
             throw defect;
+        } finally {
+            // The accepted preparation owns pending until its result is published.
+            if (!handedOff) synchronized (this) { due.entry().pending = false; }
         }
-        finally{synchronized(this){due.entry().pending=false;}}
     }
-    private boolean late(Due due){var now=clock.instant();return now.isBefore(due.at())||now.isAfter(due.at().plus(LATENESS));}
+    private boolean enqueuePreparation(Due due, Triggered triggered) {
+        try {
+            preparations.execute(() -> runStage(due, triggered));
+            return true;
+        } catch (RejectedExecutionException full) {
+            publish(due.entry(), due, ValidationScheduleObservations.State.FAILED,
+                    ValidationError.VALUE_LIMIT_EXCEEDED.code(), null);
+            return false;
+        }
+    }
+    private Triggered fire(Due due) {
+        if (skipLate(due, LATENESS)) return null;
+        var task = due.entry().task;
+        final long sequence;
+        ValidationOwner previous = null;
+        // Only the operation identity crosses the queue. Never retain the saved definition there.
+        try (var frame = resources.admitMetadata()) {
+            frame.requireRetained(resources);
+            var saved = configuration.validationTasks(this::require).read(task.pipelineId(), task.taskId()).orElse(null);
+            require();
+            if (saved == null || saved.closed() || !saved.task().equals(task)
+                    || saved.revision() != due.entry().revision || !saved.settings().full().scheduleEnabled()) return null;
+            var mode = saved.full();
+            var permission = mode.permission();
+            var watermark = mode.scheduledAdmission();
+            // This is only an early refusal. The original CONFIG transaction arbitrates the ticket again.
+            if (watermark != null && watermark.lastDue() != null && !due.at().isAfter(watermark.lastDue())) return null;
+            if (permission != null && permission.start().commandId().equals(due.command().toString())) return null;
+            if (permission != null && permission.phase() != ValidationTaskStore.Phase.CLOSED) {
+                if (!permission.start().task().equals(task)) return null;
+                previous = permission.start().run().owner();
+            }
+            sequence = mode.nextStartSequence();
+        }
+        require();
+        if (skipLate(due, LATENESS)) return null;
+        var operation = new ValidationOperation(coordinator.context(), task.pipelineId(), task.taskId(),
+                task.generation(), due.entry().revision, sequence, due.command());
+        return new Triggered(operation, previous);
+    }
+    private void prepare(Due due, Triggered triggered) {
+        if (skipLate(due, ADMISSION_WINDOW)) return;
+        // The trigger frame is already closed. Lease I/O uses its own paid response and
+        // cannot stall other triggers or carry a saved definition across the queue.
+        if (triggered.previous() != null) {
+            var lease = coordinator.scheduledOwnerLease(triggered.previous());
+            require();
+            if (skipLate(due, ADMISSION_WINDOW)) return;
+            if (lease != ValidationOperation.OwnerLease.NOT_LIVE) {
+                publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_BUSY, null, null);
+                return;
+            }
+        }
+        var operation = triggered.operation();
+        try (var result = coordinator.startScheduled(operation, due.at().plus(ADMISSION_WINDOW))) {
+            if (NativeValidationStartCoordinator.skippedLate(result)) {
+                publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_LATE, null, null);
+                return;
+            }
+            var value=result.value();var state=switch(value.outcome()){
+                case PENDING,ACCEPTED->ValidationScheduleObservations.State.START_REQUESTED;
+                case BUSY->ValidationScheduleObservations.State.SKIPPED_BUSY;
+                case UNKNOWN->ValidationScheduleObservations.State.UNKNOWN;
+                case CAPACITY,REJECTED->ValidationScheduleObservations.State.FAILED;
+            };
+            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),state,value.reason(),due.command(),value.run(),operation.sequence());
+        }
+    }
+    private boolean skipLate(Due due, Duration window) {
+        var now = clock.instant();
+        if (!now.isBefore(due.at()) && !now.isAfter(due.at().plus(window))) return false;
+        publish(due.entry(), due, ValidationScheduleObservations.State.SKIPPED_LATE, null, null);
+        return true;
+    }
     private void publish(Entry entry,Due due,ValidationScheduleObservations.State state,String reason,String run){
         publish(entry.task,entry.revision,entry.next,due.at(),state,reason,due.command(),run);
     }
