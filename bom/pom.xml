@@ -31,6 +31,7 @@
     <jackson.version>2.21.4</jackson.version>
     <snakeyaml.version>2.6</snakeyaml.version>
     <cel.version>0.10.1</cel.version>
+    <bouncycastle.version>1.84</bouncycastle.version>
     <cron-utils.version>9.2.1</cron-utils.version>
     <!-- GraalVM polyglot + the JavaScript language: the full-power escape-hatch evaluator that runs
          a js transform's script per event. The community language artifact (js-community) is the
@@ -126,6 +127,11 @@
 
   <dependencyManagement>
     <dependencies>
+      <dependency>
+        <groupId>org.bouncycastle</groupId>
+        <artifactId>bcpkix-jdk18on</artifactId>
+        <version>${bouncycastle.version}</version>
+      </dependency>
       <dependency>
         <groupId>com.fasterxml.jackson</groupId>
         <artifactId>jackson-bom</artifactId>
