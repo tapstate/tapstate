@@ -22,6 +22,7 @@ import java.util.function.Supplier;
 
 /** Runs the PDK conversion contract while keeping its objects inside the adapter. */
 final class PdkValueConversions {
+    static final String INT32 = "Int32";
     private static final Map<Integer, java.util.function.IntFunction<DateTime>> TIME_ORIGINS = timeOrigins();
     private static final Map<String, Supplier<TapValue<?, ?>>> VALUES = Map.ofEntries(
             Map.entry("TapArrayValue", TapArrayValue::new), Map.entry("TapBinaryValue", TapBinaryValue::new),
@@ -87,6 +88,10 @@ final class PdkValueConversions {
         if (value instanceof Collection<?> collection) {
             return carryList(collection, original, schemaPath, context);
         }
+        // Only a source box proves physical width. Expressions and keys still read a Long.
+        if (value instanceof Integer number) {
+            return new ConvertedValue(number.longValue(), null, INT32, null, null);
+        }
         return portableScalar(value);
     }
 
@@ -130,6 +135,8 @@ final class PdkValueConversions {
         if (payload instanceof ByteData bytes) {
             return new Bytes(bytes.getType(), bytes.getValue());
         }
+        // A connector-converted scalar already has its own carrier and reverse codec.
+        if (payload instanceof Integer number) return number.longValue();
         return carry(payload, original, path, schemaPath, context);
     }
 
@@ -167,7 +174,7 @@ final class PdkValueConversions {
     }
 
     private static Object portableScalar(Object value) {
-        if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
+        if (value instanceof Short || value instanceof Byte) {
             return ((Number) value).longValue();
         }
         if (value instanceof Float number) {
@@ -257,6 +264,9 @@ final class PdkValueConversions {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private static Object restoreCarrier(ConvertedValue carrier,
             java.util.function.Function<ConvertedValue, Object> legacy) {
+        if (INT32.equals(carrier.valueKind())) {
+            return Math.toIntExact((Long) carrier.value());
+        }
         if (carrier.valueKind() == null) {
             return legacy.apply(carrier);
         }

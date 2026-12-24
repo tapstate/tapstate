@@ -1132,6 +1132,12 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     /** A BSON document's field order is part of its identity, including documents nested inside it. */
     private static boolean sameDocumentId(Object before, Object after) {
         if (before == after) return true;
+        if (before instanceof ConvertedValue left && PdkValueConversions.INT32.equals(left.valueKind())) {
+            before = left.value();
+        }
+        if (after instanceof ConvertedValue right && PdkValueConversions.INT32.equals(right.valueKind())) {
+            after = right.value();
+        }
         if (before instanceof Map<?, ?> left && after instanceof Map<?, ?> right) {
             if (left.size() != right.size()) return false;
             var next = right.entrySet().iterator();

@@ -1,5 +1,6 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapdata.entity.codec.TapCodecsRegistry;
@@ -44,7 +45,7 @@ class TapEventCodecTest {
         assertThat(env.op()).isEqualTo(Op.INSERT);
         assertThat(env.ts()).isEqualTo(1000L);
         assertThat(env.src()).isEqualTo("orders");
-        assertThat(env.after()).isEqualTo(Map.of("id", 1L, "region", "eu"));
+        assertThat(ConvertedValue.unwrapRow(env.after())).isEqualTo(Map.of("id", 1L, "region", "eu"));
         assertThat(env.before()).isNull();
     }
 
@@ -55,8 +56,8 @@ class TapEventCodecTest {
                 .before(Map.of("id", 1, "region", "eu")).after(Map.of("id", 1, "region", "us"));
         Envelope env = TapEventCodec.decodeChange(event, CODECS, java.util.Map.of());
         assertThat(env.op()).isEqualTo(Op.UPDATE);
-        assertThat(env.before()).isEqualTo(Map.of("id", 1L, "region", "eu"));
-        assertThat(env.after()).isEqualTo(Map.of("id", 1L, "region", "us"));
+        assertThat(ConvertedValue.unwrapRow(env.before())).isEqualTo(Map.of("id", 1L, "region", "eu"));
+        assertThat(ConvertedValue.unwrapRow(env.after())).isEqualTo(Map.of("id", 1L, "region", "us"));
     }
 
     @Test
@@ -65,7 +66,7 @@ class TapEventCodecTest {
                 .table("orders").referenceTime(1000L).before(Map.of("id", 1));
         Envelope env = TapEventCodec.decodeChange(event, CODECS, java.util.Map.of());
         assertThat(env.op()).isEqualTo(Op.DELETE);
-        assertThat(env.before()).isEqualTo(Map.of("id", 1L));
+        assertThat(ConvertedValue.unwrapRow(env.before())).isEqualTo(Map.of("id", 1L));
         assertThat(env.after()).isNull();
     }
 
@@ -104,7 +105,7 @@ class TapEventCodecTest {
                 .table("orders").referenceTime(1000L).after(Map.of("id", 7));
         Envelope env = TapEventCodec.decodeSnapshotRow(row, CODECS, java.util.Map.of());
         assertThat(env.op()).isEqualTo(Op.READ);
-        assertThat(env.after()).isEqualTo(Map.of("id", 7L));
+        assertThat(ConvertedValue.unwrapRow(env.after())).isEqualTo(Map.of("id", 7L));
         assertThat(env.before()).isNull();
     }
 
@@ -120,7 +121,7 @@ class TapEventCodecTest {
 
         Envelope env = TapEventCodec.decodeChange(event, CODECS, java.util.Map.of());
 
-        assertThat(io.tapstate.core.event.ConvertedValue.unwrapRow(env.after())).isEqualTo(Map.of(
+        assertThat(ConvertedValue.unwrapRow(env.after())).isEqualTo(Map.of(
                 "top_level", topLevel.toInstant(),
                 "nested", Map.of("map_value", nestedMap.toInstant()),
                 "items", List.of(nestedList.toInstant())));

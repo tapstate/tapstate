@@ -4,22 +4,22 @@
     "ts": 1000,
     "src": "orders",
     "before": null,
-    "after": {"id": 1, "region": "eu"},
+    "after": {"id": {"value": 1, "valueKind": "Int32", "originType": null}, "region": "eu"},
     "schema": null
   },
   {
     "op": "u",
     "ts": 1000,
     "src": "orders",
-    "before": {"id": 1, "region": "eu"},
-    "after": {"id": 1, "region": "us"},
+    "before": {"id": {"value": 1, "valueKind": "Int32", "originType": null}, "region": "eu"},
+    "after": {"id": {"value": 1, "valueKind": "Int32", "originType": null}, "region": "us"},
     "schema": null
   },
   {
     "op": "d",
     "ts": 1000,
     "src": "orders",
-    "before": {"id": 1},
+    "before": {"id": {"value": 1, "valueKind": "Int32", "originType": null}},
     "after": null,
     "schema": null
   },
@@ -28,7 +28,7 @@
     "ts": 1000,
     "src": "orders",
     "before": null,
-    "after": {"id": 7},
+    "after": {"id": {"value": 7, "valueKind": "Int32", "originType": null}},
     "schema": null
   },
   {

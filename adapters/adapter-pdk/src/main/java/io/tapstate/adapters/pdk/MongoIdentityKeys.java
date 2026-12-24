@@ -38,7 +38,7 @@ final class MongoIdentityKeys {
         String kind = carrier == null ? null : carrier.valueKind();
         if (value instanceof Instant instant) return instant(plan, carrier, instant);
         if (carrier != null && carrier.temporalDescription() != null) throw unsupported(plan);
-        if (value instanceof Long number && kindMatches(kind, "TapNumberValue")) {
+        if (value instanceof Long number && (kindMatches(kind, "TapNumberValue") || PdkValueConversions.INT32.equals(kind))) {
             return Map.of("$numberLong", number.toString());
         }
         if (value instanceof Boolean bool && kindMatches(kind, "TapBooleanValue")) return bool;
@@ -127,6 +127,9 @@ final class MongoIdentityKeys {
             boolean objectId = carried instanceof ConvertedValue carrier && "OBJECT_ID".equals(carrier.originType());
             return objectId ? driverInstance("org.bson.types.ObjectId", encoded) && text.equals(encoded.toString())
                     : encoded instanceof String && text.equals(encoded);
+        }
+        if (carried instanceof ConvertedValue carrier && PdkValueConversions.INT32.equals(carrier.valueKind())) {
+            return encoded instanceof Integer number && portable.equals(number.longValue());
         }
         if (portable instanceof Long || portable instanceof Boolean) return portable.equals(encoded);
         if (portable instanceof Instant instant) {
