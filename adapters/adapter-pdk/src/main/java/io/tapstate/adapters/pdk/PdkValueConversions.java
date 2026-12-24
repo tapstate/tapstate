@@ -31,6 +31,7 @@ import java.util.function.Supplier;
 
 /** Runs the PDK conversion contract while keeping its objects inside the adapter. */
 final class PdkValueConversions {
+    static final String EXACT_NUMBER = "ExactNumber";
     private static final Map<Integer, java.util.function.IntFunction<DateTime>> TIME_ORIGINS = timeOrigins();
     private static final Map<String, Supplier<TapValue<?, ?>>> VALUES = Map.ofEntries(
             Map.entry("TapArrayValue", TapArrayValue::new), Map.entry("TapBinaryValue", TapBinaryValue::new),
@@ -100,10 +101,16 @@ final class PdkValueConversions {
         return value instanceof java.time.temporal.Temporal time ? carryTime(time, null) : value;
     }
 
+    // The legacy getter of a standard exact number exposes only its approximate Double view.
+    static Object payloadValue(TapValue<?, ?> tap) {
+        return tap.getClass() == TapNumberValue.class ? ((TapNumberValue) tap).numberValue() : tap.getValue();
+    }
+
     private static Object carryTapValue(TapValue<?, ?> tap, Object original, String path,
             String schemaPath, ReadContext context) {
         original = context.originals().original(tap, original);
-        Object payload = tap.getValue();
+        Object payload = payloadValue(tap);
+        boolean exact = tap.getClass() == TapNumberValue.class && payload != null && !(payload instanceof Double);
         if (payload == null) {
             Object fallback = original instanceof TapValue<?, ?> previous ? previous.getOriginValue() : original;
             return fallback == null ? null : carry(fallback, fallback, path, schemaPath, context);
@@ -111,12 +118,12 @@ final class PdkValueConversions {
         if (original != null) {
             payload = context.compatibility().apply(original, payload);
         }
-        Object originalPayload = original instanceof TapValue<?, ?> previous ? previous.getValue() : original;
+        Object originalPayload = original instanceof TapValue<?, ?> previous ? payloadValue(previous) : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
         boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
-        Object portable = rawBox && payload instanceof Number number ? SourceNumbers.carry(number)
+        Object portable = (rawBox || exact) && payload instanceof Number number ? SourceNumbers.carry(number)
                 : portablePayload(payload, originalPayload, path, schemaPath, context);
-        String kind = CANONICAL_KINDS.get(tap.getClass());
+        String kind = exact ? EXACT_NUMBER : CANONICAL_KINDS.get(tap.getClass());
         if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
         // The PDK flattens array indexes when finding fields. An element must not inherit
         // the container's declared database type when the schema cannot name the element.
@@ -242,7 +249,16 @@ final class PdkValueConversions {
 
         @Override
         public <T extends TapValue<?, ?>> FromTapValueCodec<T> getDefaultFromTapValueCodec(Class<T> type) {
-            return retaining(delegate.getDefaultFromTapValueCodec(type));
+            var codec = delegate.getDefaultFromTapValueCodec(type);
+            if (TapNumberValue.class.equals(type) && codec != null) {
+                return value -> {
+                    Object payload = payloadValue(value);
+                    // The default codec can narrow to the range of a sampled field.
+                    if (payload instanceof Number && !(payload instanceof Double)) return payload;
+                    return retain(value, codec.fromTapValue(value));
+                };
+            }
+            return retaining(codec);
         }
 
         private static <T extends TapValue<?, ?>> FromTapValueCodec<T> retaining(FromTapValueCodec<T> codec) {
@@ -254,7 +270,7 @@ final class PdkValueConversions {
 
         private static Object retain(TapValue<?, ?> value, Object result) {
             // A codec returning null must not drop the portable value or its container.
-            return result == null ? value.getValue() : result;
+            return result == null ? payloadValue(value) : result;
         }
     }
 
@@ -281,7 +297,8 @@ final class PdkValueConversions {
         if (carrier.valueKind() == null) {
             return legacy.apply(carrier);
         }
-        Supplier<TapValue<?, ?>> factory = VALUES.get(carrier.valueKind());
+        boolean exact = EXACT_NUMBER.equals(carrier.valueKind());
+        Supplier<TapValue<?, ?>> factory = exact ? TapNumberValue::new : VALUES.get(carrier.valueKind());
         if (factory == null) {
             Object time = switch (carrier.valueKind()) {
                 case "ZonedDateTime" -> ((Instant) carrier.value()).atZone(ZoneId.of(carrier.typeDescription()));
@@ -300,10 +317,13 @@ final class PdkValueConversions {
         }
         TapValue tap = factory.get();
         // A compatibility correction can preserve an exact numeric value wider than the PDK box.
-        if (tap instanceof TapNumberValue && !(carrier.value() instanceof Double)) {
+        if (exact) {
+            ((TapNumberValue) tap).setNumberValue((Number) restorePayload(carrier, legacy));
+        } else if (tap instanceof TapNumberValue && !(carrier.value() instanceof Double)) {
             return carrier.value();
+        } else {
+            tap.setValue(restorePayload(carrier, legacy));
         }
-        tap.setValue(restorePayload(carrier, legacy));
         tap.setOriginType(carrier.originType());
         if (carrier.typeDescription() != null) {
             tap.setTapType((io.tapdata.entity.schema.type.TapType)

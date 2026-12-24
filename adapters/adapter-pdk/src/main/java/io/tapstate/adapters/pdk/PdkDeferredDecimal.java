@@ -26,7 +26,8 @@ final class PdkDeferredDecimal {
             Object value = row == null ? null : row.get(field.name());
             if (ConvertedValue.unwrap(value) instanceof BigDecimal) {
                 if (!(value instanceof ConvertedValue carried)
-                        || !"TapNumberValue".equals(carried.valueKind()) || carried.typeDescription() == null
+                        || !("TapNumberValue".equals(carried.valueKind()) || PdkValueConversions.EXACT_NUMBER.equals(carried.valueKind()))
+                        || carried.typeDescription() == null
                         || !field.numericType().equals(PdkTypeMapping.numericType(
                                 PdkJsonProvider.parser().fromJson(carried.typeDescription(), TapNumber.class)))) {
                     throw new IllegalArgumentException("decimal field '" + field.name() + "' in table '"

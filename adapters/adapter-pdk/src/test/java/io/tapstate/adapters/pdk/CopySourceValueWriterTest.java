@@ -7,6 +7,7 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapstate.core.common.TapstateException;
@@ -84,6 +85,39 @@ class CopySourceValueWriterTest {
         assertThatThrownBy(() -> TapEventCodec.decodeChange(bad, codecs, Map.of()))
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT));
+    }
+
+    private record DriverNumber(Number value) { }
+
+    @Test
+    void exactPdkNumbersReachTheCallbackFromBothNativeAndRegisteredSources(@TempDir Path directory) throws Exception {
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        List<Number> values = List.of(9007199254740993L, Long.MAX_VALUE, BigInteger.ONE,
+                BigInteger.ONE.shiftLeft(63), new BigDecimal("12345678901234567890.123400"));
+        var input = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "native", values.stream().map(TapNumberValue::ofNumber).toList(),
+                "registered", values.stream().map(DriverNumber::new).toList()));
+        var row = TapEventCodec.decodeSnapshotRow(input, source, Map.of());
+        try (var writer = writer(directory)) {
+            writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        var expected = List.of(9007199254740993L, Long.MAX_VALUE, BigInteger.ONE,
+                new BigDecimal(BigInteger.ONE.shiftLeft(63)), new BigDecimal("12345678901234567890.123400"));
+        assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter())
+                .containsEntry("native", expected).containsEntry("registered", expected);
+        var target = new TapCodecsRegistry().registerFromTapValue(TapNumberValue.class,
+                value -> "custom:" + value.numberValue());
+        var custom = ((TapInsertRecordEvent) TapEventCodec.encode(row, target)).getAfter();
+        var rendered = expected.stream().map(n -> "custom:" + n).toList();
+        assertThat(custom).containsEntry("native", rendered).containsEntry("registered", rendered);
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        for (Object n : List.of(TapNumberValue.ofNumber(invalid), new DriverNumber(invalid))) {
+            var bad = TapInsertRecordEvent.create().table("orders").after(Map.of("n", n));
+            assertThatThrownBy(() -> TapEventCodec.decodeChange(bad, source, Map.of()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT));
+        }
     }
 
     @Test
