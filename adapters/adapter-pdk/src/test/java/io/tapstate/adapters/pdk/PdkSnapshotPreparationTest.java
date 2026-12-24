@@ -2,6 +2,7 @@ package io.tapstate.adapters.pdk;
 
 import io.tapstate.adapters.pdk.fixture.PreparedSnapshotSource;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.spi.capture.CaptureBatch;
 import io.tapstate.spi.capture.CaptureConfig;
 import io.tapstate.spi.capture.SnapshotPreparation;
@@ -95,7 +96,8 @@ class PdkSnapshotPreparationTest {
         };
         try(var subscription=port.cdc(config("t1"),io.tapstate.spi.capture.CaptureStart.present(),listener)) {
             assertThat(delivered.await(5,TimeUnit.SECONDS)).isTrue();assertThat(failure.get()).isNull();assertThat(batch.get()).hasSize(1);
-            assertThat(batch.get().getFirst().after()).containsEntry("session_id",1L);
+            assertThat(batch.get().getFirst().after())
+                    .containsEntry("session_id", new ConvertedValue(1L, null, "Int32", null, null));
         }
         assertThat(calls).hasValue(1);assertThat(counter("streams")).hasValue(1);assertThat(counter("earlyStreams")).hasValue(0);
         assertThat(counter("inits")).hasValue(1);assertThat(counter("discoveries")).hasValue(1);assertThat(counter("stops")).hasValue(1);
