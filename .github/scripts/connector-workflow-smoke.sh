@@ -15,6 +15,14 @@ maven=(root/'.github/workflows/nightly-maven.yml').read_text()
 prewarm=(root/'.github/workflows/nightly-maven-prewarm.yml').read_text()
 reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
 publisher=(root/'.github/workflows/maven-dependency-cache.yml').read_text()
+connector_entry_guard = """        if: >-
+          ${{ always() && steps.test-entry-before.outcome == 'success' &&
+              (inputs.nightly-lane == 'feature' && steps.selected-tests.outcome != 'skipped' ||
+               inputs.nightly-lane != 'feature' && steps.selected-tests-other.outcome != 'skipped') }}"""
+connector_cap_binding = (
+    '          CONNECTOR_SHARD_TIMEOUT_MINUTES: &connector-shard-timeout '
+    "${{ inputs.nightly-lane == 'feature' && 120 || 100 }}"
+)
 
 def unscoped_artifacts(text):
     return (text.replace("${{ inputs.maven-input-id == '' && format('{0}connector-maven-inputs', env.MAVEN_ARTIFACT_PREFIX) || '' }}", 'connector-maven-inputs')
@@ -204,9 +212,8 @@ def check_entry_witness(text):
     assert 'nightly-test-entry.py observe' in inspect and 'always()' in inspect
     assert "steps.test-entry-before.outcome == 'success'" in inspect
     assert "steps.selected-tests.outcome != 'skipped'" in inspect
-    if "id: selected-tests-other" in text:
-        assert "inputs.nightly-lane == 'feature' && steps.selected-tests.outcome != 'skipped'" in inspect
-        assert "inputs.nightly-lane != 'feature' && steps.selected-tests-other.outcome != 'skipped'" in inspect
+    if 'id: selected-tests-other' in text:
+        assert f'\n{connector_entry_guard}\n' in inspect
     assert "steps.test-entry.outputs.state == 'entered'" in entered
     assert "steps.test-entry.outputs.state == 'not-entered'" in absent
 
@@ -222,6 +229,16 @@ for text in (reactor, workflow):
             pass
         else:
             raise AssertionError('Test-entry witness guard mutation survived: ' + expected)
+
+ungrouped_guard = connector_entry_guard.replace('(inputs.nightly-lane', 'inputs.nightly-lane').replace("'skipped')", "'skipped'")
+ungrouped_workflow = workflow.replace(connector_entry_guard, ungrouped_guard, 1)
+assert ungrouped_workflow != workflow
+try:
+    check_entry_witness(ungrouped_workflow)
+except AssertionError:
+    pass
+else:
+    raise AssertionError('Removing the lane grouping survived the test-entry guard check')
 
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
@@ -253,6 +270,8 @@ def check(text):
     starts=list(re.finditer(r'^  ([\w-]+):\s*$',text,re.M))
     jobs={m.group(1):text[m.end():starts[i+1].start() if i+1<len(starts) else len(text)] for i,m in enumerate(starts)}
     aggregate=jobs['real-connectors']; witness=jobs['connector-witnesses']; jars=jobs['connector-jars']; plan=jobs['connector-plan']
+    plan_steps = re.split(r'^      - ', plan, flags=re.M)[1:]
+    plan_step, = (step for step in plan_steps if 'id: plan\n' in step)
     assert 'needs: connector-plan' in jars
     jar_steps = re.split(r'^      - ', jars, flags=re.M)[1:]
     historical, = (step for step in jar_steps if step.startswith('name: Load connector branch resolver for a historical source'))
@@ -285,8 +304,9 @@ def check(text):
     install, = (step for step in steps if '-DskipTests install' in step)
     run, = (step for step in steps if 'id: selected-tests\n' in step)
     other, = (step for step in steps if 'id: selected-tests-other\n' in step)
-    assert "CONNECTOR_SHARD_TIMEOUT_MINUTES: &connector-shard-timeout ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}" in text
-    assert 'timeout-minutes: *connector-shard-timeout' in witness
+    assert f'\n        env:\n{connector_cap_binding}\n' in plan_step
+    cap_alias = '    timeout-minutes: *connector-shard-timeout'
+    assert cap_alias in witness.splitlines() and text.index(connector_cap_binding) < text.index(cap_alias)
     assert "        if: inputs.nightly-lane == 'feature'" in run.splitlines()
     assert "        if: inputs.nightly-lane != 'feature'" in other.splitlines()
     assert 'timeout-minutes:' not in run and 'timeout-minutes: 45\n' in other
@@ -418,7 +438,17 @@ except (AssertionError, ValueError):
     pass
 else:
     raise AssertionError('moving offline mode away from the install survived')
-print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 9} mutations passed')
+atlas_env = '        env:\n          TAPSTATE_ATLAS_TEST_URI:'
+moved_cap = workflow.replace(f'        env:\n{connector_cap_binding}\n', '', 1).replace(
+    atlas_env, f'        env:\n{connector_cap_binding}\n          TAPSTATE_ATLAS_TEST_URI:', 1)
+assert moved_cap != workflow
+try:
+    check(moved_cap)
+except AssertionError:
+    pass
+else:
+    raise AssertionError('Moving the connector cap away from the plan step survived')
+print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 11} mutations passed')
 PY
 bash "$here/connector-maven-inputs-smoke.sh"
 python3 -B "$here/nightly-artifact-results-test.py"

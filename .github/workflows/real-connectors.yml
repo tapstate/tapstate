@@ -58,6 +58,7 @@ jobs:
           .github/scripts/connector-witnesses.sh plan ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
           # The active workflow owns the deadline, including when planning a historical checkout.
           if [[ "$NIGHTLY_LANE" == feature ]]; then
+            : "${CONNECTOR_SHARD_TIMEOUT_MINUTES:?Missing connector shard timeout}"
             plan="$RUNNER_TEMP/connector-shards.json"
             jq --argjson limit_seconds "$((CONNECTOR_SHARD_TIMEOUT_MINUTES * 60))" '
               if .job_budget then
