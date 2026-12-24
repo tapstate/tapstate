@@ -15,7 +15,7 @@ have different names; the OP setup form defaults to `tapstate_config`, `tapstate
 ## Prerequisites and startup
 
 - [Grant the minimum MongoDB privileges](storage/mongodb-permissions.md) before setup.
-  The guide includes a grant block per database and separate runtime and maintenance accounts.
+  The guide includes one grant block per database and a single Tapstate account.
 - Configuration and Durable cache need MongoDB replica-set transactions. A single-member
   replica set is enough for a local installation; a standalone `mongod` is not.
 - Use JDK 21, at least 4 GiB of JVM heap for the normal server, persistent installation

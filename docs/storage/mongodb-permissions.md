@@ -6,12 +6,12 @@ target: https://tapstate.dev/docs/storage/mongodb-permissions
 
 # MongoDB privileges for three-layer storage
 
-These tables cover one Cluster on a MongoDB replica set. **&#x2705; Required** includes
-every action needed by a supported storage operation, even one used only during
-recovery, maintenance, inspection or live viewing. **&#x274C; Not required** means the
-account needs no separate grant for that action. Each database is dedicated to
-one layer. Database scope covers its non-system collections, including new ones.
-The grants distinguish the Cluster account from the offline history operator.
+These tables cover the account Tapstate uses for three-layer storage on a
+MongoDB replica set. **&#x2705; Required** includes every action Tapstate can
+use during setup, operation, upgrade, recovery, inspection or live viewing.
+**&#x274C; Not required** means the account needs no separate grant for that
+action. Each layer has a dedicated database. Database scope covers all its
+non-system collections, including new ones.
 
 ## CONFIG · Configuration
 
@@ -32,33 +32,28 @@ The grants distinguish the Cluster account from the offline history operator.
 
 ## CACHE · Durable cache
 
-| MongoDB action | Cluster account | Offline operator | Resource and reason |
-| --- | :---: | :---: | --- |
-| `find` | &#x2705; | &#x274C; | Database. Read sessions, checkpoints, models and replay data. |
-| `insert` | &#x2705; | &#x274C; | Database. Prepare collections and append state and events. |
-| `update` | &#x2705; | &#x274C; | Database. Advance leases, checkpoints and recovery state. |
-| `remove` | &#x2705; | &#x274C; | Database. Retire state and prune replay data. |
-| `listCollections` | &#x2705; | &#x274C; | Database. Check initial emptiness and inspect managed collections. |
-| `listIndexes` | &#x2705; | &#x274C; | Database. Check keys, options and retention. |
-| `createIndex` | &#x2705; | &#x274C; | Database. Prepare runtime indexes, including those added during upgrades. |
-| `changeStream` | &#x2705; | &#x274C; | Only `source_schemas`. Refresh draft models after source discovery publishes a generation. |
-| `collStats` | &#x2705; | &#x274C; | Only `srs_events`. Report record count and size in shared log details. |
-| `collMod` | &#x274C; | &#x2705; | Only `pipeline_rate_history`. Change its TTL index while all members are stopped. |
-| `createCollection` | &#x274C; | &#x274C; | The insert grant covers ordinary collections, including the preflight probe. |
-| `indexStats`, `dbStats` | &#x274C; | &#x274C; | Cache inspection reads declared index definitions and event collection statistics. |
-| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | &#x274C; | &#x274C; | Recovery prepares missing collections and retires records. |
-| `killCursors` | &#x274C; | &#x274C; | The account closes its own cursors. |
-
-Keep the offline credential outside the Cluster. Changing an expiry on a live
-collection can permanently remove history. Before any restart, including after
-interrupted maintenance, verify the TTL against the configured retention and
-check that the Cluster account has no CACHE `collMod` privilege.
+| MongoDB action | Grant | Resource and reason |
+| --- | :---: | --- |
+| `find` | &#x2705; | Database. Read sessions, checkpoints, models and replay data. |
+| `insert` | &#x2705; | Database. Prepare collections and append state and events. |
+| `update` | &#x2705; | Database. Advance leases, checkpoints and recovery state. |
+| `remove` | &#x2705; | Database. Retire state and prune replay data. |
+| `listCollections` | &#x2705; | Database. Check initial emptiness and inspect managed collections. |
+| `listIndexes` | &#x2705; | Database. Check keys, options and retention. |
+| `createIndex` | &#x2705; | Database. Prepare runtime indexes, including those added during upgrades. |
+| `changeStream` | &#x2705; | Only `source_schemas`. Refresh draft models after source discovery publishes a generation. |
+| `collStats` | &#x2705; | Only `srs_events`. Report record count and size in shared log details. |
+| `collMod` | &#x274C; | Tapstate checks the history TTL without changing the existing index. |
+| `createCollection` | &#x274C; | The insert grant covers ordinary collections, including the preflight probe. |
+| `indexStats`, `dbStats` | &#x274C; | Cache inspection reads declared index definitions and event collection statistics. |
+| `dropCollection`, `dropIndex`, `renameCollectionSameDB`, `dropDatabase` | &#x274C; | Recovery prepares missing collections and retires records. |
+| `killCursors` | &#x274C; | The account closes its own cursors. |
 
 The CACHE role covers the database in the binding. A Nest placed in a separate
 `state.database` uses the CACHE identity on that additional database. Grant
 only `find`, `insert`, `update`, `remove`, `listCollections`, `listIndexes` and
-`createIndex` there. The schema watch, event
-statistics and history TTL remain in the bound CACHE database.
+`createIndex` there. The schema watch, event statistics and history TTL remain
+in the bound CACHE database.
 
 ## VIEW · Application data (MASTER)
 
@@ -110,11 +105,8 @@ account system database access to silence these warnings.
 
 Cloud Control supplies the CONFIG identity separately. For hosted storage,
 apply the CACHE and VIEW grants to the final database names chosen at setup.
-Assign the history maintenance grant to a separate offline identity controlled
-by the owner of CACHE. Keep account creation and database reclamation privileges
-with the provisioning identity. These tables describe the privileges to provision, independent of
-any broader roles already assigned. Use Atlas database user management for
-Atlas deployments. The shell procedure below targets self-managed MongoDB.
+Manage Atlas database users in Atlas. The shell procedure below targets
+self-managed MongoDB.
 
 ## Authorize an OP installation with mongosh
 
@@ -122,8 +114,7 @@ Use an authenticated replica set that supports transactions. Reserve three
 distinct names. CACHE must have no collections, including empty ones, on first
 setup. Connect over TLS as the account administrator. Run the three blocks
 once in the same `mongosh` session. Substitute your database names throughout.
-Each block creates the database-local runtime role. The CACHE block also
-defines the separate offline role. None of these roles inherits other roles.
+Each block creates a database-local role with no inherited roles.
 
 ### CONFIG
 
@@ -154,12 +145,6 @@ cache.createRole({
     { resource: { db: cache.getName(), collection: "srs_events" }, actions: ["collStats"] }
   ]
 })
-cache.createRole({
-  role: "tapstateHistoryMaintenance", roles: [],
-  privileges: [
-    { resource: { db: cache.getName(), collection: "pipeline_rate_history" }, actions: ["collMod"] }
-  ]
-})
 ```
 
 ### VIEW
@@ -176,16 +161,11 @@ views.createRole({
 })
 ```
 
-### Bind the roles to two separate accounts
-
-Set the account names in the authentication database. Use only the first
-account for Tapstate.
+### Bind the three roles to the Tapstate account
 
 ```javascript
 const authDb = db.getSiblingDB("admin")
 const account = "tapstate"
-const operator = "tapstateHistoryOperator"
-const offline = [{ db: cache.getName(), role: "tapstateHistoryMaintenance" }]
 const grants = [
   { db: cfg.getName(), role: "tapstateConfig" },
   { db: cache.getName(), role: "tapstateCache" },
@@ -193,19 +173,17 @@ const grants = [
 ]
 ```
 
-For new users, enter a different password at each prompt.
+For a new account, enter the password at the prompt.
 
 ```javascript
 authDb.createUser({ user: account, pwd: passwordPrompt(), roles: grants })
-authDb.createUser({ user: operator, pwd: passwordPrompt(), roles: offline })
 ```
 
-For existing dedicated users in the same authentication database, use the
-following block. Adding roles preserves all previous grants.
+For an existing dedicated account in the same authentication database, run
+this block instead. Adding roles preserves all previous grants.
 
 ```javascript
 authDb.grantRolesToUser(account, grants)
-authDb.grantRolesToUser(operator, offline)
 ```
 
 ### Verify effective access
@@ -214,13 +192,9 @@ authDb.grantRolesToUser(operator, offline)
 const principal = authDb.getUser(account, { showPrivileges: true })
 printjson(principal.inheritedRoles)
 printjson(principal.inheritedPrivileges)
-const maintenance = authDb.getUser(operator, { showPrivileges: true })
-printjson(maintenance.inheritedRoles)
-printjson(maintenance.inheritedPrivileges)
 ```
 
-The runtime account must have exactly the three runtime roles. The operator
-must have only `collMod` on `tapstate_cache.pipeline_rate_history`. Compare
+The Tapstate account must have exactly the three storage roles. Compare
 every resource and action with the tables. Check for extra roles,
 database wildcards, broader collection scopes and additional actions. Resolve
 any excess grants before using the account. Keep passwords out of shell history
@@ -244,11 +218,11 @@ the three CONFIG watches accounted for three independent tests.
 
 | Check | Observation |
 | --- | --- |
-| Execute the shell blocks for a new and an existing dedicated user | Each path produced three runtime roles with eight resource entries and one separate maintenance role with one entry. |
-| Remove one action on one resource, repeat its operation, then restore it | All 31 omissions returned MongoDB code 13. All 31 controls succeeded. |
+| Execute the shell blocks for a new and an existing dedicated user | Each path produced three storage roles with eight resource entries. |
+| Remove one action on one resource, repeat its operation, then restore it | All 30 omissions returned MongoDB code 13. All 30 controls succeeded. |
 | Use one layer role at a time | All six cross-database reads failed. CONFIG and CACHE could not watch unrelated collections. |
 | Install OP with the three roles, discover the input model and start a snapshot plus CDC pipeline | Three CONFIG watches and one CACHE watch opened. The target contained the snapshot and received the update from 101 to 102. |
-| Stop, enable start admission, change the CACHE history TTL offline from 15 to 7 days and restart | The runtime account was denied the TTL change. The offline operator changed the expiry to 604800 seconds and was denied changes to another collection and reads of history. The resumed pipeline delivered 103. |
+| Enable start admission and restart | The Tapstate account could not change the CACHE history TTL. The resumed pipeline delivered 103. |
 | Recover an isolated empty CACHE, rediscover the model and rebuild the pipeline | Cluster and pipeline recovery completed. Live follow received 104. |
 | Remove VIEW stream access and open live follow, then restore access and reconnect | MongoDB denied the database stream with code 13. The new subscription received 105. Both a view and a sync target also propagated an insert and a delete. |
 
@@ -258,10 +232,8 @@ second user with exactly one resource/action pair removed. Use separate authenti
 connections and the same operation and input for each pair. Check collection
 and index definitions, individual CRUD results, a nonempty cursor, each watched
 namespace and actual events. Check both statistics commands on real collections.
-For TTL maintenance, confirm that the runtime account cannot change the expiry
-and the offline operator can change only the history collection. For image
-preparation, enable images on a fresh collection, update a row and verify the
-before image. Keep all unlisted permissions absent throughout.
+For image preparation, enable images on a fresh collection, update a row and
+verify the before image. Keep all unlisted permissions absent throughout.
 
 The omission checks exercise MongoDB operations directly. They establish which
 grants authorize those operations. They do not mean every operation runs on

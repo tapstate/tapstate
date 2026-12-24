@@ -30,8 +30,8 @@ separate deployments; their credentials and trust settings are independent. A st
 `_operator` and `_views` databases are not required by a three-layer Cloud installation.
 
 Use the [MongoDB privilege tables and OP shell commands](mongodb-permissions.md)
-to provision the three databases. Setup probes do not exercise all runtime and
-maintenance operations. A separate source connector has its own CDC requirements.
+to provision the three databases. Setup probes do not exercise every operation
+Tapstate can perform. A separate source connector has its own CDC requirements.
 
 Database addresses, DNS and firewall rules must work **from every Cluster member**, not just
 from the browser or an administrator's laptop. Keep credentials out of command-line URIs,
