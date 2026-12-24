@@ -128,9 +128,9 @@ class TapEventValueModelTest {
 
         Envelope env = insert(row("big", wider));
 
-        // Narrowing it would hand every downstream reader a different number and report it as a
-        // success. It stays what it is and is refused by name where it has to be.
-        assertThat(env.after().get("big")).isEqualTo(wider);
+        assertThat(ConvertedValue.unwrap(env.after().get("big"))).isEqualTo(wider);
+        var written = (TapInsertRecordEvent) TapEventCodec.encode(env, CODECS);
+        assertThat(written.getAfter()).containsEntry("big", new BigDecimal(wider));
     }
 
     @Test

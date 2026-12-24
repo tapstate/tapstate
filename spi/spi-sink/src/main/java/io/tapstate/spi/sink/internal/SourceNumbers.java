@@ -1,7 +1,11 @@
 package io.tapstate.spi.sink.internal;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.RowValueError;
+import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Map;
 
 /** Physical boxes for untouched source numbers. Only their normalized payload participates in keys. */
 public final class SourceNumbers {
@@ -13,10 +17,23 @@ public final class SourceNumbers {
             case Short ignored -> "Int16";
             case Integer ignored -> "Int32";
             case BigInteger n when n.bitLength() < Long.SIZE -> "BigInteger";
+            case BigInteger n -> {
+                exactDecimal(n);
+                yield "WideInteger";
+            }
             case Float ignored -> "Float32";
             default -> null;
         };
         return kind == null ? value : new ConvertedValue(logical(value), null, kind, null, null);
+    }
+
+    /** A Decimal128 integer can have trailing zeros beyond its 34 significant digits. */
+    public static BigDecimal exactDecimal(BigInteger value) {
+        var decimal = new BigDecimal(value);
+        if (decimal.precision() > 6145 || decimal.stripTrailingZeros().precision() > 34) {
+            throw new TapstateException(RowValueError.INTEGER_NOT_EXACT, Map.of("targetType", "Decimal128"), null);
+        }
+        return decimal;
     }
 
     public static Number logical(Number value) {
@@ -34,6 +51,7 @@ public final class SourceNumbers {
             case "Int16" -> value.value() instanceof Long n && n == n.shortValue();
             case "Int32" -> value.value() instanceof Long n && n == n.intValue();
             case "BigInteger" -> value.value() instanceof Long;
+            case "WideInteger" -> value.value() instanceof BigInteger;
             case "Float32" -> value.value() instanceof Double n && Double.compare(n, n.floatValue()) == 0;
             case null, default -> false;
         };
@@ -47,6 +65,7 @@ public final class SourceNumbers {
             case "Int16" -> number.shortValue();
             case "Int32" -> Math.toIntExact(number.longValue());
             case "BigInteger" -> BigInteger.valueOf(number.longValue());
+            case "WideInteger" -> exactDecimal((BigInteger) number);
             case "Float32" -> number.floatValue();
             default -> throw new IllegalArgumentException("unrecognized source number");
         };

@@ -84,6 +84,19 @@ class RowImagesTest {
     }
 
     @Test
+    void exactWideIntegersAndLocalClocksSurviveTheStoredRowImage() {
+        var local = java.time.LocalDateTime.parse("2026-11-01T01:30:12.123456789");
+        var values = List.of(new ConvertedValue(java.math.BigInteger.TEN.pow(6144), null, "WideInteger", null, null),
+                new ConvertedValue(local, null, "LocalDateTime", null, null),
+                new ConvertedValue(local.toLocalDate(), null, "LocalDate", null, null),
+                new ConvertedValue(local.toLocalTime(), null, "LocalTime", null, null),
+                new ConvertedValue(java.time.OffsetTime.parse("12:34:56.123456789+05:45"), null, "OffsetTime", null, null),
+                new ConvertedValue(local.toInstant(java.time.ZoneOffset.UTC), null, "ZonedDateTime", "Asia/Tokyo", null));
+        Map<String, Object> row = Map.of("items", values, "nested", Map.of("items", values));
+        assertThat(overTheWire(row)).isEqualTo(row);
+    }
+
+    @Test
     void distinctNestedMapKeysSurviveTheStoredRowImage() {
         Map<Object, Object> nested = new LinkedHashMap<>();
         nested.put(7, "number-key");

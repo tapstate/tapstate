@@ -11,6 +11,14 @@ import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.spi.sink.internal.SourceNumbers;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -69,14 +77,14 @@ final class PdkValueConversions {
         }
         try (PdkSourceRow converted = new PdkSourceRow(row)) {
             source.transformToTapValueMap(converted, schema.fields());
-            ReadContext context = new ReadContext(schema, origin, compatibility, converted);
+            ReadContext context = new ReadContext(schema, origin, compatibility, converted, codecs);
             converted.replaceAll((key, value) -> carry(value, row.get(key), key, key, context));
             return Optional.of(converted);
         }
     }
 
     private record ReadContext(PdkRowSchema schema, BiFunction<Object, String, String> origin,
-            BinaryOperator<Object> compatibility, PdkSourceRow originals) { }
+            BinaryOperator<Object> compatibility, PdkSourceRow originals, TapCodecsRegistry codecs) { }
 
     private static Object carry(Object value, Object original, String path, String schemaPath, ReadContext context) {
         if (value instanceof TapValue<?, ?> tap) {
@@ -89,7 +97,7 @@ final class PdkValueConversions {
             return carryList(collection, original, schemaPath, context);
         }
         if (value instanceof Number number) return SourceNumbers.carry(number);
-        return portableScalar(value);
+        return value instanceof java.time.temporal.Temporal time ? carryTime(time, null) : value;
     }
 
     private static Object carryTapValue(TapValue<?, ?> tap, Object original, String path,
@@ -105,7 +113,9 @@ final class PdkValueConversions {
         }
         Object originalPayload = original instanceof TapValue<?, ?> previous ? previous.getValue() : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
-        Object portable = portablePayload(payload, originalPayload, path, schemaPath, context);
+        boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
+        Object portable = rawBox && payload instanceof Number number ? SourceNumbers.carry(number)
+                : portablePayload(payload, originalPayload, path, schemaPath, context);
         String kind = CANONICAL_KINDS.get(tap.getClass());
         if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
         // The PDK flattens array indexes when finding fields. An element must not inherit
@@ -120,6 +130,12 @@ final class PdkValueConversions {
             type = field.getTapType();
         }
         String declared = declaredType(tap, matches ? field : null, original, path, context);
+        if (tap instanceof TapRawValue && payload instanceof java.time.temporal.Temporal time
+                && !(time instanceof Instant) && (rawBox || payload == original
+                && context.codecs().getCustomToTapValueCodec(time.getClass()) == null)) {
+            Object carried = carryTime(time, declared);
+            if (carried instanceof ConvertedValue) return carried;
+        }
         return new ConvertedValue(portable, TapEventCodec.portableOriginType(originalPayload, portable, declared), kind,
                 context.schema().description(type), temporal);
     }
@@ -134,6 +150,9 @@ final class PdkValueConversions {
         }
         // A connector-converted scalar already has its own carrier and reverse codec.
         if (payload instanceof Number number) return SourceNumbers.logical(number);
+        if (payload instanceof ZonedDateTime time) return time.toInstant();
+        if (payload instanceof OffsetDateTime time) return time.toInstant();
+        if (payload instanceof java.time.temporal.Temporal) return payload;
         return carry(payload, original, path, schemaPath, context);
     }
 
@@ -170,14 +189,17 @@ final class PdkValueConversions {
         return result.getClass().getClassLoader() == null ? result : new ArrayList<>(result);
     }
 
-    private static Object portableScalar(Object value) {
-        if (value instanceof java.time.ZonedDateTime time) {
-            return time.toInstant();
-        }
-        if (value instanceof java.time.OffsetDateTime time) {
-            return time.toInstant();
-        }
-        return value;
+    // Keep the comparison instant separate from the source zone. Local values have no instant.
+    private static Object carryTime(java.time.temporal.Temporal value, String origin) {
+        return switch (value) {
+            case ZonedDateTime t -> new ConvertedValue(t.toInstant(), origin, "ZonedDateTime", t.getZone().getId(), null);
+            case OffsetDateTime t -> new ConvertedValue(t.toInstant(), origin, "OffsetDateTime", t.getOffset().getId(), null);
+            case LocalDateTime t -> new ConvertedValue(t, origin, "LocalDateTime", null, null);
+            case LocalDate t -> new ConvertedValue(t, origin, "LocalDate", null, null);
+            case LocalTime t -> new ConvertedValue(t, origin, "LocalTime", null, null);
+            case OffsetTime t -> new ConvertedValue(t, origin, "OffsetTime", null, null);
+            default -> value;
+        };
     }
 
     /** Preserve the distinction between an absent image and a present, empty document. */
@@ -237,6 +259,9 @@ final class PdkValueConversions {
     }
 
     private static Object restore(Object value, java.util.function.Function<ConvertedValue, Object> legacy) {
+        if (value instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE) {
+            return SourceNumbers.exactDecimal(integer);
+        }
         if (value instanceof ConvertedValue carrier) {
             return restoreCarrier(carrier, legacy);
         }
@@ -258,6 +283,17 @@ final class PdkValueConversions {
         }
         Supplier<TapValue<?, ?>> factory = VALUES.get(carrier.valueKind());
         if (factory == null) {
+            Object time = switch (carrier.valueKind()) {
+                case "ZonedDateTime" -> ((Instant) carrier.value()).atZone(ZoneId.of(carrier.typeDescription()));
+                case "OffsetDateTime" -> ((Instant) carrier.value()).atOffset(ZoneOffset.of(carrier.typeDescription()));
+                case "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> carrier.value();
+                default -> null;
+            };
+            if (time != null) {
+                var raw = new TapRawValue(time);
+                raw.setOriginType(carrier.originType());
+                return raw;
+            }
             // A newer producer may know a kind this runtime does not. Keep the portable payload
             // usable without loading source-side classes or guessing a target driver type.
             return restore(carrier.value(), legacy);
@@ -282,6 +318,9 @@ final class PdkValueConversions {
             return restoreTime(carrier.temporalDescription(), carrier.valueKind());
         }
         Object payload = carrier.value();
+        if (payload instanceof ConvertedValue number && SourceNumbers.marked(number)) {
+            return SourceNumbers.restore(number);
+        }
         if (payload instanceof Bytes bytes) {
             return new ByteData(bytes.tag(), bytes.value());
         }

@@ -30,6 +30,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
+        // A floating schema must not round a large integer before its exactness can be checked.
+        if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
+                && codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
         boolean customContainer = retainContainerClass(value);
         Object traversed = children(value, path, filter, customContainer, originals);
         Object converted = filter.filter(path, traversed, nested);

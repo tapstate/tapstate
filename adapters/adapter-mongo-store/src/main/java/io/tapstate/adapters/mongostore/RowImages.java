@@ -7,6 +7,14 @@ import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.util.Date;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -80,7 +88,20 @@ final class RowImages {
 
     private static Object encoded(Object value) {
         if (value instanceof ConvertedValue carrier) {
-            Document held = new Document(CARRIED, encoded(carrier.value()));
+            Object payload = carrier.value();
+            // Keep the BSON date older readers saw, alongside the exact local clock for replay.
+            // UTC is only the driver's wire convention. The local value never acquires a zone.
+            String description = carrier.typeDescription();
+            Object stored = switch (carrier.valueKind()) {
+                case "WideInteger" -> new BigDecimal((BigInteger) payload);
+                case "LocalDateTime" -> Date.from(((LocalDateTime) payload).toInstant(ZoneOffset.UTC));
+                case "LocalDate" -> Date.from(((LocalDate) payload).atStartOfDay().toInstant(ZoneOffset.UTC));
+                case "LocalTime" -> Date.from(((LocalTime) payload).atDate(LocalDate.EPOCH).toInstant(ZoneOffset.UTC));
+                case "OffsetTime" -> payload.toString();
+                case null, default -> encoded(payload);
+            };
+            if (stored instanceof Date && payload instanceof java.time.temporal.Temporal) description = payload.toString();
+            Document held = new Document(CARRIED, stored);
             // Written only when present, never as an explicit null: the target's way back tests this, and
             // "no declared type" and "a type spelled with no characters" must not arrive as one answer.
             if (carrier.originType() != null) {
@@ -89,8 +110,8 @@ final class RowImages {
             if (carrier.valueKind() != null) {
                 held.append(VALUE_KIND, carrier.valueKind());
             }
-            if (carrier.typeDescription() != null) {
-                held.append(TYPE_DESCRIPTION, carrier.typeDescription());
+            if (description != null) {
+                held.append(TYPE_DESCRIPTION, description);
             }
             if (carrier.temporalDescription() != null) {
                 held.append(TEMPORAL_DESCRIPTION, carrier.temporalDescription());
@@ -147,8 +168,19 @@ final class RowImages {
         }
         if (value instanceof Map<?, ?> map) {
             if (map.get(CARRIED) != null) {
-                return new ConvertedValue(decoded(map.get(CARRIED)), (String) map.get(ORIGIN_TYPE),
-                        (String) map.get(VALUE_KIND), (String) map.get(TYPE_DESCRIPTION),
+                String kind = (String) map.get(VALUE_KIND);
+                String description = (String) map.get(TYPE_DESCRIPTION);
+                Object stored = decoded(map.get(CARRIED));
+                Object payload = switch (kind) {
+                    case "WideInteger" -> ((BigDecimal) stored).toBigIntegerExact();
+                    case "LocalDateTime" -> LocalDateTime.parse(description);
+                    case "LocalDate" -> LocalDate.parse(description);
+                    case "LocalTime" -> LocalTime.parse(description);
+                    case "OffsetTime" -> OffsetTime.parse((String) stored);
+                    case null, default -> stored;
+                };
+                return new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
+                        stored instanceof Date && payload != stored ? null : description,
                         (String) map.get(TEMPORAL_DESCRIPTION));
             }
             if (map.get(INSTANT) instanceof String instant) {

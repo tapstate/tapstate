@@ -8,7 +8,8 @@ import java.util.Set;
 
 /** Diagnosable violations of the portable row-value contract. */
 public enum RowValueError implements TapstateErrorCode {
-    NON_STRING_MAP_KEY(RowValueErrorDefinitions.NON_STRING_MAP_KEY);
+    NON_STRING_MAP_KEY(RowValueErrorDefinitions.NON_STRING_MAP_KEY),
+    INTEGER_NOT_EXACT(RowValueErrorDefinitions.INTEGER_NOT_EXACT);
 
     private final ProductErrorDefinition definition;
 
