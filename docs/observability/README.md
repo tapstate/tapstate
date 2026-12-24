@@ -219,6 +219,35 @@ cursor sample, CDC calculations resume once the continuation has its own observa
 Points without confirmed CDC samples omit `cdcDelivery`. Old retained samples remain readable.
 A measured average of zero is present with a positive `sampleCount`.
 
+## Check a view while replication is running
+
+Open **Views**, select the output and choose **Data Health**. The sync card shows
+whether the pipeline is running. For a direct copy, the CDC chart uses measured
+delivery intervals from the current execution. A gap means there was no usable
+measurement. The chart keeps earlier points when its latest sample expires.
+Check the sample time before using a latency value.
+
+The validation card answers a separate question. For example, a running copy
+can acknowledge changes quickly while a target balance differs from the source.
+Open **View report**, select the affected key and compare the saved field values.
+If a record needs review, let replication catch up, pause writes if practical and
+run a full-column check from the validation task. Opening Data Health only reads
+saved results and monitoring data. It never starts a check or repairs a record.
+
+For an eligible direct copy, **Verified as of** can reflect a completed full-column
+comparison with no differences and a quiet monitoring window. Sampling must span
+at least two seconds before the comparison and five seconds after it. Initial sync
+must be complete. The same execution must report unchanged input, output and CDC
+delivery counters with no pending write. This evidence cannot exclude a direct
+write to the target or an event that arrives late. It does not establish a common
+database snapshot or confirm a candidate difference.
+
+Check **Last verified** separately from **Last check**. A new attempt may have an
+unconfirmed start, incomplete results or an unavailable report. Expand the four
+most recent reports to see up to twelve retained runs. Inspect the method, time
+and mapping before comparing runs. Older reports without monitoring evidence
+remain readable.
+
 ## Window and resolution
 
 `from` and `to` are required RFC 3339 timestamps with `Z` or a UTC offset. The window is half-open:
