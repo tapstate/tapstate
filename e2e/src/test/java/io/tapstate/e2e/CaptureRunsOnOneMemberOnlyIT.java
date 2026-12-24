@@ -46,20 +46,10 @@ import org.junit.jupiter.api.io.TempDir;
  * pipeline left without its rows, healthy and silent, which the harness's connector hid by replaying
  * its whole table through the ring on every run.
  *
- * <p><b>What counts as a read, and who counts it.</b> The harness's own connector notes every batch of
- * rows it hands over into a ledger of its own, one file per process. Nothing in the product is asked,
- * so a product that believed it was reading once would not be believed here; and a second reader
- * cannot hide, because it reads through a connector of its own that writes its own file. A batch
- * handed over is the unit rather than a poll, so the number does not grow with how long the case runs.
- *
- * <p><b>The numbers it is held to are measured, not written down.</b> One member running the same
- * pipeline over the same rows is run first, and what it read is the figure the cluster is held to. A
- * literal would have to be re-derived by hand whenever the connector's batching changed, and the first
- * person to update it would have no way to tell a legitimate change from the defect. The process that
- * tails the source and the tails it opened are held to it exactly, and so are the loads, at one per
- * pipeline; the processes that read the source at all are held to a bound of one per pipeline, because
- * a load runs where its pipeline is driven and that is the product's decision rather than a promise to
- * this case.
+ * <p>The connector records each tail invocation separately from the batches it delivers, including
+ * an idle second tail. The single-member control must open one tail and load one snapshot. Each
+ * additional pipeline owes one snapshot, but shares the tail. Once both have the seeded rows, a
+ * new change must reach both targets through that shared tail.
  *
  * <p><b>Two fences hold this up, and the case exercises them in turn.</b> A pipeline is driven by one
  * member because its actuation is claimed; a source is captured once because the capture itself is
@@ -111,11 +101,11 @@ class CaptureRunsOnOneMemberOnlyIT {
                             + "assumed - a zero here would make every comparison below vacuous, since "
                             + "a source nothing ever read is also read no more than once: %s",
                             byOneMemberAlone)
-                    .isPositive();
+                    .isEqualTo(1);
             assertThat(byOneMemberAlone.snapshots())
                     .describedAs("and it loaded, so that the bound on loads below bounds something: %s",
                             byOneMemberAlone)
-                    .isPositive();
+                    .isEqualTo(1);
 
             Path source = Files.createDirectories(directory.resolve("cluster/src"));
             Path ledger = Files.createDirectories(directory.resolve("cluster/reads"));
@@ -123,7 +113,7 @@ class CaptureRunsOnOneMemberOnlyIT {
             Path secondTarget = Files.createDirectories(directory.resolve("cluster/tgt-second"));
             files.seed(EndpointAddress.uri(source.toString()), TABLE, SeedRows.generated(SEEDED_ROWS));
 
-            try (PreparedNativeStore storage = PreparedNativeStore.create();
+            try (PreparedNativeStore storage = PreparedNativeStore.createCurrentOnPrem();
                     TwoMemberCluster cluster = TwoMemberCluster.startPrepared(storage)) {
                 cluster.awaitBothMembers();
                 ControlPlane control = cluster.first();
@@ -166,6 +156,11 @@ class CaptureRunsOnOneMemberOnlyIT {
                         .describedAs("the first pipeline is still running, so what is counted below is "
                                 + "two readers of one source rather than one that replaced the other")
                         .contains(PipelineState.RUNNING);
+
+                awaitTheRowsAtTheTarget(files, secondTarget);
+                files.cdc(EndpointAddress.uri(source.toString()), TABLE, CdcOp.INSERT, 1);
+                awaitRows(files, firstTarget, SEEDED_ROWS + 1);
+                awaitRows(files, secondTarget, SEEDED_ROWS + 1);
 
                 Reads twoPipelines = settle(ledger);
                 assertThat(twoPipelines.tailers())
@@ -217,7 +212,7 @@ class CaptureRunsOnOneMemberOnlyIT {
         try (FileEndpoints files = new FileEndpoints()) {
             EndpointAddress address = EndpointAddress.uri(source.toString());
             files.seed(address, TABLE, SeedRows.generated(SEEDED_ROWS));
-            try (PreparedNativeStore storage = PreparedNativeStore.create();
+            try (PreparedNativeStore storage = PreparedNativeStore.createCurrentOnPrem();
                     ServerHandle server = Tiers.REAL_PROCESS.launch(storage)) {
                 ControlPlane control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -278,7 +273,7 @@ class CaptureRunsOnOneMemberOnlyIT {
         Path target = Files.createDirectories(root.resolve("tgt"));
         files.seed(EndpointAddress.uri(source.toString()), TABLE, SeedRows.generated(SEEDED_ROWS));
 
-        try (PreparedNativeStore storage = PreparedNativeStore.create();
+        try (PreparedNativeStore storage = PreparedNativeStore.createCurrentOnPrem();
                 ServerHandle server = Tiers.REAL_PROCESS.launch(storage)) {
             ControlPlane control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
@@ -295,7 +290,7 @@ class CaptureRunsOnOneMemberOnlyIT {
         }
     }
 
-    /** How many batches of rows the source has handed over, across every process that read it. */
+    /** How many stream openings and batches the connector has recorded. */
     private static long reads(Path ledger) {
         return ledgerLines(ledger).size();
     }
@@ -313,7 +308,7 @@ class CaptureRunsOnOneMemberOnlyIT {
     private record Reads(int readers, int tailers, long snapshots, long tails, List<String> lines) {
 
         private static final String SNAPSHOT = "snapshot";
-        private static final String TAIL = "tail";
+        private static final String TAIL = "open";
 
         /** Parses the ledger the harness's own connector writes: pid, phase, table, rows, tab-separated. */
         static Reads of(List<String> lines) {
@@ -337,7 +332,7 @@ class CaptureRunsOnOneMemberOnlyIT {
         @Override
         public String toString() {
             return readers + " process(es), " + tailers + " of them tailing, " + snapshots + " load(s), "
-                    + tails + " tail(s) in " + lines.size() + " batch(es): " + lines;
+                    + tails + " tail(s) in " + lines.size() + " ledger entries: " + lines;
         }
     }
 
@@ -404,15 +399,21 @@ class CaptureRunsOnOneMemberOnlyIT {
      * run that never started reads nothing in exactly the same way a working one reads once.
      */
     private static void awaitTheRowsAtTheTarget(FileEndpoints files, Path target) {
+        awaitRows(files, target, SEEDED_ROWS);
+    }
+
+    private static void awaitRows(FileEndpoints files, Path target, long count) {
         EndpointAddress address = EndpointAddress.uri(target.toString());
+        var expected = SeedRows.generated(count);
         Await.until(
-                "the seeded rows to reach " + target.getFileName(),
-                () -> files.count(address, TABLE) >= SEEDED_ROWS,
+                count + " rows to reach " + target.getFileName(),
+                () -> files.count(address, TABLE) == count && expected.stream().allMatch(row ->
+                        files.fetch(address, TABLE, Map.of(SeedRows.ID, row.get(SeedRows.ID))).filter(row::equals).isPresent()),
                 () -> "rows at target = " + files.count(address, TABLE));
     }
 
     private static Map<String, Object> settings(Path source, Path ledger) {
-        return Map.of("uri", source.toString(), "read_witness", ledger.toString());
+        return Map.of("uri", source.toString(), "read_witness", ledger.toString(), "tail_witness", ledger.toString());
     }
 
     /**
@@ -427,10 +428,10 @@ class CaptureRunsOnOneMemberOnlyIT {
                 kind: source
                 id: %s
                 connector: %s
-                config: { uri: "%s", read_witness: "%s" }
+                config: { uri: "%s", read_witness: "%s", tail_witness: "%s" }
                 mode: cdc
                 tables: [ %s ]
-                """.formatted(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, source, ledger, TABLE));
+                """.formatted(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, source, ledger, ledger, TABLE));
     }
 
     /** A pipeline carrying the source's changes to a target of its own. */
