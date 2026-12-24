@@ -16,9 +16,15 @@ class EngineTransformDiagnosticContractTest {
         codes.addAll(List.of(EngineError.values()));
         codes.addAll(List.of(TransformError.values()));
         codes.addAll(List.of(NestSizingError.values()));
-        assertThat(codes).hasSize(31);
+        assertThat(codes).hasSize(32);
+        var retraction = TransformError.FILTER_RETRACTION_MISSING_BEFORE;
+        assertThat(retraction.code()).isEqualTo("TS0450010");
+        assertThat(retraction.placeholders()).containsExactly("fields");
         assertThat(EngineError.FILTER_VISIBILITY_UNPROVEN.code()).isEqualTo("TS0440019");
         var catalog = MessageCatalog.bundled();
+        var missing = catalog.render(retraction.code(), Map.of("fields", "status"), Locale.ENGLISH);
+        assertThat(missing.message()).contains("Filter", "retract", "status");
+        assertThat(missing.solution()).contains("pre-images", "snapshot");
         for (var code : codes) {
             String domain = code instanceof EngineError ? "engine" : code instanceof TransformError ? "transform" : "nest";
             String legacy = domain + "." + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');
@@ -28,7 +34,7 @@ class EngineTransformDiagnosticContractTest {
                     || code == EngineError.JOIN_DIMENSION_ROW_DISPLACED || code == TransformError.UNWIND_ROWS_SHARE_A_KEY;
             assertThat(code.severity()).isEqualTo(warning ? Severity.WARNING : Severity.ERROR);
             assertThat(code.code()).matches("TS04[456](?!0000)[0-9]{4}");
-            if (code == EngineError.FILTER_VISIBILITY_UNPROVEN) {
+            if (code == EngineError.FILTER_VISIBILITY_UNPROVEN || code == retraction) {
                 assertThat(catalog.render(legacy, params)).isEqualTo(new MessageCatalog.Rendered(legacy, null));
             } else if (code != EngineError.KEY_MOVE_WRITE_UNCONFIRMED && code != EngineError.TARGET_KEY_ORDER_UNKNOWN
                     && code != EngineError.SINK_WRITE_UNCONFIRMED && code != TransformError.ROW_EXPANSION_LIMIT) {

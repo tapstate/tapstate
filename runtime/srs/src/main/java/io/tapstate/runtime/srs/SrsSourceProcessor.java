@@ -364,7 +364,10 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     if (ringTail.nest() != null && delta != null) {
                         pending.add(SrsProjection.nestUpdate(row, delta, ringTail.nest()));
                     } else {
-                        pending.add(delta != null && (copyDeltaAllowed && !delta.removals().isEmpty()
+                        // Preserve evidence of an unavailable original row. An empty projection alone
+                        // cannot distinguish it from a valid document whose fields were mapped away.
+                        pending.add(delta != null && (row.before() == null || row.before().isEmpty()
+                                || copyDeltaAllowed && !delta.removals().isEmpty()
                                 || changeGuard != null && changeGuard.needsUpdateEvidence())
                                 ? row.withRowDelta(delta) : row);
                     }
