@@ -46,13 +46,20 @@ class NestSiblingRelationsIT {
             assertThat(applied.statusCode()).as(applied.body()).isEqualTo(200);
             var response = test.control.sourceResponse("GET", "/api/pipelines/customer_documents/start-checks", null, null);
             assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
-            assertThat(response.body()).contains("TS0490046", "hide_id", "txn", "solution", "Nest");
+            assertKeyRemedy(Document.parse(response.body()));
             var start = test.control.start("customer_documents", List.of(), null);
             assertThat(start.status()).isEqualTo(400);
-            assertThat(start.body()).containsEntry("code", "TS0490046");
+            assertKeyRemedy(start.body());
             assertThat(test.control.state("customer_documents").orElse(null))
                     .isNotEqualTo(io.tapstate.core.lifecycle.PipelineState.RUNNING);
         }
+    }
+
+    private static void assertKeyRemedy(Map<String, ?> failure) {
+        assertThat(failure.get("code")).isEqualTo("TS0490046");
+        assertThat(failure.get("message")).asString().contains("txn", "hide_id");
+        assertThat(failure.get("solution")).asString().contains(
+                "Keep every replica key field through Filter and Map", "after Nest", "preserve the destination key");
     }
 
     @ParameterizedTest

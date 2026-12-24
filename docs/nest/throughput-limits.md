@@ -71,7 +71,7 @@ same place whether it saw one version or ten.
 |---|---|
 | a target upserted on the document key | yes |
 | a stateless `map` / `filter` step, then an upserting target | yes - the end state agrees, even where an intermediate version would have been filtered out |
-| another `nest` downstream, taking this output as a child table | yes - it converges on the same end state |
+| another `nest` taking this output as a child table | No. A nested document cannot be reproduced from one shared replica row. Define the subtree in the same Nest step. |
 | a target with `write_mode: append` | accepts emitted versions, including possible retries. It cannot reconstruct a complete audit history. |
 
 Existing definitions with `root.mode: append` fail validation and startup with
