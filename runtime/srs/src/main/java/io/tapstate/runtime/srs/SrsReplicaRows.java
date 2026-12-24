@@ -91,12 +91,20 @@ public final class SrsReplicaRows {
 
     private final String target;
     private final List<String> keyFields;
+    private final List<String> sourceKey;
     private final String identityField;
     private final String preservedField;
     private final boolean directIdentity;
 
     /** Empty key fields select a full-row digest; selected fields retain their declared order. */
     public SrsReplicaRows(String target, List<String> keyFields, String identityField, String preservedField) {
+        this(target, keyFields, identityField, preservedField, List.of());
+    }
+
+    /** Source primary keys attest ownership independently of the selected replica identity. */
+    public SrsReplicaRows(String target, List<String> keyFields, String identityField, String preservedField,
+            List<String> sourceKey) {
+        this.sourceKey = List.copyOf(sourceKey);
         if (target == null || target.isBlank() || identityField == null || identityField.isBlank()
                 || preservedField == null || preservedField.isBlank() || identityField.equals(preservedField)) {
             throw new IllegalArgumentException("replica projection requires distinct identity and preserved fields");
@@ -113,6 +121,7 @@ public final class SrsReplicaRows {
     }
 
     public List<String> keyFields() { return keyFields; }
+    List<String> sourceKey() { return sourceKey; }
     public String identityField() { return identityField; }
 
     /** Uses the same store-local field escape for rows, indexes and lookup predicates. */

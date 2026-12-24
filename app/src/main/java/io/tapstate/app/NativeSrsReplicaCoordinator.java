@@ -355,7 +355,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
-        var rows = new SrsReplicaRows(name, key.fields(), "_id", replicaSourceIdField(table));
+        var rows = new SrsReplicaRows(name, key.fields(), "_id", replicaSourceIdField(table), table.primaryKey());
         var fields = new ArrayList<TargetField>();
         if (!key.fields().equals(List.of("_id"))) fields.add(new TargetField("_id", null, true));
         for (var field : table.fields()) {

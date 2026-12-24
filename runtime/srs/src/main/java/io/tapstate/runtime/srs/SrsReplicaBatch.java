@@ -2,6 +2,7 @@ package io.tapstate.runtime.srs;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
@@ -26,17 +27,27 @@ import java.util.function.Function;
 public final class SrsReplicaBatch {
     private record Change(ReplayEvent event, Envelope row, Evidence evidence, SelectedDeltaKeys keys) { }
 
-    private record ScanExit(long sequence, String stableKey, Object owner) {
-        static final ScanExit UNPROVEN = new ScanExit(-1, null, null);
+    private record ScanExit(long sequence, Map<String, Object> owner) {
+        static final ScanExit UNPROVEN = new ScanExit(-1, Map.of());
 
-        boolean covers(Change change) {
+        boolean covers(Change change, List<String> sourceKey) {
             if (sequence <= change.event().sequence()) return false;
-            return stableKey == null || consistent(change.row().before()) && consistent(change.row().after());
+            var before = change.row().before();
+            var after = change.row().after();
+            for (var part : owner.entrySet()) {
+                String field = part.getKey();
+                boolean old = before != null && before.containsKey(field);
+                boolean next = after != null && after.containsKey(field);
+                if (!old && !next && sourceKey.contains(field)) return false;
+                if (old && !sameValue(before.get(field), part.getValue())
+                        || next && !sameValue(after.get(field), part.getValue())) return false;
+            }
+            return true;
         }
+    }
 
-        private boolean consistent(Map<String, Object> image) {
-            return image == null || !image.containsKey(stableKey) || Objects.deepEquals(image.get(stableKey), owner);
-        }
+    private static boolean sameValue(Object left, Object right) {
+        return Objects.deepEquals(ConvertedValue.unwrap(left), ConvertedValue.unwrap(right));
     }
 
     private final SrsReplicaControlStore store;
@@ -134,7 +145,7 @@ public final class SrsReplicaBatch {
         // including the original source identity, rather than treating any occupied key as success.
         if (stored == null && occupied && keys.moved() && delta != null && delta.completeImages()
                 && current.phase() == SrsReplicaControl.Phase.CATCHING_UP && evidence.sequence() <= current.catchUpThrough()
-                && rows.restore(destination).equals(row.after())) {
+                && sameValue(rows.restore(destination), row.after())) {
             return List.of();
         }
         if (stored == null && !keys.moved() && coveredByScan(previous, change)) {
@@ -168,16 +179,24 @@ public final class SrsReplicaBatch {
         var previous = key(rows.identity(before, Reason.UPDATE_OLD_KEY_MISSING));
         if (!requested.containsKey(previous) || present.containsKey(previous) || scanExits.containsKey(previous)) return;
         if (op == Op.DELETE) {
-            scanExits.put(previous, new ScanExit(sequence, null, null));
+            scanExits.put(previous, new ScanExit(sequence, Map.of()));
             return;
         }
         var next = rows.identity(after, Reason.UPDATE_AFTER_INCOMPLETE);
         if (previous.equals(key(next))) return;
         var destination = inBatch ? present.get(key(next))
                 : store.precedingRows(current, Collections.singletonList(next)).stream().findFirst().orElse(null);
-        var exact = destination != null && rows.restore(destination).equals(after);
-        scanExits.put(previous, exact ? new ScanExit(sequence, delta.stableKey(), after.get(delta.stableKey()))
-                : ScanExit.UNPROVEN);
+        var owner = new LinkedHashMap<String, Object>();
+        var fields = rows.sourceKey().isEmpty() ? List.of(delta.stableKey()) : rows.sourceKey();
+        for (String field : fields) {
+            if (after.get(field) == null || !sameValue(before.get(field), after.get(field))) {
+                scanExits.put(previous, ScanExit.UNPROVEN);
+                return;
+            }
+            owner.put(field, after.get(field));
+        }
+        scanExits.put(previous, destination != null && sameValue(rows.restore(destination), after)
+                ? new ScanExit(sequence, owner) : ScanExit.UNPROVEN);
     }
 
     // The unpublished scan may already reflect a later deletion or a verified move.
@@ -202,7 +221,7 @@ public final class SrsReplicaBatch {
                 observeScanExit(item.op(), item.before(), item.after(), item.rowDelta(), lookAhead, false);
             }
         }
-        return scanExits.getOrDefault(missing, ScanExit.UNPROVEN).covers(change);
+        return scanExits.getOrDefault(missing, ScanExit.UNPROVEN).covers(change, rows.sourceKey());
     }
 
     private void advance(Envelope write) {

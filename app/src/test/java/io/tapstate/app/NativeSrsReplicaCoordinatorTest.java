@@ -345,11 +345,14 @@ class NativeSrsReplicaCoordinatorTest {
         final NativeSrsReplicaTable.PhysicalTarget target;
 
         Replay(SrsReplicaSettingsStore.KeyKind kind) {
+            this(kind, kind == SrsReplicaSettingsStore.KeyKind.SELECTED ? List.of() : List.of("patient", "hospital"));
+        }
+
+        Replay(SrsReplicaSettingsStore.KeyKind kind, List<String> primaryKey) {
             var key = List.of("patient", "hospital");
             var fields = List.of("patient", "hospital", "note", "other", "_id").stream()
                     .map(name -> new SourceField(name, "varchar")).toList();
-            var schema = new SourceTable(TABLE, fields,
-                    kind == SrsReplicaSettingsStore.KeyKind.SELECTED ? List.of() : key, List.of());
+            var schema = new SourceTable(TABLE, fields, primaryKey, List.of());
             var model = new SrsModel(ANCHOR.model(), SrsRingbuffer.ringName(CHAIN, TABLE), schema, 0);
             when(models.requireEvent(eq(ANCHOR.model()), eq(model.ringName()), anyLong(), isNull())).thenReturn(model);
             target = NativeSrsReplicaCoordinator.target(schema, new SrsReplicaSettingsStore.RowKey(kind, key), held.collection());
@@ -404,6 +407,61 @@ class NativeSrsReplicaCoordinatorTest {
         verify(f.controls).precedingRows(f.held, List.of(H7, H8));
     }
 
+    private static String givenScannedMove(Replay f, SrsReplicaControl scan, ReplayEvent move,
+            Map<String, Object> scanned) {
+        long last = move.sequence();
+        var item = move.item();
+        var stored = f.target.rows().snapshot(Envelope.read(1, TABLE, scanned, null)).after();
+        when(f.controls.precedingRows(eq(scan), anyList())).thenAnswer(call ->
+                ((List<?>) call.getArgument(1)).contains(H8) ? List.of(stored) : List.of());
+        var ring = SrsRingbuffer.ringName(CHAIN, TABLE);
+        when(f.log.readBatch(eq(ring), anyLong(), anyInt())).thenAnswer(call -> {
+            long first = call.getArgument(1);
+            int count = call.getArgument(2);
+            assertThat(count).isBetween(1, 128);
+            assertThat(first + count - 1).isLessThanOrEqualTo(last);
+            var records = new java.util.LinkedHashMap<Long, SrsLogRecord>();
+            for (long i = first; i < first + count; i++) {
+                records.put(i, i == last ? new SrsLogRecord(null, Op.UPDATE, 1, item.before(), item.after(), 1, null, 1, item.rowDelta())
+                        : new SrsLogRecord(null, Op.INSERT, 1, null, Map.of("patient", "P2", "hospital", "H" + i), 1, null, 1));
+            }
+            return new SrsLogBatch(new SrsLogBounds(last, -1), records);
+        });
+        return ring;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1,converted", "130,converted", "1,wrongTime", "130,wrongTime",
+            "1,otherOwner", "130,otherOwner", "1,sameOwner", "130,sameOwner"})
+    void scanEvidenceChecksAllSourceKeyFieldsAndPortableValues(int distance, String scenario) {
+        var f = new Replay(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("patient", "other"));
+        long last = distance + 1L;
+        var scan = new SrsReplicaControl(ID, ID.shortName(0), 3, 2, 4,
+                SrsReplicaControl.Phase.CATCHING_UP, "writer", null, ANCHOR, last, 0, HOME);
+        var instant = java.time.Instant.parse("2026-12-01T12:00:00Z");
+        boolean converted = scenario.equals("converted") || scenario.equals("wrongTime");
+        Object note = converted ? new io.tapstate.core.event.ConvertedValue(instant, "DATETIME") : "changed";
+        var before = Map.<String, Object>of("patient", "P1", "hospital", "H7", "other", 9, "note", note);
+        var after = Map.<String, Object>of("patient", "P1", "hospital", "H8", "other", 9, "note", note);
+        var delta = new io.tapstate.core.event.RowDelta("patient", List.of("other", "hospital", "note"), List.of(), true);
+        var patch = change(1, Op.UPDATE, Map.of("patient", "P1", "hospital", "H7",
+                "other", scenario.equals("otherOwner") ? 8 : 9), Map.of("note", note));
+        var move = new ReplayEvent(new SrsItem(null, Op.UPDATE, 1, before, after, 1, null, 1, delta), last);
+        var scanned = new java.util.LinkedHashMap<>(after);
+        if (converted) scanned.put("note", scenario.equals("converted") ? instant : instant.plusMillis(1));
+        givenScannedMove(f, scan, move, scanned);
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        var events = distance == 1 ? List.of(patch, move) : List.of(patch);
+        if (scenario.equals("converted") || scenario.equals("sameOwner")) {
+            var result = f.table.replayBatch(scan, input, f.target.rows(), true, events);
+            assertThat(result).hasSize(events.size()).allSatisfy(batch -> assertThat(batch).isEmpty());
+        } else {
+            rejected(() -> f.table.replayBatch(scan, input, f.target.rows(), true, events),
+                    IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, 1);
+        }
+        verify(f.controls, never()).replace(any(), any());
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1,true", "2,true", "130,true", "1,false", "2,false", "130,false"})
     void aScanMayAlreadyContainTheMoveAfterAnEarlierPatch(int distance, boolean sameOwner) {
@@ -418,22 +476,7 @@ class NativeSrsReplicaCoordinatorTest {
         var move = new ReplayEvent(new SrsItem(null, Op.UPDATE, 1, before, after, 1, null, 1, delta), last);
         var scanned = new java.util.LinkedHashMap<>(after);
         if (!sameOwner) scanned.put("other", 9);
-        var stored = f.target.rows().snapshot(Envelope.read(1, TABLE, scanned, null)).after();
-        when(f.controls.precedingRows(eq(scan), anyList())).thenAnswer(call ->
-                ((List<?>) call.getArgument(1)).contains(H8) ? List.of(stored) : List.of());
-        var ring = SrsRingbuffer.ringName(CHAIN, TABLE);
-        when(f.log.readBatch(eq(ring), anyLong(), anyInt())).thenAnswer(call -> {
-            long first = call.getArgument(1);
-            int count = call.getArgument(2);
-            assertThat(count).isBetween(1, 128);
-            assertThat(first + count - 1).isLessThanOrEqualTo(last);
-            var records = new java.util.LinkedHashMap<Long, SrsLogRecord>();
-            for (long i = first; i < first + count; i++) {
-                records.put(i, i == last ? new SrsLogRecord(null, Op.UPDATE, 1, before, after, 1, null, 1, delta)
-                        : new SrsLogRecord(null, Op.INSERT, 1, null, Map.of("patient", "P2", "hospital", "H" + i), 1, null, 1));
-            }
-            return new SrsLogBatch(new SrsLogBounds(last, -1), records);
-        });
+        var ring = givenScannedMove(f, scan, move, scanned);
         var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
         var events = distance == 1 ? List.of(patch, move) : List.of(patch, change(2, Op.UPDATE, H7, Map.of("note", "changed")));
         if (sameOwner) {
