@@ -147,7 +147,8 @@ final class MongoPipelineObservationRead {
     private Optional<MongoSrsConsumerStore.View> chainView(CacheBusinessScope business, String chainId, Document root) {
         if (overflow(root, "members", MAX_RELATIONS) || overflow(root, "offsets", MAX_RELATIONS)
                 || overflow(root, "models", MAX_TABLES) || overflow(root, "contexts", MAX_TABLES)
-                || overflow(root, "bounds", MAX_TABLES) || overflow(root, "events", MAX_TABLES)) return Optional.empty();
+                || overflow(root, "heads", MAX_TABLES) || overflow(root, "tails", MAX_TABLES)
+                || overflow(root, "events", MAX_TABLES)) return Optional.empty();
         var contexts = new MongoSrsModelContexts(database, business);
         var original = root.get("body", Document.class);
         if (!chainId.equals(original.get("_id"))) return Optional.empty();
@@ -185,8 +186,6 @@ final class MongoPipelineObservationRead {
         }
         var contextIds = needed.stream().map(MongoSrsModelContexts::contextId).collect(java.util.stream.Collectors.toSet());
         if (!controls.keySet().equals(contextIds)) return false;
-        var bounds = new HashMap<String, SrsLogBounds>();
-        for (var row : rows(root, "bounds")) bounds.put(row.getString("_id"), MongoSrsLogStore.decodeSplitBounds(row));
 
         var models = new MongoSrsModelStore(client, database, business, () -> {}, () -> {});
         var loaded = new HashMap<SrsModelKey, SrsModel>();
@@ -196,12 +195,17 @@ final class MongoPipelineObservationRead {
             var control = controls.get(MongoSrsModelContexts.contextId(model.key()));
             var head = contexts.head(original, model.key().table());
             if (control == null || control.nextId() != null
-                    || head == null || !control.id().equals(head.get("contextId"))
-                    || !bounds.containsKey(MongoSrsLogStore.boundsId(model.ringName()))) return false;
+                    || head == null || !control.id().equals(head.get("contextId"))) return false;
             contexts.requireAnchor(original, control, control);
             models.requirePublished(control, model);
         }
         if (!loaded.keySet().equals(needed)) return false;
+        var rings = loaded.values().stream().map(SrsModel::ringName).collect(java.util.stream.Collectors.toSet());
+        var pairs = new MongoSrsLogBounds.Pairs(rings);
+        for (var row : rows(root, "heads")) if (!pairs.add(row)) return false;
+        for (var row : rows(root, "tails")) if (!pairs.add(row)) return false;
+        var bounds = pairs.bounds();
+        if (!bounds.keySet().equals(rings)) return false;
         if (checkpoint != null) {
             var events = new HashMap<Document, Document>();
             for (var row : rows(root, "events")) events.put(row.get("_id", Document.class), row);
@@ -210,7 +214,7 @@ final class MongoPipelineObservationRead {
                 // Historical pins retain their schema, while checkpoint ranges need the current model head.
                 var control = controls.get(MongoSrsModelContexts.contextId(model.key()));
                 if (control.publishedVersion() != model.key().modelVersion()) return false;
-                var bound = bounds.get(MongoSrsLogStore.boundsId(model.ringName()));
+                var bound = bounds.get(model.ringName());
                 long sequence = table.sequence();
                 if (sequence < model.ddlSequence() - 1 || sequence > bound.largestSequence()) return false;
                 if (sequence >= 0 && sequence > bound.trimmedThrough()) {
@@ -249,12 +253,18 @@ final class MongoPipelineObservationRead {
                 join(SRS_MODELS, "models", "modelKeys", "_id", List.of(), MAX_TABLES),
                 join(SRS_MODEL_CONTEXTS, "contexts", "models.ringName", "ringName",
                         List.of(match(new Document("cacheIncarnation", business.cacheIncarnation()))), MAX_TABLES),
-                new Document("$set", new Document("boundKeys", new Document("$map",
-                        new Document("input", "$models").append("as", "model").append("in",
-                                new Document("$concat", List.of(MongoSrsLogStore.boundsId(""), "$$model.ringName")))))),
-                join(SRS_LOG_BOUNDS, "bounds", "boundKeys", "_id", List.of(), MAX_TABLES),
+                new Document("$set", new Document("headKeys", ringIds(MongoSrsLogBounds.headId("")))
+                        .append("tailKeys", ringIds(MongoSrsLogBounds.tailId("")))),
+                // Each document of a ring's pair has its own join, so neither exceeds the per-table row limit.
+                join(SRS_LOG_BOUNDS, "heads", "headKeys", "_id", List.of(), MAX_TABLES),
+                join(SRS_LOG_BOUNDS, "tails", "tailKeys", "_id", List.of(), MAX_TABLES),
                 new Document("$set", new Document("checkpointKeys", checkpointEvents)),
                 join(SRS_EVENTS, "events", "checkpointKeys", "_id", List.of(), MAX_TABLES));
+    }
+
+    private static Document ringIds(String prefix) {
+        return new Document("$map", new Document("input", "$models").append("as", "model").append("in",
+                new Document("$concat", List.of(prefix, "$$model.ringName"))));
     }
 
     static Document match(Document filter) { return new Document("$match", filter); }

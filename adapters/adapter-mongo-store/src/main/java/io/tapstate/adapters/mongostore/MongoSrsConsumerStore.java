@@ -435,10 +435,9 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 for (var entry : new java.util.TreeMap<>(actual).entrySet()) {
                     String table = entry.getKey();
                     var previous = models.requireSnapshotReference(session, held.state().checkpoint().tables().get(table).model());
-                    var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database).find(session,
-                            new Document("_id", MongoSrsLogStore.boundsId(previous.ringName()))).first();
-                    if (bounds == null || bounds.getLong("largestSequence") >= Long.MAX_VALUE - 1) throw fullUnproven(chain);
-                    long largest = bounds.getLong("largestSequence");
+                    var bounds = MongoSrsLogBounds.read(session, SystemCollections.SRS_LOG_BOUNDS.on(database), previous.ringName());
+                    if (bounds == null || bounds.largestSequence() >= Long.MAX_VALUE - 1) throw fullUnproven(chain);
+                    long largest = bounds.largestSequence();
                     var key = new SrsModelKey(chain, table, scope.cacheIncarnation(), snapshotEpoch, 0);
                     proposals.put(table, new SrsModel(key, previous.ringName(), entry.getValue(), largest + 1));
                     references.put(table, key); floors.put(table, largest);

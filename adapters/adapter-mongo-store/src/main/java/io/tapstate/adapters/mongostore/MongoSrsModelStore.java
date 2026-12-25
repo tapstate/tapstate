@@ -139,10 +139,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
                             && key.table().equals(context.key().table()) && key.captureEpoch()==context.key().captureEpoch()))continue;
                     var next=contexts.require(session,context.nextId(), facts);
                     if(!next.ring().equals(context.ring()) || !Long.valueOf(next.firstSequence()).equals(context.nextSequence()))throw unreadable();
-                    var bounds=MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_LOG_BOUNDS,
-                            new Document("_id",MongoSrsLogStore.boundsId(context.ring())));
+                    var bounds=MongoSrsLogBounds.read(facts, session, database, context.ring());
                     if(bounds==null)throw unavailable(context.key());
-                    if(requireBounds(bounds).trimmedThrough()<context.nextSequence()-1)continue;
+                    if(bounds.trimmedThrough()<context.nextSequence()-1)continue;
                     var filter=new Document("_id.chain",chainId).append("_id.table",context.key().table())
                             .append("_id.captureContext",new Document("cacheIncarnation",scope.cacheIncarnation()).append("epoch",context.key().captureEpoch()));
                     var ids=new java.util.ArrayList<Document>();
@@ -260,12 +259,8 @@ public final class MongoSrsModelStore implements SrsModelStore {
     }
 
     private long initialSequence(ClientSession session, SrsModelKey key, String ring) {
-        Document bounds =
-                SystemCollections.SRS_LOG_BOUNDS
-                        .on(database)
-                        .find(session, new Document("_id", MongoSrsLogStore.boundsId(ring)))
-                        .first();
-        long largest = bounds == null ? -1 : requireBounds(bounds).largestSequence();
+        SrsLogBounds bounds = MongoSrsLogBounds.read(session, SystemCollections.SRS_LOG_BOUNDS.on(database), ring);
+        long largest = bounds == null ? -1 : bounds.largestSequence();
         if (largest >= Long.MAX_VALUE - 1) throw unavailable(key);
         return largest + 1;
     }
@@ -516,7 +511,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 if (SystemCollections.SRS_MODELS.on(database).find(session,
                         new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring)).limit(1).first() != null
                         || contexts.firstOnRing(session, ring) != null
-                        || SystemCollections.SRS_LOG_BOUNDS.on(database).find(session, new Document("_id", MongoSrsLogStore.boundsId(ring))).first() != null
+                        || MongoSrsLogBounds.anyStored(session, SystemCollections.SRS_LOG_BOUNDS.on(database), ring)
                         || SystemCollections.SRS_EVENTS.on(database).find(session, MongoSrsLogStore.ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null
                         || SystemCollections.SRS_CHAINS.on(database).find(session, new Document("cacheIncarnation", scope.cacheIncarnation())
                                 .append("modelContextHeads.ringName", ring)).limit(1).first() != null) {
@@ -546,8 +541,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         var models = ids.stream().map(id -> contexts.require(session, id, facts))
                 .map(control -> key(version(control, control.publishedVersion()))).toList();
         if (!facts.prefetchExactIds(SystemCollections.SRS_MODELS, models, requireActive)) return;
-        facts.prefetchExactIds(SystemCollections.SRS_LOG_BOUNDS,
-                selected.values().stream().map(MongoSrsLogStore::boundsId).toList(), requireActive);
+        facts.prefetchExactIds(SystemCollections.SRS_LOG_BOUNDS, MongoSrsLogBounds.ids(selected.values()), requireActive);
     }
 
     @Override public Optional<SrsModel> load(SrsModelKey key) {
@@ -591,10 +585,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         requireSnapshotBounds(session,model,null);
     }
     private void requireSnapshotBounds(ClientSession session, SrsModel model, MongoSrsReadFacts facts) {
-        Document bounds = MongoSrsReadFacts.find(facts,session,database,SystemCollections.SRS_LOG_BOUNDS,
-                new Document("_id",MongoSrsLogStore.boundsId(model.ringName())));
-        if (bounds == null) throw unavailable(model.key());
-        requireBounds(bounds);
+        if (MongoSrsLogBounds.read(facts, session, database, model.ringName()) == null) throw unavailable(model.key());
     }
 
     /** Snapshot pins need exact structural bodies and bounds, without adopting newer models or event ranges. */
@@ -612,23 +603,23 @@ public final class MongoSrsModelStore implements SrsModelStore {
         var current = currentReferences(session, requireChain(session, first, facts), keys, false, facts);
         if (current.isEmpty()) { for (var key : keys) requireSnapshotReference(session, key, facts); return; }
         var references = current.orElseThrow().values();
-        var byId = references.stream().collect(java.util.stream.Collectors.toMap(
-                reference -> MongoSrsLogStore.boundsId(reference.model().ringName()), reference -> reference.model().key()));
-        if (facts.prefetchExactIds(SystemCollections.SRS_LOG_BOUNDS, byId.keySet(), requireActive)) {
+        var byRing = references.stream().collect(java.util.stream.Collectors.toMap(
+                reference -> reference.model().ringName(), reference -> reference.model().key()));
+        var pairs = new MongoSrsLogBounds.Pairs(byRing.keySet());
+        if (facts.prefetchExactIds(SystemCollections.SRS_LOG_BOUNDS, pairs.ids(), requireActive)) {
             for (var reference : references) requireSnapshotBounds(session, reference.model(), facts);
             return;
         }
         // An incomplete batch still distinguishes an absent boundary from a collating invalid row.
-        var found = new java.util.HashSet<SrsModelKey>();
         try (var rows = SystemCollections.SRS_LOG_BOUNDS.on(database).find(session,
-                new Document("_id", new Document("$in", byId.keySet()))).batchSize(64).iterator()) {
+                new Document("_id", new Document("$in", pairs.ids()))).batchSize(64).iterator()) {
             while (rows.hasNext()) {
-                requireActive.run(); var row = rows.next(); var key = byId.get(row.get("_id"));
-                if (key == null || !found.add(key)) throw unreadable();
-                requireBounds(row);
+                requireActive.run();
+                if (!pairs.add(rows.next())) throw unreadable();
             }
         }
-        for (var key : byId.values()) if (!found.contains(key)) throw unavailable(key);
+        var found = pairs.bounds();
+        byRing.forEach((ring, key) -> { if (!found.containsKey(ring)) throw unavailable(key); });
     }
 
     record ModelReference(SrsModel model, WorkloadClaimFence fence, EventModelRange range) {}
@@ -707,11 +698,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
             result.put(model.key(), new ModelReference(model, control.fence(), new EventModelRange(model.ddlSequence(), null)));
         }
         if (collectedBounds != null) {
-            var boundIds = rings.stream().collect(java.util.stream.Collectors.toMap(MongoSrsLogStore::boundsId, ring -> ring));
-            for (var row : batched.bounds()) {
-                String ring = boundIds.get(row.get("_id"));
-                if (ring == null || collectedBounds.put(ring, MongoSrsLogStore.decodeSplitBounds(row)) != null) throw unreadable();
-            }
+            var pairs = new MongoSrsLogBounds.Pairs(rings);
+            for (var row : batched.bounds()) if (!pairs.add(row)) throw unreadable();
+            collectedBounds.putAll(pairs.bounds());
             if (!collectedBounds.keySet().equals(rings)) return Optional.empty();
         }
         return Optional.of(Map.copyOf(result));
@@ -736,31 +725,37 @@ public final class MongoSrsModelStore implements SrsModelStore {
                         .append("$expr", new Document("$eq", List.of("$ringName", "$$ring")))),
                 new Document("$limit", 2), MongoPipelineObservationRead.boundedRow()));
         context.get("$lookup", Document.class).append("let", new Document("ring", "$body.ringName"));
-        var bound = MongoPipelineObservationRead.lookup(SystemCollections.SRS_LOG_BOUNDS, "bounds", List.of(
-                new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
-                new Document("$limit", 2), MongoPipelineObservationRead.boundedRow()));
-        var boundId = new Document("$cond", java.util.Arrays.asList(
-                new Document("$eq", List.of(new Document("$type", "$body.ringName"), "string")),
-                new Document("$concat", List.of(MongoSrsLogStore.boundsId(""), "$body.ringName")), null));
-        bound.get("$lookup", Document.class).append("let", new Document("id", boundId));
         var query = List.of(new Document("$match", new Document("_id", new Document("$in", ids))),
                 new Document("$limit", ids.size() + 1), MongoPipelineObservationRead.boundedRow(),
-                MongoPipelineObservationRead.originalRow(), context, bound);
+                MongoPipelineObservationRead.originalRow(), context,
+                boundsLookup("heads", MongoSrsLogBounds.headId("")), boundsLookup("tails", MongoSrsLogBounds.tailId("")));
         var models = new java.util.ArrayList<Document>();
         var contexts = new java.util.ArrayList<Document>();
         var bounds = new java.util.ArrayList<Document>();
         try (var cursor = SystemCollections.SRS_MODELS.on(database).aggregate(session, query).batchSize(64).iterator()) {
             while (cursor.hasNext()) {
                 requireActive.run(); var row = cursor.next(); var model = row.get("body", Document.class);
-                if (!model.containsKey("_id") || MongoPipelineObservationRead.overflow(row, "contexts", 1)
-                        || MongoPipelineObservationRead.overflow(row, "bounds", 1)
-                        || MongoPipelineObservationRead.rows(row, "contexts").size() != 1
-                        || MongoPipelineObservationRead.rows(row, "bounds").size() != 1) return null;
-                models.add(model); contexts.addAll(MongoPipelineObservationRead.rows(row, "contexts"));
-                bounds.addAll(MongoPipelineObservationRead.rows(row, "bounds"));
+                if (!model.containsKey("_id") || MongoPipelineObservationRead.single(row, "contexts") == null
+                        || MongoPipelineObservationRead.single(row, "heads") == null
+                        || MongoPipelineObservationRead.single(row, "tails") == null) return null;
+                models.add(model); contexts.add(MongoPipelineObservationRead.single(row, "contexts"));
+                bounds.add(MongoPipelineObservationRead.single(row, "heads"));
+                bounds.add(MongoPipelineObservationRead.single(row, "tails"));
             }
         }
         return new CheckpointReferenceRows(models, contexts, bounds);
+    }
+
+    /** At most one bounds document of the model's ring, by its exact id under {@code prefix}. */
+    private static Document boundsLookup(String name, String prefix) {
+        var lookup = MongoPipelineObservationRead.lookup(SystemCollections.SRS_LOG_BOUNDS, name, List.of(
+                new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
+                new Document("$limit", 2), MongoPipelineObservationRead.boundedRow()));
+        var id = new Document("$cond", java.util.Arrays.asList(
+                new Document("$eq", List.of(new Document("$type", "$body.ringName"), "string")),
+                new Document("$concat", List.of(prefix, "$body.ringName")), null));
+        lookup.get("$lookup", Document.class).append("let", new Document("id", id));
+        return lookup;
     }
 
     private SrsModel requirePublishedHead(ClientSession session, MongoSrsModelContexts.Context control) {
@@ -887,7 +882,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
     void checkRing(ClientSession session, String ring) {
         checkRing(session, ring, null);
     }
-    Document checkRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
+    SrsLogBounds checkRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
         var control = contexts.firstOnRing(session, ring, facts);
         Document chain;
         if (control != null) {
@@ -904,19 +899,19 @@ public final class MongoSrsModelStore implements SrsModelStore {
         }
         Document retained = MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_MODELS,
                 new Document("cacheIncarnation", scope.cacheIncarnation()).append("ringName", ring), true);
-        Document bounds = MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_LOG_BOUNDS, new Document("_id", MongoSrsLogStore.boundsId(ring)));
         if (control == null) {
-            if (chain != null || retained != null || bounds != null
+            if (chain != null || retained != null || MongoSrsLogBounds.anyStored(session, SystemCollections.SRS_LOG_BOUNDS.on(database), ring)
                     || SystemCollections.SRS_EVENTS.on(database).find(session, MongoSrsLogStore.ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null) {
                 throw eventUnavailable(ring, 0, 0);
             }
-        } else {
-            if (bounds == null || retained == null) throw eventUnavailable(ring, control.key().captureEpoch(), 0);
-            try { contexts.requireAnchor(session, chain, control, facts); }
-            catch (TapstateException missing) {
-                if (missing.code() == IoError.SRS_MODEL_UNAVAILABLE) throw eventUnavailable(ring, control.key().captureEpoch(), 0);
-                throw missing;
-            }
+            return null;
+        }
+        SrsLogBounds bounds = MongoSrsLogBounds.read(facts, session, database, ring);
+        if (bounds == null || retained == null) throw eventUnavailable(ring, control.key().captureEpoch(), 0);
+        try { contexts.requireAnchor(session, chain, control, facts); }
+        catch (TapstateException missing) {
+            if (missing.code() == IoError.SRS_MODEL_UNAVAILABLE) throw eventUnavailable(ring, control.key().captureEpoch(), 0);
+            throw missing;
         }
         return bounds;
     }
@@ -1067,30 +1062,20 @@ public final class MongoSrsModelStore implements SrsModelStore {
         }
         if (retained == null && SystemCollections.SRS_EVENTS.on(database).find(session,
                 MongoSrsLogStore.ringRange(model.ringName(), Long.MAX_VALUE)).limit(1).first() != null) throw unavailable(model.key());
-        Document filter = new Document("_id", MongoSrsLogStore.boundsId(model.ringName()));
         var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database);
-        Document stored = bounds.find(session, filter).first();
-        if (firstContext && (retained != null || stored != null || contexts.firstOnRing(session, model.ringName()) != null
-                || SystemCollections.SRS_CHAINS.on(database).find(session, new Document("cacheIncarnation", scope.cacheIncarnation())
-                        .append("modelContextHeads.ringName", model.ringName())).first() != null)) throw unavailable(model.key());
-        if (stored == null) {
-            if (!firstContext || retained != null || SystemCollections.SRS_EVENTS.on(database).find(session,
-                    MongoSrsLogStore.ringRange(model.ringName(), Long.MAX_VALUE)).limit(1).first() != null) throw unavailable(model.key());
-            var initial = new Document(filter).append("largestSequence", -1L).append("trimmedThrough", -1L);
-            if (lease.ownsAppend(fence)) initial.append(MongoSrsAppendFences.FIELD, MongoSrsAppendFences.stamp(fence));
-            bounds.insertOne(session, initial);
+        if (firstContext) {
+            // Either document of the pair means the ring was already used.
+            if (retained != null || MongoSrsLogBounds.anyStored(session, bounds, model.ringName())
+                    || contexts.firstOnRing(session, model.ringName()) != null
+                    || SystemCollections.SRS_CHAINS.on(database).find(session, new Document("cacheIncarnation", scope.cacheIncarnation())
+                            .append("modelContextHeads.ringName", model.ringName())).first() != null) throw unavailable(model.key());
+            bounds.insertMany(session, MongoSrsLogBounds.initial(model.ringName(),
+                    lease.ownsAppend(fence) ? MongoSrsAppendFences.stamp(fence) : null));
             return new SrsLogBounds(-1L, -1L);
-        } else {
-            SrsLogBounds observed = requireBounds(stored);
-            if (retained == null && observed.largestSequence() >= 0) throw unavailable(model.key());
-            return observed;
         }
-    }
-    private static SrsLogBounds requireBounds(Document stored) {
-        if (!MongoSrsLogStore.validSplitBoundsShape(stored)
-                || !(stored.get("largestSequence") instanceof Long largest) || !(stored.get("trimmedThrough") instanceof Long trimmed)) throw unreadable();
-        try { return new SrsLogBounds(largest, trimmed); }
-        catch (IllegalArgumentException invalid) { throw unreadable(); }
+        SrsLogBounds stored = MongoSrsLogBounds.read(session, bounds, model.ringName());
+        if (stored == null || (retained == null && stored.largestSequence() >= 0)) throw unavailable(model.key());
+        return stored;
     }
     private void requireBusiness(ClientSession session) { new MongoCacheBusinessIdentity(database, scope).requireReady(session); }
     private void requireBusiness(ClientSession session, MongoSrsReadFacts facts) {
