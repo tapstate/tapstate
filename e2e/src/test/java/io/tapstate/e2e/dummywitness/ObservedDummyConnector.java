@@ -18,6 +18,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -31,10 +32,12 @@ public final class ObservedDummyConnector implements TapConnector {
     private final TapConnector delegate;
     private final Path witness;
     private final boolean countsOnly;
+    private final boolean fixedInputs;
 
     public ObservedDummyConnector() {
         var loader = getClass().getClassLoader();
         countsOnly = loader.getResource("dummy-counts-only.txt") != null;
+        fixedInputs = loader.getResource("dummy-fixed-inputs.txt") != null;
         try (var path = loader.getResourceAsStream("dummy-witness-path.txt")) {
             delegate = loader.loadClass("io.tapdata.dummy.DummyConnector")
                     .asSubclass(TapConnector.class).getDeclaredConstructor().newInstance();
@@ -69,12 +72,16 @@ public final class ObservedDummyConnector implements TapConnector {
                 }));
         var stream = functions.getStreamReadFunction();
         functions.supportStreamRead((context, tables, offset, size, downstream) -> {
+            boolean fixedLeft = fixedInputs && readsFixedLeft(context);
+            String channel = fixedInputs ? UUID.randomUUID().toString() : "";
             append("TAIL_START\t" + (offset == null ? "null" : offset.getClass().getSimpleName()));
+            if (fixedLeft) append("FIXED_INPUT_TAIL\t" + channel);
             try {
                 stream.streamRead(context, tables, offset, size, new StreamReadConsumer() {
                     @Override
                     public void accept(List<TapEvent> events, Object next) {
-                        events.forEach(event -> observe("CDC", "", "", event));
+                        if (fixedLeft && !awaitFixedInputConsumer()) return;
+                        events.forEach(event -> observe("CDC", "", channel, event));
                         downstream.accept(events, next);
                     }
 
@@ -108,6 +115,29 @@ public final class ObservedDummyConnector implements TapConnector {
                 consumer.accept(result);
             });
         });
+    }
+
+    private static boolean readsFixedLeft(TapConnectionContext context) {
+        return List.of(Map.of("name", "id", "type", "serial(1,1)", "pri", true),
+                Map.of("name", "payload", "type", "string(8)", "def", "fixed123"))
+                .equals(context.getConnectionConfig().get("table_fields"));
+    }
+
+    public static Path fixedInputRelease(Path witness) {
+        return witness.resolveSibling(witness.getFileName() + ".fixed-input-release");
+    }
+
+    private boolean awaitFixedInputConsumer() {
+        Path release = fixedInputRelease(witness);
+        while (!Files.exists(release)) {
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 
     private void observe(String phase, String table, String call, TapEvent event) {
