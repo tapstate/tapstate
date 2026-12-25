@@ -90,8 +90,11 @@ def lane_entry_evidence(run_jobs):
     started = set()
     uncertain = set()
     maven_steps = {
-        'reactor-regression / test-shards': 'Execute this full reactor shard',
-        'real-connectors / connector-witnesses': 'Run this exact connector witness shard',
+        'reactor-regression / test-shards': ('Execute this full reactor shard',),
+        'real-connectors / connector-witnesses': (
+            'Run this exact connector witness shard',
+            'Run this exact connector witness shard (other lanes)',
+        ),
     }
     smoke_steps = {
         'cli-native / cli-native': {
@@ -112,7 +115,7 @@ def lane_entry_evidence(run_jobs):
         if family in maven_steps:
             if steps.get('Confirm test entry from fresh reports') == 'success':
                 started.add(lane)
-            elif (steps.get(maven_steps[family]) in terminal
+            elif (any(steps.get(name) in terminal for name in maven_steps[family])
                   and steps.get('Confirm test entry did not start') != 'success'):
                 uncertain.add(lane)
         else:
