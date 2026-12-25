@@ -34,10 +34,6 @@ import java.util.function.Supplier;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
-    // These store checks reject the transaction before commit, including both size budgets.
-    private static final Set<IoError> PUBLICATION_REFUSALS = Set.of(IoError.SRS_FULL_PREPARATION_UNPROVEN,
-            IoError.SRS_FULL_PREPARATION_CAPACITY, IoError.SRS_MODEL_CAPACITY);
-
     private final CacheBusinessScope scope;
     private final String chainId;
     private final String startupResumeToken;
@@ -223,7 +219,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
             // Only a definite preparation refusal and an unchanged epoch allow further releases.
             try {
                 var current = chains.load(chainId);
-                if (!(failure instanceof TapstateException coded && PUBLICATION_REFUSALS.contains(coded.code()))
+                if (!replacement.publicationExcluded()
                         || current.filter(state -> state.epoch() == opened.epoch()).isEmpty()) retireWriter();
             } catch (RuntimeException unavailable) {
                 retireWriter();

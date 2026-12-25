@@ -142,6 +142,7 @@ class MongoCachePipelineRebuildsIT {
             armed.set(true);
             assertCode(() -> frozen.publish(2, "fixed-new-cut", actual, AT), IoError.STORE_UNAVAILABLE);
             assertThat(lost).hasValue(1);
+            assertThat(frozen.publicationExcluded()).isFalse();
             var pending = shared.chains.load(shared.chain).orElseThrow();
             var progress = shared.consumers.progress(shared.run.context()).orElseThrow();
             assertThat(pending.pendingFreshFull()).isNotNull(); assertThat(progress.snapshot()).isNotNull();
@@ -214,6 +215,27 @@ class MongoCachePipelineRebuildsIT {
                 0, java.util.Set.of("orders", "quiet"), fence).orElseThrow();
     }
 
+    @Test void aStopAfterLiveInspectionLeavesTheSourceFreeToCheckpoint() {
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f, true);
+            var live = shared.chains.load(shared.chain).orElseThrow();
+            var frozen = shared.consumers.inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
+            var intent = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(shared.run.scope(), intent.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, intent.desired().revision(), false))).isTrue();
+            var before = f.snapshot();
+            assertCode(() -> frozen.publish(2, "new-cut", Map.of("orders", table("orders", true),
+                    "quiet", table("quiet", false)), AT), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(frozen.publicationExcluded()).isTrue();
+            assertThat(f.snapshot()).isEqualTo(before);
+            var next = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(
+                    new io.tapstate.core.event.SourceOrder(1, 2), "still-live"), live.checkpoint().tables());
+            var saved = shared.chains.checkpoint(shared.chain, live.checkpointRevision(), next, shared.capture).orElseThrow();
+            assertThat(saved.epoch()).isEqualTo(live.epoch());
+            assertThat(saved.checkpoint()).isEqualTo(next);
+        });
+    }
+
     @Test void anAppendBeforeTheFlushIsIncludedInTheReplacementFloor() {
         verifyLiveProgress(false);
     }
@@ -271,6 +293,7 @@ class MongoCachePipelineRebuildsIT {
                 armed.set(true);
                 assertCode(() -> frozen.publish(2, "new-cut", Map.of("orders", table("orders", true),
                         "quiet", table("quiet", false)), AT), IoError.SRS_FULL_PREPARATION_UNPROVEN);
+                assertThat(frozen.publicationExcluded()).isTrue();
                 assertThat(commits).hasValue(1);
                 var after = shared.chains.load(shared.chain).orElseThrow();
                 assertThat(after.consumerCount()).isEqualTo(2);
@@ -362,6 +385,7 @@ class MongoCachePipelineRebuildsIT {
                         new SourceField("field_" + "x".repeat(1024 * 1024), "string")), List.of("id"), List.of());
                 var before = f.snapshot();
                 assertCode(() -> frozen.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", huge), AT), IoError.SRS_MODEL_CAPACITY);
+                assertThat(frozen.publicationExcluded()).isTrue();
                 assertThat(inserted).hasValue(1); assertThat(f.snapshot()).isEqualTo(before);
             }
         });
@@ -484,6 +508,7 @@ class MongoCachePipelineRebuildsIT {
             var before=f.snapshot();var mapping=f.mapping();long version=f.version();
             assertCode(() -> frozen.publish(2,"x".repeat(SrsFreshFull.MAX_ENCODED_REQUEST_BYTES),
                     Map.of("orders",table("orders",true),"quiet",table("quiet",false)),AT),IoError.SRS_FULL_PREPARATION_CAPACITY);
+            assertThat(frozen.publicationExcluded()).isTrue();
             assertThat(f.snapshot()).isEqualTo(before);assertThat(f.mapping()).isEqualTo(mapping);assertThat(f.version()).isEqualTo(version);
         });
     }

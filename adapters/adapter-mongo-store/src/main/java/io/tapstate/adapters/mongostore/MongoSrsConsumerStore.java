@@ -442,6 +442,10 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
         @Override public SrsChainState originalChain() { return target; }
 
+        // The transaction callback records its candidate before returning control to the driver
+        // for commit. Once staged, even an old-epoch read cannot rule out a delayed commit.
+        @Override public synchronized boolean publicationExcluded() { return proposed == null; }
+
         @Override public synchronized SrsFreshFullReceipt publish(long snapshotEpoch, String sourcePosition,
                 Map<String, SourceTable> actualTables, java.time.Instant preparedAt) {
             String chain = original.miningChainId(); var actual = Map.copyOf(actualTables);

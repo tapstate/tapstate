@@ -182,9 +182,10 @@ class SrsCaptureWriterTest {
         }
     }
 
-    private static SrsFreshFullPreparation failedPublication(SrsCaptureWriter writer, RuntimeException failure) {
+    private static SrsFreshFullPreparation failedPublication(SrsCaptureWriter writer, RuntimeException failure, boolean beforeCommit) {
         return new SrsFreshFullPreparation() {
             @Override public SrsChainState originalChain() { return writer.opened(); }
+            @Override public boolean publicationExcluded() { return beforeCommit; }
             @Override public SrsFreshFullReceipt publish(long epoch, String position, Map<String, SourceTable> actual, Instant at) {
                 throw failure;
             }
@@ -199,7 +200,7 @@ class SrsCaptureWriterTest {
             var changed = new HashMap<>(f.actual);
             changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
             var lost = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "commit outcome unknown"), null);
-            assertThatThrownBy(() -> writer.replace(failedPublication(writer, lost), 3, "cut", changed, Instant.EPOCH)).isSameAs(lost);
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, lost, false), 3, "cut", changed, Instant.EPOCH)).isSameAs(lost);
             assertThat(f.chains.load(f.chain).orElseThrow().epoch()).isEqualTo(2);
             assertThat(writer.superseded()).isTrue();
             assertThatThrownBy(() -> source.acknowledge(new SourcePosition("after-cut")))
@@ -219,7 +220,7 @@ class SrsCaptureWriterTest {
             var changed = new HashMap<>(f.actual);
             changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
             var lost = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "lost response"), null);
-            var publication = failedPublication(writer, lost);
+            var publication = failedPublication(writer, lost, false);
             assertThatThrownBy(() -> writer.replace(publication, 4, "cut", changed, Instant.EPOCH))
                     .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
             assertThatThrownBy(() -> writer.replace(publication, 3, "cut", Map.of("orders", changed.get("orders")), Instant.EPOCH))
@@ -246,7 +247,7 @@ class SrsCaptureWriterTest {
             assertThat(writer.differsFrom(f.actual)).isFalse();
             assertThat(writer.differsFrom(changed)).isTrue();
             var refusal = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", "test"), null);
-            var lost = failedPublication(writer, refusal);
+            var lost = failedPublication(writer, refusal, true);
             assertThatThrownBy(() -> writer.replace(lost, 3, "new-cut", changed, Instant.EPOCH)).isSameAs(refusal);
             callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
                     Optional.of(new SourcePosition("still-live")));
@@ -612,6 +613,10 @@ class SrsCaptureWriterTest {
         verifyRecoverableRefusal(capacity);
     }
 
+    @Test void aStoppedPipelineDoesNotRetireTheIndependentSource() {
+        verifyRecoverableRefusal(IoError.PIPELINE_INTENT_FENCED);
+    }
+
     private static void verifyRecoverableRefusal(IoError code) {
         var f = new Fixture();
         f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
@@ -624,9 +629,12 @@ class SrsCaptureWriterTest {
                 live.set(writer);
                 return f.port(writer, callback, true);
             }, () -> {});
-            var refusal = new TapstateException(code, code == IoError.SRS_FULL_PREPARATION_UNPROVEN
-                    ? Map.of("chain", f.chain) : Map.of("chain", f.chain, "bytes", 1024), null);
-            var attempt = tail.replaceOnPublication(failedPublication(live.get(), refusal));
+            var refusal = new TapstateException(code, switch (code) {
+                case PIPELINE_INTENT_FENCED -> Map.of();
+                case SRS_FULL_PREPARATION_UNPROVEN -> Map.of("chain", f.chain);
+                default -> Map.of("chain", f.chain, "bytes", 1024);
+            }, null);
+            var attempt = tail.replaceOnPublication(failedPublication(live.get(), refusal, true));
             // The snapshot samples its seam before the old tail checkpoints the next change.
             replayable.add("after-seam");
             callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
