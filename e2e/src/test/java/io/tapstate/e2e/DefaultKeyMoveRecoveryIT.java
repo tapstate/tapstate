@@ -236,8 +236,16 @@ class DefaultKeyMoveRecoveryIT {
                         () -> rows.countDocuments() == 1 && acknowledged(documents, chain, consumer) > event,
                         () -> restarted.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
                 assertThat(rows.find().first()).isEqualTo(untouched);
-                assertThat(profile.find(new Document("ns", database + "." + TABLE).append("op", "remove"))
-                        .first().get("command", Document.class).get("q")).isEqualTo(new Document("ID", 101L));
+                var removes = new Document("ns", database + "." + TABLE).append("op", "remove")
+                        .append("appName", application);
+                assertThat(profile.find(removes).into(new ArrayList<>())).singleElement().satisfies(remove -> {
+                    var query = remove.get("command", Document.class).get("q", Document.class);
+                    var owner = new Document("$and", List.of(
+                            new Document("$eq", List.of("$ID", new Document("$literal", 101L))),
+                            new Document("$eq", List.of("$ROW_ID", new Document("$literal", 51L)))));
+                    assertThat(query).isEqualTo(new Document("$and", List.of(
+                            new Document("_id", original.getObjectId("_id")), new Document("$expr", owner))));
+                });
                 restarted.stop(PIPELINE, false);
                 Await.until("the recovered pipeline to stop", BOUND,
                         () -> restarted.state(PIPELINE).orElse(null) == io.tapstate.core.lifecycle.PipelineState.STOPPED,
