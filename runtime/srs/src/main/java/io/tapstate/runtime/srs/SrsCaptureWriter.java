@@ -215,9 +215,12 @@ public final class SrsCaptureWriter implements AutoCloseable {
             retireWriter();
             return receipt;
         } catch (RuntimeException | Error failure) {
-            // The store can lose the response after commit. Never append to a superseded epoch.
+            // A snapshot read can still see the old epoch while a commit is in flight.
+            // Only a definite preparation refusal and an unchanged epoch allow further releases.
             try {
-                if (chains.load(chainId).filter(state -> state.epoch() == opened.epoch()).isEmpty()) retireWriter();
+                var current = chains.load(chainId);
+                if (!(failure instanceof TapstateException coded && coded.code() == IoError.SRS_FULL_PREPARATION_UNPROVEN)
+                        || current.filter(state -> state.epoch() == opened.epoch()).isEmpty()) retireWriter();
             } catch (RuntimeException unavailable) {
                 retireWriter();
                 if (failure != unavailable) failure.addSuppressed(unavailable);

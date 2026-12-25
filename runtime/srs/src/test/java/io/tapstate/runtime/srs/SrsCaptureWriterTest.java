@@ -191,6 +191,26 @@ class SrsCaptureWriterTest {
         };
     }
 
+    @Test void anOldEpochReadCannotDisproveAnOutstandingCommit() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            var lost = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "commit outcome unknown"), null);
+            assertThatThrownBy(() -> writer.replace(failedPublication(writer, lost), 3, "cut", changed, Instant.EPOCH)).isSameAs(lost);
+            assertThat(f.chains.load(f.chain).orElseThrow().epoch()).isEqualTo(2);
+            assertThat(writer.superseded()).isTrue();
+            assertThatThrownBy(() -> source.acknowledge(new SourcePosition("after-cut")))
+                    .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            f.opened = f.firstEpoch(3, f.chain, "capture", f.actual.keySet(), null);
+            f.saved.clear();
+            assertThatThrownBy(() -> callback.get().onBatch(List.of(), Optional.of(new SourcePosition("late"))))
+                    .satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+        }
+    }
+
     @Test void anUncertainReplacementFencesTheWriterWhenItsEpochCannotBeReadBack() {
         var f = new Fixture();
         var writer = f.writer();

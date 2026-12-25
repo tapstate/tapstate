@@ -2265,29 +2265,13 @@ class ScopedPipelineCaptureCoordinatorTest {
         failedReplacement(true, true);
     }
 
-    @SuppressWarnings("unchecked")
     private static void failedReplacement(boolean committed, boolean interrupted) {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);
-            var owner = ownerOf(f, held);
-            var demand = (Map<String, ScopedPipelineCaptureCoordinator.SourceLogDemand>)
-                    org.springframework.test.util.ReflectionTestUtils.getField(owner, "sourceDemand");
-            demand.put(f.source.id(), new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 7));
+            retainSourceLog(f, held, "input");
             held.run().stopCapture("flow", false);
             verify(held.tail(), never()).close();
-
-            var stores = f.sources.srs(BUSINESS, () -> {});
-            var changed = new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of());
-            f.memory.schemas().save(new DiscoveredSourceModel("input", f.source.connector(), 1, new SourceModel(List.of(changed))));
-            var live = stores.chains().load(held.chain()).orElseThrow();
-            var full = mock(SrsFreshFullPreparation.class);
-            when(full.originalChain()).thenReturn(new SrsChainState(held.chain(), live.captureId(), "1h", 2,
-                    live.requestedTables(), live.servingTables(), 0, null, null, 1, 1));
-            var completed = mock(CompletedPipelineFull.class);
-            when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.of(completed));
-            when(stores.consumers().inspectLiveFreshFull(eq(completed), any(), anyLong(), any(), any(), eq(live))).thenReturn(full);
-            when(held.tail().differsFrom(anyMap())).thenReturn(true);
-            when(held.tail().replaceOnPublication(full)).thenReturn(full);
+            var full = prepareLiveChange(f, held, "input");
             var unwound = new CountDownLatch(1);
             when(held.tail().cancelReplacement(full)).thenAnswer(call -> {
                 if (interrupted) assertThat(unwound.await(3, TimeUnit.SECONDS)).isTrue();
@@ -2307,6 +2291,117 @@ class ScopedPipelineCaptureCoordinatorTest {
             }
             if (interrupted) verify(held.tail(), timeout(3000)).close();
             else verify(held.tail(), times(committed ? 1 : 0)).close();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void retainSourceLog(Fixture f, OwnedShared held, String sourceId) {
+        var owner = ownerOf(f, held);
+        var demand = (Map<String, ScopedPipelineCaptureCoordinator.SourceLogDemand>)
+                org.springframework.test.util.ReflectionTestUtils.getField(owner, "sourceDemand");
+        demand.put(sourceId, new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 7));
+    }
+
+    private static SrsFreshFullPreparation prepareLiveChange(Fixture f, OwnedShared held, String sourceId) {
+        var stores = f.sources.srs(BUSINESS, () -> {});
+        var changed = new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of());
+        f.memory.schemas().save(new DiscoveredSourceModel(sourceId, f.source.connector(), 1, new SourceModel(List.of(changed))));
+        var live = stores.chains().load(held.chain()).orElseThrow();
+        var full = mock(SrsFreshFullPreparation.class);
+        when(full.originalChain()).thenReturn(new SrsChainState(held.chain(), live.captureId(), "1h", 2,
+                live.requestedTables(), live.servingTables(), 0, null, null, 1, 1));
+        var completed = mock(CompletedPipelineFull.class);
+        when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.of(completed));
+        when(stores.consumers().inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), eq(live))).thenReturn(full);
+        when(held.tail().differsFrom(anyMap())).thenReturn(true);
+        when(held.tail().replaceOnPublication(full)).thenReturn(full);
+        return full;
+    }
+
+    @Test void aCommittedReplacementReportsTheActualFailureClosingTheOldTail() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var full = prepareLiveChange(f, held, "input");
+            var timeout = new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of("connector", "fixture", "detail", "stop timeout"), null);
+            doThrow(timeout).doNothing().when(held.tail()).close();
+            doAnswer(call -> {
+                java.util.function.Consumer<SrsFreshFullReceipt> callback = call.getArgument(8);
+                callback.accept(mock(SrsFreshFullReceipt.class));
+                throw new AssertionError("no rows before retirement");
+            }).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).satisfies(error -> {
+                assertThat(PipelineFailures.of("flow", error).code()).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+                assertThat(error).isSameAs(timeout);
+            });
+            verify(held.tail(), atLeastOnce()).close();
+        }
+    }
+
+    @Test void maintenanceOnTheSecondLiveSourcePreventsPausingItsAcknowledgements() throws Exception {
+        try (var f = new Fixture(List.of("changed", "input"), 8, ReadMode.SNAPSHOT_AND_CDC);
+                var calls = Executors.newSingleThreadExecutor()) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var changed = new SourceResource("changed", null, "fixture", f.source.config(), SourceMode.CDC,
+                    f.source.tables(), new Srs("changed", null, null, null, true), null);
+            f.memory.artifacts().save(changed);
+            f.definitions.set(0, changed);
+            var second = ownedShared(f, false, ignored -> {}, () -> {});
+            var first = prepareMismatchedTail(f, "changed",
+                    SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "changed", Map.of()));
+            first.run().startCapture("flow", f.snapshot(), f.models());
+            retainSourceLog(f, first, "changed");
+            retainSourceLog(f, second, "input");
+            first.run().stopCapture("flow", false);
+            var initial = prepareLiveChange(f, first, "changed");
+            var next = prepareLiveChange(f, second, "input");
+            var owner = ownerOf(f, second);
+            var cleaningUp = new CountDownLatch(1);
+            doAnswer(call -> {
+                if (!(call.getArgument(0) instanceof NativeSrsCaptureRunUnit.RetainedTailOpening)) cleaningUp.countDown();
+                return null;
+            }).when(f.runtime).stopOpenings(any());
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            doAnswer(call -> {
+                synchronized (f.coordinator) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleOwnerOperation", owner,
+                            (Runnable) () -> {
+                                entered.countDown();
+                                try { assertThat(release.await(8, TimeUnit.SECONDS)).isTrue(); }
+                                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); }
+                            });
+                }
+                return null;
+            }).when(first.tail()).close();
+            doAnswer(call -> {
+                var receipt = mock(SrsFreshFullReceipt.class);
+                doReturn(initial.originalChain()).when(receipt).chain();
+                var progress = mock(SrsConsumerProgress.class);
+                var pin = mock(SrsSnapshotPin.class);
+                when(pin.snapshotEpoch()).thenReturn(2L);
+                when(progress.snapshot()).thenReturn(pin);
+                when(progress.ringDoneThrough()).thenReturn(Map.of("orders", 13L));
+                when(receipt.progress()).thenReturn(progress);
+                java.util.function.Consumer<SrsFreshFullReceipt> callback = call.getArgument(8);
+                callback.accept(receipt);
+                return healthyCaptureRun();
+            }).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(initial), any(), any());
+            doThrow(new AssertionError("second source started while reserved")).when(f.runtime)
+                    .beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(next), any(), any());
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            var start = calls.submit(() -> restart.startCapture("flow", f.snapshot(), f.models()));
+            try {
+                if (!entered.await(3, TimeUnit.SECONDS)) start.get(1, TimeUnit.SECONDS);
+                assertThat(cleaningUp.await(3, TimeUnit.SECONDS)).isTrue();
+            } finally { release.countDown(); }
+            verify(second.tail(), never()).replaceOnPublication(any());
+            assertThatThrownBy(() -> start.get(4, TimeUnit.SECONDS)).hasCauseInstanceOf(RingNotOpenYet.class);
         }
     }
 

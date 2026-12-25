@@ -1632,7 +1632,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } catch (SrsBaselineModelMismatch mismatch) {
             var failedTail = originalOwner.physical;
             if (failedTail != null) {
-                awaitMismatchClose(originalOwner, () -> closeFailedTail(originalOwner, failedTail, mismatch), mismatch);
+                cleanup(mismatch, () -> awaitOwnerClose(originalOwner, () -> closePhysical(originalOwner, failedTail)));
             }
             if (!session.snapshot
                     || hostClosing
@@ -1662,36 +1662,37 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void prepareLiveReplacement(Session session, Source source, SrsChainState before,
             SrsConsumerProgress retained, WorkloadClaimFence node, Physical live,
             Supplier<Optional<CompletedPipelineFull>> completed) {
-        var owner = source.owner;
-        requireSession(session);
-        owner.require();
-        if (hostClosing || owner.stopping || owner.retry.waiting() || owner.drainingReports()
-                || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
-                || !owner.sessions.equals(Set.of(session.original)) || before.consumerCount() != 1
-                || retained.snapshot() != null || before.resumeOverride() != null
-                || !before.servingTables().equals(source.expectedModels.keySet())
-                || owner.sourceDemand.keySet().stream().anyMatch(id -> !source.sourceId.equals(id))
-                || replicas != null && !replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty())
-            throw modelUnproven(source);
+        requireLiveOwner(session, source, live);
+        if (before.consumerCount() != 1 || retained.snapshot() != null || before.resumeOverride() != null
+                || !before.servingTables().equals(source.expectedModels.keySet())) throw modelUnproven(source);
         var full = completed.get().orElseThrow(() -> modelUnproven(source));
         source.freshFull = source.srs.consumers().inspectLiveFreshFull(
-                full, source.consumer, retained.revision(), node, owner.fence, before);
+                full, source.consumer, retained.revision(), node, source.owner.fence, before);
         source.replacing = live;
     }
 
-    private void settleReplacement(Source source, boolean cancelled) {
+    private void requireLiveOwner(Session session, Source source, Physical live) {
         var owner = source.owner;
+        requireSession(session);
+        if (owner.stopping || owner.physical != live || !live.live.get())
+            throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+        owner.require();
+        if (hostClosing || owner.retry.waiting() || owner.drainingReports()
+                || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
+                || !owner.sessions.equals(Set.of(session.original))
+                || owner.sourceDemand.keySet().stream().anyMatch(id -> !source.sourceId.equals(id))
+                || replicas != null && !replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty())
+            throw modelUnproven(source);
+    }
+
+    private void settleReplacement(Source source, boolean cancelled) {
         var live = source.replacing;
         if (live == null) return;
-        if (owner.physical != live || owner.stopping) throw refused();
         source.replacing = null;
-        var failure = modelUnproven(source);
-        // The snapshot worker may still be publishing after its caller is interrupted.
-        // Keep the owner reserved and wait off the coordinator monitor for the actual outcome.
-        awaitMismatchClose(owner, () -> {
-            if (!cancelled || live.tail.cancelReplacement(source.freshFull)) closeFailedTail(owner, live, failure);
-        }, failure);
-        if ((!cancelled && owner.physical != null) || failure.getSuppressed().length != 0) throw failure;
+        // Keep the owner reserved until even an interrupted caller's publication has settled.
+        awaitOwnerClose(source.owner, () -> {
+            if (!cancelled || live.tail.cancelReplacement(source.freshFull)) closePhysical(source.owner, live);
+        });
     }
 
     private Map<String, Long> initialArrivals(
@@ -1740,7 +1741,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             try {
                 startSourceOwned(session, source, state, epoch, logged, direct);
             } catch (RuntimeException | Error failure) {
-                if (source.replacing != null) cleanup(failure, () -> settleReplacement(source, true));
+                if (source.replacementStarted) cleanup(failure, () -> settleReplacement(source, true));
                 if (failure instanceof TapstateException coded) throw sourceStartupFailure(session, source, coded);
                 throw failure;
             }
@@ -2100,8 +2101,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             output,
                             guard);
         else {
-            if (source.replacing != null)
+            if (source.replacing != null) {
+                // An earlier source may have released the monitor during retirement.
+                requireLiveOwner(session, source, source.replacing);
                 source.freshFull = source.replacing.tail.replaceOnPublication(source.freshFull);
+                source.replacementStarted = true;
+            }
             source.run =
                     runtime.beginSnapshot(
                             source.consumer,
@@ -2269,6 +2274,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final Map<String,Long> estimates = new LinkedHashMap<>();
         Owner owner;CapturePreparation prepared;WorkloadClaimFence foreign;SrsStores srs;SrsConsumerRun consumer;SrsFreshFullPreparation freshFull; CaptureRun run; DirectChannelStore channels; DirectChannelProgress direct; CaptureStart start; long snapshotEpoch; Set<String> readTables=Set.of();
         Physical replacing;
+        boolean replacementStarted;
         ConfiguredCaptureRun tailOpening;
         CapturePort retainedPort;
         SrsConsumerStore.StartupPreparation startupPreparation;
@@ -2781,7 +2787,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (fact != null && fact.cause() == failure) openingFailure.accept(fact);
             // Only the first preflight may resume. Its caller will wait after the native opening has unwound.
             if (recoverMismatch && failure instanceof SrsBaselineModelMismatch) throw failure;
-            Runnable release = () -> closeFailedTail(owner, physical, failure);
+            Runnable release = () -> cleanup(failure, () -> closePhysical(owner, physical));
             if (lockedStartup) scheduleOwnerOperation(owner, release);
             else release.run();
             throw failure;
@@ -2792,33 +2798,30 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private void closeFailedTail(Owner owner, Physical physical, Throwable failure) {
-        try { physical.close(); owner.physical = null; }
-        catch (RuntimeException | Error cleanup) {
-            if (cleanup != failure) failure.addSuppressed(cleanup);
-        }
+    private void closePhysical(Owner owner, Physical physical) {
+        physical.close();
+        owner.physical = null;
     }
 
-    private synchronized void awaitMismatchClose(Owner owner, Runnable release, Throwable mismatch) {
+    private synchronized void awaitOwnerClose(Owner owner, Runnable release) {
         CompletableFuture<Void> reservation = reserveOwnerOperation(owner);
-        var closedTail = new CompletableFuture<Void>();
+        var closedTail = new CompletableFuture<Throwable>();
         ownerOperations.execute(() -> {
-            try { release.run(); }
-            finally {
-                synchronized (this) {
-                    closedTail.complete(null);
-                    notifyAll();
-                }
+            var failure = cleanup(null, release);
+            synchronized (this) {
+                closedTail.complete(failure);
+                notifyAll();
             }
         });
         // Keep the original owner's reservation while the coordinator monitor is released.
         try {
             while (!closedTail.isDone()) wait();
             finishOwnerOperation(owner, reservation);
+            rethrow(closedTail.join());
         } catch (InterruptedException interrupted) {
             closedTail.whenComplete((ignored, failure) -> finishOwnerOperation(owner, reservation));
-            mismatch.addSuppressed(StorageRuntime.unavailable());
             Thread.currentThread().interrupt();
+            throw StorageRuntime.unavailable();
         }
     }
     private RingNotOpenYet awaiting(Source source) {
