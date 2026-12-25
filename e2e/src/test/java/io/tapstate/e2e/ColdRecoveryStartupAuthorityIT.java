@@ -6,6 +6,7 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.sun.jdi.LongValue;
+import com.sun.jdi.Method;
 import com.sun.jdi.ObjectReference;
 import com.sun.jdi.ReferenceType;
 import com.sun.jdi.StringReference;
@@ -413,8 +414,9 @@ class ColdRecoveryStartupAuthorityIT {
         private static void arm(VirtualMachine vm, ReferenceType type) {
             for (String name : METHODS.get(type.name())) {
                 var methods = type.methodsByName(name);
-                var method = name.equals("submitRun") ? methods.stream().filter(candidate -> candidate.isPublic()
-                        && candidate.argumentTypeNames().getLast().endsWith(".OperatorRunManifest")).findFirst().orElseThrow()
+                // Both public submission routes delegate here, so the probe counts each call once.
+                var method = name.equals("submitRun")
+                        ? methods.stream().filter(Method::isPrivate).findFirst().orElseThrow()
                         : methods.getFirst();
                 var request = vm.eventRequestManager().createBreakpointRequest(method.location());
                 request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
