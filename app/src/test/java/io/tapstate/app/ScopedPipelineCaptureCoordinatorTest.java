@@ -252,6 +252,80 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aRemotePeerKeepsItsEpochAndTheIncompatibleReaderKeepsAnEmptyCursor(boolean admitted) {
+        remoteRestart(admitted, "fixture", true);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"fixture", "mongodb"})
+    void aRemoteReaderCanUseCompatiblePublishedModels(String connector) {
+        remoteRestart(false, connector, false);
+    }
+
+    @Test void admittedRemoteSnapshotKeepsTheVerifiedSamplePolicy() {
+        remoteRestart(true, "mongodb", false);
+    }
+
+    private static void remoteRestart(boolean admitted, String connector, boolean incompatible) {
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), connector)) {
+            var fields = incompatible || connector.equals("mongodb") ? List.of(new SourceField("note", "string"))
+                    : List.<SourceField>of();
+            var table = new SourceTable("orders", fields, List.of(), List.of());
+            f.memory.schemas().save(new DiscoveredSourceModel("input", connector, 1, new SourceModel(List.of(table))));
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var consumers = stores.consumers();
+            var context = f.streamingContext;
+            var cursor = new ConsumerOffset(context.key().consumerId(), Map.of("orders", -1L), null,
+                    List.of(), null, 0, Map.of(), ConsumerProgressKind.SRS);
+            var empty = new SrsConsumerProgress(context, 1, 0, cursor, null);
+            f.streamingProgress.set(empty);
+            var live = new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 1, Set.of("orders"), Set.of("orders"),
+                    0, null, null, 2, 2);
+            when(stores.chains().load(SHARED_CHAIN)).thenReturn(Optional.of(live));
+            doReturn(-1L).when(f.runtime).initialReadAfter(any(), anyString(), anyString(), any(), anyString(), any());
+            var floors = Map.of("orders", -1L);
+            when(consumers.startReadingAfter(context, 1, 0, floors, PIPELINE)).thenAnswer(call -> {
+                f.streamingProgress.set(new SrsConsumerProgress(context, 1, 1, cursor, null, null, floors));
+                return true;
+            });
+            if (admitted) {
+                var issued = f.configuration.issueFirstCreate(null);
+                when(f.configuration.issueForStartup(any(), anyString())).thenReturn(issued);
+                when(f.sources.supportsAdmittedCaptureStartup()).thenReturn(true);
+                when(f.sources.withCaptureStartup(eq(BUSINESS), any())).thenCallRealMethod();
+                when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+                when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+                var artifact = f.connectors.resolve(connector);
+                when(f.connectors.resolveCaptureStartup(connector)).thenReturn(artifact);
+                var ring = SrsRingbuffer.ringName(SHARED_CHAIN, "orders");
+                var models = stores.models().publishedForNewSnapshot(SHARED_CHAIN, Map.of("orders", ring));
+                var sampled = Optional.of(new SrsConsumerStore.StartupSnapshot(live, empty, models, Map.of(ring, new SrsLogBounds(-1, -1))));
+                when(consumers.startReadingAfterAndGet(context, 1, 0, floors, PIPELINE)).thenAnswer(call -> {
+                    consumers.startReadingAfter(context, 1, 0, floors, PIPELINE);
+                    return Optional.of(f.streamingProgress.get());
+                });
+                when(consumers.startupSnapshot(eq(context), anyMap(), anyBoolean())).thenReturn(sampled);
+                when(consumers.startupSnapshot(eq(context), anyMap())).thenReturn(sampled);
+            }
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            if (incompatible) {
+                assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.SRS_FULL_PREPARATION_UNPROVEN));
+                verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+                verify(consumers, never()).startReadingAfterAndGet(any(), anyLong(), anyLong(), anyMap(), any());
+                assertThat(f.streamingProgress.get()).isEqualTo(empty);
+                assertThat(f.opened).hasValue(0);
+            } else {
+                run.startCapture("flow", f.snapshot(), f.models());
+                assertThat(run.captureBindings().logged().get("input").snapshotEpoch()).isOne();
+                assertThat(f.streamingProgress.get().ringDoneThrough()).isEqualTo(floors);
+            }
+            verify(stores.chains(), never()).openEpoch(anyString(), anyLong(), any());
+            verify(f.ownership, never()).release(any());
+        }
+    }
+
     @Test void aRemoteSharedSourceProvesReadinessThroughItsOriginalDurableCaptureFence() {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);

@@ -1467,7 +1467,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             // Tail startup can change the epoch or publish new heads. Sample again after it returns.
             var sampled = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             chain = sampled.chain();
-            requirePublishedTables(source, chain, sampled.published());
+            requirePublishedTables(session, source, chain, sampled.published(), sampled.progress());
             var start = session.snapshot ? StartFrom.latest() : readStart(pipeline, pipeline.sourceReference(source.id));
             var bounds = chain.pendingFreshFull() == null && !(start instanceof StartFrom.At)
                     ? Optional.of(sampled.bounds()) : Optional.<Map<String, SrsLogBounds>>empty();
@@ -1476,10 +1476,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } else {
             chain = source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             if (chain.epoch() == 0 || !chain.servingTables().containsAll(rings.keySet())) throw awaiting(source);
-            requirePublishedTables(source, chain, source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings));
+            var published = source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings);
+            var current = consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            requirePublishedTables(session, source, chain, published, current);
             var start = session.snapshot ? StartFrom.latest() : readStart(pipeline, pipeline.sourceReference(source.id));
-            progress = prepareInitialArrivals(session, source, chain, start,
-                    consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused), Optional.empty(), false);
+            progress = prepareInitialArrivals(session, source, chain, start, current, Optional.empty(), false);
         }
         if (source.freshFull == null && session.snapshot
                 && !progress.cursor().snapshotCompletedTables().containsAll(source.selected.tables()))
@@ -1554,13 +1555,31 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
     }
 
-    private void requirePublishedTables(Source source, SrsChainState chain,
-            Optional<Map<String, SrsModel>> published) {
+    private void requirePublishedTables(Session session, Source source, SrsChainState chain,
+            Optional<Map<String, SrsModel>> published, SrsConsumerProgress progress) {
         if (chain.epoch() == 0 || !chain.servingTables().containsAll(source.selected.tables())) throw awaiting(source);
         if (published.isEmpty()
                 || published.orElseThrow().values().stream()
                         .anyMatch(model -> model.key().captureEpoch() != chain.epoch()))
             throw awaiting(source);
+        if (source.owner == null && session.snapshot && source.expectedModels != null
+                && progress.snapshot() == null && progress.ringDoneThrough().isEmpty() && chain.pendingFreshFull() == null)
+            requireRemoteModels(session, source, published.orElseThrow());
+    }
+
+    private void requireRemoteModels(Session session, Source source, Map<String, SrsModel> published) {
+        // Only the capture owner can replace a log. Keep the cursor empty for a later owner-side retry.
+        var config = captureConfig(session, source);
+        Runnable guard = () -> requireSession(session);
+        var notes = captureNotes(session, source, config, guard);
+        var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, guard);
+        for (var table : source.selected.tables()) {
+            var model = published.get(table);
+            if (model == null) throw awaiting(source);
+            var expected = source.expectedModels.get(table);
+            if (expected == null || !comparison.acceptsObservation(model.table(), expected)) throw modelUnproven(source);
+        }
+        source.tailOpening = notes;
     }
 
     private void requireStartWindow(
@@ -1837,12 +1856,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (source.shared
                 && !session.snapshot
                 && !source.selected.config().connectorId().equals("mongodb")) return;
-        var config =
-                source.selected
-                        .config()
-                        .at(new PipelineNode(session.original.pipelineId(), source.id));
-        if (source.shared)
-            config = config.sharing(new SharedNotes(source.prepared.canonicalChainId(), List.of()));
+        var config = captureConfig(session, source);
         var notes = captureNotes(session, source, config, guard);
         var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, guard);
         source.sampled = comparison == SourceModelComparison.SAMPLED_DOCUMENT;
@@ -1859,9 +1873,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         guard.run();
     }
 
+    private static CaptureConfig captureConfig(Session session, Source source) {
+        var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id));
+        return source.shared ? config.sharing(new SharedNotes(source.prepared.canonicalChainId(), List.of())) : config;
+    }
+
     private ConfiguredCaptureRun captureNotes(Session session, Source source, CaptureConfig config, Runnable guard) {
         var notes = source.tailOpening;
         source.tailOpening = null;
+        if (notes != null && source.owner == null) return notes;
         if (notes == null || source.owner.opener == null || !config.equals(source.owner.opener.config())) {
             boolean recovery = stores.recoveryPinned().test(session.original.scope());
             notes = source.artifact != null
