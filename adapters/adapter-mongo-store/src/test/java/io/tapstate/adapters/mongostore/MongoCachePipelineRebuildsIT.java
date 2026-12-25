@@ -214,6 +214,33 @@ class MongoCachePipelineRebuildsIT {
                 0, java.util.Set.of("orders", "quiet"), fence).orElseThrow();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theLiveWriterCanAdvanceWhileTheExclusiveReaderSamplesItsSnapshot(boolean flush) {
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f, true);
+            var live = shared.chains.load(shared.chain).orElseThrow();
+            var frozen = shared.consumers.inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
+            var log = new MongoSrsLogStore(f.cacheClient, SystemCollections.SRS_EVENTS.on(f.cache),
+                    SystemCollections.SRS_LOG_BOUNDS.on(f.cache), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache), shared.models);
+            log.store(shared.ring("orders"), 1, new SrsLogRecord("next", io.tapstate.core.event.Op.UPDATE,
+                    2, null, Map.of("id", 1), 0, shared.capture, 1));
+            var tables = new java.util.TreeMap<>(live.checkpoint().tables());
+            tables.put("orders", new SrsTableCheckpoint(tables.get("orders").model(), 1));
+            var advanced = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(
+                    new io.tapstate.core.event.SourceOrder(1, 2), "next"), tables);
+            if (flush) shared.chains.checkpoint(shared.chain, live.checkpointRevision(), advanced, shared.capture).orElseThrow();
+
+            var receipt = frozen.publish(2, "new-cut", Map.of("orders", table("orders", true),
+                    "quiet", table("quiet", false)), AT);
+            assertThat(shared.chains.load(shared.chain)).contains(receipt.chain());
+            assertThat(receipt.chain().epoch()).isEqualTo(2);
+            assertThat(receipt.chain().checkpoint()).isEqualTo(flush ? advanced : live.checkpoint());
+            assertThat(receipt.chain().resumeOverride().token()).isEqualTo("new-cut");
+            assertThat(receipt.progress().ringDoneThrough()).isEqualTo(Map.of("orders", 1L, "quiet", 0L));
+        });
+    }
+
     @Test void anotherReaderCanWinTheRaceInsideTheEpochPublicationTransaction() {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f, true);

@@ -455,15 +455,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 proveFreshFull(session, full, original, node, capture, prepared);
                 var held = view(session, chain);
                 if (proposed != null && held.root().equals(proposedRoot)) return retained(session, held, snapshotEpoch, sourcePosition, actual);
-                if (!held.root().equals(before.root())) throw fullUnproven(chain);
-                // Attaches and replica anchors also write the chain root. A competing commit
-                // forces a transaction retry against the original frozen view.
-                if (target.epoch() != before.state().epoch()) {
-                    var next = successor(session, held, before.state());
-                    if (!target.equals(next.state())) throw fullUnproven(chain);
-                    chains.replace(session, held.root(), next.root());
-                    held = next;
-                }
+                held = publicationView(session, held);
                 requireFreshFull(session, held, original, progressRevision, capture, MongoPipelineStateRebuilds.originalFullInputs(full));
                 var own = requireFullConsumer(held, original, capture);
                 var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
@@ -507,6 +499,30 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             }));
             requireCaptureCurrent();
             return result;
+        }
+
+        private View publicationView(ClientSession session, View held) {
+            boolean live = target.epoch() != before.state().epoch();
+            if (!held.root().equals(before.root()) && !(live && onlyWriterProgressChanged(held)))
+                throw fullUnproven(original.miningChainId());
+            if (!live) return held;
+            var next = successor(session, held, before.state());
+            chains.replace(session, held.root(), next.root());
+            return next;
+        }
+
+        // An append may advance the write fence even before a checkpoint flush. Keep all
+        // control fields frozen and use the current fence for the transactional replacement.
+        private boolean onlyWriterProgressChanged(View held) {
+            long advances = held.state().checkpointRevision() - before.state().checkpointRevision();
+            long writes = held.root().getLong("modelWriteFence") - before.root().getLong("modelWriteFence");
+            if (advances < 0 || writes <= 0 || writes < advances) return false;
+            var expected = new Document(before.root()).append("modelWriteFence", held.root().get("modelWriteFence"));
+            if (advances > 0) {
+                for (String field : List.of("checkpointRevision", "checkpoint", "checkpointAt"))
+                    expected.put(field, held.root().get(field));
+            }
+            return expected.equals(held.root());
         }
 
         private void requireCaptureCurrent() {
