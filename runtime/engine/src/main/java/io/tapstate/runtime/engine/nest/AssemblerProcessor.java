@@ -1914,6 +1914,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     // The replica's applied position is continuous. Preflight only the prefix that this
     // drain can actually consume, never carrying proof across a flush or an epoch.
+    private static final int REPLICA_AWAIT_EVENTS = 512;
+
     private int awaitChanges(NestInbound edge, Inbox inbox, Envelope first) {
         int count = 0;
         long bytes = 0;
@@ -1927,7 +1929,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (count > 0 && size > NestSnapshotBatch.MAX_BYTES - bytes) break;
             last = event;
             bytes += size;
-            if (++count == RootWrites.KEYS) break;
+            if (++count == REPLICA_AWAIT_EVENTS) break;
         }
         awaitReplica(edge, last);
         return count;

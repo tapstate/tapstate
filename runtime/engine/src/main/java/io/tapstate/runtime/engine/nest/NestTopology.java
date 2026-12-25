@@ -232,8 +232,10 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
 
     public boolean requiresMembership() {
         for (var stream : streams) {
+            var source = sources.get(stream.alias());
             if (!stream.isRoot() && (stream.relation().requiresMembership()
-                    || stream.relation().rowKey().isEmpty() && stream.arrayKey() != null)) return true;
+                    || stream.relation().rowKey().isEmpty() && stream.arrayKey() != null
+                    && (source == null || source.fields().isEmpty()))) return true;
             if (!stream.isRoot() && NestLocalKey.of(this, stream) != null) {
                 var path = stream.pathId();
                 var parent = vertexAt(path.subList(0, path.size() - 1));
@@ -242,7 +244,6 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                         || !NestJoinSplit.matchesParentKeyExactly(stream.relation().on(), parent.partitionKey())) return true;
             }
             var fields = stream.isRoot() ? assembler().partitionKey() : stream.relation().rowKey();
-            var source = sources.get(stream.alias());
             // With no discovered primary key, only the bound replica can prove row ownership.
             if (!fields.isEmpty() && source != null
                     && (source.fields().isEmpty() || !fields.containsAll(source.fields()))) return true;

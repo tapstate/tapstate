@@ -34,8 +34,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         Map<String, Map<String, Projection>> bindings, Map<String, Projection> lookupProjections)
         implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
-    private static final int KEYS_PER_QUERY = 16;
-    private static final int QUERIES_PER_HEALTH_CHECK = 16;
+    private static final int KEYS_PER_QUERY = 256;
+    private static final int QUERIES_PER_HEALTH_CHECK = Math.max(1, 256 / KEYS_PER_QUERY);
     private static final long WAIT_MILLIS = 100;
     static final long TREE_BYTES = 32L * 1024 * 1024;
     private static final long SELECTED_BYTES_PER_QUERY = 8L * 1024 * 1024;
@@ -387,8 +387,6 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 batchBytes += rowBytes;
             }
             if (!batch.isEmpty()) readBatch(batch, resolved, pages++);
-            // A multi-page read may only publish after checking the job again.
-            // Every page still checks authority and reads the control and rows together.
             if (pages > 1) stores.requireHealthy().accept(id, input.run().miningChainId());
             return resolved;
         }
