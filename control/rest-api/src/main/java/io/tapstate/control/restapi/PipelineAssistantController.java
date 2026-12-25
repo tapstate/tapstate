@@ -240,9 +240,12 @@ class PipelineAssistantController {
                     base.pipelineId(), locale)));
         }
         String output = PipelineDraftCompiler.wizardModelTarget(normalized.wizard());
-        if (output == null) return validated;
         var result = new LinkedHashMap<>(validated);
-        result.put("modelQuery", Map.of("revision", base.revision(), "nodeIds", List.of(output)));
+        if (output != null) result.put("modelQuery", Map.of("revision", base.revision(), "nodeIds", List.of(output)));
+        var fields = AssistantModelEvidence.outputFields(base.wizard(), normalized.wizard(), authorizedContext);
+        if (!fields.isEmpty() && JsonWriter.write(fields).getBytes(StandardCharsets.UTF_8).length <= 16384) {
+            result.put("outputFields", fields);
+        }
         return Map.copyOf(result);
     }
 

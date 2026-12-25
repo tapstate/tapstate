@@ -68,6 +68,26 @@ class ConversationContractTest {
                 .isTrue();
     }
 
+    @Test void fieldDifferencesRequireAuthorizedColumnsAndAnExactProjection() throws Exception {
+        var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")),
+                "orders-sync", 1, "author").wizard();
+        Map<String,Object> context = Map.of("sources", List.of(Map.of("sourceId", "orders_mysql",
+                "tables", List.of(table("customers", List.of("id"), "int", "name")))));
+        java.util.function.Function<String, PipelineDraft.Wizard> mapped = expr -> new PipelineDraft.Wizard(
+                wizard.root(), wizard.related(), List.of(new PipelineDraft.Transform("project", "map",
+                Map.of("customer", expr))), wizard.output());
+        var valid = mapped.apply("={'name': after.customer.name}");
+        assertThat(AssistantModelEvidence.outputFields(wizard, valid, context))
+                .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
+        assertThat(AssistantModelEvidence.outputFields(wizard, valid, Map.of())).isEmpty();
+        for (String uncertain : List.of("={'name': after.customer.id}", "={'phone': after.customer.phone}",
+                "={'name': before.customer.name}", "={'name': after.other.name}", "=after.customer", "={'name': 1}")) {
+            assertThat(AssistantModelEvidence.outputFields(wizard, mapped.apply(uncertain), context)).isEmpty();
+        }
+    }
+
     private static Map<String,Object> table(String name, List<String> primary, String type, String other) {
         return Map.of("name",name,"primaryKey",primary,"fields",List.of(
                 Map.of("name","id","type",type),Map.of("name",other,"type",type)));

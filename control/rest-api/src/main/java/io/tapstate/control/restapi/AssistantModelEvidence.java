@@ -1,6 +1,9 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.spi.store.PipelineDraft;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -21,8 +24,13 @@ final class AssistantModelEvidence {
     private AssistantModelEvidence() {}
 
     static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context) {
-        Map<Name,Table> inventory = new HashMap<>();
         Set<String> ambiguous = new HashSet<>();
+        var inventory = inventory(context, ambiguous);
+        return inventory != null && validJoins(wizard, context, inventory, ambiguous);
+    }
+
+    private static Map<Name,Table> inventory(Map<String,Object> context, Set<String> ambiguous) {
+        Map<Name,Table> inventory = new HashMap<>();
         Set<String> seen = new HashSet<>();
         for (var raw : list(context.get("sources"))) {
             var source = object(raw);
@@ -30,15 +38,20 @@ final class AssistantModelEvidence {
                 var table = object(element);
                 String name = text(table.get("name"));
                 if (!seen.add(name)) ambiguous.add(name);
-                var fields = new HashMap<String,String>();
+                var fields = new LinkedHashMap<String,String>();
                 for (var field : list(table.get("fields"))) {
                     var info = object(field);
                     String type = text(info.get("type")).strip().toLowerCase(java.util.Locale.ROOT);
-                    if (fields.put(text(info.get("name")), type) != null) return false;
+                    if (fields.put(text(info.get("name")), type) != null) return null;
                 }
                 inventory.put(new Name(text(source.get("sourceId")), name), new Table(list(table.get("primaryKey")), fields));
             }
         }
+        return inventory;
+    }
+
+    private static boolean validJoins(PipelineDraft.Wizard wizard, Map<String,Object> context,
+                                      Map<Name,Table> inventory, Set<String> ambiguous) {
         var root = wizard.root();
         if (root == null) return false;
         var table = inventory.get(new Name(root.sourceId(),root.table()));
@@ -70,6 +83,51 @@ final class AssistantModelEvidence {
             }
         }
         return true;
+    }
+
+    /** Evidence is optional. Never infer a field removal from a sample, a summary or a dynamic expression. */
+    static List<Map<String,Object>> outputFields(PipelineDraft.Wizard base, PipelineDraft.Wizard candidate,
+                                                 Map<String,Object> context) {
+        var catalog = inventory(context, new HashSet<>());
+        if (catalog == null) return List.of();
+        var before = directFields(base, catalog);
+        var after = directFields(candidate, catalog);
+        var rows = new ArrayList<Map<String,Object>>();
+        after.forEach((path, names) -> {
+            var row = new LinkedHashMap<String,Object>();
+            row.put("path", path);
+            if (before.containsKey(path)) row.put("before", before.get(path));
+            row.put("after", names);
+            rows.add(Map.copyOf(row));
+        });
+        return List.copyOf(rows);
+    }
+
+    private static Map<String,List<String>> directFields(PipelineDraft.Wizard wizard, Map<Name,Table> catalog) {
+        if (wizard == null || wizard.root() == null) return Map.of();
+        var fields = new LinkedHashMap<String,List<String>>();
+        for (var child : wizard.related()) {
+            var table = catalog.get(new Name(child.sourceId(), child.table()));
+            var path = child.relation().path();
+            if (table == null || table.types().isEmpty() || table.types().size() > 100
+                    || !child.relation().shape().hasPath() || path == null || path.contains(".")
+                    || !child.parentId().equals(wizard.root().id()) || !child.preTransforms().isEmpty()
+                    || wizard.related().stream().anyMatch(row -> row.parentId().equals(child.id()))) continue;
+            fields.put(path, List.copyOf(table.types().keySet()));
+        }
+        for (var step : wizard.transforms()) {
+            if ("filter".equals(step.type())) continue;
+            if (!"map".equals(step.type())) return Map.of();
+            for (var rule : step.fields().entrySet()) {
+                var path = rule.getKey();
+                if (path.contains(".")) return Map.of();
+                var current = fields.remove(path);
+                if (current == null || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
+                RowExpressions.directObjectProjection(value.substring(1), path)
+                        .filter(current::containsAll).ifPresent(names -> fields.put(path, names));
+            }
+        }
+        return fields;
     }
 
     private static boolean selected(Map<String,Object> context, String source, String table) {

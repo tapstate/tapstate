@@ -595,6 +595,24 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
+    /** Recognizes a literal object that retains named members of one nested after-image field. */
+    public static Optional<List<String>> directObjectProjection(String expr, String field) {
+        var result = VALUE.compile(expr);
+        if (result.hasError()) return Optional.empty();
+        var root = checked(result).getExpr();
+        if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return Optional.empty();
+        var keys = new LinkedHashSet<String>();
+        for (var entry : root.map().entries()) {
+            if (entry.optionalEntry() || !stringLiteral(entry.key())
+                    || entry.value().getKind() != CelExpr.ExprKind.Kind.SELECT) return Optional.empty();
+            var read = entry.value().select();
+            if (read.testOnly() || !field.equals(directAfterColumn(read.operand()))
+                    || !entry.key().constant().stringValue().equals(read.field())
+                    || !keys.add(read.field())) return Optional.empty();
+        }
+        return Optional.of(List.copyOf(keys));
+    }
+
     /** A pure read of the current image, suitable for tracking row identity. */
     public static String movedAfterColumn(String expr) {
         CelValidationResult result = VALUE.compile(expr);

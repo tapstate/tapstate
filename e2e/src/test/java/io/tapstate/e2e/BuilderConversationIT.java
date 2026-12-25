@@ -104,7 +104,14 @@ class BuilderConversationIT {
             var next = post(device, path + "/turns", submit(stale, "Keep only customer name and phone."), 202);
             var second = attempt(path, next);
             device.sourceRequest("GET", second + "/events", null, null, 200);
-            var mutation = draft(fixture, get(device, second));
+            var adjustedSnapshot = get(device, second);
+            var proposal = ((List<?>)adjustedSnapshot.get("parts")).stream().map(BuilderConversationIT::object)
+                    .filter(part -> "data-proposal".equals(part.get("type"))).findFirst().orElseThrow();
+            var fieldEvidence = (List<?>) object(proposal.get("data")).get("outputFields");
+            var customer = fieldEvidence.stream().map(BuilderConversationIT::object)
+                    .filter(row -> "customer".equals(row.get("path"))).findFirst().orElseThrow();
+            assertThat(customer).containsEntry("after", List.of("name", "phone"));
+            var mutation = draft(fixture, adjustedSnapshot);
             var current = get(device, path);
             var reviewed = review(device, path, current, mutation);
             String action = key();
