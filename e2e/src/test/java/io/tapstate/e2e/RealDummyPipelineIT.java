@@ -169,13 +169,39 @@ class RealDummyPipelineIT {
                             java.nio.file.StandardOpenOption.APPEND);
                     cli(server, storage, "metrics " + id + "\nposition " + id + "\nstop " + id + " --keep-state\nexit\n");
                     awaitState(control, id, PipelineState.STOPPED);
-                    Await.until("the real Dummy stream function to return", Duration.ofSeconds(10),
-                            () -> rows(witness, "TAIL_END").size() == 1, () -> control.logs(id));
+                    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                    System.out.printf("PIPELINE_STOPPED %s %d%n", id, System.currentTimeMillis());
                     long[] stable = acked(witness);
-                    long stoppedAt = System.nanoTime();
+                    int writesAtStop = rows(witness, "WRITE").size();
+                    var before = control.srsDetails("src_dummy", "");
+                    assertThat(before).containsEntry("logsEnabled", true).containsEntry("logState", "RUNNING");
+                    assertThat(rows(witness, "TAIL_END")).isEmpty();
+                    System.out.printf("SOURCE_STATE %s %d %s%n", id, System.currentTimeMillis(), before.get("logState"));
+
+                    disableDummySourceLog(control);
+                    var status = new java.util.concurrent.atomic.AtomicReference<String>("RUNNING");
+                    var budget = Duration.ofNanos(deadline - System.nanoTime());
+                    assertThat(budget).isPositive();
+                    try {
+                        Await.until("the real Dummy stream function to return within the original stop budget", budget, () -> {
+                            assertStoppedTarget(witness, stable, writesAtStop);
+                            var log = control.srsDetails("src_dummy", "");
+                            String state = String.valueOf(log.get("logState"));
+                            if (!state.equals(status.getAndSet(state))) {
+                                System.out.printf("SOURCE_STATE %s %d %s%n", id, System.currentTimeMillis(), state);
+                            }
+                            return rows(witness, "TAIL_END").size() == 1 && System.nanoTime() <= deadline;
+                        }, () -> "Source state: " + status.get() + ", return markers: " + rows(witness, "TAIL_END").size());
+                    } catch (AssertionError failure) {
+                        System.out.printf("ORIGINAL_STOP_BUDGET_FAILURE %s %d %s %d%n", id,
+                                System.currentTimeMillis(), status.get(), rows(witness, "TAIL_END").size());
+                        throw failure;
+                    }
+                    long returnedAt = System.nanoTime();
                     Await.until("target acknowledgements to stay unchanged after stop", Duration.ofSeconds(10), () -> {
-                        assertThat(acked(witness)).containsExactly(stable);
-                        return System.nanoTime() - stoppedAt >= Duration.ofMillis(3200).toNanos();
+                        assertStoppedTarget(witness, stable, writesAtStop);
+                        assertThat(rows(witness, "TAIL_END")).hasSize(1);
+                        return System.nanoTime() - returnedAt >= Duration.ofMillis(3200).toNanos();
                     }, () -> control.logs(id));
                     System.out.println(first);
                     assertCdc(witness, mode.equals("cdc_only") ? 0 : snapshotRows);
@@ -185,6 +211,27 @@ class RealDummyPipelineIT {
                 System.out.println("OP server log: " + server.output());
             }
         }
+    }
+
+    private static void assertStoppedTarget(Path witness, long[] stable, int writesAtStop) {
+        assertThat(acked(witness)).containsExactly(stable);
+        assertThat(rows(witness, "WRITE")).hasSize(writesAtStop);
+    }
+
+    private static void disableDummySourceLog(ControlPlane control) {
+        String path = "/api/sources/src_dummy";
+        var current = control.sourceRequest("GET", path, null, null, 200);
+        var saved = (Map<?, ?>) JsonReader.parse(current.body());
+        System.out.printf("SOURCE_DISABLE_REQUEST %d%n", System.currentTimeMillis());
+        control.sourceRequest("PUT", path, Map.of(
+                "id", saved.get("id"),
+                "connector", saved.get("connector"),
+                "mode", saved.get("mode"),
+                "tables", saved.get("tables"),
+                "config", saved.get("config"),
+                "srs", Map.of("enabled", false)),
+                current.headers().firstValue("ETag").orElseThrow(), 200);
+        System.out.printf("SOURCE_DISABLE_SAVED %d%n", System.currentTimeMillis());
     }
 
     @Test

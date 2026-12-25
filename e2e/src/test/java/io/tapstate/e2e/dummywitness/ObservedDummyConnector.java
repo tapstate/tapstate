@@ -94,7 +94,7 @@ public final class ObservedDummyConnector implements TapConnector {
                     }
                 });
             } finally {
-                append("TAIL_END");
+                append("TAIL_END\t" + System.currentTimeMillis());
             }
         });
         var write = functions.getWriteRecordFunction();
