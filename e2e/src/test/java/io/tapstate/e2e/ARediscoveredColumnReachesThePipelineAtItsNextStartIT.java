@@ -86,25 +86,7 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
 
         try (PreparedNativeStore storage = PreparedNativeStore.create();
                 ServerHandle server = InProcessServer.startPrepared(storage)) {
-            ControlPlane control = new ControlPlane(server.baseUrl());
-            storage.loginAndAwaitBusiness(control);
-            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, read(connectorJar));
-            control.apply(Map.of(
-                    "src_file.tap.yml", source(),
-                    "tgt_file.tap.yml", target(),
-                    "pipeline.tap.yml", pipeline()));
-            discover(control);
-
-            // Applied is not running: the display projection must distinguish the
-            // unstarted artifact without inventing a runtime observation.
-            assertThat(control.pipelineStatus(PIPELINE_ID))
-                    .containsEntry("displayState", "NOT_STARTED")
-                    .containsEntry("hasArtifact", true)
-                    .doesNotContainKey("observedState");
-
-            // The control: the column is nowhere yet, so its arrival below is the run's doing.
-            runOnce(control);
-            assertThat(targetHeader()).containsExactly("id", "amount");
+            ControlPlane control = startAndClearTwoColumnPipeline(storage, server);
 
             // The world moves: the table comes back from discovery carrying a column it did not have.
             writeOrders("id,amount,note\n1,12,hello\n");
@@ -115,6 +97,42 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                     .as("the next run builds its target from what the source holds now")
                     .containsExactly("id", "amount", "note");
         }
+    }
+
+    @Test
+    void clearingStateAlsoRecreatesTheTargetWhenTheColumnsStayTheSame() {
+        writeOrders("id,amount\n1,12\n");
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = InProcessServer.startPrepared(storage)) {
+            ControlPlane control = startAndClearTwoColumnPipeline(storage, server);
+            discover(control);
+
+            runOnce(control);
+            assertThat(targetHeader()).containsExactly("id", "amount");
+        }
+    }
+
+    private ControlPlane startAndClearTwoColumnPipeline(PreparedNativeStore storage, ServerHandle server) {
+        ControlPlane control = new ControlPlane(server.baseUrl());
+        storage.loginAndAwaitBusiness(control);
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID, read(connectorJar));
+        control.apply(Map.of(
+                "src_file.tap.yml", source(),
+                "tgt_file.tap.yml", target(),
+                "pipeline.tap.yml", pipeline()));
+        discover(control);
+
+        // Applied is not running: the display projection must distinguish the
+        // unstarted artifact without inventing a runtime observation.
+        assertThat(control.pipelineStatus(PIPELINE_ID))
+                .containsEntry("displayState", "NOT_STARTED")
+                .containsEntry("hasArtifact", true)
+                .doesNotContainKey("observedState");
+
+        // The control: the column is nowhere yet, so its arrival below is the run's doing.
+        runOnce(control);
+        assertThat(targetHeader()).containsExactly("id", "amount");
+        return control;
     }
 
     /** Runs the pipeline once over a target that was not there, so the file read after it is this run's. */

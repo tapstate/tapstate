@@ -399,6 +399,53 @@ class SrsSnapshotPreparationTest {
         assertThat(f.sourceReads).isOne(); assertThat(f.closedSessions).isOne();
     }
 
+    @Test void shutdownDuringFreshFullTailOpeningClosesThePreparedLoadBeforeAnyHandoff() throws Exception {
+        var f = new Fixture();
+        var delivered = new AtomicBoolean();
+        try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember());
+                var worker = Executors.newSingleThreadExecutor()) {
+            assertThatThrownBy(() -> unit.beginSnapshot(RUN, config(), 2, owner -> new Port(f, owner),
+                    CaptureHandoff.of(row -> delivered.set(true)), () -> {}, freshFull(f), java.time.Instant.EPOCH,
+                    receipt -> {
+                        assertThat(receipt.progress().snapshot()).isEqualTo(f.pinned);
+                        CompletableFuture.runAsync(unit::close, worker).orTimeout(3, TimeUnit.SECONDS).join();
+                        assertThat(f.closedSessions).isOne();
+                    })).isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
+            assertThat(delivered).isFalse();
+            assertThat(f.closedSessions).isOne();
+            assertThat(registered(unit)).isEmpty();
+        }
+    }
+
+    private static SrsFreshFullPreparation freshFull(Fixture f) {
+        var references = new TreeMap<String, SrsModelKey>();
+        var prior = new TreeMap<String, SrsTableCheckpoint>();
+        for (String name : config().streams()) {
+            var key = new SrsModelKey("chain", name, "cache", 2, 0);
+            references.put(name, key);
+            f.exactModels.put(key, new SrsModel(key, SrsRingbuffer.ringName("chain", name), table(name), 0));
+            prior.put(name, new SrsTableCheckpoint(model(name, 2).key(), 0));
+        }
+        var checkpoint = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(new SourceOrder(1, 1), "old-cut"), prior);
+        var tables = references.keySet();
+        var original = new SrsChainState("chain", "capture", null, 2, tables, tables, 1, checkpoint, java.time.Instant.EPOCH, 1, 4);
+        return new SrsFreshFullPreparation() {
+            @Override public SrsChainState originalChain() { return original; }
+            @Override public SrsFreshFullReceipt publish(long epoch, String cut, Map<String, SourceTable> actual,
+                    java.time.Instant at) {
+                var origin = new SrsFreshFullOrigin("full", SCOPE, "preparation", "a".repeat(64), RUN.sourceId());
+                var chain = new SrsChainState("chain", "capture", null, epoch, tables, tables, 1, checkpoint,
+                        java.time.Instant.EPOCH, 1, 4, new SourceResumeOverride(cut, 1, at),
+                        new SrsFreshFull(origin, epoch, references));
+                f.pinned = new SrsSnapshotPin(epoch, cut, references);
+                var cursor = f.progress(f.pinned, List.of()).cursor();
+                return new SrsFreshFullReceipt(chain, new SrsConsumerProgress(RUN.context(), RUN.membershipRevision(),
+                        f.original.revision() + 1, cursor, f.pinned, null, cursor.perTableSeq()));
+            }
+        };
+    }
+
     @Test void losingAuthorityAfterSnapshotRegistrationReleasesTheUnreturnedRun() throws Exception {
         var f = new Fixture(); f.nativeRings = true; var unitRef = new java.util.concurrent.atomic.AtomicReference<NativeSrsCaptureRunUnit>();
         try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(),new SrsStores(f,f,f,f),unusedMember())) {

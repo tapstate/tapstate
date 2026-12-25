@@ -334,7 +334,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 null, java.time.Instant.EPOCH, ignored -> {}, Objects.requireNonNull(retained, "retained"));
     }
 
-    public synchronized CaptureRun beginSnapshot(SrsConsumerRun run,CaptureConfig config,long firstSnapshotEpoch,
+    public CaptureRun beginSnapshot(SrsConsumerRun run,CaptureConfig config,long firstSnapshotEpoch,
             Function<SrsSnapshotPreparation,CapturePort> ports,CaptureHandoff handoff,Runnable requireActive,
             SrsFreshFullPreparation freshFull, java.time.Instant preparedAt, java.util.function.Consumer<SrsFreshFullReceipt> beforeRows) {
         return beginSnapshot(run, config, firstSnapshotEpoch, ports, handoff, requireActive, freshFull, preparedAt, beforeRows, null);
@@ -349,20 +349,38 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         Runnable fixed = guard(requireActive); fixed.run();
         var rings = new TreeMap<String,String>();
         for (String table : config.streams()) rings.put(table,SrsRingbuffer.ringName(run.miningChainId(),table));
-        var preparation = new SrsSnapshotPreparation(views,run,rings,firstSnapshotEpoch,fixed,freshFull,preparedAt,retained);
-        SnapshotPhase.Load load = null; CaptureRun provisional = null;
+        SrsSnapshotPreparation preparation;
+        synchronized (this) {
+            preparation = new SrsSnapshotPreparation(views, run, rings, firstSnapshotEpoch, fixed, freshFull, preparedAt, retained);
+        }
+        SnapshotPhase.Load load = null;
+        CaptureRun provisional = null;
         try {
-            load = SnapshotPhase.openPrepared(Objects.requireNonNull(ports.apply(preparation),"prepared snapshot port"),config,preparation,session -> retainSession(session,requireActive));
-            // Source preparation may run on a callback thread; only this caller may reenter tail startup.
-            if (freshFull != null) { fixed.run(); Objects.requireNonNull(beforeRows, "beforeRows").accept(preparation.freshFullReceipt()); }
-            fixed.run(); var health = new CaptureHealth();
+            var health = new CaptureHealth();
             CaptureHandoff guarded = new CaptureHandoff() {
                 @Override public void accept(io.tapstate.core.event.Envelope row) { fixed.run(); handoff.accept(row); }
                 @Override public void loaded(String table) { fixed.run(); handoff.loaded(table); }
             };
-            var background = new BackgroundLoad(load,guarded,Optional::empty,health,"tapstate-native-load-"+run.sourceId());
-            var result = new CaptureRun(Optional.of(new MiningChainId(run.miningChainId())),false,Optional.empty(),health,background);
-            provisional = result; register(result,requireActive); fixed.run(); background.start(); return result;
+            BackgroundLoad background;
+            synchronized (this) {
+                fixed.run();
+                load = SnapshotPhase.openPrepared(Objects.requireNonNull(ports.apply(preparation), "prepared snapshot port"),
+                        config, preparation, session -> retainSession(session, requireActive));
+                background = new BackgroundLoad(load, guarded, Optional::empty, health, "tapstate-native-load-" + run.sourceId());
+                provisional = new CaptureRun(Optional.of(new MiningChainId(run.miningChainId())), false, Optional.empty(), health, background);
+                register(provisional, requireActive);
+            }
+            // Jet opens the replacement tail on another thread that needs this monitor.
+            // Keep the load visible to shutdown, but deliver no rows until the tail is ready.
+            if (freshFull != null) {
+                fixed.run();
+                Objects.requireNonNull(beforeRows, "beforeRows").accept(preparation.freshFullReceipt());
+            }
+            synchronized (this) {
+                fixed.run();
+                background.start();
+                return provisional;
+            }
         } catch (RuntimeException | Error failure) {
             preparation.close();
             if (provisional != null) { var abandoned = provisional; closeAfter(failure,() -> stopSnapshot(abandoned)); }
