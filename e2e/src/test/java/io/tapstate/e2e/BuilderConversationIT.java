@@ -298,6 +298,23 @@ class BuilderConversationIT {
         assertThat(provider.requests().getLast()).contains("effectiveRequirements", "Use the selected customer table.",
                 "\\\"references\\\":", "orders_src", "customers").doesNotContain("alternate", "\\\"workingWizard\\\":");
 
+        var eventHead = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String eventPath = collection + "/" + eventHead.get("id");
+        provider.appendEventsNext();
+        var append = submit(eventHead, "Append each event to the destination as it arrives.");
+        append.put("references", List.of(Map.of("sourceId", "alternate", "table", "events")));
+        var submitted = post(author, eventPath + "/turns", append, 202);
+        String eventAttempt = attempt(eventPath, submitted);
+        assertThat(device.sourceRequest("GET", eventAttempt + "/events", null, null, 200).body())
+                .contains("data-proposal");
+        var part = ((List<?>) get(device, eventAttempt).get("parts")).stream().map(BuilderConversationIT::object)
+                .filter(row -> "data-proposal".equals(row.get("type"))).findFirst().orElseThrow();
+        var view = object(object(part.get("data")).get("candidateWizard"));
+        assertThat(view).containsEntry("destinationWriteMode", "append");
+        assertThat(object(view.get("root"))).containsEntry("keys", List.of());
+        review(device, eventPath, get(device, eventPath), BuilderFixtureWizard.candidate(original, view));
+        assertThat(author.pipelineDraft(pipeline)).hasValue(original);
+
         fixture.addOtherInputs();
         var fresh = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
         String many = collection + "/" + fresh.get("id");

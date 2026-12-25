@@ -34,6 +34,8 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
     private final AtomicInteger failure = new AtomicInteger();
     private final AtomicBoolean invalidInput = new AtomicBoolean();
     private final AtomicBoolean invalidJoin = new AtomicBoolean();
+    private final AtomicBoolean appendEvents = new AtomicBoolean();
+    public void appendEventsNext() { appendEvents.set(true); }
     public void invalidJoinNext() { invalidJoin.set(true); }
 
     public void unknownTableNext() { invalidInput.set(true); }
@@ -100,6 +102,13 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
                         root.put("table", "not-in-the-discovered-schema");
                         candidate.put("root", root);
                     }
+                    if (appendEvents.getAndSet(false)) {
+                        candidate.put("root", Map.of("nodeId", "root", "source", "alternate", "table", "events",
+                                "keys", List.of(), "primaryKey", "", "columns", List.of(), "transforms", List.of()));
+                        candidate.put("relations", List.of());
+                        candidate.put("transforms", List.of());
+                        candidate.put("destinationWriteMode", "append");
+                    }
                     if (invalidJoin.getAndSet(false)) {
                         var relations = (List<?>) candidate.get("relations");
                         var customer = new java.util.LinkedHashMap<String, Object>();
@@ -139,6 +148,7 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
         answer.set(null);
         invalidInput.set(false);
         invalidJoin.set(false);
+        appendEvents.set(false);
         calls.set(0);
         failure.set(0);
         requests.clear();

@@ -111,6 +111,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
             sql.execute("CREATE DATABASE alternate");
             sql.execute("CREATE TABLE alternate.customers LIKE builder_fixture.customers");
             sql.execute("CREATE TABLE alternate.orders LIKE builder_fixture.orders");
+            sql.execute("CREATE TABLE alternate.events (event_type VARCHAR(32), payload VARCHAR(80))");
         }
         var settings = Map.<String,Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
                 "database", "alternate", "username", mysql.getUsername(), "password", mysql.getPassword());
@@ -120,7 +121,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
                 id: alternate
                 connector: mysql
                 mode: cdc
-                tables: [ orders, customers ]
+                tables: [ orders, customers, events ]
                 config: %s
                 """.formatted(JsonWriter.write(settings))));
         control.discoverSchema("alternate", "mysql", settings);

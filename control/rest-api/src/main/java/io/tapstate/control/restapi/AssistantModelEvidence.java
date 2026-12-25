@@ -110,7 +110,10 @@ final class AssistantModelEvidence {
         var table = inventory.get(new Name(root.sourceId(),root.table()));
         if (table == null) return false;
         table = table.processed(root.preTransforms());
-        if (!table.key(root.key())) return false;
+        // Appending a single row needs no match identity. Never invent one for a keyless source.
+        boolean keylessAppend = root.key().isEmpty() && wizard.related().isEmpty()
+                && wizard.output() != null && "append".equals(wizard.output().config().get("writeMode"));
+        if (!keylessAppend && !table.key(root.key())) return false;
         if (ambiguous.contains(root.table()) && !selected(context,root.sourceId(),root.table())) return false;
         Map<String,Table> nodes = new HashMap<>();
         nodes.put(root.id(),table);

@@ -949,6 +949,70 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @Test
+    void receiptSettlementAtQuotaCapacityChargesItsEnvelopeOnceAndKeepsOlderAttemptMetadata() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var scope = new AiConversationStore.Scope("local", "owner", "orders");
+            long allowance = 1024 * 1024;
+            long accountLimit = 256L << 20;
+            String key = "s".repeat(128);
+            String receipt = "{\"digest\":\"" + "0".repeat(64) + "\",\"result\":{\"state\":\"cancelled\"}}";
+            String previous = "{\"dependencies\":[\"" + "old-table-".repeat(20_000) + "\"]}";
+            String metadata = "{\"state\":\"cancelled\",\"dependencies\":[\"" + "current-table-".repeat(15_000) + "\"]}";
+            String terminal = "{\"type\":\"finish\",\"state\":\"cancelled\"}";
+            long receiptCharge = 512L + key.length() + receipt.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            long metadataBytes = metadata.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            long terminalBytes = terminal.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            String emitted = "x".repeat((int) (allowance - metadataBytes - terminalBytes - receiptCharge - 1));
+            long retained = emitted.length() + metadataBytes + terminalBytes;
+            store.create(scope, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "create", 1, 1, "running"));
+                tx.save("chat", new AiConversationStore.Attempt("old", "1", 0, previous));
+                tx.reserve("chat", 0, previous.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+                tx.reserve("chat", 1, allowance);
+                tx.save("chat", new AiConversationStore.Attempt("turn", "1", Long.MAX_VALUE, "active"));
+                tx.append("chat", new AiConversationStore.Part("turn", "1", 1, emitted));
+                return true;
+            });
+            long used = SystemCollections.AI_USAGE_LIMITS.on(database).find().first().getLong("bytes");
+            store.write(scope, () -> {}, tx -> { tx.reserve("chat", 0, accountLimit - used); return true; });
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().into(new java.util.ArrayList<>()))
+                    .hasSize(2).allSatisfy(row -> assertThat(row.getLong("bytes")).isEqualTo(accountLimit));
+            store.write(scope, () -> {}, tx -> {
+                tx.append("chat", new AiConversationStore.Part("turn", "1", 2, terminal));
+                tx.save("chat", new AiConversationStore.Attempt("turn", "1", 0, metadata));
+                tx.reserve("chat", -1, retained - allowance);
+                tx.record("chat", key, receipt);
+                return true;
+            });
+            long settled = accountLimit - allowance + retained + receiptCharge;
+            assertThat(settled).isEqualTo(accountLimit - 1);
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().into(new java.util.ArrayList<>()))
+                    .hasSize(2).allSatisfy(row -> {
+                        assertThat(row.getLong("bytes")).isEqualTo(settled);
+                        assertThat(row.getInteger("active")).isZero();
+                    });
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find().first().getLong("bytes")).isEqualTo(settled);
+            store.write(scope, () -> {}, tx -> {
+                assertThat(tx.receipt("chat", key)).contains(receipt);
+                assertThat(tx.attempt("chat", "old", "1").orElseThrow().data()).isEqualTo(previous);
+                assertThat(tx.attempt("chat", "turn", "1").orElseThrow().data()).isEqualTo(metadata);
+                assertThat(tx.parts("chat", "turn", "1", 1, 2, 1).getFirst().data()).isEqualTo(terminal);
+                return true;
+            });
+            assertThatThrownBy(() -> store.write(scope, () -> {}, tx -> {
+                tx.record("chat", "r".repeat(128), receipt);
+                return true;
+            })).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.STORE_QUOTA_EXCEEDED));
+            assertThat(SystemCollections.AI_ACTIONS.on(database).countDocuments()).isOne();
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().into(new java.util.ArrayList<>()))
+                    .hasSize(2).allSatisfy(row -> assertThat(row.getLong("bytes")).isEqualTo(settled));
+        });
+    }
+
+    @Test
     void expiredAttemptIsSettledOnceAndDeletedPartsAreReclaimedByBoundedBatches() {
         withConfiguration((domain, database) -> {
             var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);

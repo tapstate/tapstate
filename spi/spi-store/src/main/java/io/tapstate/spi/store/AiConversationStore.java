@@ -41,6 +41,11 @@ public interface AiConversationStore {
         Optional<String> receipt(String conversation, String key);
     }
 
+    /** Full quota charge for an action receipt, including its bounded storage envelope. */
+    static long receiptBytes(String key, String receipt) {
+        return 512L + key.length() + receipt.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
     interface Write extends Read {
         void create(Header header);
         void update(Header header, long previousVersion);
@@ -49,6 +54,7 @@ public interface AiConversationStore {
         void select(String conversation, Turn turn);
         void save(String conversation, Attempt attempt);
         void append(String conversation, Part part);
+        /** Persist and charge the receipt once; callers must not reserve its bytes separately. */
         void record(String conversation, String key, String receipt);
         void reserve(String conversation, int attempts, long bytes);
         PipelineDraftMutation replaceDraft(PipelineDraft draft);

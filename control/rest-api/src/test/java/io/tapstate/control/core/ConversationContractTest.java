@@ -129,7 +129,7 @@ class ConversationContractTest {
             long reserved = fixture.used;
             assertThat(fixture.receipts).hasSize(1);
             assertThat(reserved).isEqualTo(ConversationTurns.ALLOWANCE
-                    + ConversationTurns.bytes(fixture.receipts.get("retry")));
+                    + 512 + "retry".length() + ConversationTurns.bytes(fixture.receipts.get("retry")));
             assertThat(turns.action("c", "t", action, true).dispatch()).isFalse();
             assertThat(fixture.used).isEqualTo(reserved);
             fixture.header = ConversationTurns.terminate(fixture.scoped, fixture.db, fixture.header,
@@ -144,6 +144,42 @@ class ConversationContractTest {
             assertThat(fixture.scoped.head(fixture.header).generation().state()).isEqualTo("failed");
             assertThat(fixture.attempts).hasSize(2);
         }
+    }
+
+    @Test void stopAtTheAttemptBudgetChargesOneReceiptAndPreservesPreviouslyRetainedBytes() {
+        var fixture = new QuotaFixture();
+        long low = 0;
+        long high = ConversationTurns.ALLOWANCE;
+        while (low < high) {
+            long middle = (low + high + 1) / 2;
+            var run = new Run(fixture.basis, "running", 4, Set.of(), "answer", null, middle);
+            try { ConversationTurns.checkBudget(fixture.scoped, "c", "t", "1", run); low = middle; }
+            catch (TapstateException limit) { high = middle - 1; }
+        }
+        var run = new Run(fixture.basis, "running", 4, Set.of(), "answer", null, low);
+        long previousRetained = 123_456;
+        fixture.used = previousRetained + ConversationTurns.ALLOWANCE;
+        fixture.limit = fixture.used;
+        fixture.active = 1;
+        fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                fixture.path, new Generation("t", "1", "running"), Set.of(), previousRetained)));
+        fixture.attempts.put("t/1", new Attempt("t", "1", ConversationTurns.deadline(), access.encode(run)));
+        String key = "s".repeat(128);
+        var request = new ConversationTurns.Action(key, "1", 2);
+        var stopped = new ConversationTurns(fixture.scoped).action("c", "t", request, false);
+        assertThat(stopped.result().state()).isEqualTo("cancelled");
+        assertThat(fixture.active).isZero();
+        String receipt = fixture.receipts.get(key);
+        long retainedAttempt = run.bytes() + ConversationTurns.bytes(fixture.attempts.get("t/1").data())
+                + ConversationTurns.bytes(fixture.parts.getLast().data());
+        long receiptPayload = ConversationTurns.bytes(receipt);
+        assertThat(fixture.used).isEqualTo(previousRetained + retainedAttempt + receiptPayload + 512 + key.length())
+                .isLessThanOrEqualTo(fixture.limit);
+        assertThat(fixture.scoped.head(fixture.header).bytes()).isEqualTo(previousRetained + retainedAttempt + receiptPayload);
+        long settled = fixture.used;
+        assertThat(new ConversationTurns(fixture.scoped).action("c", "t", request, false).dispatch()).isFalse();
+        assertThat(fixture.used).isEqualTo(settled);
+        assertThat(fixture.parts).hasSize(1);
     }
 
     @Test void oversizedWorkerMetadataFailsWithoutCallingTheProviderOrStrandingTheAttempt() throws Exception {
@@ -217,7 +253,22 @@ class ConversationContractTest {
                     Set.of(), "answer", null, 80))));
             when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
                 java.util.function.Function<Write,?> write = call.getArgument(2);
-                return write.apply(db);
+                Header previousHeader = header;
+                long previousUsed = used;
+                int previousActive = active;
+                var previousAttempts = new java.util.HashMap<>(attempts);
+                var previousTurns = new java.util.HashMap<>(turns);
+                var previousReceipts = new java.util.HashMap<>(receipts);
+                var previousParts = new java.util.ArrayList<>(parts);
+                try { return write.apply(db); }
+                catch (RuntimeException failure) {
+                    header = previousHeader; used = previousUsed; active = previousActive;
+                    attempts.clear(); attempts.putAll(previousAttempts);
+                    turns.clear(); turns.putAll(previousTurns);
+                    receipts.clear(); receipts.putAll(previousReceipts);
+                    parts.clear(); parts.addAll(previousParts);
+                    throw failure;
+                }
             });
             when(db.header("c")).thenAnswer(call -> Optional.of(header));
             when(db.attempt(eq("c"), anyString(), anyString())).thenAnswer(call ->
@@ -230,8 +281,13 @@ class ConversationContractTest {
             doAnswer(call -> { Turn t = call.getArgument(1); turns.put(t.clientKey(), t); return null; })
                     .when(db).append(eq("c"), any(Turn.class));
             doAnswer(call -> { parts.add(call.getArgument(1)); return null; }).when(db).append(eq("c"), any(Part.class));
-            doAnswer(call -> { receipts.put(call.getArgument(1), call.getArgument(2)); return null; })
-                    .when(db).record(eq("c"), anyString(), anyString());
+            doAnswer(call -> {
+                String key = call.getArgument(1);
+                String receipt = call.getArgument(2);
+                db.reserve("c", 0, AiConversationStore.receiptBytes(key, receipt));
+                receipts.put(key, receipt);
+                return null;
+            }).when(db).record(eq("c"), anyString(), anyString());
             doAnswer(call -> {
                 long delta = call.getArgument(2);
                 if (used + delta > limit) throw AiProviderService.error(ControlError.STORAGE_QUOTA_EXCEEDED);

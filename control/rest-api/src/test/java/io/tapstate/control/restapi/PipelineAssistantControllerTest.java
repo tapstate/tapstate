@@ -53,6 +53,18 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.*;
 
 class PipelineAssistantControllerTest {
+    @Test void keylessInputCanAppendButCannotInventAnUpsertKey() {
+        var context = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "src", "tables", List.of(
+                Map.of("name", "events", "primaryKey", List.of(), "fields", List.of(Map.of("name", "type", "type", "text")))))));
+        var root = new PipelineDraft.Root("root", "src", "events", List.of(), List.of());
+        var append = new PipelineDraft.Output("source", Map.of("writeMode", "append"));
+        var upsert = new PipelineDraft.Output("source", Map.of("writeMode", "upsert"));
+        var invented = new PipelineDraft.Root("root", "src", "events", List.of("type"), List.of());
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root, List.of(), List.of(), append), context)).isTrue();
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root, List.of(), List.of(), upsert), context)).isFalse();
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(invented, List.of(), List.of(), append), context)).isFalse();
+    }
+
     @Test void durableValidatedCandidateExposesOnlyTheAuthoritativeModelQueryIdentity() {
         var base = draft();
         var service = org.mockito.Mockito.mock(PipelineDraftService.class);

@@ -211,7 +211,6 @@ public final class ConversationTurns {
             // manufacture unbounded action records for a transition that never happened.
             if (retry || gen.active()) {
                 String receipt = access.encode(new Receipt(digest, result));
-                db.reserve(id, 0, bytes(receipt));
                 db.record(id, key, receipt);
                 var recorded = access.head(h);
                 db.update(new Header(h.id(), h.createKey(), h.version(), h.activity(), access.encode(
@@ -233,7 +232,7 @@ public final class ConversationTurns {
         var terminal = Map.of("type", "finish", "state", "interrupted",
                 "code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
         var receipt = new Receipt("0".repeat(64), new Accepted(id, turn, attempt, "cancelled", Long.MAX_VALUE));
-        long upper = run.bytes() + bytes(a.encode(upperRun)) + bytes(a.encode(terminal)) + bytes(a.encode(receipt));
+        long upper = run.bytes() + bytes(a.encode(upperRun)) + bytes(a.encode(terminal)) + receiptBytes("x".repeat(128), a.encode(receipt));
         if (upper > ALLOWANCE) throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
     }
 

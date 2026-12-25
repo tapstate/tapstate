@@ -438,7 +438,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                     .map(d -> readPayload(d, "action/" + conversation + "/" + key));
         }
         @Override public void record(String conversation, String key, String receipt) {
-            reserve(conversation, 0, 512L + receipt.getBytes(StandardCharsets.UTF_8).length + key.length());
+            reserve(conversation, 0, AiConversationStore.receiptBytes(key, receipt));
             table(AI_ACTIONS).insertOne(session, payload(child(conversation).append("actionKey", key),
                     "action/" + conversation + "/" + key, receipt));
         }
