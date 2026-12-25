@@ -47,6 +47,10 @@ runs:
         DIGEST: ${{ steps.jdk.outputs.digest }}
       run: |
         set -euo pipefail
+        if [[ -f "$ARCHIVE" ]] && ! printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -; then
+          echo "::warning::Cached JDK archive failed checksum verification; downloading a fresh copy"
+          rm -f "$ARCHIVE"
+        fi
         if [[ ! -f "$ARCHIVE" ]]; then
           echo "Downloading ${ARCHIVE##*/} from the pinned Temurin release"
           curl -fsSL --retry 3 --proto '=https' -o "$ARCHIVE" \
