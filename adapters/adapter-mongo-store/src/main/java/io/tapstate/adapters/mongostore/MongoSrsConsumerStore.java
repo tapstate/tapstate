@@ -85,6 +85,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     private static final String MEMBERSHIP_REVISION = "membershipRevision";
     private static final String PROGRESS_REVISION = "progressRevision";
     private static final String EPOCH_FIELD = "epoch";
+    private static final String CACHE_INCARNATION_PATH = "_id.cacheIncarnation";
     private static final int CONTROL_SNAPSHOT_RELATIONS = 128;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
@@ -284,7 +285,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         String chain=held.state().miningChainId();long epoch=held.state().epoch();
         var heads=new HashMap<String,Long>();
         for(var head:contexts.heads(held.root())) {
-            long captureEpoch=head.get("contextId",Document.class).get("captureContext",Document.class).getLong("epoch");
+            long captureEpoch=head.get("contextId",Document.class).get("captureContext",Document.class).getLong(EPOCH_FIELD);
             if(captureEpoch>epoch)throw unavailable(chain);
             heads.put(head.getString("table"),captureEpoch);
         }
@@ -361,10 +362,10 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 || !state.servingTables().equals(state.requestedTables())
                 || !state.servingTables().equals(live.servingTables())
                 || SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session,
-                        new Document("_id.cacheIncarnation", scope.cacheIncarnation())
+                        new Document(CACHE_INCARNATION_PATH, scope.cacheIncarnation())
                                 .append("_id.captureBinding", state.captureId())).limit(1).first() != null)
             throw fullUnproven(chain);
-        var root = new Document(held.root()).append("epoch", state.epoch() + 1);
+        var root = new Document(held.root()).append(EPOCH_FIELD, state.epoch() + 1);
         return new View(root, chains.state(session, root), held.members(), held.cursors(), held.membershipRows(), held.cursorRows());
     }
 
@@ -451,54 +452,59 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             if (fixedPosition == null) { fixedPosition = sourcePosition; fixedTables = actual; fixedAt = at; }
             else if (!fixedPosition.equals(sourcePosition) || !fixedTables.equals(actual)) throw fullUnproven(chain);
             requireCaptureCurrent();
-            var result = changingTheConsumer(() -> checkpointTransaction(original.scope().pipelineId(), session -> {
-                proveFreshFull(session, full, original, node, capture, prepared);
-                var held = view(session, chain);
-                if (proposed != null && held.root().equals(proposedRoot)) return retained(session, held, snapshotEpoch, sourcePosition, actual);
-                held = publicationView(session, held);
-                requireFreshFull(session, held, original, progressRevision, capture, MongoPipelineStateRebuilds.originalFullInputs(full));
-                var own = requireFullConsumer(held, original, capture);
-                var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
-                var proposals = new java.util.TreeMap<String, SrsModel>();
-                var references = new java.util.TreeMap<String, SrsModelKey>();
-                var floors = new java.util.TreeMap<String, Long>();
-                for (var entry : new java.util.TreeMap<>(actual).entrySet()) {
-                    String table = entry.getKey();
-                    var previous = models.requireSnapshotReference(session, held.state().checkpoint().tables().get(table).model());
-                    var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database).find(session,
-                            new Document("_id", MongoSrsLogStore.boundsId(previous.ringName()))).first();
-                    if (bounds == null || bounds.getLong("largestSequence") >= Long.MAX_VALUE - 1) throw fullUnproven(chain);
-                    long largest = bounds.getLong("largestSequence");
-                    var key = new SrsModelKey(chain, table, scope.cacheIncarnation(), snapshotEpoch, 0);
-                    proposals.put(table, new SrsModel(key, previous.ringName(), entry.getValue(), largest + 1));
-                    references.put(table, key); floors.put(table, largest);
-                }
-                var pending = new SrsFreshFull(full.origin(original.sourceId()), snapshotEpoch, references);
-                var request = MongoSrsSourceRequests.stored(new SourceResumeOverride(sourcePosition, snapshotEpoch - 1, fixedAt), pending);
-                // Each publication reloads the root in this same session, preserving the earlier table's head.
-                for (var proposal : proposals.values()) {
-                    models.publishInSession(session, proposal, capture); requireActive.run();
-                }
-                var snapshot = new SrsSnapshotPin(snapshotEpoch, sourcePosition, references);
-                var offset = new ConsumerOffset(original.context().key().consumerId(), floors, null, List.of(),
-                        sourcePosition, snapshotEpoch, Map.of(), io.tapstate.spi.store.ConsumerProgressKind.SRS);
-                var cursor = records.cursor(own.member(), offset, progressRevision + 1, snapshot, null, floors);
-                if (SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database).replaceOne(session,
-                        new Document("_id", records.id(original.context().key())).append(MEMBERSHIP_REVISION, original.membershipRevision())
-                                .append(PROGRESS_REVISION, progressRevision), cursor).getMatchedCount() != 1) throw fullUnproven(chain);
-                var latest = chains.requireRoot(session, chain);
-                var replacement = new Document(latest).append("resumeOverride", request)
-                        .append("servingTables", actual.keySet().stream().sorted().toList());
-                chains.replace(session, latest, replacement);
-                proveFreshFull(session, full, original, node, capture, prepared);
-                var candidate = new SrsFreshFullReceipt(chains.state(session, replacement), new SrsConsumerProgress(original.context(),
-                        original.membershipRevision(), progressRevision + 1, offset, snapshot, null, floors));
-                // A candidate is never a commit receipt: a retry must prove its exact durable root and cursor.
-                proposed = candidate; proposedRoot = new Document(replacement);
-                return candidate;
-            }));
+            var result = changingTheConsumer(() -> checkpointTransaction(original.scope().pipelineId(),
+                    session -> publishInSession(session, snapshotEpoch, sourcePosition, actual)));
             requireCaptureCurrent();
             return result;
+        }
+
+        private SrsFreshFullReceipt publishInSession(ClientSession session, long snapshotEpoch,
+                String sourcePosition, Map<String, SourceTable> actual) {
+            String chain = original.miningChainId();
+            proveFreshFull(session, full, original, node, capture, prepared);
+            var held = view(session, chain);
+            if (proposed != null && held.root().equals(proposedRoot)) return retained(session, held, snapshotEpoch, sourcePosition, actual);
+            held = publicationView(session, held);
+            requireFreshFull(session, held, original, progressRevision, capture, MongoPipelineStateRebuilds.originalFullInputs(full));
+            var own = requireFullConsumer(held, original, capture);
+            var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
+            var proposals = new java.util.TreeMap<String, SrsModel>();
+            var references = new java.util.TreeMap<String, SrsModelKey>();
+            var floors = new java.util.TreeMap<String, Long>();
+            for (var entry : new java.util.TreeMap<>(actual).entrySet()) {
+                String table = entry.getKey();
+                var previous = models.requireSnapshotReference(session, held.state().checkpoint().tables().get(table).model());
+                var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database).find(session,
+                        new Document("_id", MongoSrsLogStore.boundsId(previous.ringName()))).first();
+                if (bounds == null || bounds.getLong("largestSequence") >= Long.MAX_VALUE - 1) throw fullUnproven(chain);
+                long largest = bounds.getLong("largestSequence");
+                var key = new SrsModelKey(chain, table, scope.cacheIncarnation(), snapshotEpoch, 0);
+                proposals.put(table, new SrsModel(key, previous.ringName(), entry.getValue(), largest + 1));
+                references.put(table, key); floors.put(table, largest);
+            }
+            var pending = new SrsFreshFull(full.origin(original.sourceId()), snapshotEpoch, references);
+            var request = MongoSrsSourceRequests.stored(new SourceResumeOverride(sourcePosition, snapshotEpoch - 1, fixedAt), pending);
+            // Each publication reloads the root in this same session, preserving the earlier table's head.
+            for (var proposal : proposals.values()) {
+                models.publishInSession(session, proposal, capture); requireActive.run();
+            }
+            var snapshot = new SrsSnapshotPin(snapshotEpoch, sourcePosition, references);
+            var offset = new ConsumerOffset(original.context().key().consumerId(), floors, null, List.of(),
+                    sourcePosition, snapshotEpoch, Map.of(), io.tapstate.spi.store.ConsumerProgressKind.SRS);
+            var cursor = records.cursor(own.member(), offset, progressRevision + 1, snapshot, null, floors);
+            if (SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database).replaceOne(session,
+                    new Document("_id", records.id(original.context().key())).append(MEMBERSHIP_REVISION, original.membershipRevision())
+                            .append(PROGRESS_REVISION, progressRevision), cursor).getMatchedCount() != 1) throw fullUnproven(chain);
+            var latest = chains.requireRoot(session, chain);
+            var replacement = new Document(latest).append("resumeOverride", request)
+                    .append("servingTables", actual.keySet().stream().sorted().toList());
+            chains.replace(session, latest, replacement);
+            proveFreshFull(session, full, original, node, capture, prepared);
+            var candidate = new SrsFreshFullReceipt(chains.state(session, replacement), new SrsConsumerProgress(original.context(),
+                    original.membershipRevision(), progressRevision + 1, offset, snapshot, null, floors));
+            // A candidate is never a commit receipt: a retry must prove its exact durable root and cursor.
+            proposed = candidate; proposedRoot = new Document(replacement);
+            return candidate;
         }
 
         private View publicationView(ClientSession session, View held) {
@@ -633,7 +639,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     private Set<String> candidateChainsForPipeline(ClientSession session, String pipelineId) {
         var names = new java.util.TreeSet<String>();
         for (var row : SystemCollections.SRS_CONSUMERS.on(database).find(session,
-                new Document("pipelineId", pipelineId).append("_id.cacheIncarnation", scope.cacheIncarnation()))) {
+                new Document("pipelineId", pipelineId).append(CACHE_INCARNATION_PATH, scope.cacheIncarnation()))) {
             names.add(records.membership(row).context().key().miningChainId());
         }
         // A missing scoped relation cannot hide a quarantined root's complete control receipt.
@@ -1347,7 +1353,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             var cursor = records.initial(candidate.key(), member.tables());
             SystemCollections.SRS_CONSUMERS.on(database).insertOne(session, records.membership(member));
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database).insertOne(session, records.cursor(member, cursor, 0));
-            var next = new Document(root).append("epoch", floor).append("consumerCount", 1L).append("consumerRevision", 1L)
+            var next = new Document(root).append(EPOCH_FIELD, floor).append("consumerCount", 1L).append("consumerRevision", 1L)
                     .append("resumeOverride", MongoResumeOverrides.stored(request));
             chains.replace(session, root, next);
             return Optional.of(member);
@@ -1394,7 +1400,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                     && capture.equals(WorkloadClaimDocuments.readCapture(own.root().get("captureFence", Document.class))))
                 return Optional.of(state);
             if (state.epoch() != expectedEpoch) return Optional.empty();
-            var next = new Document(own.root()).append("epoch", expectedEpoch + 1)
+            var next = new Document(own.root()).append(EPOCH_FIELD, expectedEpoch + 1)
                     .append("captureFence", WorkloadClaimDocuments.stored(capture))
                     .append("requestedTables", new ArrayList<>(new java.util.TreeSet<>(selected)))
                     .append("servingTables", new ArrayList<>(new java.util.TreeSet<>(selected)));
@@ -2521,7 +2527,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
     SrsConsumerProgress handoffProgress(ClientSession session, PipelineIntentScope pipeline, String source,
             WorkloadClaimFence nextExecution) {
-        var filter = new Document("_id.cacheIncarnation", scope.cacheIncarnation())
+        var filter = new Document(CACHE_INCARNATION_PATH, scope.cacheIncarnation())
                 .append("pipelineId", pipeline.pipelineId()).append("sourceId", source)
                 .append("stateGeneration", pipeline.stateGeneration()).append("detached", false);
         var rows = SystemCollections.SRS_CONSUMERS.on(database).find(session, filter).limit(2).into(new ArrayList<>());
@@ -2756,7 +2762,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             var held=view(session,context.key().miningChainId()).members().get(context.key().consumerId());
             if(replayed(held,context,membership.revision(),true,Set.of(),request.originalClaim()))return Optional.of(held);
             var state=access.state(session, true);
-            if(state.getLong("epoch")!=request.originalStateEpoch())throw MongoCachePipelinePreparations.rebuild(physical);
+            if(state.getLong(EPOCH_FIELD)!=request.originalStateEpoch())throw MongoCachePipelinePreparations.rebuild(physical);
             var fixed=WorkloadClaimDocuments.live(request.originalClaim());fixed.remove("$expr");
             fixed.append("pipelineScope",MongoPipelinePreparationFacts.scope(physical)).append("pipelinePreparation.phase","PREPARED");
             if(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).updateOne(session,fixed,
@@ -2780,7 +2786,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             var held=view(session,context.key().miningChainId()).members().get(context.key().consumerId());
             if(replayed(held,context,membership.revision(),true,Set.of(),fixed.claim()))return Optional.of(held);
             var state=access.state(session, true);
-            if(state.getLong("epoch")!=fixed.epoch())throw MongoCachePipelinePreparations.rebuild(physical);
+            if(state.getLong(EPOCH_FIELD)!=fixed.epoch())throw MongoCachePipelinePreparations.rebuild(physical);
             var expected=WorkloadClaimDocuments.live(fixed.claim());expected.remove("$expr");
             expected.append("pipelineScope",MongoPipelinePreparationFacts.scope(physical)).append("pipelinePreparation.phase","PREPARED");
             if(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).updateOne(session,expected,new Document("$inc",new Document("fencedConsumerWrites",1L))).getMatchedCount()!=1)throw fenced();
