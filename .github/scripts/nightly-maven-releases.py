@@ -155,6 +155,7 @@ class ProtocPreparationError(ValueError):
 
 
 def download_oracle_protoc(relative, destination):
+    timeout_message = f'{ORACLE_PROTOC}: Central mirror transfer timed out'
     try:
         result = subprocess.run(
             ['curl', '--disable', '--silent', '--proto', '=https',
@@ -164,7 +165,9 @@ def download_oracle_protoc(relative, destination):
             capture_output=True, text=True, timeout=25,
         )
     except subprocess.TimeoutExpired:
-        raise ProtocPreparationError(f'{ORACLE_PROTOC}: Central mirror transfer timed out') from None
+        raise ProtocPreparationError(timeout_message) from None
+    if result.returncode == 28:  # curl's operation timeout
+        raise ProtocPreparationError(timeout_message)
     status = result.stdout if re.fullmatch(r'[0-9]{3}', result.stdout) else 'unavailable'
     if result.returncode or status != '200':
         raise ProtocPreparationError(f'{ORACLE_PROTOC}: Central mirror transfer failed for {relative.name} '

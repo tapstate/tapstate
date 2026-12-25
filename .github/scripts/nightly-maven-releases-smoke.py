@@ -47,6 +47,8 @@ def failed_transfer(mode, args, **kwargs):
     Path(args[args.index('--output') + 1]).write_bytes(body)
     if mode == 'corrupt':
         return output
+    if mode == 'curl-timeout':
+        return SimpleNamespace(returncode=28, stdout='000', stderr=transfer_stderr)
     return SimpleNamespace(returncode=0, stdout=mode, stderr=transfer_stderr)
 
 
@@ -71,6 +73,7 @@ def check_cli_failures(source, root):
         '404': f'Central mirror transfer failed for {compiler_pom} (HTTP 404, curl exit 0)',
         '429': f'Central mirror transfer failed for {compiler_pom} (HTTP 429, curl exit 0)',
         'timeout': 'Central mirror transfer timed out',
+        'curl-timeout': 'Central mirror transfer timed out',
         'corrupt': f'SHA-256 mismatch for {compiler_pom}',
     }
     for mode, diagnostic in diagnostics.items():
