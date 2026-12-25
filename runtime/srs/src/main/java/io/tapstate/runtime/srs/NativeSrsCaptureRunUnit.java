@@ -172,7 +172,8 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                     var opened = epoch.publish() == null ? state : writer.opened();
                     boolean awaitingCheckpoint = opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch();
                     owned.subscription = owned.sourceAcks.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
-                            opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint ? opened : null);
+                            opened.epoch(), source, health, fixed,
+                            awaitingCheckpoint && (skipEmptyStartupAck || opened.pendingFreshFull() != null) ? opened : null);
                     fixed.run();
                     owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::scheduleFlush, 10, 10, TimeUnit.SECONDS);
                     if (stores.batchCheckpoints().available()) {
@@ -509,24 +510,46 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         private final Runnable owner;
         private final AtomicBoolean ended = new AtomicBoolean();
         private final ReentrantLock operations = new ReentrantLock();
+        private SrsFreshFullPreparation pendingReplacement;
         private Tail(SrsCaptureWriter writer,Subscription subscription,CaptureHealth health,Runnable owner) {
             this.writer = writer; this.subscription = subscription; this.health = health; this.owner = owner;
         }
         public CaptureHealth health() { return health; }
-        public boolean superseded() { return writer.superseded(); }
+
+        SourceAcknowledgements.Followed acknowledgements() {
+            // Only a fully opened tail is exposed to the coordinator.
+            return (SourceAcknowledgements.Followed) subscription;
+        }
 
         public boolean differsFrom(Map<String, SourceTable> expected) {
             return writer.differsFrom(expected);
         }
 
-        public SrsFreshFullPreparation replaceOnPublication(SrsFreshFullPreparation replacement) {
-            return new SrsFreshFullPreparation() {
+        /** Pause source releases before sampling a new seam. Appends and checkpoints may continue. */
+        public synchronized SrsFreshFullPreparation replaceOnPublication(SrsFreshFullPreparation replacement) {
+            if (pendingReplacement != null) throw stillEnding(replacement.originalChain().captureId());
+            acknowledgements().pause();
+            pendingReplacement = new SrsFreshFullPreparation() {
                 @Override public SrsChainState originalChain() { return replacement.originalChain(); }
                 @Override public SrsFreshFullReceipt publish(long epoch, String position, Map<String, SourceTable> actual,
                         java.time.Instant at) {
-                    return writer.replace(replacement, epoch, position, actual, at);
+                    synchronized (Tail.this) {
+                        if (pendingReplacement != this) throw new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN,
+                                Map.of("chain", originalChain().miningChainId()), null);
+                        return writer.replace(replacement, epoch, position, actual, at);
+                    }
                 }
             };
+            return pendingReplacement;
+        }
+
+        /** Join an in-flight commit or prevent a late callback. Only the original attempt may resume releases. */
+        public synchronized boolean cancelReplacement(SrsFreshFullPreparation attempt) {
+            if (pendingReplacement != attempt) return false;
+            pendingReplacement = null;
+            if (writer.superseded()) return true;
+            acknowledgements().resume();
+            return false;
         }
 
         public void finishCheckpointing() {

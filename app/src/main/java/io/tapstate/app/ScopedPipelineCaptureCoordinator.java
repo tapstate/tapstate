@@ -1674,21 +1674,24 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || replicas != null && !replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty())
             throw modelUnproven(source);
         var full = completed.get().orElseThrow(() -> modelUnproven(source));
-        var replacement = source.srs.consumers().inspectLiveFreshFull(
+        source.freshFull = source.srs.consumers().inspectLiveFreshFull(
                 full, source.consumer, retained.revision(), node, owner.fence, before);
-        source.freshFull = live.tail.replaceOnPublication(replacement);
         source.replacing = live;
     }
 
-    private void retireReplacedTail(Source source) {
+    private void settleReplacement(Source source, boolean cancelled) {
         var owner = source.owner;
         var live = source.replacing;
         if (live == null) return;
         if (owner.physical != live || owner.stopping) throw refused();
         source.replacing = null;
         var failure = modelUnproven(source);
-        awaitMismatchClose(owner, () -> closeFailedTail(owner, live, failure), failure);
-        if (owner.physical != null || failure.getSuppressed().length != 0) throw failure;
+        // The snapshot worker may still be publishing after its caller is interrupted.
+        // Keep the owner reserved and wait off the coordinator monitor for the actual outcome.
+        awaitMismatchClose(owner, () -> {
+            if (!cancelled || live.tail.cancelReplacement(source.freshFull)) closeFailedTail(owner, live, failure);
+        }, failure);
+        if ((!cancelled && owner.physical != null) || failure.getSuppressed().length != 0) throw failure;
     }
 
     private Map<String, Long> initialArrivals(
@@ -1737,9 +1740,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             try {
                 startSourceOwned(session, source, state, epoch, logged, direct);
             } catch (RuntimeException | Error failure) {
-                // A committed publication may outlive its snapshot callback or lose the commit reply.
-                if (source.replacing != null && source.replacing.tail.superseded())
-                    cleanup(failure, () -> retireReplacedTail(source));
+                if (source.replacing != null) cleanup(failure, () -> settleReplacement(source, true));
                 if (failure instanceof TapstateException coded) throw sourceStartupFailure(session, source, coded);
                 throw failure;
             }
@@ -2098,7 +2099,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             prepareSnapshot,
                             output,
                             guard);
-        else
+        else {
+            if (source.replacing != null)
+                source.freshFull = source.replacing.tail.replaceOnPublication(source.freshFull);
             source.run =
                     runtime.beginSnapshot(
                             source.consumer,
@@ -2110,7 +2113,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             source.freshFull,
                             session.began,
                             receipt -> {
-                                retireReplacedTail(source);
+                                settleReplacement(source, false);
                                 guard.run();
                                 startPreparedTail(source.owner, receipt.chain(), source.owner.configured, session.openingFailure::set, false);
                                 guard.run();
@@ -2123,6 +2126,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                                 source.canonicalChain,
                                                 source.prepared.captureId()));
                             });
+        }
     }
 
     private Owner owner(Session session,Source source,CaptureCacheState prepared) { return owner(session,source,prepared,false); }

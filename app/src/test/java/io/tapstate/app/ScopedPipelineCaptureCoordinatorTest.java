@@ -2257,8 +2257,16 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
-    @SuppressWarnings("unchecked")
     void onlyASupersededTailClosesWhenReplacementStartupFails(boolean committed) {
+        failedReplacement(committed, false);
+    }
+
+    @Test void aLateCommitRetiresTheTailAfterStartupIsInterrupted() {
+        failedReplacement(true, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void failedReplacement(boolean committed, boolean interrupted) {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);
             var owner = ownerOf(f, held);
@@ -2280,12 +2288,25 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(stores.consumers().inspectLiveFreshFull(eq(completed), any(), anyLong(), any(), any(), eq(live))).thenReturn(full);
             when(held.tail().differsFrom(anyMap())).thenReturn(true);
             when(held.tail().replaceOnPublication(full)).thenReturn(full);
-            when(held.tail().superseded()).thenReturn(committed);
+            var unwound = new CountDownLatch(1);
+            when(held.tail().cancelReplacement(full)).thenAnswer(call -> {
+                if (interrupted) assertThat(unwound.await(3, TimeUnit.SECONDS)).isTrue();
+                return committed;
+            });
             var failed = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "publication failed"), null);
-            doThrow(failed).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+            doAnswer(call -> {
+                if (interrupted) Thread.currentThread().interrupt();
+                throw failed;
+            }).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
-            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isSameAs(failed);
-            verify(held.tail(), times(committed ? 1 : 0)).close();
+            try {
+                assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isSameAs(failed);
+            } finally {
+                if (interrupted) Thread.interrupted();
+                unwound.countDown();
+            }
+            if (interrupted) verify(held.tail(), timeout(3000)).close();
+            else verify(held.tail(), times(committed ? 1 : 0)).close();
         }
     }
 
