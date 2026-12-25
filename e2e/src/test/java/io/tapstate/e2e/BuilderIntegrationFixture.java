@@ -105,6 +105,27 @@ final class BuilderIntegrationFixture implements AutoCloseable {
 
     Map<String, Object> installation() { return installation; }
 
+    void addSecondCustomerSource() throws Exception {
+        try (var connection = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
+             var sql = connection.createStatement()) {
+            sql.execute("CREATE DATABASE alternate");
+            sql.execute("CREATE TABLE alternate.customers LIKE builder_fixture.customers");
+            sql.execute("CREATE TABLE alternate.orders LIKE builder_fixture.orders");
+        }
+        var settings = Map.<String,Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
+                "database", "alternate", "username", mysql.getUsername(), "password", mysql.getPassword());
+        control.apply(Map.of("alternate.tap.yml", """
+                version: tapstate/v1
+                kind: source
+                id: alternate
+                connector: mysql
+                mode: cdc
+                tables: [ orders, customers ]
+                config: %s
+                """.formatted(JsonWriter.write(settings))));
+        control.discoverSchema("alternate", "mysql", settings);
+    }
+
     private void seed() throws Exception {
         try (var connection = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
                 var sql = connection.createStatement()) {

@@ -149,7 +149,78 @@ class BuilderConversationIT {
             verifyWindowAndReplay(fixture, device);
             verifyRejectionRace(fixture, device, http);
             verifyContestedDeletionAndPageBudget(fixture, device);
+            verifyRefinementBeforeApplicationAndAmbiguity(fixture, device);
         }
+    }
+
+    private static void verifyRefinementBeforeApplicationAndAmbiguity(BuilderIntegrationFixture fixture, ControlPlane device)
+            throws Exception {
+        var author = fixture.control();
+        var provider = fixture.provider();
+        String pipeline = "builder_unapplied";
+        String root = "/api/pipelines/" + pipeline;
+        String collection = root + "/ai/conversations";
+        var original = author.createPipelineDraft(pipeline, BuilderIntegrationFixture.blankDraft(pipeline, "unsaved_output"));
+        var head = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String path = collection + "/" + head.get("id");
+        provider.reset();
+        var first = post(author, path + "/turns", submit(head, "Build an order with customer and line items."), 202);
+        assertThat(device.sourceRequest("GET", attempt(path, first) + "/events", null, null, 200).body())
+                .contains("data-proposal");
+        var next = post(device, path + "/turns", submit(get(device, path), "Keep only customer name and phone."), 202);
+        String second = attempt(path, next);
+        assertThat(author.sourceRequest("GET", second + "/events", null, null, 200).body()).contains("data-proposal");
+        var proposal = ((List<?>)get(author, second).get("parts")).stream().map(BuilderConversationIT::object)
+                .filter(part -> "data-proposal".equals(part.get("type"))).findFirst().orElseThrow();
+        var changes = (List<?>)object(proposal.get("data")).get("outputFields");
+        var customer = changes.stream().map(BuilderConversationIT::object)
+                .filter(row -> "customer".equals(row.get("path"))).findFirst().orElseThrow();
+        assertThat(customer).containsEntry("after", List.of("name", "phone"));
+        assertThat(((List<?>)customer.get("before")).stream().map(Object::toString).toList()).contains("name", "phone", "city", "level");
+        assertThat(provider.requests().getLast()).contains("workingWizard");
+        assertThat(author.pipelineDraft(pipeline)).hasValue(original);
+
+        fixture.addSecondCustomerSource();
+        provider.reset();
+        var blank = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String other = collection + "/" + blank.get("id");
+        var asked = post(author, other + "/turns", submit(blank, "Build an order with customer and line items."), 202);
+        var events = device.sourceRequest("GET", attempt(other, asked) + "/events", null, null, 200).body();
+        assertThat(events).contains("ambiguous-table", "alternate", "orders_src").doesNotContain("data-proposal");
+        var pending = get(device, other);
+        assertThat(pending).containsEntry("nextAction", "provide_input");
+        var pickOrder = submit(pending, "@orders_src.orders");
+        pickOrder.put("replyToTurnId", asked.get("turnId"));
+        pickOrder.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
+        var orderAnswer = post(device, other + "/turns", pickOrder, 202);
+        String customerQuestion = author.sourceRequest("GET", attempt(other, orderAnswer) + "/events", null, null, 200).body();
+        assertThat(customerQuestion).contains("ambiguous-table", "alternate", "customers").doesNotContain("data-proposal");
+        assertThat(provider.requests().getLast()).contains("assistantQuestion", "One document per order",
+                "Build an order with customer and line items.", "@orders_src.orders");
+        var plain = submit(get(author, other), "Please show the matching sources again.");
+        plain.put("replyToTurnId", orderAnswer.get("turnId"));
+        var repeated = post(author, other + "/turns", plain, 202);
+        assertThat(device.sourceRequest("GET", attempt(other, repeated) + "/events", null, null, 200).body())
+                .contains("ambiguous-table", "customers").doesNotContain("data-proposal");
+        var selection = submit(get(device, other), "Use the selected customer table.");
+        selection.put("replyToTurnId", repeated.get("turnId"));
+        selection.put("references", List.of(Map.of("sourceId", "orders_src", "table", "customers")));
+        var forged = new LinkedHashMap<>(selection);
+        forged.put("text", "@orders_src.orders");
+        forged.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
+        author.sourceRequest("POST", other + "/turns", forged, null, 412);
+        assertThat(provider.calls()).isEqualTo(3);
+        var accepted = post(device, other + "/turns", selection, 202);
+        assertThat(post(author, other + "/turns", selection, 202)).isEqualTo(accepted);
+        var reply = author.sourceRequest("GET", attempt(other, accepted) + "/events", null, null, 200).body();
+        assertThat(reply).contains("data-proposal");
+        assertThat(provider.requests().getLast()).contains("necessaryClarification", "choices", "alternate",
+                "assistantQuestion", "Keep only customer name and phone.", "Use the selected customer table.",
+                "Build an order with customer and line items.");
+        selection.put("clientTurnId", key());
+        device.sourceRequest("POST", other + "/turns", selection, null, 412);
+        assertThat(provider.calls()).isEqualTo(4);
+        assertThat(author.pipelineDraft(pipeline)).hasValue(original);
     }
 
     private static void verifyContestedDeletionAndPageBudget(BuilderIntegrationFixture fixture, ControlPlane device)

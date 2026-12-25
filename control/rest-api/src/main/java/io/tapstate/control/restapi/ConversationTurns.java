@@ -59,7 +59,8 @@ final class ConversationTurns {
         String digest = access.digest(input);
         if (!"pipeline-assist".equals(input.capability())) throw invalid();
         access.assistant().checkReferences(input.references());
-        var visible = input.decision() == null ? Set.<String>of() : access.assistant().visibleSources();
+        var visible = input.decision() == null && input.replyToTurnId() == null
+                ? Set.<String>of() : access.assistant().visibleSources();
         return access.write(db -> {
             Header h = access.header(db, id);
             var previous = db.submitted(id, clientKey).orElse(null);
@@ -77,6 +78,14 @@ final class ConversationTurns {
             String turn = uuid();
             var parent = parent(db, id, input, head);
             var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
+            if (input.replyToTurnId() != null) {
+                var prior = ConversationClarification.read(access, db, id, input.replyToTurnId(), visible,
+                        new java.util.HashSet<>());
+                if (!prior.choices().isEmpty()) {
+                    if (input.decision() != null || input.editedTurnId() != null) throw invalid();
+                    prior.scope(input.references());
+                }
+            }
             long seq = head.lastSeq() + 1;
             var decision = input.decision();
             if (decision != null) path = apply(db, id, path, parent, decision, seq, visible);

@@ -1,0 +1,75 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.control.core.AiProviderService;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.ConversationState;
+import io.tapstate.spi.store.AiConversationStore.Read;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static io.tapstate.control.core.ConversationState.*;
+import static io.tapstate.control.restapi.AssistantWizardJson.*;
+
+/** Reconstructs the visible question from the selected attempt. No browser-supplied history or tool frames. */
+record ConversationClarification(Map<String,Object> context, List<Reference> choices, List<Reference> companions) {
+    static ConversationClarification read(ConversationAccess a, Read db, String id, String turn,
+                                          Set<String> visible, Set<String> dependencies) {
+        var original = a.question(db.turn(id, turn).orElseThrow(ConversationState::missing));
+        var run = a.run(db, id, turn, original.selected());
+        if (!visible.containsAll(run.dependencies()) || !"completed".equals(run.state())
+                || !"input_required".equals(run.outcome()) || run.through() < 2 || run.through() > 2049) throw changed();
+        dependencies.addAll(run.dependencies());
+        var question = new StringBuilder();
+        Map<String,Object> feedback = Map.of();
+        long sequence = 0;
+        for (var part : db.parts(id, turn, original.selected(), 0, run.through(), 2049)) {
+            if (part.seq() != ++sequence || !turn.equals(part.turn()) || !original.selected().equals(part.attempt()))
+                throw changed();
+            var frame = a.fields(part.data());
+            if ("text-delta".equals(frame.get("type"))) question.append(text(frame.get("delta")));
+            if ("data-status".equals(frame.get("type"))) feedback = object(frame.get("data"));
+        }
+        if (sequence != run.through() || !"needs-input".equals(feedback.get("state"))) throw changed();
+        if (question.length() > 24000) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+        if (sensitive(question.toString())) throw invalid();
+        var fields = new LinkedHashMap<String,Object>();
+        fields.put("turnId", turn);
+        fields.put("attemptId", original.selected());
+        fields.put("text", original.text());
+        String origin = feedback.get("originTurnId") instanceof String key ? key : turn;
+        fields.put("originTurnId", origin);
+        if (!turn.equals(origin)) {
+            var goal = a.question(db.turn(id, origin).orElseThrow(ConversationState::missing));
+            fields.put("originalRequest", goal.text());
+        }
+        if (!question.isEmpty()) fields.put("assistantQuestion", question.toString());
+        for (String key : List.of("reason", "choices", "diagnostics", "unresolvedTables")) {
+            if (feedback.containsKey(key)) fields.put(key, feedback.get(key));
+        }
+        return new ConversationClarification(Map.copyOf(fields), refs(feedback.get("choices")), refs(feedback.get("companionTables")));
+    }
+
+    private static List<Reference> refs(Object raw) {
+        return list(raw).stream().map(AssistantWizardJson::object)
+                .map(item -> new Reference(text(item.get("sourceId")), text(item.get("table")))).toList();
+    }
+
+    static List<Reference> inventory(Map<String,Object> clarification, List<Reference> selected) {
+        var available = new LinkedHashSet<>(selected);
+        available.addAll(refs(clarification.get("unresolvedTables")));
+        var choices = refs(clarification.get("choices"));
+        if (selected.stream().noneMatch(choices::contains)) available.addAll(choices);
+        return List.copyOf(available);
+    }
+
+    List<Reference> scope(List<Reference> selected) {
+        if (choices.isEmpty()) return selected;
+        if (!selected.isEmpty() && (selected.size() != 1 || !choices.contains(selected.getFirst()))) throw changed();
+        var scope = new LinkedHashSet<>(selected);
+        scope.addAll(companions);
+        return List.copyOf(scope);
+    }
+}

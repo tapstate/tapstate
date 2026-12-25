@@ -188,13 +188,16 @@ class PipelineAssistantController {
     Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs) {
+        var inventory = ConversationClarification.inventory(necessaryClarification, refs);
         Map<String, Object> result = new LinkedHashMap<>(context(base, Map.of(),
-                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, refs));
-        if (!refs.isEmpty()) {
+                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, inventory));
+        if (!inventory.isEmpty()) {
             var allowed = sourceTables(result);
-            for (var ref : refs) {
+            for (var ref : inventory) {
                 if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.changed();
             }
+        }
+        if (!refs.isEmpty()) {
             result.put("references", refs.stream().map(r -> Map.of("sourceId", r.sourceId(), "table", r.table())).toList());
         }
         // These values are loaded and authorized by the conversation service, never from a browser.
@@ -235,6 +238,8 @@ class PipelineAssistantController {
         var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
         input.put(WIZARD, wire);
         var normalized = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());
+        var clarification = AssistantModelEvidence.ambiguity(normalized.wizard(), authorizedContext);
+        if (!clarification.isEmpty()) return Map.of(VALID, false, "clarification", clarification);
         if (!AssistantModelEvidence.supports(normalized.wizard(), authorizedContext)) {
             return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,
                     base.pipelineId(), locale)));
@@ -242,7 +247,14 @@ class PipelineAssistantController {
         String output = PipelineDraftCompiler.wizardModelTarget(normalized.wizard());
         var result = new LinkedHashMap<>(validated);
         if (output != null) result.put("modelQuery", Map.of("revision", base.revision(), "nodeIds", List.of(output)));
-        var fields = AssistantModelEvidence.outputFields(base.wizard(), normalized.wizard(), authorizedContext);
+        // Display the change from the last pending model. The review and write still use the persisted draft.
+        var comparison = base.wizard();
+        if (authorizedContext.containsKey(WORKING_WIZARD)) {
+            var prior = AssistantWizardJson.object(authorizedContext.get(WORKING_WIZARD));
+            input.put(WIZARD, AssistantWizardJson.wire(prior, wizard(base)));
+            comparison = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy()).wizard();
+        }
+        var fields = AssistantModelEvidence.outputFields(comparison, normalized.wizard(), authorizedContext);
         if (!fields.isEmpty() && JsonWriter.write(fields).getBytes(StandardCharsets.UTF_8).length <= 16384) {
             result.put("outputFields", fields);
         }
@@ -289,6 +301,8 @@ class PipelineAssistantController {
                 var proposal = new LinkedHashMap<>(validated);
                 proposal.put("baseRevision", base.revision());
                 events.accept(Map.of("type", "data-proposal", "data", proposal));
+            } else if (validated.containsKey("clarification")) {
+                events.accept(Map.of("type", DATA_STATUS, "data", validated.get("clarification")));
             } else {
                 events.accept(Map.of("type", DATA_STATUS, "data", Map.of(STATE, "needs-input",
                         STATUS, "needs-input", DIAGNOSTICS, diagnostics(validated))));

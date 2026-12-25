@@ -24,6 +24,38 @@ class ConversationContractTest {
     private final ConversationAccess access = new ConversationAccess(null, new Scope("local", "author", "orders-sync"),
             "author", null, null, json, Locale.ENGLISH, () -> {});
 
+    @Test void concurrentDraftRevisionConflictsReplayOnlyMatchingScopedReceipts() {
+        var db = mock(Read.class);
+        var store = mock(AiConversationStore.class);
+        var drafts = mock(io.tapstate.control.core.PipelineDraftService.class);
+        var scoped = new ConversationAccess(store, access.scope(), "author", drafts, null, json, Locale.ENGLISH, () -> {});
+        when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
+            java.util.function.Function<Read,?> read = call.getArgument(1);
+            return read.apply(db);
+        });
+        var now = java.time.Instant.EPOCH;
+        when(db.draft()).thenReturn(new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD, "Orders",
+                "", 1L, null, null, null, now, now, "author"));
+        when(db.header("c")).thenReturn(Optional.of(new Header("c", "create", 2, 100L, scoped.encode(Head.empty(null, "a")))));
+        var proof = new ConversationReview.Proof("c", "p", "a", 2, new Basis("tag", "req"),
+                scoped.digest(Map.of()), Long.MAX_VALUE);
+        when(db.unseal("apply", "token")).thenReturn(scoped.encode(proof));
+        var conflict = new TapstateException(io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT,
+                Map.of("id", "orders-sync"), null);
+        when(drafts.find("orders-sync")).thenThrow(conflict);
+        var digest = scoped.digest(List.of("apply", "tag", "token", Map.of()));
+        var receipt = scoped.encode(new ConversationReview.Receipt(digest, "applied", 2, "next"));
+        when(db.receipt("c", "key")).thenReturn(Optional.empty()).thenReturn(Optional.of(receipt));
+        var review = new ConversationReview(scoped);
+        var result = review.apply("tag", "token", "key", Map.of(), null);
+        assertThat(result.receipt()).containsEntry("status", "applied").doesNotContainKey("digest");
+        assertThatThrownBy(() -> review.apply("tag", "token", "other", Map.of(), null)).isSameAs(conflict);
+        when(db.receipt("c", "key")).thenReturn(Optional.empty()).thenReturn(Optional.of(receipt));
+        assertThatThrownBy(() -> review.apply("tag", "token", "key", Map.of("name", "other"), null))
+                .isInstanceOfSatisfying(TapstateException.class, ex -> assertThat(ex.code()).isEqualTo(conflict().code()));
+        verify(store, never()).write(any(), any(), any());
+    }
+
     @Test void reviewedWebMutationIncludesSettingsDestinationAndEveryRelationship() throws Exception {
         var fixture = access.fields(new String(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(),
                 java.nio.charset.StandardCharsets.UTF_8));
@@ -61,6 +93,14 @@ class ConversationContractTest {
             assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources", List.of(
                     Map.of("sourceId","orders_mysql","tables",List.of(orders,items,unproven)))))).isFalse();
         }
+        var two = List.of(input, Map.of("sourceId","other","tables",List.of(orders, customers)));
+        var first = AssistantModelEvidence.ambiguity(draft.wizard(), Map.of("sources", two));
+        assertThat((List<?>)first.get("unresolvedTables")).hasSize(2);
+        var order = Map.of("sourceId", "orders_mysql", "table", "orders");
+        var next = AssistantModelEvidence.ambiguity(draft.wizard(), Map.of("sources", two, "references", List.of(order)));
+        assertThat(next.get("choices")).isEqualTo(List.of(
+                Map.of("sourceId","orders_mysql","table","customers"), Map.of("sourceId","other","table","customers")));
+        assertThat((List<?>)next.get("companionTables")).hasSize(2);
         var sources = List.of(input, Map.of("sourceId","other","tables",List.of(customers)));
         assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",sources))).isFalse();
         var selected = Map.of("sourceId","orders_mysql","table","customers");

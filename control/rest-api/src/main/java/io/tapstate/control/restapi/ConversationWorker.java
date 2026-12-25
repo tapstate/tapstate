@@ -44,7 +44,7 @@ final class ConversationWorker {
     private Map<String,Object> outcomeEvent;
 
     private record Inputs(Question question, long sequence, Basis basis, List<Map<String,Object>> requirements,
-                          Map<String,Object> candidate, Map<String,Object> clarification, Set<String> dependencies) {}
+                          Map<String,Object> candidate, Map<String,Object> clarification, List<Reference> scope, Set<String> dependencies) {}
 
     ConversationWorker(ConversationAccess access, ConversationTurns.Accepted accepted) {
         this.a = access;
@@ -107,15 +107,13 @@ final class ConversationWorker {
         }
         Map<String,Object> clarification = Map.of();
         String request = question.replyToTurnId() != null ? question.replyToTurnId() : head.path().clarification();
+        var scope = question.references();
         if (request != null) {
-            var earlier = db.turn(id, request).orElseThrow(ConversationState::missing);
-            var original = a.question(earlier);
-            var referenced = a.run(db, id, earlier.id(), original.selected()).dependencies();
-            if (!visible.containsAll(referenced)) throw changed();
-            dependencies.addAll(referenced);
-            clarification = Map.of("turnId", earlier.id(), "text", original.text());
+            var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
+            clarification = prior.context();
+            if (question.replyToTurnId() != null) scope = prior.scope(scope);
         }
-        return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification, Set.copyOf(dependencies));
+        return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification, scope, Set.copyOf(dependencies));
     }
 
     private void execute(AiProviderController.Route route) {
@@ -131,7 +129,7 @@ final class ConversationWorker {
             appendStage(db, attempt, run, "started");
             return null;
         });
-        var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.question().references());
+        var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.scope());
         var dependencies = new java.util.HashSet<>(a.assistant().dependencies(context));
         dependencies.addAll(input.dependencies());
         if (dependencies.size() > 64) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);

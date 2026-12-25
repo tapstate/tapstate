@@ -62,7 +62,12 @@ final class ConversationReview {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();
             var q = a.question(db.turn(id, p.turn()).orElseThrow(ConversationState::missing));
-            return new Reviewed(candidate(a, db, id, p), q.references());
+            var refs = q.references();
+            if (q.replyToTurnId() != null) {
+                refs = ConversationClarification.read(a, db, id, q.replyToTurnId(), visible,
+                        new java.util.HashSet<>()).scope(refs);
+            }
+            return new Reviewed(candidate(a, db, id, p), refs);
         });
         var context = a.assistant().authorizedContext(base, List.of(), Map.of(), view.wizard(), view.references());
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
@@ -142,7 +147,8 @@ final class ConversationReview {
         try {
             return commit(proof, tag, action, digest, body, replacement);
         } catch (io.tapstate.core.common.TapstateException failure) {
-            if (failure.code() != io.tapstate.control.core.ControlError.AI_CONVERSATION_CHANGED) throw failure;
+            if (failure.code() != io.tapstate.control.core.ControlError.AI_CONVERSATION_CHANGED
+                    && failure.code() != io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT) throw failure;
             // Another copy of this exact action may have committed while we revalidated the schema.
             return a.read(db -> {
                 a.header(db, id);

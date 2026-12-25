@@ -130,6 +130,51 @@ final class AssistantModelEvidence {
         return fields;
     }
 
+    /** Ask only for an ambiguous table that the compiled candidate actually needs. */
+    static Map<String,Object> ambiguity(PipelineDraft.Wizard wizard, Map<String,Object> context) {
+        if (wizard.root() == null) return Map.of();
+        var inputs = new ArrayList<Name>();
+        inputs.add(new Name(wizard.root().sourceId(), wizard.root().table()));
+        wizard.related().forEach(child -> inputs.add(new Name(child.sourceId(), child.table())));
+        var sources = new LinkedHashMap<String,Set<String>>();
+        for (var source : list(context.get("sources"))) {
+            var row = object(source);
+            for (var table : list(row.get("tables"))) {
+                sources.computeIfAbsent(text(object(table).get("name")), ignored -> new java.util.TreeSet<>())
+                        .add(text(row.get("sourceId")));
+            }
+        }
+        for (var input : inputs) {
+            var matches = sources.get(input.table());
+            if (matches == null || matches.size() < 2 || !matches.contains(input.source())
+                    || selected(context, input.source(), input.table())) continue;
+            var choices = matches.stream().map(source -> Map.of("sourceId", source, "table", input.table())).toList();
+            // Keep the next ambiguous table discoverable without treating any alternative as selected.
+            var companions = new ArrayList<Map<String,String>>();
+            var unresolved = new ArrayList<Map<String,String>>();
+            for (var other : inputs.stream().distinct().toList()) {
+                if (other.table().equals(input.table())) continue;
+                var alternatives = sources.getOrDefault(other.table(), Set.of());
+                if (!alternatives.contains(other.source())) continue;
+                if (alternatives.size() == 1 || selected(context, other.source(), other.table())) {
+                    companions.add(Map.of("sourceId", other.source(), "table", other.table()));
+                } else {
+                    for (String source : alternatives) unresolved.add(Map.of("sourceId", source, "table", other.table()));
+                }
+            }
+            var feedback = new LinkedHashMap<String,Object>();
+            feedback.put("state", "needs-input");
+            feedback.put("reason", "ambiguous-table");
+            feedback.put("choices", choices);
+            feedback.put("companionTables", companions);
+            if (!unresolved.isEmpty()) feedback.put("unresolvedTables", unresolved);
+            var prior = object(context.get("necessaryClarification"));
+            if (prior.containsKey("originTurnId")) feedback.put("originTurnId", prior.get("originTurnId"));
+            return Map.copyOf(feedback);
+        }
+        return Map.of();
+    }
+
     private static boolean selected(Map<String,Object> context, String source, String table) {
         for (var raw : list(context.get("references"))) {
             var ref = object(raw);

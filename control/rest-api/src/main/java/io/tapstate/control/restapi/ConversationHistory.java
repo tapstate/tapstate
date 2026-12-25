@@ -291,7 +291,7 @@ final class ConversationHistory {
         long last = offset.seq();
         if (last < offset.through()) {
             for (var p : preload != null ? preload : db.parts(id, turn, attempt, last, offset.through(), 64)) {
-                if (p.seq() != ++last) throw changed();
+                if (p.seq() != ++last || !turn.equals(p.turn()) || !attempt.equals(p.attempt())) throw changed();
                 var entry = access.fields(p.data());
                 entry.put("partSeq", last);
                 parts.add(entry);
