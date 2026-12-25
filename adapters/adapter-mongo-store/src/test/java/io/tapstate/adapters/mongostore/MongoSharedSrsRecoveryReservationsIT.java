@@ -330,7 +330,7 @@ class MongoSharedSrsRecoveryReservationsIT {
         });
     }
 
-    @ParameterizedTest @ValueSource(strings={"root","model","context","member","offset","event","bounds"})
+    @ParameterizedTest @ValueSource(strings={"root","model","context","member","offset","event","bounds","bounds-tail"})
     void anOccupiedReplacementNamespaceIsRetainedAndNeverAdopted(String occupied) {
         withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
@@ -340,11 +340,12 @@ class MongoSharedSrsRecoveryReservationsIT {
                 case "root" -> SystemCollections.SRS_CHAINS;case "model" -> SystemCollections.SRS_MODELS;
                 case "context" -> SystemCollections.SRS_MODEL_CONTEXTS;case "member" -> SystemCollections.SRS_CONSUMERS;
                 case "offset" -> SystemCollections.CACHE_SRS_CONSUMER_OFFSETS;case "event" -> SystemCollections.SRS_EVENTS;
-                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS;default -> throw new AssertionError(occupied);
+                case "bounds","bounds-tail" -> SystemCollections.SRS_LOG_BOUNDS;default -> throw new AssertionError(occupied);
             };
             Object id=switch(occupied) {
                 case "root" -> chain;case "event" -> new Document("ring",ring).append("seq",0L);
-                case "bounds" -> "srs-log-bounds:"+ring;default -> new Document("chain",chain);
+                case "bounds" -> MongoSrsLogBounds.headId(ring);case "bounds-tail" -> MongoSrsLogBounds.tailId(ring);
+                default -> new Document("chain",chain);
             };
             table.on(f.cache).insertOne(new Document("_id",id).append("unknown",true));
             assertReplacementRefusesWithoutMutation(f,reservation);
@@ -739,7 +740,7 @@ class MongoSharedSrsRecoveryReservationsIT {
         });
     }
 
-    @ParameterizedTest @ValueSource(strings={"root","model","context","member","offset","event","bounds"})
+    @ParameterizedTest @ValueSource(strings={"root","model","context","member","offset","event","bounds","bounds-tail"})
     void cancellationCannotDeleteOrAdoptAnOccupiedReplacementNamespace(String occupied) {
         withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
@@ -748,11 +749,12 @@ class MongoSharedSrsRecoveryReservationsIT {
                 case "root" -> SystemCollections.SRS_CHAINS;case "model" -> SystemCollections.SRS_MODELS;
                 case "context" -> SystemCollections.SRS_MODEL_CONTEXTS;case "member" -> SystemCollections.SRS_CONSUMERS;
                 case "offset" -> SystemCollections.CACHE_SRS_CONSUMER_OFFSETS;case "event" -> SystemCollections.SRS_EVENTS;
-                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS;default -> throw new AssertionError(occupied);
+                case "bounds","bounds-tail" -> SystemCollections.SRS_LOG_BOUNDS;default -> throw new AssertionError(occupied);
             };
             Object id=switch(occupied) {
                 case "root" -> chain;case "event" -> new Document("ring",ring).append("seq",0L);
-                case "bounds" -> "srs-log-bounds:"+ring;default -> new Document("chain",chain);
+                case "bounds" -> MongoSrsLogBounds.headId(ring);case "bounds-tail" -> MongoSrsLogBounds.tailId(ring);
+                default -> new Document("chain",chain);
             };
             table.on(f.cache).insertOne(new Document("_id",id).append("unknown",true));
             assertCancellationRefusesWithoutMutation(f,reservation);

@@ -1150,8 +1150,8 @@ class MongoSrsConsumerStoreIT {
                 assertThat(f.consumers().advanceReadSequence(A,1,"orders",4,f.fenceA())).isTrue();
             }
             var previous=retainedCapturePreparation(f);var bounds=SystemCollections.SRS_LOG_BOUNDS.on(f.database());
-            if(state.equals("missing"))bounds.deleteOne(new Document("_id",MongoSrsLogStore.boundsId(ring("orders"))));
-            else bounds.updateOne(new Document("_id",MongoSrsLogStore.boundsId(ring("orders"))),new Document("$set",new Document("largestSequence",3L)));
+            if(state.equals("missing"))deleteBounds(f,ring("orders"));
+            else bounds.updateOne(MongoSrsLogBounds.headKey(ring("orders")),new Document("$set",new Document("largestSequence",3L)));
             SystemCollections.SRS_MODELS.on(f.database()).deleteMany(new Document());SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).deleteMany(new Document());
             SystemCollections.SRS_EVENTS.on(f.database()).deleteMany(new Document());var before=controlRows(f);
             if(state.equals("missing"))assertThat(f.consumers().inspectSharedRecovery(previous).consumers()).hasSize(1);
@@ -1196,7 +1196,7 @@ class MongoSrsConsumerStoreIT {
                 case "pipeline-scope" -> claims.updateOne(new Document("_id",MongoWorkloadClaimStore.id(f.fenceA().key())),new Document("$set",new Document("pipelineScope.stateGeneration",2L)));
                 case "claim-regression" -> claims.updateOne(new Document("_id",MongoWorkloadClaimStore.id(f.fenceA().key())),new Document("$set",new Document("executionGeneration",0L)));
                 case "member-hash" -> SystemCollections.SRS_CONSUMERS.on(f.database()).updateOne(id(A),new Document("$set",new Document("contentHash","b".repeat(64))));
-                case "bounds-type" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document("_id",MongoSrsLogStore.boundsId(ring("orders"))),new Document("$set",new Document("largestSequence",4)));
+                case "bounds-type" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.headKey(ring("orders")),new Document("$set",new Document("largestSequence",4)));
                 case "missing-head" -> SystemCollections.SRS_CHAINS.on(f.database()).updateOne(new Document("_id",CHAIN),new Document("$set",new Document("modelContextHeads",List.of())));
                 case "checkpoint-chain","checkpoint-scope" -> {
                     var root=root(f);var checkpoint=root.get("checkpoint",Document.class);
@@ -1693,9 +1693,9 @@ class MongoSrsConsumerStoreIT {
             switch (missing) {
                 case "body" -> SystemCollections.SRS_MODELS.on(f.database()).deleteOne(new Document("_id", MongoSrsModelStore.key(refs.get("orders"))));
                 case "context" -> SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).deleteOne(new Document("_id", MongoSrsModelContexts.contextId(refs.get("orders"))));
-                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(new Document("_id", MongoSrsLogStore.boundsId(ring("orders"))));
+                case "bounds" -> deleteBounds(f, ring("orders"));
                 case "anchor" -> SystemCollections.SRS_CHAINS.on(f.database()).updateOne(new Document(), new Document("$pull", new Document("modelContextHeads", new Document("table", "orders"))));
-                case "malformed-bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document("_id", MongoSrsLogStore.boundsId(ring("orders"))),
+                case "malformed-bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.tailKey(ring("orders")),
                         new Document("$set", new Document("trimmedThrough", 0L)));
                 default -> throw new AssertionError(missing);
             }
@@ -3584,6 +3584,10 @@ class MongoSrsConsumerStoreIT {
         return Map.copyOf(refs);
     }
     private static String ring(String table) { return "srs." + CHAIN + "." + table; }
+    private static void deleteBounds(Fixture f, String ring) {
+        assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteMany(
+                new Document("_id", new Document("$in", MongoSrsLogBounds.ids(List.of(ring))))).getDeletedCount()).isEqualTo(2);
+    }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void incrementalBatchKeepsSchemaBoundariesAndOriginalProgressFences(boolean leased) {
@@ -3903,9 +3907,9 @@ class MongoSrsConsumerStoreIT {
             var log=preparedTrimLog(f);f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();
             f.consumers().startReadingAfter(A,1,0,"orders",4,f.fenceA());
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database()).deleteOne(id(A));
-            var bounds=SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().first();var claim=SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).find(new Document("_id",MongoWorkloadClaimStore.id(f.captureFence().key()))).first();
+            var bounds=SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().into(new ArrayList<>());var claim=SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).find(new Document("_id",MongoWorkloadClaimStore.id(f.captureFence().key()))).first();
             assertThatThrownBy(() -> log.trim(ring("orders"),4,f.captureFence())).satisfies(MongoSrsConsumerStoreIT::unavailable);
-            assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().first()).isEqualTo(bounds);
+            assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().into(new ArrayList<>())).isEqualTo(bounds);
             assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isEqualTo(5);
             assertThat(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).find(new Document("_id",MongoWorkloadClaimStore.id(f.captureFence().key()))).first()).isEqualTo(claim);
         });
@@ -4103,8 +4107,7 @@ class MongoSrsConsumerStoreIT {
             pinCurrentCheckpointModels(f, Set.of("orders", "items"));
             try (var domain = openRuntimeReclaim(f)) {
                 var models = domain.runtimeSrs(SCOPE, () -> {}).models();
-                SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(
-                        new Document("_id", MongoSrsLogStore.boundsId(ring("orders"))));
+                deleteBounds(f, ring("orders"));
                 assertThatThrownBy(() -> models.reclaim(CHAIN, f.captureFence())).isInstanceOf(TapstateException.class);
             }
         });
@@ -4409,7 +4412,7 @@ class MongoSrsConsumerStoreIT {
                 var reader=domain.runtimeSrs(SCOPE,()->{}).consumers();
                 assertThat(reader.progress(A)).isPresent();
                 assertThat(reader.progress(A)).isPresent();
-                SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(new Document("_id",MongoSrsLogStore.boundsId(ring("orders"))));
+                deleteBounds(f,ring("orders"));
                 assertThatThrownBy(()->f.consumers().progress(A)).isInstanceOf(TapstateException.class);
                 assertThatThrownBy(()->reader.progress(A)).isInstanceOf(TapstateException.class);
             }
@@ -4469,7 +4472,7 @@ class MongoSrsConsumerStoreIT {
     @Test void reclaimStillValidatesPinnedModelsOutsideTheCheckpoint() {
         withBusiness(f -> {
             pinCurrentCheckpointModels(f, Set.of("orders", "items", "quiet"));
-            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(new Document("_id", MongoSrsLogStore.boundsId(ring("quiet"))));
+            deleteBounds(f, ring("quiet"));
 
             assertThatThrownBy(() -> models(f).reclaim(CHAIN, f.captureFence()))
                     .isInstanceOfSatisfying(TapstateException.class, failure ->
@@ -5028,7 +5031,7 @@ class MongoSrsConsumerStoreIT {
                 var restarted = authority.acquireProcessNode(nodeKey, new WorkloadOwner(SCOPE.clusterId(), "next-boot"), ttl);
                 assertThat(restarted.acquired()).isTrue();
                 var retainedBounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database())
-                        .find(new Document("_id", MongoSrsLogStore.boundsId(orders))).first();
+                        .find(MongoSrsLogBounds.headKey(orders)).first();
                 assertThat(retainedBounds).doesNotContainKey(MongoSrsAppendFences.FIELD);
                 assertThat(log.bounds(orders).largestSequence()).isEqualTo(1);
             } finally {
