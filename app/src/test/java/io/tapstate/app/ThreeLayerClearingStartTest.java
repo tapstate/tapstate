@@ -4,9 +4,18 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
+import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -552,6 +561,50 @@ class ThreeLayerClearingStartTest {
         var refused = new TapstateException(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN, Map.of(), null);
         doThrow(refused).when(cache).verifyRetainedTableSelection(eq(scope), eq(inputs), eq(mode), eq(false), any());
         assertThatThrownBy(() -> store.commitRetainedStart(running, original, captured)).isSameAs(refused);
+    }
+
+    @org.junit.jupiter.api.Test
+    void retainedResumeChecksTheCurrentSelectionBeforeTheFencedWrite() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var cache = mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var preparations = mock(PipelineStatePreparations.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(bound.cache()).thenReturn(cache);
+        when(cache.admittedStartSchemas(any(), any())).thenReturn(mock(SchemaStore.class));
+        when(configuration.preparations()).thenReturn(preparations);
+        var prepared = mock(PipelinePreparation.class);
+        when(prepared.phase()).thenReturn(PipelinePreparation.Phase.COMPLETE);
+        when(prepared.scope()).thenReturn(scope);
+        when(preparations.read("pipeline")).thenReturn(Optional.of(prepared));
+        var source = new SourceResource("input", null, "file", Map.of(), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("customers")), null, null);
+        var pipeline = new PipelineResource("pipeline", null, List.of(SourceRef.of("input", true, null)),
+                null, null, null, null, null);
+        when(configuration.artifacts()).thenReturn(new ReadOnlyArtifactSnapshot(List.of(source, pipeline), Optional.empty()));
+        var hash = CanonicalHash.of(pipeline);
+        var paused = new DesiredState("pipeline", PipelineState.PAUSED, hash, false);
+        var original = new DesiredStore.StartIntent(Optional.of(paused), Optional.of(scope), 7);
+        var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
+        var store = new ThreeLayerStorePort(configuration, bound, ignored -> {
+            throw new AssertionError("A retained resume must not prepare a new generation");
+        }).desired();
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        when(intents.compareAndSet(scope, 7, running)).thenReturn(true);
+        var stale = new DesiredState("pipeline", PipelineState.RUNNING, "e".repeat(64), false);
+        assertFenced(() -> store.commitRetainedTransition(stale, original));
+        verifyNoInteractions(intents);
+
+        assertThat(store.commitRetainedTransition(running, original)).isTrue();
+        var order = inOrder(cache, intents);
+        order.verify(cache).verifyRetainedTableSelection(eq(scope),
+                argThat(inputs -> inputs.selectedTables().equals(Map.of("input", Set.of("orders", "customers")))),
+                eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
+        order.verify(intents).compareAndSet(scope, 7, running);
     }
 
     private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {

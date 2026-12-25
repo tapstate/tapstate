@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -263,6 +264,59 @@ class AddedTablesNeedAClearStateFullLoadIT {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void unchangedSelectionResumesFromThePausedPosition(boolean shared, @TempDir Path temporary) throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (var storage = PreparedNativeStore.create();
+                var documents = new NativeSrsDocuments(storage);
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            var control = startWithConfirmedChange(server, storage, documents, connector, source, target, shared);
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(control, PipelineState.PAUSED);
+            var paused = state(documents, shared, 1);
+            var scope = intent(storage).scope();
+
+            // This change exists only in the journal. A new snapshot cannot deliver it.
+            CdcRecoveryFixture.change(source, 2, ORDERS, "1", "confirmed", "queued");
+            assertThat(priority(target, ORDERS, "1")).isEqualTo("confirmed");
+            control.lifecycle(PIPELINE, LifecycleVerb.RESUME);
+            awaitState(control, PipelineState.RUNNING);
+            awaitPriority(control, target, ORDERS, "1", "queued");
+            Await.until("the resumed consumer to acknowledge the queued change", BOUND, () -> {
+                var current = state(documents, shared, 1);
+                return hasCdcAck(current) && !current.cursor().get("sinkAcked").equals(paused.cursor().get("sinkAcked"));
+            }, () -> String.valueOf(state(documents, shared, 1)));
+            assertThat(intent(storage).scope()).isEqualTo(scope);
+            var resumed = state(documents, shared, 1);
+            assertThat(resumed.key()).isEqualTo(paused.key());
+            for (String field : List.of("snapshotEpoch", "cdcStartPosition", "snapshotCompletedTables"))
+                assertThat(resumed.cursor().get(field)).as(field).isEqualTo(paused.cursor().get(field));
+        }
+    }
+
+    private static ControlPlane startWithConfirmedChange(ServerHandle server, PreparedNativeStore storage,
+            NativeSrsDocuments documents, byte[] connector, Path source, Path target, boolean shared) throws Exception {
+        ControlPlane control = new ControlPlane(server.baseUrl());
+        storage.loginAndAwaitBusiness(control);
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+        control.apply(resources(source, target, shared, ORDERS));
+        control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        awaitState(control, PipelineState.RUNNING);
+        awaitPriority(control, target, ORDERS, "1", "initial");
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,confirmed\n");
+        CdcRecoveryFixture.change(source, 1, ORDERS, "1", "initial", "confirmed");
+        awaitPriority(control, target, ORDERS, "1", "confirmed");
+        Await.until("the original change to have an actual source-token acknowledgement", BOUND,
+                () -> hasCdcAck(state(documents, shared, 1)), () -> String.valueOf(state(documents, shared, 1)));
+        return control;
+    }
+
     private void retainedStartsRejectAddedTablesAndOnlyAnExplicitFullLoadAppliesThem(
             boolean shared, LifecycleVerb verb, Path temporary, boolean controlledClear) throws Exception {
         Path source = Files.createDirectory(temporary.resolve("source"));
@@ -275,19 +329,7 @@ class AddedTablesNeedAClearStateFullLoadIT {
                 PreparedNativeStore storage = mongo == null ? PreparedNativeStore.create() : PreparedNativeStore.createOn(mongo);
                 NativeSrsDocuments documents = new NativeSrsDocuments(storage);
                 ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
-            ControlPlane control = new ControlPlane(server.baseUrl());
-            storage.loginAndAwaitBusiness(control);
-            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
-            control.apply(resources(source, target, shared, ORDERS));
-            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
-            control.lifecycle(PIPELINE, LifecycleVerb.START);
-            awaitState(control, PipelineState.RUNNING);
-            awaitPriority(control, target, ORDERS, "1", "initial");
-            FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,confirmed\n");
-            CdcRecoveryFixture.change(source, 1, ORDERS, "1", "initial", "confirmed");
-            awaitPriority(control, target, ORDERS, "1", "confirmed");
-            Await.until("the original change to have an actual source-token acknowledgement", BOUND,
-                    () -> hasCdcAck(state(documents, shared, 1)), () -> String.valueOf(state(documents, shared, 1)));
+            var control = startWithConfirmedChange(server, storage, documents, connector, source, target, shared);
             PipelineState retained = verb == LifecycleVerb.RESUME ? PipelineState.PAUSED : PipelineState.STOPPED;
             if (verb == LifecycleVerb.RESUME) control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
             else control.stop(PIPELINE, false);

@@ -885,7 +885,9 @@ final class ThreeLayerStorePort implements StorePort {
                     && previous.filter(value -> value.targetState() == PipelineState.PAUSED).isPresent()
                     && configuration.preparations().read(original.pipelineId())
                             .filter(value -> value.phase() == PipelinePreparation.Phase.COMPLETE && original.equals(value.scope())).isPresent();
-            if (desired.targetState() == PipelineState.RUNNING && !clearsFirst && !retainedResume) {
+            if (retainedResume) {
+                verifyRetainedResume(original, desired);
+            } else if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
                 prepareForStart(original, revision, desired, captured);
             }
             var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
@@ -896,6 +898,19 @@ final class ThreeLayerStorePort implements StorePort {
                 }
                 throw fence;
             }
+        }
+        private void verifyRetainedResume(PipelineIntentScope scope, DesiredState desired) {
+            // Editing a Source can expand the selection without changing the Pipeline revision.
+            var snapshot = ReadOnlyArtifactSnapshot.captureForStart(artifacts(), scope.pipelineId());
+            var pipeline = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
+            var expanded = PipelineInlining.inline(pipeline, snapshot);
+            var sources = new LinkedHashMap<String, io.tapstate.core.model.SourceResource>();
+            for (String id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
+            var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), startSchemas());
+            var inputs = models.preparationInputs(scope, pipeline, expanded, sources);
+            if (!desired.revision().equals(inputs.pipelineHash())) throw refused();
+            bound.cache().verifyRetainedTableSelection(scope, inputs, io.tapstate.core.model.ReadMode.effective(pipeline),
+                    false, ThreeLayerStorePort.this::active);
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {
