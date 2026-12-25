@@ -79,13 +79,14 @@ class RootStateBatchTest {
             cold.writes.clear();
             assertThatThrownBy(() -> processor.process(1, changes)).hasMessageContaining("failed replica");
             if (boundary.equals("count") || boundary.equals("mixed")) {
-                assertThat(checked).containsExactly(16L, 19L);
-                assertThat(changes.size()).isEqualTo(3);
+                assertThat(checked).containsExactly(19L);
+                assertThat(changes.size()).isEqualTo(19);
+                assertThat(out.queue(0)).isEmpty();
             } else {
-                assertThat(checked).containsExactly(16L, 17L, 18L, 19L);
+                assertThat(checked).containsExactly(17L, 18L, 19L);
                 assertThat(changes.size()).isOne();
+                assertThat(out.queue(0)).hasSize(16);
             }
-            assertThat(out.queue(0)).hasSize(16);
             for (int seq = 17; seq <= 19; seq++)
                 assertThat(store.load(List.of("A" + seq)).elements()).isZero();
         });
@@ -116,7 +117,7 @@ class RootStateBatchTest {
             inbox.add(Envelope.update(n, "policy", value, value, null).withOrder(NestFixtures.at(n)));
         }
         processor.process(edge.ordinal(), inbox);
-        assertThat(checked).containsExactly(16L, 17L);
+        assertThat(checked).containsExactly(17L);
         assertThat(inbox.isEmpty()).isTrue();
         assertThat(out.queue(0)).isEmpty();
     }
