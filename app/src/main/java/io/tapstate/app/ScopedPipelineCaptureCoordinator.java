@@ -503,9 +503,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         @Override public Runnable prepareCaptureStart(String pipeline, ArtifactStore captured, SourceModelSnapshot models,
                 List<OperatorCoordinatePlan.SnapshotChild> children) {
+            return prepareRecoveryCaptureStart(pipeline, captured, models, children, null);
+        }
+        @Override public Runnable prepareRecoveryCaptureStart(String pipeline, ArtifactStore captured, SourceModelSnapshot models,
+                List<OperatorCoordinatePlan.SnapshotChild> children, Runnable requireCurrent) {
             requireId(pipeline);
             if (!original.scope().equals(commandScope) || !claim(original).equals(command)) throw refused();
-            var inputs = captureInputs(original, captured, models);
+            var inputs = captureInputs(original, captured, models, requireCurrent);
             if (retained != null && !retained.change().candidate().equals(inputs.preparation())) throw refused();
             return () -> start(this, inputs, children);
         }
@@ -712,9 +716,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (sessions.remove(session.original, session)) startingOrActiveCaptures.remove(session.original);
     }
     private record CaptureInputs(ArtifactStore artifacts, SourceModelSnapshot models, PipelineResource authored,
-            PipelineResource pipeline, Map<String, SourceResource> sources, PipelinePreparationInputs preparation) {}
+            PipelineResource pipeline, Map<String, SourceResource> sources, PipelinePreparationInputs preparation, Runnable requireRecovery) {}
 
-    private CaptureInputs captureInputs(ExecutionFence original, ArtifactStore artifacts, SourceModelSnapshot models) {
+    private CaptureInputs captureInputs(ExecutionFence original, ArtifactStore artifacts, SourceModelSnapshot models,
+            Runnable requireRecovery) {
         active();
         Objects.requireNonNull(artifacts);
         Objects.requireNonNull(models).requirePipeline(original.pipelineId());
@@ -725,7 +730,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (String id : pipeline.sourceIds()) sources.put(id, StoredArtifacts.requireSource(artifacts, id));
         io.tapstate.core.dsl.SharedReplicaInputs.requireSharedReading(pipeline, new LinkedHashMap<>(sources));
         var prepared = models.preparationInputs(original.scope(), authored, inlined, sources);
-        return new CaptureInputs(artifacts, models, authored, pipeline, Collections.unmodifiableMap(sources), prepared);
+        return new CaptureInputs(artifacts, models, authored, pipeline, Collections.unmodifiableMap(sources), prepared, requireRecovery);
     }
 
     private Runnable startOwned(Run run, CaptureInputs inputs, List<OperatorCoordinatePlan.SnapshotChild> children) {
@@ -981,18 +986,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (String binding : pipeline.sourceBindings()) {
             if (bindings != null && !bindings.contains(binding)) continue;
             var reference = pipeline.sourceReference(binding);
-            prepareSource(session, pipeline, reference, inputs.sources().get(reference.id()), inputs.models(), node);
+            prepareSource(session, inputs, reference, node);
         }
     }
 
     private void prepareSource(
             Session session,
-            PipelineResource pipeline,
+            CaptureInputs inputs,
             SourceRef reference,
-            SourceResource definition,
-            SourceModelSnapshot models,
             WorkloadClaimFence node) {
-        var frozenModel = models.modelForBinding(reference.binding(), definition);
+        var pipeline = inputs.pipeline();
+        var definition = inputs.sources().get(reference.id());
+        var frozenModel = inputs.models().modelForBinding(reference.binding(), definition);
         var selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel)
                 .map(resolution -> resolution.forNativeScope(pipeline));
         if (selected.isEmpty()) return;
@@ -1084,6 +1089,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (shared && !session.snapshot && previous == null && issued instanceof CaptureCreationResult.Issued first
                 && first.creation().newSharedHistory() && readStart(pipeline, reference) instanceof StartFrom.At)
             source.unopened = first.creation();
+        if (shared && inputs.requireRecovery() != null)
+            prepared = awaitSourceOpening(session, prepared, inputs.requireRecovery());
         source.owner = owner(session, source, prepared,true);
         source.preparedCache = source.owner == null ? prepared : new CaptureCacheState(prepared.preparation(),
                 source.owner.fence, prepared.chain());
@@ -2086,6 +2093,40 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             });
     }
 
+    // The successor is already allocated. Join only the saved Source opening for this exact capture.
+    // Release the monitor so maintenance can finish and unrelated captures can make progress.
+    private synchronized CaptureCacheState awaitSourceOpening(Session session, CaptureCacheState prepared,
+            Runnable requireCurrent) {
+        var original = prepared.preparation();
+        var owner = owners.get(original.captureId());
+        if (owner == null || !owner.openingSource || !owner.prepared.equals(original)
+                || owner.ended.get() || owner.drainingReports()) return prepared;
+        var attempt = owner.operationAttempt;
+        long deadline = System.nanoTime() + execution.ownership().ttl().toNanos();
+        owner.openingWaiters++;
+        try {
+            while (owner.operationAttempt == attempt) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new RingNotOpenYet(new CaptureId(original.captureId()));
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
+            requireCurrent.run();
+            requireOpening(session);
+            if (owners.get(original.captureId()) != owner || owner.ended.get() || owner.drainingReports()
+                    || owner.stopping || owner.physical == null || owner.physical.tail == null
+                    || !owner.physical.live.get() || owner.physical.failureFact().isPresent())
+                throw new RingNotOpenYet(new CaptureId(original.captureId()));
+            var refreshed = stores.preparations().load(original);
+            if (!original.equals(refreshed.preparation()) || !owner.fence.equals(refreshed.claim())) throw refused();
+            return refreshed;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw refused();
+        } finally {
+            owner.openingWaiters--;
+        }
+    }
+
     private Owner owner(Session session,Source source,CaptureCacheState prepared) { return owner(session,source,prepared,false); }
     private Owner owner(Session session,Source source,CaptureCacheState prepared,boolean initial) {
         var id=prepared.preparation().captureId(); var existing=owners.get(id);
@@ -2177,6 +2218,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         Set<String> failedExpansionTables = Set.of();
         // Guarded by the coordinator monitor while physical retirement runs without it.
         boolean stopping;
+        boolean openingSource;
+        int openingWaiters;
         CompletableFuture<Void> operationAttempt;
         CompletableFuture<Void> retentionRead;
         boolean maintenanceRetirementPending;
@@ -3044,10 +3087,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (ownerOperations.isShutdown() || owner.stopping) return;
         // A multi-source start can release the monitor while closing an earlier source's mismatched tail.
         if (awaitingStartupOpener(owner)) return;
+        // Do not let the next retention pass reserve the reader before a notified recovery can attach.
+        if (owner.openingWaiters != 0) return;
         var physical = owner.physical;
         var current = owner.controlStores;
         if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null
                 || physical == null || !physical.live.get() || physical.tail == null || physical.failureFact().isPresent()) {
+            owner.openingSource = physical == null && !owner.sourceDemand.isEmpty()
+                    && !owner.ended.get() && !owner.drainingReports() && !owner.retry.waiting();
             scheduleOwnerOperation(owner, () -> maintainOwner(owner));
             return;
         }
@@ -3062,7 +3109,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 synchronized (this) {
                     // A new attachment, physical replacement or retirement invalidates the sample, including its failure.
                     if (hostClosing || owners.get(owner.prepared.captureId()) != owner || owner.stopping
-                            || owner.ended.get() || owner.drainingReports() || owner.demandRevision != revision
+                            || owner.openingWaiters != 0 || owner.ended.get() || owner.drainingReports()
+                            || owner.demandRevision != revision
                             || owner.physical != physical || !physical.live.get()) return;
                     reservation = reserveOwnerOperation(owner);
                 }
@@ -3108,6 +3156,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         synchronized (this) {
             owner.stopping = false;
             owner.operationAttempt = null;
+            if (owner.openingSource) {
+                owner.openingSource = false;
+                notifyAll();
+            }
         }
         attempt.complete(null);
     }

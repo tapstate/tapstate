@@ -620,6 +620,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                         var snapshot = prepared.artifactSnapshot().orElseThrow();
                         var models = prepared.sourceModels().orElseThrow();
                         var children = prepared.operatorPlan().orElseThrow().snapshotChildren();
+                        if (pass.recovery() != null)
+                            return capture.prepareRecoveryCaptureStart(id(), snapshot, models, children, () -> {
+                                pass.requireCurrentIntent();
+                                require();
+                            });
                         return children.isEmpty() ? capture.prepareCaptureStart(id(), snapshot, models)
                                 : capture.prepareCaptureStart(id(), snapshot, models, children);
                     });

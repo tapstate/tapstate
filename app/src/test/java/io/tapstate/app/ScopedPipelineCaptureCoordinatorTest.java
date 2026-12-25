@@ -1039,6 +1039,82 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoveryJoinsTheSavedSourceOpeningOnlyWhileAuthorized(boolean revoked) throws Exception {
+        try (var f = new Fixture(ReadMode.CDC_ONLY); var calls = Executors.newFixedThreadPool(2)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f, false, run -> {}, () -> {});
+            var artifact = f.connectors.resolve("fixture");
+            when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+            when(f.configuration.issueForSource(eq(BUSINESS), eq(f.source.id()), anyString(), anyString(), any()))
+                    .thenReturn(new CaptureCreationResult.AlreadyIssued(held.preparation()));
+            when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+            when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+            var opening = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var attaching = new CountDownLatch(1);
+            var active = new AtomicBoolean(true);
+            var revalidated = new AtomicBoolean();
+            var stale = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            doAnswer(call -> {
+                opening.countDown();
+                assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+                return held.tail();
+            }).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "admitSourceLog",
+                    f.source, SourceCaptureResolution.of(f.source));
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            try {
+                assertThat(opening.await(3, TimeUnit.SECONDS)).as("saved Source opened its reader").isTrue();
+                var cached = f.cache.load(held.preparation());
+                when(f.cache.load(held.preparation())).thenAnswer(call -> {
+                    attaching.countDown();
+                    return cached;
+                });
+                var owner = ownerOf(f, held);
+                var start = held.run().prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(), () -> {
+                    // Force a second maintenance tick between opening and attachment.
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                            .as("maintenance cannot reserve the reader ahead of the waiting recovery").isNull();
+                    if (!active.get()) throw stale;
+                    revalidated.set(true);
+                });
+                var binding = calls.submit(start);
+                assertThat(attaching.await(3, TimeUnit.SECONDS)).isTrue();
+                // An observer can take the coordinator monitor while the opening is still in flight.
+                assertThat(calls.submit(() -> held.run().isCapturing("flow")).get(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(binding.isDone()).isFalse();
+                if (revoked) active.set(false);
+                release.countDown();
+                if (revoked) {
+                    assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCause(stale);
+                    assertThat(held.run().isCapturing("flow")).isFalse();
+                } else {
+                    binding.get(3, TimeUnit.SECONDS);
+                    assertThat(revalidated).isTrue();
+                    assertThat(held.run().captureBindings().original()).isEqualTo(ORIGINAL);
+                    assertThat(held.run().captureBindings().logged().get("input").captureId())
+                            .isEqualTo(held.preparation().captureId());
+                }
+                synchronized (f.coordinator) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                            .as("maintenance resumes after recovery completes or is fenced").isNotNull();
+                }
+                awaitOwnerOperations(f);
+                verify(f.ownership).acquireInitial(any());
+                verify(held.tail(), never()).close();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     @Test void aBlockedMaintenanceChainReadDoesNotDelayCaptureBindings() throws Exception {
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofMillis(100));
                 var callers = Executors.newSingleThreadExecutor()) {
