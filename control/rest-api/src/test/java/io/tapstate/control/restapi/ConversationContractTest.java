@@ -42,6 +42,32 @@ class ConversationContractTest {
         }
     }
 
+    @Test void modelEvidenceRefusesAmbiguousNamesUnprovenObjectKeysAndIncompatibleJoins() throws Exception {
+        var fixture = access.fields(new String(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(),
+                java.nio.charset.StandardCharsets.UTF_8));
+        var draft = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")), "orders-sync", 1, "author");
+        var orders = table("orders", List.of("id"), "int", "customer_id");
+        var items = table("order_items", List.of("id"), "int", "order_id");
+        var customers = table("customers", List.of("id"), "int", "name");
+        var input = Map.of("sourceId","orders_mysql","tables",List.of(orders,items,customers));
+        assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",List.of(input)))).isTrue();
+        for (var unproven : List.of(table("customers",List.of("name"),"int","name"),
+                table("customers",List.of("id"),"varchar","name"),table("customers",List.of(),"int","name"))) {
+            assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources", List.of(
+                    Map.of("sourceId","orders_mysql","tables",List.of(orders,items,unproven)))))).isFalse();
+        }
+        var sources = List.of(input, Map.of("sourceId","other","tables",List.of(customers)));
+        assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",sources))).isFalse();
+        var selected = Map.of("sourceId","orders_mysql","table","customers");
+        assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",sources,"references",List.of(selected))))
+                .isTrue();
+    }
+
+    private static Map<String,Object> table(String name, List<String> primary, String type, String other) {
+        return Map.of("name",name,"primaryKey",primary,"fields",List.of(
+                Map.of("name","id","type",type),Map.of("name",other,"type",type)));
+    }
+
     @Test void manualTitleSurvivesAutomaticIntentAndInterruptedWorkerCannotBeResumed() {
         Head empty = Head.empty(null, "digest");
         Head running = empty.progress(1, Path.empty().advance("turn", "main", null),

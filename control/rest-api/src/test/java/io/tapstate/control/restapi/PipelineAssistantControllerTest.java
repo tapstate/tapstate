@@ -64,7 +64,8 @@ class PipelineAssistantControllerTest {
         var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
         var result = controller(service).validateAuthorized(base, candidate,
                 Map.of("proposalEnabled", true, "sources", List.of(Map.of("sourceId", "src", "tables", List.of(
-                        Map.of("name", "orders"))))), java.util.Locale.ENGLISH);
+                        Map.of("name", "orders", "primaryKey", List.of("id"),
+                                "fields", List.of(Map.of("name", "id", "type", "int"))))))), java.util.Locale.ENGLISH);
         assertThat(result).containsEntry("valid", true).containsEntry("modelQuery",
                 Map.of("revision", 1L, "nodeIds", List.of("dst_orders"))).doesNotContainKeys("outputShape", "modelShape");
     }

@@ -900,6 +900,61 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
+    @Test
+    void readingTwentyRepliesUsesOneBoundedFindPerHistoryCollectionAndNeverWrites() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var scope = new AiConversationStore.Scope("local","owner","orders");
+            var refs = new java.util.ArrayList<AiConversationStore.Ref>();
+            for (int n = 1; n <= 20; n++) refs.add(new AiConversationStore.Ref("c", "t" + n, "1"));
+            domain.drafts().conversations().orElseThrow().create(scope, tx -> {
+                tx.create(new AiConversationStore.Header("c", "create", 1, 1, "private-title"));
+                long seq = 0;
+                for (var ref : refs) {
+                    tx.append("c", new AiConversationStore.Turn(ref.turn(), ++seq, "k" + seq, "question"));
+                    tx.save("c", new AiConversationStore.Attempt(ref.turn(), "1", 0, "completed"));
+                    tx.append("c", new AiConversationStore.Part(ref.turn(),"1",1,"reply"));
+                }
+                return true;
+            });
+            var commands = new CopyOnWriteArrayList<String>();
+            var witness = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    String op = event.getCommandName();
+                    if (op.equals("find")) commands.add(event.getCommand().getString("find").getValue());
+                    else commands.add(op);
+                }
+            };
+            try (var observed = MongoClients.create(MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(witness).build())) {
+                var ciphers = SourceConfigCipherProvider.fixed(cipher(database));
+                var target = observed.getDatabase(database.getName());
+                var drafts = new MongoConfigurationDraftStore(observed, target, ciphers,
+                        new MongoConfigurationArtifactStore(observed, target, ciphers));
+                var users = new MongoFirstAdminStore(observed, target, new MongoStorageBindingStore(observed, target, ciphers));
+                var store = new MongoAiConversationStore(observed, target, ciphers, "cluster-a", users, drafts);
+                for (int count : List.of(1,20)) {
+                    commands.clear();
+                    store.read(scope, tx -> {
+                        assertThat(tx.header("c")).isPresent();
+                        assertThat(tx.turns("c",21,count)).hasSize(count);
+                        assertThat(tx.attempts(refs.subList(0,count))).hasSize(count);
+                        assertThat(tx.initialParts(refs.subList(0,count),64)).hasSize(count);
+                        return true;
+                    });
+                    assertThat(commands).containsExactly("schema_migrations", "pipeline_drafts", "ai_pipeline_bindings",
+                            "ai_conversations", "ai_turns", "ai_attempts", "ai_parts", "commitTransaction");
+                }
+                commands.clear();
+                store.read(new AiConversationStore.Scope("local","other","orders"), tx -> {
+                    assertThat(tx.header("c")).isEmpty();
+                    return true;
+                });
+                assertThat(commands).doesNotContain("ai_parts","ai_turns","ai_attempts","update","insert","delete");
+            }
+        });
+    }
+
     private static void withConfiguration(Scenario scenario) {
         try (var admin = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var database = admin.getDatabase("config_drafts_" + UUID.randomUUID().toString().replace("-", ""));

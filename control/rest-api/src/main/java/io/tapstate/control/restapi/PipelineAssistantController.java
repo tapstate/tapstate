@@ -235,6 +235,10 @@ class PipelineAssistantController {
         var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
         input.put(WIZARD, wire);
         var normalized = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());
+        if (!AssistantModelEvidence.supports(normalized.wizard(), authorizedContext)) {
+            return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,
+                    base.pipelineId(), locale)));
+        }
         String output = PipelineDraftCompiler.wizardModelTarget(normalized.wizard());
         if (output == null) return validated;
         var result = new LinkedHashMap<>(validated);
