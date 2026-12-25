@@ -388,8 +388,8 @@ class RealDummyPipelineIT {
                 rate.sourcePerSecond(), rate.inputPerSecond(), rate.perSecond(rate.to().driven() - rate.from().driven()),
                 rate.outputPerSecond(), rate.unconfirmedGrowth(), to.delivery().averageMillisSince(from.delivery()),
                 stopMillis);
-        System.out.printf(Locale.ROOT, "%s stages: transform %.3f ms/row, sink processor %.3f ms/call%n", id,
-                to.transform().averageMillisSince(from.transform()), to.target().averageMillisSince(from.target()));
+        System.out.printf(Locale.ROOT, "%s stages: transform (ms/row) %s, sink processor (ms/call) %s%n", id,
+                to.transform().stageAverageSince(from.transform()), to.target().stageAverageSince(from.target()));
         return rate;
     }
 
@@ -438,9 +438,17 @@ class RealDummyPipelineIT {
                 .<Map<?, ?>>map(point -> (Map<?, ?>) point).toList();
     }
 
-    private record Timing(long count, double seconds) {
+    record Timing(long count, double seconds) {
         static Timing of(Map<?, ?> point) {
             return new Timing(((Number) point.get("count")).longValue(), ((Number) point.get("sum")).doubleValue());
+        }
+
+        String stageAverageSince(Timing earlier) {
+            // Confirmations can advance while this stage adds no samples.
+            if (count == earlier.count) {
+                return "unavailable";
+            }
+            return String.format(Locale.ROOT, "%.3f", averageMillisSince(earlier));
         }
 
         double averageMillisSince(Timing earlier) {
