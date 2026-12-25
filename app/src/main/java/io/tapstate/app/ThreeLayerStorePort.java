@@ -868,6 +868,31 @@ final class ThreeLayerStorePort implements StorePort {
         private void submit(DesiredState desired, PipelineIntentScope original, Optional<DesiredState> previous,
                 long revision, Optional<StartPreparation> captured, boolean explicitStart, boolean cleared,
                 PipelineIntentStore.RunAnalytics analytics) {
+            boolean clearsFirst = clearsBeforeStart(desired, previous, cleared);
+            boolean writesBindings = explicitStart && !clearsFirst;
+            boolean retainedResume = desired.targetState() == PipelineState.RUNNING
+                    && previous.filter(value -> value.targetState() == PipelineState.PAUSED).isPresent()
+                    && configuration.preparations().read(original.pipelineId())
+                            .filter(value -> value.phase() == PipelinePreparation.Phase.COMPLETE && original.equals(value.scope())).isPresent();
+            boolean committed;
+            if (retainedResume) {
+                committed = commitRetainedResume(original, revision, desired, writesBindings, analytics);
+            } else {
+                if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
+                    prepareForStart(original, revision, desired, captured);
+                }
+                var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
+                committed = commitIntent(intents, original, revision, desired, writesBindings, analytics);
+            }
+            if (!committed) {
+                var fence = refused();
+                if (!desired.purgeState()) {
+                    rethrowClearingConflictIfSameScope(desired.pipelineId(), desired.pipelineId(), original, fence);
+                }
+                throw fence;
+            }
+        }
+        private boolean clearsBeforeStart(DesiredState desired, Optional<DesiredState> previous, boolean cleared) {
             // An immediate start may supersede an explicitly clearing stop before convergence.
             // That same fenced intent must finish replacement before preparing the new selection.
             boolean supersedingClear = desired.purgeState() && desired.reassemble()
@@ -877,31 +902,10 @@ final class ThreeLayerStorePort implements StorePort {
                 throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
                         Map.of("id", desired.pipelineId()), null);
             }
-            boolean clearsFirst = supersedingClear
+            return supersedingClear
                     || (cleared && desired.purgeState() && desired.reassemble()
                             && previous.filter(value -> value.targetState() == PipelineState.STOPPED
                                     && !value.purgeState()).isPresent());
-            boolean retainedResume = desired.targetState() == PipelineState.RUNNING
-                    && previous.filter(value -> value.targetState() == PipelineState.PAUSED).isPresent()
-                    && configuration.preparations().read(original.pipelineId())
-                            .filter(value -> value.phase() == PipelinePreparation.Phase.COMPLETE && original.equals(value.scope())).isPresent();
-            boolean committed;
-            if (retainedResume) {
-                committed = commitRetainedResume(original, revision, desired, explicitStart && !clearsFirst, analytics);
-            } else {
-                if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
-                    prepareForStart(original, revision, desired, captured);
-                }
-                var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
-                committed = commitIntent(intents, original, revision, desired, explicitStart && !clearsFirst, analytics);
-            }
-            if (!committed) {
-                var fence = refused();
-                if (!desired.purgeState()) {
-                    rethrowClearingConflictIfSameScope(desired.pipelineId(), desired.pipelineId(), original, fence);
-                }
-                throw fence;
-            }
         }
         private boolean commitRetainedResume(PipelineIntentScope scope, long revision, DesiredState desired,
                 boolean explicitStart, PipelineIntentStore.RunAnalytics analytics) {
@@ -916,9 +920,10 @@ final class ThreeLayerStorePort implements StorePort {
             if (!desired.revision().equals(inputs.pipelineHash())) throw refused();
             bound.cache().verifyRetainedTableSelection(scope, inputs, io.tapstate.core.model.ReadMode.effective(pipeline),
                     false, ThreeLayerStorePort.this::active);
-            return configuration.commitRetainedResume(scope, revision, desired, inputs, explicitStart, analytics,
-                    ThreeLayerStorePort.this::active, id -> new TapstateException(
-                            io.tapstate.control.core.SourceError.VERSION_CONFLICT, Map.of("id", id), null));
+            var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> new TapstateException(
+                    io.tapstate.control.core.SourceError.VERSION_CONFLICT, Map.of("id", id), null));
+            return configuration.commitRetainedResume(scope, revision, desired, admitted, explicitStart, analytics,
+                    ThreeLayerStorePort.this::active);
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {

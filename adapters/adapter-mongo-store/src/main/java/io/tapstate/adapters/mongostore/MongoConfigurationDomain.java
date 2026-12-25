@@ -2243,13 +2243,14 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return bindings;
     }
 
+    public record ResumeSources(io.tapstate.spi.store.PipelinePreparationInputs inputs,
+            Function<String, TapstateException> conflict) {}
+
     /** Check the admitted Sources in each CONFIG write attempt while preserving intent admission. */
     public boolean commitRetainedResume(io.tapstate.spi.store.PipelineIntentScope scope, long expected,
-            io.tapstate.core.lifecycle.DesiredState desired, io.tapstate.spi.store.PipelinePreparationInputs inputs,
-            boolean explicitStart, io.tapstate.spi.store.PipelineIntentStore.RunAnalytics analytics, Runnable active,
-            Function<String, TapstateException> sourceConflict) {
-        return pipelineIntentStore().guardedBy(active).commitRetainedResume(
-                scope, expected, desired, inputs, explicitStart, analytics, sourceConflict);
+            io.tapstate.core.lifecycle.DesiredState desired, ResumeSources sources, boolean explicitStart,
+            io.tapstate.spi.store.PipelineIntentStore.RunAnalytics analytics, Runnable active) {
+        return pipelineIntentStore().commitRetainedResume(scope, expected, desired, sources, explicitStart, analytics, active);
     }
 
     public enum RetainedStart { SAVED, VERSION_CONFLICT, FALLBACK }

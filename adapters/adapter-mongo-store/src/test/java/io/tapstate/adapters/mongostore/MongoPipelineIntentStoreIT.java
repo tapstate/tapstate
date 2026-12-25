@@ -1178,10 +1178,11 @@ class MongoPipelineIntentStoreIT {
             var inputs = io.tapstate.spi.store.PipelinePreparationInputs.of(scope,
                     (io.tapstate.core.model.PipelineResource) pipeline(), Map.of(), Map.of());
             var running = intent(PipelineState.RUNNING, false, reassemble, null);
-            assertThat(domain.commitRetainedResume(scope, 2, running, inputs, explicitStart,
-                    io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}, id -> {
-                        throw new AssertionError("Unexpected source conflict for " + id);
-                    })).isTrue();
+            var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> {
+                throw new AssertionError("Unexpected source conflict for " + id);
+            });
+            assertThat(domain.commitRetainedResume(scope, 2, running, admitted, explicitStart,
+                    io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {})).isTrue();
             var saved = domain.intents().loadForActuation("flow").orElseThrow();
             assertThat(saved.intentRevision()).isEqualTo(3);
             assertThat(saved.runAttempt()).isEqualTo(attempt);
@@ -1237,11 +1238,12 @@ class MongoPipelineIntentStoreIT {
                 }
             });
             try {
-                assertThatThrownBy(() -> domain.commitRetainedResume(scope, 1, running, inputs, false,
-                        io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}, id -> {
-                            conflicts.add(id);
-                            return refusal;
-                        })).isSameAs(refusal);
+                var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> {
+                    conflicts.add(id);
+                    return refusal;
+                });
+                assertThatThrownBy(() -> domain.commitRetainedResume(scope, 1, running, admitted, false,
+                        io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {})).isSameAs(refusal);
                 assertThat(conflicts).containsExactly(source.id());
             } finally {
                 MongoCommandObservation.COLLECTIONS.remove();
@@ -1255,8 +1257,8 @@ class MongoPipelineIntentStoreIT {
             assertThat(revision(database)).isEqualTo(before + 1);
             var current = io.tapstate.spi.store.PipelinePreparationInputs.of(scope, pipeline, Map.of(source.id(), expanded),
                     Map.of("reader", java.util.Set.of("orders", "customers")));
-            assertThat(domain.commitRetainedResume(scope, 1, running, current, false,
-                    io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}, id -> refusal)).isTrue();
+            assertThat(domain.commitRetainedResume(scope, 1, running, new MongoConfigurationDomain.ResumeSources(current, id -> refusal),
+                    false, io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {})).isTrue();
             assertThat(domain.intents().load("flow")).contains(new PipelineIntentSnapshot(scope, 2, running));
             assertThat(domain.intents().connectorBindings().load(scope)).isEmpty();
         });

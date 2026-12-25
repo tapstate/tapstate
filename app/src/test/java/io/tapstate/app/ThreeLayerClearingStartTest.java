@@ -592,14 +592,14 @@ class ThreeLayerClearingStartTest {
             throw new AssertionError("A retained resume must not prepare a new generation");
         }).desired();
         when(configuration.commitRetainedResume(eq(scope), eq(7L), eq(running), any(), eq(false),
-                eq(PipelineIntentStore.RunAnalytics.NONE), any(), any())).thenReturn(true);
+                eq(PipelineIntentStore.RunAnalytics.NONE), any())).thenReturn(true);
         var stale = new DesiredState("pipeline", PipelineState.RUNNING, "e".repeat(64), false);
         assertFenced(() -> store.commitRetainedTransition(stale, original));
-        verify(configuration, never()).commitRetainedResume(any(), anyLong(), any(), any(), anyBoolean(), any(), any(), any());
+        verify(configuration, never()).commitRetainedResume(any(), anyLong(), any(), any(), anyBoolean(), any(), any());
 
         var reassembled = new DesiredState("pipeline", PipelineState.RUNNING, hash, false, null, true, null);
         when(configuration.commitRetainedResume(eq(scope), eq(7L), eq(reassembled), any(), eq(true),
-                eq(PipelineIntentStore.RunAnalytics.NONE), any(), any())).thenReturn(true);
+                eq(PipelineIntentStore.RunAnalytics.NONE), any())).thenReturn(true);
 
         assertThat(store.commitRetainedTransition(running, original)).isTrue();
         assertThat(store.commitRetainedTransition(reassembled, original)).isTrue();
@@ -608,10 +608,10 @@ class ThreeLayerClearingStartTest {
                 argThat(inputs -> inputs.selectedTables().equals(Map.of("input", Set.of("orders", "customers")))),
                 eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
         order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(running), any(), eq(false),
-                eq(PipelineIntentStore.RunAnalytics.NONE), any(), any());
+                eq(PipelineIntentStore.RunAnalytics.NONE), any());
         order.verify(cache).verifyRetainedTableSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
         order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(reassembled), any(), eq(true),
-                eq(PipelineIntentStore.RunAnalytics.NONE), any(), any());
+                eq(PipelineIntentStore.RunAnalytics.NONE), any());
     }
 
     private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {

@@ -339,8 +339,8 @@ class AddedTablesNeedAClearStateFullLoadIT {
                 control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
                 var retry = postLifecycle(server, control, LifecycleVerb.RESUME);
                 assertThat(retry.statusCode()).as("retry: %s", retry.body()).isEqualTo(shared ? 409 : 500);
-                var refusal = (Map<?, ?>) JsonReader.parse(retry.body());
-                assertThat(refusal.get("code")).isEqualTo(shared ? IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED.code()
+                assertThat(Document.parse(retry.body())).containsEntry("code",
+                        shared ? IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED.code()
                         : IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
                 assertThat(intent(storage)).isEqualTo(original);
             }
@@ -379,7 +379,7 @@ class AddedTablesNeedAClearStateFullLoadIT {
                 var resumed = state(documents, shared, 1);
                 assertThat(resumed.key()).isEqualTo(paused.key());
                 for (String field : List.of("snapshotEpoch", "cdcStartPosition", "snapshotCompletedTables"))
-                    assertThat(resumed.cursor().get(field)).as(field).isEqualTo(paused.cursor().get(field));
+                    assertThat(resumed.cursor()).as(field).containsEntry(field, paused.cursor().get(field));
             }
         }
     }
