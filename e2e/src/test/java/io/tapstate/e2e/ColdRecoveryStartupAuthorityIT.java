@@ -31,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,16 +44,20 @@ class ColdRecoveryStartupAuthorityIT {
     @Test void aColdAllocationLostBeforeStartupIsNeverIssuedAcrossTwoRecoveries(@TempDir Path directory) throws Exception {
         DockerGate.require();
         var lane = ColdClusterRecoveryIT.InitialRead.create(directory, directory, "unissued", "cdc_only");
+        // The saved Source can run its own log while this Direct pipeline has no startup authority.
+        Files.writeString(lane.reads().resolve("witness-pipeline"), lane.id());
+        Consumer<RealProcessServer> archiveStaleOffsets = process -> archivePreviousBootWitness(lane, process.pid());
         try (var files = new FileEndpoints(); var storage = PreparedNativeStore.create();
                 var client = MongoClients.create(storage.cacheUri())) {
             var cache = client.getDatabase(storage.cacheDatabase());
-            long original = prepare(directory, files, storage, cache, List.of(lane)).getFirst();
+            long original = prepare(E2eConnectorJar.forColdRecovery(directory), files, storage, cache, List.of(lane))
+                    .getFirst();
             long originalProfile = profile(cache);
             files.cdc(lane.sourceAddress(), TABLE, CdcOp.INSERT, 1);
             var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
             Document unknown;
             Document takeoverCoordinator;
-            try (var trace = new StartupTrace(true); var cluster = trace.start(storage)) {
+            try (var trace = new StartupTrace(true); var cluster = trace.start(storage, archiveStaleOffsets)) {
                 var hit = trace.awaitHeld();
                 var issued = item(queue, lane.id());
                 assertThat(issued).containsEntry("cause", "FULL_CLUSTER_RESTART")
@@ -81,7 +86,7 @@ class ColdRecoveryStartupAuthorityIT {
                 stop(cluster);
             }
             awaitExpiry(cache);
-            try (var trace = new StartupTrace(false); var cluster = trace.start(storage)) {
+            try (var trace = new StartupTrace(false); var cluster = trace.start(storage, archiveStaleOffsets)) {
                 Await.until("a fresh profile to pass cold bootstrap", WAIT,
                         () -> profile(cache) > originalProfile + 1 && profileReady(cache), () -> String.valueOf(profile(cache)));
                 assertThat(profile(cache)).isEqualTo(originalProfile + 2);
@@ -106,7 +111,7 @@ class ColdRecoveryStartupAuthorityIT {
         try (var files = new FileEndpoints(); var storage = PreparedNativeStore.create();
                 var client = MongoClients.create(storage.cacheUri())) {
             var cache = client.getDatabase(storage.cacheDatabase());
-            var original = prepare(directory, files, storage, cache, lanes);
+            var original = prepare(Files.readAllBytes(E2eConnectorJar.buildInto(directory)), files, storage, cache, lanes);
             var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
             var occupancy = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(cache);
             try (var trace = new StartupTrace(false); var cluster = trace.start(storage)) {
@@ -201,9 +206,8 @@ class ColdRecoveryStartupAuthorityIT {
         }
     }
 
-    private static List<Long> prepare(Path directory, FileEndpoints files, PreparedNativeStore storage,
-            MongoDatabase cache, List<ColdClusterRecoveryIT.InitialRead> lanes) throws IOException {
-        byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+    private static List<Long> prepare(byte[] connector, FileEndpoints files, PreparedNativeStore storage,
+            MongoDatabase cache, List<ColdClusterRecoveryIT.InitialRead> lanes) {
         var generations = new ArrayList<Long>();
         try (var original = PartitionableCluster.startPrepared(storage, NODES)) {
             original.awaitMembers(NODES.getFirst(), NODES.size());
@@ -317,6 +321,19 @@ class ColdRecoveryStartupAuthorityIT {
                 () -> "submissions = " + trace.started(lane.id()));
     }
 
+    private static void archivePreviousBootWitness(ColdClusterRecoveryIT.InitialRead lane, long pid) {
+        var witness = offsetWitness(lane, pid);
+        try {
+            if (Files.exists(witness)) {
+                // The new process is still suspended, so this file belongs to a previous boot.
+                var archive = Files.createTempDirectory(lane.reads(), "previous-boot-");
+                Files.move(witness, archive.resolve(witness.getFileName()));
+            }
+        } catch (IOException failed) {
+            throw new UncheckedIOException(failed);
+        }
+    }
+
     private static Path offsetWitness(ColdClusterRecoveryIT.InitialRead lane, long pid) {
         return lane.reads().resolve("offsets-" + pid + ".tsv");
     }
@@ -359,7 +376,14 @@ class ColdRecoveryStartupAuthorityIT {
         }
 
         PartitionableCluster start(PreparedNativeStore storage) {
-            return PartitionableCluster.startPreparedWithBreakpoints(storage, NODES, this::attach);
+            return start(storage, process -> {});
+        }
+
+        PartitionableCluster start(PreparedNativeStore storage, Consumer<RealProcessServer> beforeAttach) {
+            return PartitionableCluster.startPreparedWithBreakpoints(storage, NODES, process -> {
+                beforeAttach.accept(process);
+                attach(process);
+            });
         }
 
         long started(String pipeline) {
