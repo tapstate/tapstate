@@ -6,14 +6,11 @@ import io.tapstate.core.common.TapstateException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /** Converts an explicitly selected JSON example to structure before persistence or provider dispatch. */
 public final class AssistantStructureInput {
-    private static final Set<String> SECRET_NAMES = Set.of("password", "passwd", "secret", "token",
-            "apikey", "authorization", "cookie", "privatekey", "credential", "credentials");
     private AssistantStructureInput() { }
 
     public static String normalize(String input) {
@@ -37,12 +34,9 @@ public final class AssistantStructureInput {
             var result = new LinkedHashMap<String, Object>();
             for (var entry : object.entrySet()) {
                 String key = (String) entry.getKey();
-                String normalized = key.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
                 if (key.isBlank() || key.length() > 128 || ConversationState.sensitive(key)
                         || key.codePoints().anyMatch(Character::isISOControl)
-                        || SECRET_NAMES.contains(normalized) || normalized.endsWith("password")
-                        || normalized.endsWith("secret") || normalized.endsWith("token")
-                        || normalized.endsWith("apikey") || normalized.endsWith("privatekey")) throw invalid();
+                        || ConversationState.credentialName(key)) throw invalid();
                 result.put(key, shape(entry.getValue(), depth + 1, nodes));
             }
             return result;

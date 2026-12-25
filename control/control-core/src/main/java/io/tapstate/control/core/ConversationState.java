@@ -3,6 +3,7 @@ package io.tapstate.control.core;
 import io.tapstate.core.common.TapstateException;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -10,9 +11,12 @@ import java.util.regex.Pattern;
 public final class ConversationState {
     private ConversationState() {}
 
+    private static final Set<String> SECRET_NAMES = Set.of("password", "passwd", "secret", "token",
+            "apikey", "authorization", "cookie", "privatekey", "credential", "credentials");
+    private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
+            "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\\s*(?:[\"']\\s*)?[:=]");
     private static final Pattern CREDENTIAL = Pattern.compile(
-            "(?i)(?:\\b(?:password|passwd|secret|authorization|api[_-]?key|access[_-]?token)\\s*[\"']?\\s*[:=]"
-                    + "|\\bbearer\\s+\\S+|://[^/\\s]+:[^/\\s]+@|-----BEGIN [A-Z ]*PRIVATE KEY|\\bsk-[\\w-]{16,})");
+            "(?i)(?:\\bbearer\\s+\\S+|://[^/\\s]+:[^/\\s]+@|-----BEGIN [A-Z ]*PRIVATE KEY|\\bsk-[\\w-]{16,})");
 
     public record Basis(String tag, String requirements) {}
     public record Generation(String turnId, String attemptId, String state) {
@@ -112,7 +116,19 @@ public final class ConversationState {
         return title;
     }
 
-    public static boolean sensitive(String value) { return CREDENTIAL.matcher(value).find(); }
+    static boolean credentialName(String value) {
+        String normalized = value.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+        return SECRET_NAMES.contains(normalized) || normalized.endsWith("password")
+                || normalized.endsWith("secret") || normalized.endsWith("token")
+                || normalized.endsWith("apikey") || normalized.endsWith("privatekey");
+    }
+
+    public static boolean sensitive(String value) {
+        if (CREDENTIAL.matcher(value).find()) return true;
+        var labels = CREDENTIAL_LABEL.matcher(value);
+        while (labels.find()) if (credentialName(labels.group(1))) return true;
+        return false;
+    }
     public static TapstateException invalid() {
         return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", "invalid conversation input"), null);
     }

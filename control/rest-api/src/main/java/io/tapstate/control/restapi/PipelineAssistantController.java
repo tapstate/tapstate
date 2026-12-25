@@ -335,7 +335,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
                 feedback.put(DIAGNOSTICS, diagnostics(validated));
                 var prior = AssistantWizardJson.object(context.get("necessaryClarification"));
                 if (prior.containsKey("originTurnId")) feedback.put("originTurnId", prior.get("originTurnId"));
-                if (context.containsKey("references")) feedback.put("companionTables", context.get("references"));
+                io.tapstate.control.core.ConversationClarification.retainInputs(feedback, prior, context.get("references"));
                 events.accept(Map.of("type", DATA_STATUS, "data", feedback));
             }
         }

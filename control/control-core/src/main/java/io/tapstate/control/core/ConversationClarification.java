@@ -66,6 +66,16 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
         return List.copyOf(available);
     }
 
+    /** A rejected candidate does not settle outstanding choices or authorize extra tables. */
+    public static void retainInputs(Map<String,Object> feedback, Map<String,Object> prior, Object references) {
+        var selected = refs(references);
+        if (!selected.isEmpty()) feedback.put("companionTables", references);
+        var unresolved = new LinkedHashSet<>(inventory(prior, selected));
+        unresolved.removeAll(selected);
+        if (!unresolved.isEmpty()) feedback.put("unresolvedTables", unresolved.stream()
+                .map(ref -> Map.of("sourceId", ref.sourceId(), "table", ref.table())).toList());
+    }
+
     List<Reference> scope(List<Reference> selected) {
         if (!choices.isEmpty() && !selected.isEmpty()
                 && (selected.size() != 1 || !choices.contains(selected.getFirst()))) throw changed();

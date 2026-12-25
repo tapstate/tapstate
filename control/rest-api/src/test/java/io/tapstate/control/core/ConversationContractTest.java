@@ -639,9 +639,41 @@ class ConversationContractTest {
         verify(db, never()).update(any(), anyLong());
     }
 
+    @Test void labeledCredentialsAreRejectedBeforeAdmissionOrDispatch() {
+        for (String label : List.of("refresh_token", "client_secret", "refreshToken", "client-secret",
+                "session_token", "db_password", "private_key", "authorization", "cookie", "credentials")) {
+            var fixture = new QuotaFixture();
+            var generator = mock(ConversationAssistant.Generator.class);
+            var request = new ConversationTurns.Submit("credential", 2, "main", "pipeline-assist", 1,
+                    fixture.basis.tag(), label + "=private-value", null, null, null, null, null, List.of());
+            assertThatThrownBy(() -> {
+                var admission = new ConversationTurns(fixture.scoped).accept("c", request);
+                if (admission.dispatch()) new ConversationWorker(fixture.scoped, admission.result()).launch(generator);
+            }).as(label).isInstanceOf(TapstateException.class);
+            assertThat(fixture.turns).isEmpty();
+            assertThat(fixture.parts).isEmpty();
+            verify(fixture.store, never()).write(any(), any(), any());
+            verifyNoInteractions(generator);
+            assertThatThrownBy(() -> AssistantStructureInput.normalize("{\"" + label + "\":\"private-value\"}"))
+                    .as(label).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @Test void credentialLabelsDoNotRejectBenignFieldNamesOrProposalContent() {
+        String fields = "{\"tokenCount\":3,\"secretCount\":2,\"clientId\":1,\"description\":\"<string>\"}";
+        assertThat(sensitive(fields)).isFalse();
+        assertThat(AssistantStructureInput.normalize(fields)).contains("tokenCount", "secretCount", "clientId");
+        String proposal = "Use refresh_token as a field name and retain customer.name in the proposal.";
+        var boundary = new ConversationWorker.TextBoundary();
+        assertThat(boundary.accept(proposal, true)).isEqualTo(proposal);
+        assertThat(sensitive(access.encode(Map.of("type", "data-proposal", "data", Map.of("description", proposal)))))
+                .isFalse();
+    }
+
     @Test void credentialsSplitAtAnyFlushNeverCrossThePersistenceBoundary() {
         for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
-                "Bearer private", "-----BEGIN PRIVATE KEY-----")) {
+                "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
+                "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private")) {
             for (int i = 1; i < value.length(); i++) {
                 var boundary = new ConversationWorker.TextBoundary();
                 int split = i;

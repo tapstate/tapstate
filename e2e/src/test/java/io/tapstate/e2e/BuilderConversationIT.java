@@ -43,7 +43,8 @@ class BuilderConversationIT {
                     "title", "Second conversation"), 201);
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
             int beforeInvalid = fixture.provider().calls();
-            for (String mixed : List.of("Use {\"name\":\"private-sample\"}", "[{\"id\":42}]", "Use numbers [10086, 20000]",
+            for (String mixed : List.of("refresh_token=private-sample", "client_secret: private-sample",
+                    "Use {\"name\":\"private-sample\"}", "[{\"id\":42}]", "Use numbers [10086, 20000]",
                     "{\"customer\":{\"https://user:private-sample\\u0040host\":1}}")) {
                 var unsafe = submit(first, mixed);
                 for (var explicit : List.of(false, true)) {
@@ -372,6 +373,26 @@ class BuilderConversationIT {
         assertThat(provider.requests().getLast()).contains("orders_src", "order_items", "customers");
         assertThat(provider.calls()).isEqualTo(beforeRepair + 2);
 
+        // Invalid model output must not resolve either of the remaining customer alternatives.
+        var retryHead = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String retryPath = collection + "/" + retryHead.get("id");
+        var query = post(author, retryPath + "/turns",
+                submit(retryHead, "Build an order with customer and line items."), 202);
+        assertThat(reader.read(device, attempt(retryPath, query))).contains("ambiguous-table", "orders");
+        var orderPick = submit(get(device, retryPath), "Use orders from orders_src.");
+        orderPick.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
+        provider.unknownTableNext();
+        var badModel = post(device, retryPath + "/turns", orderPick, 202);
+        assertThat(reader.read(author, attempt(retryPath, badModel)))
+                .contains("needs-input", "diagnostics").doesNotContain("data-proposal");
+        var retry = post(author, retryPath + "/turns", submit(get(author, retryPath), "Correct the table name."), 202);
+        assertThat(reader.read(device, attempt(retryPath, retry)))
+                .contains("ambiguous-table", "customers", "orders_src", "alternate").doesNotContain("data-proposal");
+        var customerPick = submit(get(device, retryPath), "Use customers from orders_src.");
+        customerPick.put("references", List.of(Map.of("sourceId", "orders_src", "table", "customers")));
+        var resolved = post(device, retryPath + "/turns", customerPick, 202);
+        assertThat(reader.read(author, attempt(retryPath, resolved))).contains("data-proposal");
+
         fixture.addOtherInputs();
         var fresh = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
         String many = collection + "/" + fresh.get("id");
@@ -514,6 +535,15 @@ class BuilderConversationIT {
         assertThat(get(device, attempt(path, unsafe)).toString()).doesNotContain("private-output-canary");
         assertThat(get(author, path + "/messages").toString()).doesNotContain("private-output-canary");
         assertThat(provider.calls()).isEqualTo(baseline + 7);
+        for (var label : List.of("refresh_token", "client_secret")) {
+            provider.answerNext("safe ".repeat(240) + label.substring(0, 5), label.substring(5) + "=private-label-canary");
+            var blocked = post(device, path + "/turns", submit(get(device, path), "Inspect the reply."), 202);
+            String endpoint = attempt(path, blocked);
+            assertThat(author.sourceRequest("GET", endpoint + "/events", null, null, 200).body())
+                    .contains("failed").doesNotContain("private-label-canary");
+            assertThat(get(device, endpoint).toString()).doesNotContain("private-label-canary");
+            assertThat(get(author, path + "/messages").toString()).doesNotContain("private-label-canary");
+        }
         provider.answerNext("safe ".repeat(240) + "https://user:private-uri-canary", "@host");
         var leaking = post(device, path + "/turns", submit(get(device, path), "Inspect the link."), 202);
         String target = attempt(path, leaking);

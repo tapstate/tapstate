@@ -913,6 +913,49 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void authorizationNeverWaitsForTheCatalogWhileHoldingTheSharedKey(boolean reviewed) {
+        withConfiguration((domain, database) -> {
+            var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
+            assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new io.tapstate.spi.store.AiConversationStore.Scope("local", "a", "orders");
+            store.create(actor, () -> {}, tx -> {
+                tx.create(new io.tapstate.spi.store.AiConversationStore.Header("chat", "key", 1, 1, "title"));
+                return null;
+            });
+            var checks = new java.util.concurrent.atomic.AtomicInteger();
+            try (var other = MongoClients.create(MONGO.getReplicaSetUrl()); var session = other.startSession()) {
+                store.write(actor, () -> {
+                    if (checks.incrementAndGet() != 2) return;
+                    // A capture holding the catalog monitor must be able to finish its key write
+                    // before this final visibility check can return. Never retry the probe itself.
+                    session.startTransaction();
+                    var keys = SystemCollections.CLUSTER_KEYS.on(other.getDatabase(database.getName()));
+                    try {
+                        assertThat(keys.updateOne(session, new Document("_id", "cluster"),
+                                new Document("$inc", new Document("sourceWriteFence", 1L))).getModifiedCount()).isOne();
+                        session.commitTransaction();
+                    } catch (com.mongodb.MongoException conflict) {
+                        throw new AssertionError("final authorization holds the capture write fence", conflict);
+                    }
+                }, tx -> {
+                    if (reviewed) {
+                        var next = draft("orders", 2, PipelineDraft.Mode.WIZARD, null, null, null);
+                        assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
+                    }
+                    tx.record("chat", "saved", "result");
+                    return null;
+                });
+            }
+            assertThat(checks.get()).isGreaterThanOrEqualTo(4);
+            assertThat(domain.drafts().get("orders").orElseThrow().revision()).isEqualTo(reviewed ? 2 : 1);
+            String result = store.read(actor, tx -> tx.receipt("chat", "saved").orElseThrow());
+            assertThat(result).isEqualTo("result");
+        });
+    }
+
     @Test
     void privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation() {
         withConfiguration((domain, database) -> {

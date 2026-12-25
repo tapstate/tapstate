@@ -81,7 +81,7 @@ class MongoConfigurationImportStoreIT {
             assertThat(SystemCollections.SOURCES.on(db).find(new Document("_id",SOURCE.id())).first().toJson()).doesNotContain("import-private-password");
         });
     }
-    @Test void exactConversationReplaysLeaveAnImportPreflightValid() {
+    @Test void privateConversationWritesAndCleanupLeaveAnImportPreflightValid() {
         withConfiguration(StorageBinding.Mode.OP, (domain, db) -> {
             var now = java.time.Instant.parse("2026-12-25T00:00:00Z");
             var draft = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "orders", "", null,
@@ -97,6 +97,10 @@ class MongoConfigurationImportStoreIT {
                 return true;
             });
             history.write(actor, () -> {}, tx -> { tx.delete(tx.header("chat").orElseThrow()); return true; });
+            history.create(actor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("live", "live-create", 1, 2, "original-title"));
+                return true;
+            });
             var imports = domain.imports();
             var ticket = imports.preflight(scope(domain, StorageBinding.Mode.OP), small()).ticket();
             long before = revision(db);
@@ -108,6 +112,41 @@ class MongoConfigurationImportStoreIT {
                 return true;
             });
             assertThat(revision(db)).isEqualTo(before);
+            history.write(actor, () -> {}, tx -> {
+                var current = tx.header("live").orElseThrow();
+                tx.update(new AiConversationStore.Header(current.id(), current.createKey(), 2, 3, "renamed-title"), current.version());
+                tx.append("live", new AiConversationStore.Turn("live-turn", 1, "live-submission", "question"));
+                tx.save("live", new AiConversationStore.Attempt("live-turn", "1", 0, "done"));
+                tx.append("live", new AiConversationStore.Part("live-turn", "1", 1, "reply"));
+                return true;
+            });
+            String renamed = history.read(actor, tx -> tx.header("live").orElseThrow().data());
+            assertThat(renamed).isEqualTo("renamed-title");
+            assertThat(revision(db)).isEqualTo(before);
+            for (int n = 0; n < 3; n++) {
+                assertThat(history.maintain(System.currentTimeMillis(), ignored -> { throw new AssertionError(); })).isTrue();
+                assertThat(revision(db)).isEqualTo(before);
+            }
+            assertThat(SystemCollections.AI_TURNS.on(db).find(new Document("conversation", "chat")).first()).isNull();
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(db).find(new Document("_id", "chat")).first())
+                    .containsEntry("cleaned", true);
+            for (long nextRevision : List.of(2L, 3L)) {
+                var next = new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), nextRevision, draft.mode(),
+                        "reviewed-" + nextRevision, draft.description(), draft.graph(), draft.wizard(),
+                        draft.baseArtifactHash(), draft.publishedDraftRevision(), draft.publishedArtifactHash(),
+                        draft.createdAt(), draft.updatedAt(), draft.updatedBy(), draft.settings());
+                if (nextRevision == 2) {
+                    assertThat(domain.drafts().replace("orders", 1, next)).isEqualTo(PipelineDraftMutation.REPLACED);
+                } else {
+                    history.write(actor, () -> {}, tx -> {
+                        assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
+                        tx.record("live", "apply", "saved");
+                        return true;
+                    });
+                }
+                assertThat(domain.drafts().get("orders").orElseThrow()).isEqualTo(next);
+                assertThat(revision(db)).isEqualTo(before);
+            }
             assertThat(imports.commit(ticket, small()).resourceHashes()).containsKey(SOURCE.id());
         });
     }

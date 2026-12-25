@@ -50,7 +50,12 @@ final class EncryptedDraftCodec {
 
     Document encode(PipelineDraft draft, ClientSession session) {
         if (draft.revision() == Long.MAX_VALUE) throw diagnostic(draft.pipelineId(), IoError.DOCUMENT_INVALID);
-        SourceConfigCipher cipher = cipherForWrite(session);
+        return encodeWithTransactionKey(draft, cipherForWrite(session));
+    }
+
+    /** The owning transaction checks this key and acquires its write fence before commit. */
+    Document encodeWithTransactionKey(PipelineDraft draft, SourceConfigCipher cipher) {
+        if (draft.revision() == Long.MAX_VALUE) throw diagnostic(draft.pipelineId(), IoError.DOCUMENT_INVALID);
         Document all = MongoPipelineDraftStore.toDocument(draft);
         String bodyField = draft.mode() == PipelineDraft.Mode.DAG ? "graph" : "wizard";
         Document body = new Document(bodyField, all.remove(bodyField));

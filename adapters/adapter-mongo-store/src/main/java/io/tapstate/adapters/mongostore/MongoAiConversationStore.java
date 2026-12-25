@@ -128,16 +128,17 @@ final class MongoAiConversationStore implements AiConversationStore {
                     boolean insertBinding = write && create && row == null && draft != null && draft.mode() == PipelineDraft.Mode.WIZARD;
                     if (insertBinding) row = new Document(binding).append(FORMAT, 1).append(EPOCH, UUID.randomUUID().toString());
                     var snapshot = new Snapshot(session, scope, draft, row == null ? null : row.getString(EPOCH),
-                            key.providerSecrets(), write, () -> {
-                                ConfigurationVersion.advance(session, CONFIGURATION_VERSION.on(db), client);
-                                if (!keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
-                            });
+                            key, write, () -> ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client));
                     if (insertBinding) {
                         snapshot.requireWrite();
                         bindings.insertOne(session, row);
                     }
                     var result = action.apply(snapshot);
+                    // Visibility may need the connector catalog while capture holds it and writes
+                    // the same key row. Fence only after visibility, including for reviewed drafts.
+                    // A competing key write retries the transaction and both authorization checks.
                     requireActive.run();
+                    if (snapshot.writeStarted && !keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
                     return result;
                 }, OPTIONS);
             }
@@ -171,7 +172,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                     var fence = new SourceConfigWriteScope(session);
                     if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())
                             || !keys.verifyKeyInTransaction(fence, key.activeKeyId())) throw invalid();
-                    ConfigurationVersion.advance(session, CONFIGURATION_VERSION.on(db), client);
+                    ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client);
                     if (!keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
                     if (retirement != null) {
                         var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
@@ -180,11 +181,11 @@ final class MongoAiConversationStore implements AiConversationStore {
                         else markDeleted(session, id(live.getString(ID)).append(DELETED, false), now);
                     }
                     if (obsolete != null) heads.deleteOne(session, id(obsolete.getString(ID)).append("cleaned", true));
-                    if (deleted != null) maintenance(session, key.providerSecrets(), deleted).purge(deleted);
+                    if (deleted != null) maintenance(session, key, deleted).purge(deleted);
                     if (expired != null) {
                         var row = heads.find(session, id(expired.getString(CONVERSATION))
                                 .append(SCOPE, expired.getString(SCOPE)).append(DELETED, false)).first();
-                        if (row != null) maintenance(session, key.providerSecrets(), row).expire(row, expired, interrupt);
+                        if (row != null) maintenance(session, key, row).expire(row, expired, interrupt);
                     }
                     return true;
                 }, OPTIONS);
@@ -192,8 +193,8 @@ final class MongoAiConversationStore implements AiConversationStore {
         });
     }
 
-    private Snapshot maintenance(ClientSession session, ProviderSecretCipher cipher, Document row) {
-        return new Snapshot(session, null, row.getString(EPOCH), cipher, row.getString("workspace"),
+    private Snapshot maintenance(ClientSession session, SourceConfigCipher key, Document row) {
+        return new Snapshot(session, null, row.getString(EPOCH), key, row.getString("workspace"),
                 row.getString("account"), null, row.getString(SCOPE), true, () -> {});
     }
 
@@ -201,6 +202,7 @@ final class MongoAiConversationStore implements AiConversationStore {
         private final ClientSession session;
         private final PipelineDraftSummary draft;
         private final String epoch;
+        private final SourceConfigCipher key;
         private final ProviderSecretCipher cipher;
         private final String scope;
         private final String account;
@@ -210,17 +212,18 @@ final class MongoAiConversationStore implements AiConversationStore {
         private boolean writeStarted;
 
         Snapshot(ClientSession session, Scope actor, PipelineDraftSummary draft, String epoch,
-                 ProviderSecretCipher cipher, boolean write, Runnable prepareWrite) {
-            this(session, draft, epoch, cipher, hash(cluster, actor.workspace()),
+                 SourceConfigCipher key, boolean write, Runnable prepareWrite) {
+            this(session, draft, epoch, key, hash(cluster, actor.workspace()),
                     hash(hash(cluster, actor.workspace()), actor.account()), actor.pipelineId(), null, write, prepareWrite);
         }
 
-        Snapshot(ClientSession session, PipelineDraftSummary draft, String epoch, ProviderSecretCipher cipher,
+        Snapshot(ClientSession session, PipelineDraftSummary draft, String epoch, SourceConfigCipher key,
                  String workspace, String account, String pipeline, String scoped, boolean write, Runnable prepareWrite) {
             this.session = session;
             this.draft = draft;
             this.epoch = epoch;
-            this.cipher = cipher;
+            this.key = key;
+            this.cipher = key.providerSecrets();
             this.workspace = workspace;
             this.account = account;
             this.scope = scoped == null ? hash(account, pipeline, epoch == null ? "" : epoch) : scoped;
@@ -465,7 +468,7 @@ final class MongoAiConversationStore implements AiConversationStore {
         @Override public PipelineDraftMutation replaceDraft(PipelineDraft replacement) {
             requireWrite();
             if (!replacement.pipelineId().equals(draft.pipelineId())) throw invalid();
-            return drafts.reviewed(session, replacement);
+            return drafts.reviewed(session, replacement, key);
         }
     }
 }

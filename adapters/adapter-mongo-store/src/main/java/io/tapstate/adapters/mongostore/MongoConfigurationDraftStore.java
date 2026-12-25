@@ -252,16 +252,18 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         if (!id.equals(captured.pipelineId()) || captured.revision() != expectedRevision + 1) {
             throw new IllegalArgumentException("replacement must match the id and increment the draft revision by one");
         }
-        return transaction(session -> replaceInSession(session, id, expectedRevision, expectedBase, captured));
+        return transaction(session -> replaceInSession(session, id, expectedRevision, expectedBase, captured,
+                value -> codec.encode(value, session)));
     }
 
-    PipelineDraftMutation reviewed(ClientSession session, PipelineDraft draft) {
+    PipelineDraftMutation reviewed(ClientSession session, PipelineDraft draft, SourceConfigCipher transactionKey) {
         return replaceInSession(session, draft.pipelineId(), draft.revision() - 1,
-                draft.baseArtifactHash(), codec.capture(draft));
+                draft.baseArtifactHash(), codec.capture(draft), value -> codec.encodeWithTransactionKey(value, transactionKey));
     }
 
     private PipelineDraftMutation replaceInSession(ClientSession session, String id, long expectedRevision,
-                                                   String expectedBase, PipelineDraft captured) {
+                                                   String expectedBase, PipelineDraft captured,
+                                                   Function<PipelineDraft, Document> encode) {
         Document row = drafts.find(session, new Document("_id", id)).first();
         if (row == null || deleted(row)) return PipelineDraftMutation.NOT_FOUND;
         var current = codec.summary(row);
@@ -270,7 +272,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
                 || !Objects.equals(current.publishedDraftRevision(), captured.publishedDraftRevision())
                 || !Objects.equals(current.publishedArtifactHash(), captured.publishedArtifactHash())) return PipelineDraftMutation.REVISION_CONFLICT;
         drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
-                codec.encode(captured, session));
+                encode.apply(captured));
         return PipelineDraftMutation.REPLACED;
     }
 
