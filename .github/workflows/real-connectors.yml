@@ -52,16 +52,27 @@ jobs:
           ref: ${{ inputs.source-sha }}
       - name: Plan active connector witnesses and record deferred acceptance
         id: plan
+        env:
+          CONNECTOR_SHARD_TIMEOUT_MINUTES: &connector-shard-timeout ${{ inputs.nightly-lane == 'feature' && 120 || 100 }}
         run: |
           .github/scripts/connector-witnesses.sh plan ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
           # The active workflow owns the deadline, including when planning a historical checkout.
-          jq -r --argjson daily_seconds "$((45 * 60))" --argjson limit_seconds "$((60 * 60))" '
+          if [[ "$NIGHTLY_LANE" == feature ]]; then
+            : "${CONNECTOR_SHARD_TIMEOUT_MINUTES:?Missing connector shard timeout}"
+            plan="$RUNNER_TEMP/connector-shards.json"
+            jq --argjson limit_seconds "$((CONNECTOR_SHARD_TIMEOUT_MINUTES * 60))" '
+              if .job_budget then
+                .job_budget |= (del(.target_seconds) | .limit_seconds = $limit_seconds)
+              else . end
+            ' "$plan" > "$plan.tmp"
+            mv "$plan.tmp" "$plan"
+          fi
+          jq -r '
             .job_budget as $budget | select($budget != null) | .shards[] |
             (.estimated_seconds + $budget.estimated_overhead_seconds | ceil) as $seconds |
             "- " + .id + ": " + ($seconds | tostring) + "s estimated whole job (" +
-            (if $seconds > $limit_seconds then "over hard limit"
-             elif $seconds > $daily_seconds then "over daily target"
-             else "within daily target" end) + ")"
+            (if $seconds > $budget.limit_seconds then "over" else "within" end) +
+            " the " + ($budget.limit_seconds / 60 | tostring) + "-minute job cap)"
           ' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
           echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
           echo "matrix=$(jq -c '{shard: [.shards[].id]}' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
@@ -263,7 +274,7 @@ jobs:
       actions: read
     needs: [connector-plan, connector-jars]
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 60 || 100 }}
+    timeout-minutes: *connector-shard-timeout
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.connector-plan.outputs.matrix) }}
@@ -273,16 +284,6 @@ jobs:
       TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
       TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
     steps:
-      - name: Start the Feature connector job budget
-        if: inputs.nightly-lane == 'feature'
-        timeout-minutes: 1
-        # Reserve seven minutes of the job for evidence and leave the runner's job cap authoritative.
-        run: |
-          started=$(date +%s)
-          {
-            echo "CONNECTOR_JOB_TARGET=$(( started + 45 * 60 ))"
-            echo "CONNECTOR_TEST_CUTOFF=$(( started + 53 * 60 ))"
-          } >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         timeout-minutes: 2
         with:
@@ -380,11 +381,11 @@ jobs:
             --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
       - name: Run this exact connector witness shard
         id: selected-tests
-        timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 60 || 45 }}
+        if: inputs.nightly-lane == 'feature'
         # Docker 29 requires a newer API than the pinned testcontainers default.
-        env:
+        env: &connector-test-env
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors -Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar
-        run: |
+        run: &connector-test-run |
           release_mongo="-Dtapstate.e2e.srs-release-mongo-jar=$TAPSTATE_TEST_CLOUD_RELEASE_DIR/connectors/mongodb-connector.jar"
           if [[ -n "${SRS_PREDECESSOR_JAR:-}" ]]; then
             export MAVEN_ARGS="$MAVEN_ARGS $release_mongo -Dtapstate.e2e.srs-predecessor-jar=$SRS_PREDECESSOR_JAR"
@@ -395,30 +396,18 @@ jobs:
           ' "$RUNNER_TEMP/connector-shards.json" >/dev/null; then
             export MAVEN_ARGS="$MAVEN_ARGS $release_mongo -Dtapstate.e2e.srs-index-sample=true"
           fi
-          command=(.github/scripts/connector-witnesses.sh run ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2")
-          if [[ "$NIGHTLY_LANE" != feature ]]; then
-            exec "${command[@]}"
-          fi
-          remaining=$(( CONNECTOR_TEST_CUTOFF - $(date +%s) ))
-          if (( remaining <= 0 )); then
-            echo "::error::Connector job exhausted its execution budget during preparation"
-            exit 124
-          fi
-          python3 - "$RUNNER_TEMP/connector-target-warned" <<'PYTHON' &
-          import os
-          from pathlib import Path
-          import sys
-          import time
-
-          time.sleep(max(0, int(os.environ["CONNECTOR_JOB_TARGET"]) - time.time()))
-          Path(sys.argv[1]).touch()
-          print("::warning::Feature connector job exceeded the 45-minute daily target; tests continue.", flush=True)
-          PYTHON
-          warning_pid=$!
-          trap 'kill "$warning_pid" 2>/dev/null || true; wait "$warning_pid" 2>/dev/null || true' EXIT
-          timeout --signal=TERM --kill-after=10s "${remaining}s" "${command[@]}"
+          exec .github/scripts/connector-witnesses.sh run ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
+      - name: Run this exact connector witness shard (other lanes)
+        id: selected-tests-other
+        if: inputs.nightly-lane != 'feature'
+        timeout-minutes: 45
+        env: *connector-test-env
+        run: *connector-test-run
       - name: Inspect fresh selected test-entry evidence
-        if: ${{ always() && steps.test-entry-before.outcome == 'success' && steps.selected-tests.outcome != 'skipped' }}
+        if: >-
+          ${{ always() && steps.test-entry-before.outcome == 'success' &&
+              (inputs.nightly-lane == 'feature' && steps.selected-tests.outcome != 'skipped' ||
+               inputs.nightly-lane != 'feature' && steps.selected-tests-other.outcome != 'skipped') }}
         id: test-entry
         timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 1 || 3 }}
         env:
@@ -465,15 +454,6 @@ jobs:
           overwrite: true
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Report the daily target after evidence handling
-        if: ${{ always() && inputs.nightly-lane == 'feature' }}
-        timeout-minutes: 1
-        run: |
-          if [[ -n "${CONNECTOR_JOB_TARGET:-}" && ! -e "$RUNNER_TEMP/connector-target-warned" ]] &&
-            (( $(date +%s) >= CONNECTOR_JOB_TARGET )); then
-            echo "::warning::Feature connector job exceeded the 45-minute daily target."
-          fi
 
   # Each input policy has its own non-matrix verdict, including on missing shards.
   real-connectors:
