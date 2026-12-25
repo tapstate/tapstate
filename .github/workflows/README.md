@@ -259,13 +259,19 @@ explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
 seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
 requiring the default-fork profile on the declared exception list.
 
-The Feature matrix includes setup and evidence in its 45-minute daily target and
-60-minute job cap. The planner adds a 210-second allowance to estimated test time
-and reports over-budget workers. Reaching the daily target emits a warning and
-lets tests continue. The job stops selected tests at minute 53 to retain available
-receipts and reports. Partial coverage still fails admission. A Basic + Feature
-batch allows nine Reactor workers per lane and caps its native CLI matrix at
-three. Each lane retains its ten Connector workers.
+Each Feature Connector shard shares a 120-minute GitHub Actions deadline across
+setup, tests and evidence handling. The workflow summary compares estimated test
+time plus a 210-second allowance with the job cap. This comparison is informational,
+and setup and evidence handling can take longer than the allowance.
+
+If Actions stops a shard at the deadline, test-entry confirmation and artifact
+upload may be interrupted. If no other job proves that the lane entered tests,
+recovery can stop on unverified entry or retry a lane when no entry signal was
+recorded. The scheduled failure notification can also be missing without entry
+proof. Missing or partial coverage still fails admission.
+
+A Basic + Feature batch allows nine Reactor workers per lane and caps its native
+CLI matrix at three. Each lane retains its ten Connector workers.
 
 For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
 branch with `connector-only=true` and the exact branch head. This mode uses
