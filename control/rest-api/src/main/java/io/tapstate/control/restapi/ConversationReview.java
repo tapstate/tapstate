@@ -139,6 +139,21 @@ final class ConversationReview {
             return db.receipt(id, action);
         });
         if (prior.isPresent()) return replay(prior.get(), digest);
+        try {
+            return commit(proof, tag, action, digest, body, replacement);
+        } catch (io.tapstate.core.common.TapstateException failure) {
+            if (failure.code() != io.tapstate.control.core.ControlError.AI_CONVERSATION_CHANGED) throw failure;
+            // Another copy of this exact action may have committed while we revalidated the schema.
+            return a.read(db -> {
+                a.header(db, id);
+                return replay(db.receipt(id, action).orElseThrow(() -> failure), digest);
+            });
+        }
+    }
+
+    private ApplyResult commit(Proof proof, String tag, String action, String digest, Map<String,Object> body,
+                               PipelineDraft replacement) {
+        String id = proof.conversation();
         if (proof.expires() <= System.currentTimeMillis()) throw changed();
         PipelineDraft current = a.current(tag);
         if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();

@@ -68,6 +68,11 @@ class BuilderConversationIT {
             assertThat(stream).contains("data-proposal", "finish").doesNotContain("reasoning");
             var snapshot = get(author, attempt);
             assertThat(snapshot.get("state")).isEqualTo("completed");
+            var progress = ((List<?>) snapshot.get("parts")).stream().map(BuilderConversationIT::object)
+                    .filter(part -> "data-progress".equals(part.get("type"))).map(part -> object(part.get("data")))
+                    .map(data -> data.get("stage") + "/" + data.get("state")).toList();
+            assertThat(progress).containsExactly("sources/started", "sources/completed", "design/started",
+                    "design/completed", "validation/started", "validation/completed");
             var resume = http.send(HttpRequest.newBuilder(fixture.server().baseUrl().resolve(attempt + "/events"))
                     .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + device.credential())
                     .header("Last-Event-ID", (String)snapshot.get("resumeAfter")).GET().build(),
@@ -100,8 +105,19 @@ class BuilderConversationIT {
             var current = get(device, path);
             var reviewed = review(device, path, current, mutation);
             String action = key();
-            assertThat(save(http, fixture, reviewed, mutation, action).statusCode()).isEqualTo(200);
-            assertThat(save(http, fixture, reviewed, mutation, action).statusCode()).isEqualTo(200);
+            try (var writers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var barrier = new java.util.concurrent.CyclicBarrier(2);
+                java.util.concurrent.Callable<HttpResponse<String>> write = () -> {
+                    barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    return save(http, fixture, reviewed, mutation, action);
+                };
+                var one = writers.submit(write);
+                var two = writers.submit(write);
+                for (var result : List.of(one.get(), two.get())) {
+                    assertThat(result.statusCode()).isEqualTo(200);
+                    assertThat(object(JsonReader.parse(result.body()))).containsEntry("revision", 2L);
+                }
+            }
             assertThat(save(http, fixture, reviewed, changed, action).statusCode()).isEqualTo(409);
             var receipt = get(author, path + "/actions/" + action);
             assertThat(receipt).containsEntry("status","applied").containsEntry("revision",2L);
@@ -228,6 +244,7 @@ class BuilderConversationIT {
         device.sourceRequest("GET", attempt + "/events", null, null, 200);
         var failed = get(author, attempt);
         assertThat(failed.get("state")).isEqualTo("failed");
+        assertThat(failed.toString()).doesNotContain("stage=validation", "data-proposal");
         var retry = Map.of("actionKey", key(), "expectedVersion", get(device, path).get("version"),
                 "expectedAttempt", submitted.get("attemptId"));
         String turn = path + "/turns/" + submitted.get("turnId");

@@ -122,6 +122,15 @@ final class ConversationWorker {
         var visible = a.assistant().visibleSources();
         Inputs input = a.read(db -> inputs(db, visible));
         PipelineDraft draft = a.current(input.basis().tag());
+        a.write(db -> {
+            var head = a.head(a.header(db, id));
+            var attempt = owned(db, head);
+            var run = a.run(attempt);
+            if (!"accepted".equals(run.state()) || run.through() != 0
+                    || !input.basis().equals(a.basis(db, head.path()))) throw changed();
+            appendStage(db, attempt, run, "started");
+            return null;
+        });
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.question().references());
         var dependencies = new java.util.HashSet<>(a.assistant().dependencies(context));
         dependencies.addAll(input.dependencies());
@@ -137,8 +146,9 @@ final class ConversationWorker {
             var gen = new Generation(attempt.turn(), attempt.id(), "running");
             var updated = head.progress(head.lastSeq(), head.path(), gen, sources, head.bytes());
             db.update(new Header(id, h.createKey(), h.version(), h.activity(), a.encode(updated)), h.version());
-            var run = new Run(input.basis(), "running", 0, sources, "answer", null, 0);
-            db.save(id, new Attempt(attempt.turn(), attempt.id(), ConversationTurns.deadline(), a.encode(run)));
+            var original = a.run(attempt);
+            var running = new Run(input.basis(), "running", original.through(), sources, "answer", null, original.bytes());
+            appendStage(db, attempt, running, "completed");
             return null;
         });
         if (Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
@@ -148,6 +158,15 @@ final class ConversationWorker {
         }
         requireActive();
         a.assistant().generateTurn(draft, route, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
+    }
+
+    private void appendStage(Write db, Attempt attempt, Run run, String state) {
+        String data = a.encode(PipelineAssistantController.progress("sources", state));
+        long sequence = run.through() + 1;
+        db.append(id, new Part(attempt.turn(), attempt.id(), sequence, data));
+        var updated = new Run(run.basis(), run.state(), sequence, run.dependencies(), run.outcome(), null,
+                run.bytes() + data.getBytes(StandardCharsets.UTF_8).length);
+        db.save(id, new Attempt(attempt.turn(), attempt.id(), ConversationTurns.deadline(), a.encode(updated)));
     }
 
     List<List<Map<String,String>>> history(Read db, Question question, long sequence) {
@@ -273,7 +292,7 @@ final class ConversationWorker {
                 outcome = "proposal";
             } else if ("data-status".equals(type)) {
                 outcome = "input_required";
-            } else if (!Set.of("text-start", "text-end", "text-delta").contains(type)) throw invalid();
+            } else if (!Set.of("text-start", "text-end", "text-delta", "data-progress").contains(type)) throw invalid();
             String encoded = a.encode(data);
             long bytes = run.bytes() + encoded.getBytes(StandardCharsets.UTF_8).length;
             if (bytes > ConversationTurns.ALLOWANCE || seq > 2048)

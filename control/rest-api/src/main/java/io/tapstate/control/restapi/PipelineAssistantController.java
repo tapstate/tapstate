@@ -246,6 +246,10 @@ class PipelineAssistantController {
         return Map.copyOf(result);
     }
 
+    static Map<String,Object> progress(String stage, String state) {
+        return Map.of("type", "data-progress", "data", Map.of("stage", stage, "state", state));
+    }
+
     void generateTurn(PipelineDraft base, AiProviderController.Route route,
             List<List<Map<String, String>>> authorizedHistoryGroups, String latestInput,
             Map<String, Object> context, Locale locale, Runnable guard,
@@ -255,6 +259,7 @@ class PipelineAssistantController {
             throw malformed("text must contain 1 to 24000 UTF-16 code units");
         }
         String textId = UUID.randomUUID().toString();
+        events.accept(progress("design", "started"));
         events.accept(Map.of("type", "text-start", "id", textId));
         Optional<Map<String, Object>> candidate;
         try (var text = new GuardedAssistantText(guard,
@@ -272,9 +277,12 @@ class PipelineAssistantController {
         guard.run();
         events.accept(Map.of("type", "text-end", "id", textId));
         if (candidate.isPresent()) {
+            events.accept(progress("design", "completed"));
+            events.accept(progress("validation", "started"));
             var validated = validateAuthorized(base, candidate.orElseThrow(), context, locale);
             guard.run();
             if (Boolean.TRUE.equals(validated.get(VALID))) {
+                events.accept(progress("validation", "completed"));
                 var proposal = new LinkedHashMap<>(validated);
                 proposal.put("baseRevision", base.revision());
                 events.accept(Map.of("type", "data-proposal", "data", proposal));
