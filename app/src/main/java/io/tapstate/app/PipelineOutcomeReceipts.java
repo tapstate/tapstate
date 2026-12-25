@@ -31,10 +31,6 @@ final class PipelineOutcomeReceipts {
         if (history != null) history.activate(at);
     }
 
-    void terminal(PipelineIntentScope scope, String event, long epoch, Instant at) {
-        terminal(scope, event, epoch, at, Map::of);
-    }
-
     void terminal(PipelineIntentScope scope, String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
         if (history != null) history.record(event, epoch, null, at, parameters);
@@ -44,10 +40,6 @@ final class PipelineOutcomeReceipts {
         var history = history(scope);
         if (history != null) history.record("pipeline_run_start", 0, attempt, attempt.startedAt(),
                 () -> CloudProductOutcomes.startResult(attempt, source, null));
-    }
-
-    void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at) {
-        startedRunning(scope, attempt, at, Map.of());
     }
 
     void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Map<String, Object> dimensions) {
@@ -81,7 +73,6 @@ final class PipelineOutcomeReceipts {
         final PipelineRunAttempt attempt;
         private Supplier<Map<String, Object>> readParameters;
         private Map<String, Object> parameters;
-        private RuntimeException captureFailure;
         Instant nextAttempt = Instant.MIN;
 
         Occurrence(String event, long epoch, Instant at, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
@@ -92,26 +83,10 @@ final class PipelineOutcomeReceipts {
             this.readParameters = parameters;
         }
 
-        // The checkpoint and its claim may have been replaced by the time the sender runs.
-        void captureParameters() {
-            try {
-                get();
-            } catch (RuntimeException unavailable) {
-                // Report through the normal delivery retry path, never fail a committed transition.
-                captureFailure = unavailable;
-            }
-        }
-
         @Override public Map<String, Object> get() {
-            if (captureFailure != null) {
-                var failure = captureFailure;
-                captureFailure = null;
-                throw failure;
-            }
             if (parameters == null) {
                 parameters = Map.copyOf(readParameters.get());
-                // Keep the small immutable event only, never a completed pass or its original storage view.
-                readParameters = null;
+                readParameters = null; // Release the pass and its original storage view.
             }
             return parameters;
         }
@@ -155,7 +130,13 @@ final class PipelineOutcomeReceipts {
                 if (recent.size() > RETAINED_OCCURRENCES) recent.pollFirstEntry();
             }
             // Reserve first, then freeze once outside the lock while the original checkpoint is current.
-            captured.captureParameters();
+            try {
+                captured.get();
+            } catch (RuntimeException unavailable) {
+                // No payload is ready. Back off without occupying the sender queue.
+                finish(captured, CloudProductOutcomes.Delivery.RETRYABLE);
+                return;
+            }
             synchronized (this) {
                 captured.nextAttempt = Instant.MIN;
                 offer(captured, clock.instant());

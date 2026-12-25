@@ -36,7 +36,6 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -53,17 +52,17 @@ class PipelineOutcomeReceiptsTest {
         }).when(sender).pipeline(anyString(), any(), anyLong(), any(), any(), any());
         var receipts = new PipelineOutcomeReceipts(sender, clock);
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
-        receipts.terminal(scope, "pipeline_run_failed", 2, at);
-        receipts.terminal(scope, "pipeline_run_failed", 2, at);
-        receipts.terminal(scope, "pipeline_run_completed", 4, at);
+        receipts.terminal(scope, "pipeline_run_failed", 2, at, Map::of);
+        receipts.terminal(scope, "pipeline_run_failed", 2, at, Map::of);
+        receipts.terminal(scope, "pipeline_run_completed", 4, at, Map::of);
         assertThat(pending).hasSize(2);
         pending.get(1).accept(CloudProductOutcomes.Delivery.ACCEPTED);
         pending.get(0).accept(CloudProductOutcomes.Delivery.RETRYABLE);
         receipts.activate(scope, at);
         pending.get(2).accept(CloudProductOutcomes.Delivery.RETRYABLE);
         when(clock.instant()).thenReturn(at.plusSeconds(60));
-        receipts.terminal(scope, "pipeline_run_completed", 4, at);
-        receipts.terminal(scope, "pipeline_run_failed", 2, at);
+        receipts.terminal(scope, "pipeline_run_completed", 4, at, Map::of);
+        receipts.terminal(scope, "pipeline_run_failed", 2, at, Map::of);
         receipts.retain(java.util.Set.of());
         receipts.retain(java.util.Set.of("orders"));
         assertThat(pending).hasSize(3);
@@ -373,7 +372,7 @@ class PipelineOutcomeReceiptsTest {
             written.getValue().accept(completed, null);
             verify(sender).pipeline(eq("pipeline_run_completed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
             assertThat(payload.getValue().get()).containsEntry("attempt_id", attempt.attemptId().toString());
-            receipts.startedRunning(scope, attempt, runningAt);
+            receipts.startedRunning(scope, attempt, runningAt, Map.of());
             verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(runningAt), payload.capture(), any());
             assertThat(payload.getValue().get()).containsEntry("duration_ms", 2000L);
             verify(sender).task(eq("pipeline_start_success"), eq(attempt), any(), any(), any());
@@ -461,25 +460,25 @@ class PipelineOutcomeReceiptsTest {
             verify(store).observeCheckpoints(written.capture(), replay.capture());
             if (replayed) replay.getValue().accept(failed);
             else written.getValue().accept(failed, new ObservationFailure(ConnectorErrorDefinitions.READ_TIMEOUT.code(), Map.of()));
-            verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
-            if (!replayed) {
-                assertThat(payload.getValue().get()).containsEntry("attempt_id", attempt.attemptId().toString())
-                        .containsEntry("error_code", ConnectorErrorDefinitions.READ_TIMEOUT.code())
-                        .containsEntry("failure_phase", sustained ? "unknown" : "starting");
-                return;
+            if (replayed) {
+                // A failed capture must not enqueue a known failure or spin before the retry deadline.
+                now.set(at.plusSeconds(29));
+                replay.getValue().accept(failed);
+                verifyNoInteractions(sender);
+                verify(cache).pipelineTerminalAnalytics(eq(scope), eq(failed), any());
+                now.set(at.plusSeconds(30));
+                replay.getValue().accept(failed);
             }
-            assertThatThrownBy(() -> payload.getValue().get()).isSameAs(unavailable);
-            delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
-            now.set(at.plusSeconds(30));
-            replay.getValue().accept(failed);
-            verify(sender, times(2)).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
+            verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), delivery.capture());
             var recovered = payload.getValue().get();
             assertThat(recovered).containsEntry("attempt_id", attempt.attemptId().toString())
-                    .containsEntry("error_code", ConnectorErrorDefinitions.READ_TIMEOUT.code());
+                    .containsEntry("error_code", ConnectorErrorDefinitions.READ_TIMEOUT.code())
+                    .containsEntry("failure_phase", sustained ? "unknown" : "starting");
+            if (!replayed) return;
             delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
             now.set(at.plusSeconds(60));
             replay.getValue().accept(failed);
-            verify(sender, times(3)).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
+            verify(sender, times(2)).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
             assertThat(payload.getValue().get()).isEqualTo(recovered);
             verify(cache, times(2)).pipelineTerminalAnalytics(eq(scope), eq(failed), any());
         }
@@ -542,8 +541,8 @@ class PipelineOutcomeReceiptsTest {
             return null;
         }).when(sender).pipeline(anyString(), any(), anyLong(), any(), any(), any());
         var receipts = new PipelineOutcomeReceipts(sender, clock);
-        receipts.terminal(scope, "pipeline_run_failed", 8, at);
-        receipts.terminal(scope, "pipeline_run_completed", 10, at.plusSeconds(1));
+        receipts.terminal(scope, "pipeline_run_failed", 8, at, Map::of);
+        receipts.terminal(scope, "pipeline_run_completed", 10, at.plusSeconds(1), Map::of);
         now.set(at.plusSeconds(30));
         receipts.retain(java.util.Set.of("orders"));
         assertThat(observed).containsExactly(8L, 10L, 8L);
@@ -572,7 +571,7 @@ class PipelineOutcomeReceiptsTest {
             var attempt = PipelineRunAttempt.started(at, null);
             attempts.add(attempt);
             receipts.rejectedStart(scope, attempt, at, Map::of);
-            receipts.terminal(scope, "pipeline_run_failed", index + 1, at);
+            receipts.terminal(scope, "pipeline_run_failed", index + 1, at, Map::of);
         }
         clearInvocations(sender);
         now.set(at.plusSeconds(30));
@@ -592,7 +591,7 @@ class PipelineOutcomeReceiptsTest {
         receipts.retain(java.util.Set.of("orders"));
         verify(sender).pipeline(eq("pipeline_activated"), eq(replacement), eq(0L), any(), any(), any());
         receipts.rejectedStart(scope, attempts.getFirst(), at, Map::of);
-        receipts.terminal(scope, "pipeline_run_failed", 11, at);
+        receipts.terminal(scope, "pipeline_run_failed", 11, at, Map::of);
         verifyNoMoreInteractions(sender);
         clearInvocations(sender);
         now.set(at.plusSeconds(73 * 3600));

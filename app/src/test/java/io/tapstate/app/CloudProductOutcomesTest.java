@@ -123,9 +123,9 @@ class CloudProductOutcomesTest {
             var scope = new PipelineIntentScope(settings.getClusterId(), 1, "cache", "private-pipeline", 1);
             var receipts = outcomes.pipelineReceipts();
             receipts.activate(scope, time);
-            receipts.terminal(scope, "pipeline_run_completed", 2, time);
-            receipts.terminal(scope, "pipeline_run_failed", 3, time);
-            receipts.terminal(scope, "pipeline_run_completed", 4, time);
+            receipts.terminal(scope, "pipeline_run_completed", 2, time, Map::of);
+            receipts.terminal(scope, "pipeline_run_failed", 3, time, Map::of);
+            receipts.terminal(scope, "pipeline_run_completed", 4, time, Map::of);
             var keys = new java.util.HashSet<String>();
             String previous = null;
             String previousEvent = null;
@@ -260,8 +260,8 @@ class CloudProductOutcomesTest {
                 receipts.terminal(scope, "pipeline_run_failed", 1, now,
                         () -> CloudProductOutcomes.startResult(first, Map.of("failure_phase", "starting"), now));
                 receipts.start(scope, retry, Map.of());
-                receipts.startedRunning(scope, retry, now.plusSeconds(1));
-                receipts.startedRunning(scope, retry, now.plusSeconds(2));
+                receipts.startedRunning(scope, retry, now.plusSeconds(1), Map.of());
+                receipts.startedRunning(scope, retry, now.plusSeconds(2), Map.of());
                 receipts.terminal(scope, "pipeline_run_failed", 2, now.plusSeconds(2),
                         () -> CloudProductOutcomes.taskAttempt(retry, Map.of("failure_phase", "running"), now.plusSeconds(2)));
             }
@@ -294,7 +294,7 @@ class CloudProductOutcomesTest {
                 var receipts = outcomes.pipelineReceipts();
                 var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "orders", 1);
                 receipts.start(scope, legacy, Map.of());
-                receipts.startedRunning(scope, legacy, at);
+                receipts.startedRunning(scope, legacy, at, Map.of());
                 receipts.terminal(scope, "pipeline_run_failed", 1, at, () -> Map.of("failure_phase", "unknown"));
             }
             assertThat(requests).hasSize(3).allSatisfy(e ->
