@@ -37,12 +37,13 @@ final class PipelineOutcomeReceipts {
 
     void terminal(PipelineIntentScope scope, String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.recordTerminal(event, epoch, at, parameters);
+        if (history != null) history.record(event, epoch, null, at, parameters);
     }
 
-    void start(PipelineIntentScope scope, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
+    void start(PipelineIntentScope scope, PipelineRunAttempt attempt, Map<String, Object> source) {
         var history = history(scope);
-        if (history != null) history.task("pipeline_run_start", attempt, attempt.startedAt(), parameters);
+        if (history != null) history.record("pipeline_run_start", 0, attempt, attempt.startedAt(),
+                () -> CloudProductOutcomes.startResult(attempt, source, null));
     }
 
     void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at) {
@@ -51,13 +52,13 @@ final class PipelineOutcomeReceipts {
 
     void startedRunning(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Map<String, Object> dimensions) {
         var history = history(scope);
-        if (history != null) history.task("pipeline_start_success", attempt, at,
+        if (history != null) history.record("pipeline_start_success", 0, attempt, at,
                 () -> CloudProductOutcomes.startResult(attempt, dimensions, at));
     }
 
     void rejectedStart(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
         var history = history(scope);
-        if (history != null) history.task(START_FAILED, attempt, at, parameters);
+        if (history != null) history.record(START_FAILED, 0, attempt, at, parameters);
     }
 
     void retain(Set<String> pipelineIds) {
@@ -73,7 +74,7 @@ final class PipelineOutcomeReceipts {
         return current.scope.equals(scope) ? current : null;
     }
 
-    private static final class Occurrence {
+    private static final class Occurrence implements Supplier<Map<String, Object>> {
         final String event;
         final long epoch;
         final Instant at;
@@ -82,10 +83,6 @@ final class PipelineOutcomeReceipts {
         private Map<String, Object> parameters;
         private RuntimeException captureFailure;
         Instant nextAttempt = Instant.MIN;
-
-        Occurrence(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
-            this(event, epoch, at, null, parameters);
-        }
 
         Occurrence(String event, long epoch, Instant at, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
             this.event = event;
@@ -98,14 +95,14 @@ final class PipelineOutcomeReceipts {
         // The checkpoint and its claim may have been replaced by the time the sender runs.
         void captureParameters() {
             try {
-                parameters();
+                get();
             } catch (RuntimeException unavailable) {
                 // Report through the normal delivery retry path, never fail a committed transition.
                 captureFailure = unavailable;
             }
         }
 
-        Map<String, Object> parameters() {
+        @Override public Map<String, Object> get() {
             if (captureFailure != null) {
                 var failure = captureFailure;
                 captureFailure = null;
@@ -124,14 +121,13 @@ final class PipelineOutcomeReceipts {
         private record TaskOccurrence(String event, UUID attempt) {}
         final PipelineIntentScope scope;
         Occurrence activation;
-        Occurrence terminal;
-        final LinkedHashMap<Long, Occurrence> terminals = new LinkedHashMap<>();
-        final LinkedHashMap<TaskOccurrence, Occurrence> tasks = new LinkedHashMap<>();
+        final LinkedHashMap<Object, Occurrence> terminals = new LinkedHashMap<>();
+        final LinkedHashMap<Object, Occurrence> tasks = new LinkedHashMap<>();
 
         History(PipelineIntentScope scope) { this.scope = scope; }
 
         synchronized void activate(Instant at) {
-            if (activation == null) activation = new Occurrence("pipeline_activated", 0, at, Map::of);
+            if (activation == null) activation = new Occurrence("pipeline_activated", 0, at, null, Map::of);
             offer(activation, clock.instant());
         }
 
@@ -141,45 +137,24 @@ final class PipelineOutcomeReceipts {
             for (var occurrence : tasks.values()) offer(occurrence, now);
         }
 
-        void recordTerminal(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
+        void record(String event, long epoch, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
             Occurrence captured;
             synchronized (this) {
-                if (terminal != null && terminal.epoch > epoch) return;
-                if (terminal != null && terminal.epoch == epoch) {
-                    offer(terminal, clock.instant());
-                    return;
-                }
-                if (at.isBefore(clock.instant().minus(REPORTING_WINDOW))) return;
-                captured = new Occurrence(event, epoch, at, parameters);
-                captured.nextAttempt = Instant.MAX;
-                terminal = captured;
-                terminals.put(epoch, captured);
-                if (terminals.size() > RETAINED_OCCURRENCES) terminals.pollFirstEntry();
-            }
-            captureAndOffer(captured);
-        }
-
-        void task(String event, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
-            var key = new TaskOccurrence(event, attempt.attemptId());
-            Occurrence captured;
-            synchronized (this) {
-                var previous = tasks.get(key);
+                if (attempt == null && !terminals.isEmpty() && epoch < terminals.lastEntry().getValue().epoch) return;
+                var recent = attempt == null ? terminals : tasks;
+                Object key = attempt == null ? epoch : new TaskOccurrence(event, attempt.attemptId());
+                var previous = recent.get(key);
                 if (previous != null) {
                     offer(previous, clock.instant());
                     return;
                 }
                 if (at.isBefore(clock.instant().minus(REPORTING_WINDOW))) return;
-                captured = new Occurrence(event, 0, at, attempt, parameters);
-                tasks.put(key, captured);
-                if (tasks.size() > RETAINED_OCCURRENCES) tasks.pollFirstEntry();
-                // A retry can replace the execution bindings before the sender reads this attempt.
+                captured = new Occurrence(event, epoch, at, attempt, parameters);
                 captured.nextAttempt = Instant.MAX;
+                recent.put(key, captured);
+                if (recent.size() > RETAINED_OCCURRENCES) recent.pollFirstEntry();
             }
-            captureAndOffer(captured);
-        }
-
-        private void captureAndOffer(Occurrence captured) {
-            // Only the first observer reads the evidence. Keep storage I/O outside the history lock.
+            // Reserve first, then freeze once outside the lock while the original checkpoint is current.
             captured.captureParameters();
             synchronized (this) {
                 captured.nextAttempt = Instant.MIN;
@@ -192,10 +167,10 @@ final class PipelineOutcomeReceipts {
             occurrence.nextAttempt = Instant.MAX;
             if (occurrence.attempt == null) {
                 sender.pipeline(occurrence.event, scope, occurrence.epoch, occurrence.at,
-                        occurrence::parameters, result -> finish(occurrence, result));
+                        occurrence, result -> finish(occurrence, result));
             } else {
                 sender.task(occurrence.event, occurrence.attempt, occurrence.at,
-                        occurrence::parameters, result -> finish(occurrence, result));
+                        occurrence, result -> finish(occurrence, result));
             }
         }
 

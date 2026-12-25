@@ -321,7 +321,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
         boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
         boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
-        record Transition(CasOutcome outcome, boolean admitted, Document terminal) {}
+        record Transition(CasOutcome outcome, boolean admitted, TerminalSnapshot terminal) {}
         var result = access.checkpointWithPreparedState((session, current) -> {
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
@@ -338,18 +338,15 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             if (previous != null && !failed) values.append(LEASE_RECOVERY, null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);
-            var applied = new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
-                    Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
-            return new Transition(applied, admitted, values.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class));
+            var next = new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
+                    Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null);
+            var terminal = values.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class);
+            var snapshot = terminal == null ? null : new TerminalSnapshot(next,
+                    () -> MongoPipelineRunAttempt.terminalEvidence(runAttempt, failure == null ? null : failure.code(), terminal));
+            return new Transition(new CasOutcome.Applied(next), admitted, snapshot);
         });
-        observedTerminal.set(committedTerminal(result.outcome(), result.terminal(), failure));
+        observedTerminal.set(result.terminal());
         return trackTransition(result.outcome(), result.admitted(), failed || completed);
-    }
-
-    private TerminalSnapshot committedTerminal(CasOutcome outcome, Document terminal, ObservationFailure failure) {
-        if (terminal == null || !(outcome instanceof CasOutcome.Applied applied)) return null;
-        String errorCode = failure == null ? null : failure.code();
-        return new TerminalSnapshot(applied.next(), () -> MongoPipelineRunAttempt.terminalEvidence(runAttempt, errorCode, terminal));
     }
 
     private void recordFailure(Document current, Document values, long epoch, ObservationFailure failure) {
@@ -362,7 +359,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
     private CasOutcome trackTransition(CasOutcome outcome, boolean admitted, boolean terminal) {
         if (!(outcome instanceof CasOutcome.Applied) || runAttempt == null) return outcome;
-        if (admitted) observedStarts.admitted(access.scope, access.originalClaim(), runAttempt);
+        if (admitted) observedStarts.observe(access.scope, access.originalClaim(), runAttempt, null);
         if (terminal) observedStarts.committed(access.scope, access.originalClaim(), runAttempt);
         return outcome;
     }

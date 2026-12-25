@@ -25,46 +25,36 @@ final class MongoPipelineRunAttempt {
 
     /** Domain-local bridge from a synchronous engine signal to the original fenced checkpoint transaction. */
     static final class Observations {
-        private record Key(PipelineIntentScope scope, WorkloadClaimFence fence, UUID attemptId) {}
-        private record Fact(Key key, Instant at) {}
+        private record Fact(PipelineIntentScope scope, WorkloadClaimFence fence, UUID id, Instant at) {
+            boolean matches(PipelineIntentScope pipeline, WorkloadClaimFence claim, PipelineRunAttempt attempt) {
+                return id.equals(attempt.attemptId()) && scope.equals(pipeline) && fence.equals(claim);
+            }
+        }
         // The scheduler serializes passes per pipeline. A busy neighbor cannot evict an outstanding fact.
         private final java.util.concurrent.ConcurrentMap<String, Fact> pending = new java.util.concurrent.ConcurrentHashMap<>();
 
         // A RUNNING checkpoint is admission, not engine confirmation. Only its original live owner
         // can distinguish "not observed yet" from a successor that lost an in-flight observation.
-        void admitted(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
-            observe(scope, fence, attempt, null);
-        }
-
         void observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
-            var key = new Key(scope, fence, attempt.attemptId());
             pending.compute(scope.pipelineId(), (id, prior) ->
-                    prior != null && prior.key().equals(key) && prior.at() != null ? prior : new Fact(key, at));
+                    prior != null && prior.at() != null && prior.matches(scope, fence, attempt)
+                            ? prior : new Fact(scope, fence, attempt.attemptId(), at));
         }
 
-        // Move only the admission that this pass actually committed. Never manufacture one on takeover
-        // or reinterpret an engine observation as a new admission.
+        // Only an unobserved admission may follow its own pass to the verified next fence.
         void advanceAdmission(PipelineIntentScope scope, WorkloadClaimFence before, WorkloadClaimFence after,
                 PipelineRunAttempt attempt) {
-            var previous = new Key(scope, before, attempt.attemptId());
-            var next = new Key(scope, after, attempt.attemptId());
-            pending.replace(scope.pipelineId(), new Fact(previous, null), new Fact(next, null));
-        }
-
-        Instant first(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
-            return evidence(scope, fence, attempt).at();
+            pending.replace(scope.pipelineId(), new Fact(scope, before, attempt.attemptId(), null),
+                    new Fact(scope, after, attempt.attemptId(), null));
         }
 
         Evidence evidence(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
             var fact = pending.get(scope.pipelineId());
-            var expected = new Key(scope, fence, attempt.attemptId());
-            return fact != null && fact.key().equals(expected)
-                    ? new Evidence(true, fact.at()) : new Evidence(false, null);
+            return fact != null && fact.matches(scope, fence, attempt) ? new Evidence(true, fact.at()) : Evidence.NONE;
         }
 
         void committed(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
-            var key = new Key(scope, fence, attempt.attemptId());
-            pending.computeIfPresent(scope.pipelineId(), (id, fact) -> fact.key().equals(key) ? null : fact);
+            pending.computeIfPresent(scope.pipelineId(), (id, fact) -> fact.matches(scope, fence, attempt) ? null : fact);
         }
 
         void retain(java.util.Set<String> pipelineIds) {
@@ -178,10 +168,8 @@ final class MongoPipelineRunAttempt {
         return Instant.ofEpochMilli(millis);
     }
 
-    record Evidence(boolean local, Instant at) {}
-
-    static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed, Instant at) {
-        writeTerminalProof(terminal, current, attempt, completed, at, new Evidence(false, null));
+    record Evidence(boolean local, Instant at) {
+        static final Evidence NONE = new Evidence(false, null);
     }
 
     static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed,

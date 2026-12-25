@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoCacheDomain.PipelineTerminalAnalytics;
+import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore;
 import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execution;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
@@ -22,6 +23,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelineRunAttempt.Terminal;
+import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -31,7 +33,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -39,6 +40,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.slf4j.Logger;
@@ -59,7 +61,6 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         }
     }
     private static final int MAX_RETAINED = 2048;
-    private static final String UNKNOWN = "unknown";
     private static final String STARTING = "starting";
     private static final String FAILURE_PHASE = "failure_phase";
 
@@ -121,8 +122,25 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
         if (outcomes == null) return;
         store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
-                        () -> terminalParameters(intent, checkpoint, failure, store)),
-                checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> replayedFailureParameters(intent, checkpoint, store)));
+                        () -> terminalParameters(intent, checkpoint, store, failure, false)),
+                checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> terminalParameters(intent, checkpoint, store, null, true)));
+    }
+
+    @Override public Consumer<PipelineConvergencePass> onAdvance(PipelineIntentSnapshot intent, WorkloadClaim original,
+            Consumer<PipelineConvergencePass> publication) {
+        var attempt = intent.runAttempt();
+        if (outcomes == null || attempt == null || !attempt.tracksStartup()) return publication;
+        return new Consumer<>() {
+            private WorkloadClaimFence previous;
+
+            @Override public void accept(PipelineConvergencePass pass) {
+                var next = pass.claim();
+                var before = previous == null ? WorkloadClaimFence.from(original) : previous;
+                cache.advancePipelineAdmission(intent.scope(), before, next, attempt);
+                previous = next;
+                publication.accept(pass);
+            }
+        };
     }
 
     @Override public void requested(PipelineIntentSnapshot intent) {
@@ -133,7 +151,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         var attempt = intent.runAttempt();
         if (outcomes == null || attempt == null || attempt.stoppedAfterFailure()
                 || intent.desired().targetState() != PipelineState.RUNNING) return;
-        outcomes.start(intent.scope(), attempt, () -> CloudProductOutcomes.taskAttempt(attempt, source, null));
+        outcomes.start(intent.scope(), attempt, source);
     }
 
     @Override public boolean tracksTaskAttempts() {
@@ -155,96 +173,66 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint,
-            ObservationFailure failure, ScopedPipelineStateStore store) {
-        var attempt = intent.runAttempt();
-        boolean tracked = attempt != null && !attempt.stoppedAfterFailure();
-        Optional<Terminal> evidence = tracked
-                ? liveTerminalEvidence(intent.scope(), checkpoint, store).filter(value -> attempt.equals(value.attempt()))
-                : Optional.empty();
-        var source = sourceDimensionsFor(intent);
-        var parameters = new LinkedHashMap<>(source);
-        if (failure != null) parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
-        var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
-        if (!tracked) {
-            if (failedAt != null) parameters.put(FAILURE_PHASE, UNKNOWN);
-            return Map.copyOf(parameters);
-        }
-        var runningAt = evidence.map(Terminal::startedRunningAt);
-        if (failedAt == null) {
-            // A bounded job can finish before the progress writer reports its committed startup.
-            outcomes.startedRunning(intent.scope(), attempt, runningAt.orElse(checkpoint.touchTime()), source);
-            outcomes.activate(intent.scope(), checkpoint.touchTime());
-        } else {
-            String phase = evidence.map(Terminal::failurePhase).orElse(UNKNOWN);
-            parameters.put(FAILURE_PHASE, phase);
-            runningAt.ifPresent(at -> outcomes.startedRunning(intent.scope(), attempt, at, source));
-            if (phase.equals(STARTING)) return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
-        }
-        return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
-    }
-
-    private Map<String, Object> replayedFailureParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint,
-            ScopedPipelineStateStore store) {
+            ScopedPipelineStateStore store, ObservationFailure failure, boolean replay) {
         var pipeline = intent.scope();
-        var persisted = terminalEvidence(pipeline, checkpoint, store);
-        if (persisted.isEmpty()) return unknownPhase(checkpoint);
-        var terminal = persisted.orElseThrow();
-        var attempt = terminal.attempt();
-        Map<String, Object> source = attempt != null && attempt.equals(intent.runAttempt()) ? sourceDimensionsFor(intent) : Map.of();
-        if (attempt != null) {
-            outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, source, null));
-        }
-        var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
+        var fact = replay ? terminalEvidence(pipeline, checkpoint, store, true)
+                : liveTerminal(intent, checkpoint, store, failure);
+        if (fact == null) return unknownPhase(checkpoint);
+        var attempt = fact.attempt();
+        boolean sameAttempt = attempt != null && attempt.equals(intent.runAttempt());
+        Map<String, Object> source = !replay || sameAttempt ? sourceDimensionsFor(intent) : Map.of();
+        var at = checkpoint.touchTime();
+        boolean failed = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED;
+        if (attempt != null) reportStartup(pipeline, fact, source, at, failed, replay);
         var parameters = new LinkedHashMap<>(source);
-        parameters.putAll(CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()));
-        if (attempt != null && terminal.startedRunningAt() != null) {
-            outcomes.startedRunning(pipeline, attempt, terminal.startedRunningAt(), source);
-        } else if (attempt != null && failedAt == null) {
-            outcomes.startedRunning(pipeline, attempt, checkpoint.touchTime(), source);
-        }
-        if (failedAt != null) parameters.put(FAILURE_PHASE, terminal.failurePhase());
-        if (attempt != null && STARTING.equals(terminal.failurePhase()) && failedAt != null)
-            return CloudProductOutcomes.startResult(attempt, parameters, failedAt);
-        return CloudProductOutcomes.taskAttempt(attempt, parameters, failedAt);
+        parameters.putAll(CloudProductOutcomes.taskFailureDimensions(fact.errorCode()));
+        if (failed) parameters.put(FAILURE_PHASE, fact.failurePhase());
+        return failed && attempt != null && STARTING.equals(fact.failurePhase())
+                ? CloudProductOutcomes.startResult(attempt, parameters, at)
+                : CloudProductOutcomes.taskAttempt(attempt, parameters, failed ? at : null);
     }
 
-    private Optional<Terminal> liveTerminalEvidence(PipelineIntentScope pipeline, CheckpointDoc checkpoint,
-            ScopedPipelineStateStore store) {
-        try {
-            return terminalEvidence(pipeline, checkpoint, store);
-        } catch (TapstateException transientFailure) {
-            // Retry while this checkpoint is still current. A prolonged outage must not strand a committed live failure.
+    private void reportStartup(PipelineIntentScope pipeline, Terminal fact, Map<String, Object> source,
+            Instant at, boolean failed, boolean replay) {
+        if (replay) outcomes.start(pipeline, fact.attempt(), source);
+        var running = fact.startedRunningAt();
+        // Completion proves the job ran. Never place its startup after the terminal checkpoint.
+        if (running == null && !failed) running = at;
+        if (running != null) outcomes.startedRunning(pipeline, fact.attempt(), running.isAfter(at) ? at : running, source);
+        if (!failed && !replay) outcomes.activate(pipeline, at);
+    }
+
+    private Terminal liveTerminal(PipelineIntentSnapshot intent, CheckpointDoc checkpoint,
+            ScopedPipelineStateStore store, ObservationFailure failure) {
+        var attempt = intent.runAttempt();
+        String code = failure == null ? null : failure.code();
+        if (attempt == null || attempt.stoppedAfterFailure()) return new PipelineTerminalAnalytics(null, code);
+        var fact = terminalEvidence(intent.scope(), checkpoint, store, false);
+        return fact != null && attempt.equals(fact.attempt())
+                ? new PipelineTerminalAnalytics(attempt, code, fact.failurePhase(), fact.startedRunningAt())
+                : new PipelineTerminalAnalytics(attempt, code);
+    }
+
+    private Terminal terminalEvidence(PipelineIntentScope pipeline, CheckpointDoc checkpoint,
+            ScopedPipelineStateStore store, boolean replay) {
+        // Retry once while a live checkpoint is current. Replay can defer to normal receipt retries.
+        for (int read = 0; read < 2; read++) {
             try {
-                return terminalEvidence(pipeline, checkpoint, store);
-            } catch (TapstateException stillUnavailable) {
-                return Optional.empty();
+                var captured = store.terminalFor(checkpoint);
+                return captured != null ? captured : cache.pipelineTerminalAnalytics(pipeline, checkpoint, active).orElse(null);
+            } catch (RuntimeException unavailable) {
+                if (!(unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE)) {
+                    LOG.debug("Could not verify the terminal checkpoint for analytics");
+                    return null;
+                }
+                if (replay) throw unavailable;
             }
         }
-    }
-
-    private Optional<Terminal> terminalEvidence(
-            PipelineIntentScope pipeline, CheckpointDoc checkpoint, ScopedPipelineStateStore store) {
-        try {
-            var captured = store.terminalFor(checkpoint);
-            if (captured != null) return Optional.of(boundedStartupTime(captured, checkpoint.touchTime()));
-            return cache.pipelineTerminalAnalytics(pipeline, checkpoint, active)
-                    .map(terminal -> boundedStartupTime(terminal, checkpoint.touchTime()));
-        } catch (RuntimeException unavailable) {
-            if (unavailable instanceof TapstateException failure && failure.code() == IoError.STORE_UNAVAILABLE) {
-                throw unavailable;
-            }
-            LOG.debug("Could not verify the terminal checkpoint for analytics");
-            return Optional.empty();
-        }
-    }
-
-    private static Terminal boundedStartupTime(Terminal terminal, Instant at) {
-        if (terminal.startedRunningAt() == null || !terminal.startedRunningAt().isAfter(at)) return terminal;
-        return new PipelineTerminalAnalytics(terminal.attempt(), terminal.errorCode(), terminal.failurePhase(), at);
+        return null;
     }
 
     private static Map<String, Object> unknownPhase(CheckpointDoc checkpoint) {
-        return StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? Map.of(FAILURE_PHASE, UNKNOWN) : Map.of();
+        return StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? Map.of(FAILURE_PHASE, "unknown") : Map.of();
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
@@ -416,7 +404,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         return true;
     }
 
-    private static long resolveStart(io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore store,
+    private static long resolveStart(MongoCachePipelineRunProgressStore store,
             PipelineIntentStore.ExecutionBindings current, long originalStart, Binding binding, long anchor) {
         long capturedStart = originalStart;
         if (capturedStart <= 0) capturedStart = binding == null ? 0 : binding.startRevision();
@@ -434,7 +422,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         return start;
     }
 
-    private boolean writeProgress(PipelineIntentSnapshot intent, io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore store,
+    private boolean writeProgress(PipelineIntentSnapshot intent, MongoCachePipelineRunProgressStore store,
             Instant activatedAt, long start, Execution mode, UnaryOperator<PipelineRunProgress> transition,
             ConnectorRunBindings bindings) {
         var seed = NativePipelineRunProgressQuery.accepted(intent.scope(), start, null, 3);

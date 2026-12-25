@@ -956,7 +956,7 @@ final class ConvergenceDriver implements AutoCloseable {
         }
         attempt.localPass = Objects.requireNonNull(actuation.enterPass(intent.scope()), "local convergence pass");
         attempt.pass = new PipelineConvergencePass(intent, permit.claim(),
-                scoped.stores(), scoped.requireActive(), this::expectingPublication);
+                scoped.stores(), scoped.requireActive(), runProgress.onAdvance(intent, permit.claim(), this::expectingPublication));
         runProgress.requested(attempt.pass.intent());
         runProgress.observeTransitions(attempt.pass.intent(), attempt.pass.metricState());
         actuation.renewalFailure(attempt.pass.scope(), permit.claim()).ifPresent(attempt.pass::renewalFailed);

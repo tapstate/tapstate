@@ -257,7 +257,16 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     static Map<String, Object> taskAttempt(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant failureAt) {
-        if (attempt == null) return dimensions;
+        return attempt == null ? dimensions : attemptParameters(attempt, dimensions, failureAt, false);
+    }
+
+    static Map<String, Object> startResult(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant at) {
+        java.util.Objects.requireNonNull(attempt, "start result requires its accepted attempt");
+        return attemptParameters(attempt, dimensions, at, true);
+    }
+
+    private static Map<String, Object> attemptParameters(PipelineRunAttempt attempt, Map<String, Object> dimensions,
+            Instant at, boolean startup) {
         var params = new LinkedHashMap<String, Object>();
         var planned = attempt.dimensions();
         if (planned.sourceType() != null) params.put("source_type", planned.sourceType());
@@ -267,35 +276,22 @@ final class CloudProductOutcomes implements AutoCloseable {
         params.put("operation_id", attempt.operationId().toString());
         params.put(ATTEMPT_ID, attempt.attemptId().toString());
         params.put("retry_count", attempt.retryCount());
-        // A persisted attempt can be replayed after its user's consent was revoked.
-        if (failureAt != null) {
-            params.put(DURATION, failureAt.isBefore(attempt.startedAt()) ? 0L
-                    : Duration.between(attempt.startedAt(), failureAt).toMillis());
+        if (at != null && !at.isBefore(attempt.startedAt())) {
+            params.put(DURATION, Duration.between(attempt.startedAt(), at).toMillis());
+        } else if (at != null && !startup) {
+            params.put(DURATION, 0L);
+        } else if (startup) {
+            params.remove(DURATION);
         }
+        // Only the original attempt can opt into the startup schema.
+        if (startup && attempt.tracksStartup()) params.put(STARTUP_SCHEMA, "v1");
+        else params.remove(STARTUP_SCHEMA);
         return Map.copyOf(params);
-    }
-
-    // A delayed start result cannot establish the current identity grant.
-    static Map<String, Object> startResult(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant at) {
-        java.util.Objects.requireNonNull(attempt, "start result requires its accepted attempt");
-        var parameters = new LinkedHashMap<>(taskAttempt(attempt, dimensions, at));
-        if (at.isBefore(attempt.startedAt())) parameters.remove(DURATION);
-        return startupParameters(attempt, parameters);
     }
 
     void task(String event, PipelineRunAttempt attempt, Instant at,
             Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
-        Supplier<Map<String, Object>> payload = "pipeline_run_start".equals(event)
-                ? () -> startupParameters(attempt, parameters.get()) : parameters;
-        submit(event, attempt.attemptId().toString(), at, payload, receipt);
-    }
-
-    private static Map<String, Object> startupParameters(PipelineRunAttempt attempt, Map<String, Object> parameters) {
-        // The bit was persisted at the original Start. Replaying an older attempt does not upgrade its schema.
-        var marked = new LinkedHashMap<>(parameters);
-        if (attempt.tracksStartup()) marked.put(STARTUP_SCHEMA, "v1");
-        else marked.remove(STARTUP_SCHEMA);
-        return Map.copyOf(marked);
+        submit(event, attempt.attemptId().toString(), at, parameters, receipt);
     }
 
     void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at,

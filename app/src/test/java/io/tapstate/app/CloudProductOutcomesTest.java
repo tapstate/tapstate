@@ -256,10 +256,10 @@ class CloudProductOutcomesTest {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 16, Clock.fixed(now, ZoneOffset.UTC))) {
                 var receipts = outcomes.pipelineReceipts();
                 var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "private-pipeline", 1);
-                receipts.start(scope, first, () -> CloudProductOutcomes.taskAttempt(first, Map.of(), null));
+                receipts.start(scope, first, Map.of());
                 receipts.terminal(scope, "pipeline_run_failed", 1, now,
                         () -> CloudProductOutcomes.startResult(first, Map.of("failure_phase", "starting"), now));
-                receipts.start(scope, retry, () -> CloudProductOutcomes.taskAttempt(retry, Map.of(), null));
+                receipts.start(scope, retry, Map.of());
                 receipts.startedRunning(scope, retry, now.plusSeconds(1));
                 receipts.startedRunning(scope, retry, now.plusSeconds(2));
                 receipts.terminal(scope, "pipeline_run_failed", 2, now.plusSeconds(2),
@@ -293,7 +293,7 @@ class CloudProductOutcomesTest {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.fixed(at, ZoneOffset.UTC))) {
                 var receipts = outcomes.pipelineReceipts();
                 var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "orders", 1);
-                receipts.start(scope, legacy, () -> CloudProductOutcomes.taskAttempt(legacy, Map.of(), null));
+                receipts.start(scope, legacy, Map.of());
                 receipts.startedRunning(scope, legacy, at);
                 receipts.terminal(scope, "pipeline_run_failed", 1, at, () -> Map.of("failure_phase", "unknown"));
             }

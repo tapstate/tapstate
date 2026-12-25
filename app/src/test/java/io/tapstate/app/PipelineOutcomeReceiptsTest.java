@@ -241,7 +241,7 @@ class PipelineOutcomeReceiptsTest {
             verify(sender).task(eq("pipeline_run_start"), eq(attempt), eq(attempt.startedAt()), payload.capture(), any());
             assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
                     "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
-                    "retry_count", 0));
+                    "retry_count", 0, "startup_outcome_schema", "v1"));
 
             replay.getValue().accept(laterFailure);
             verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(10L), eq(at.plusSeconds(1)), payload.capture(), any());
@@ -419,9 +419,9 @@ class PipelineOutcomeReceiptsTest {
         var first = PipelineRunAttempt.started(at, null);
         var retry = PipelineRunAttempt.started(at.minusSeconds(2), first,
                 new PipelineRunAttempt.Dimensions("mongodb", "mongodb-atlas", "view"));
-        receipts.start(scope, first, Map::of);
-        receipts.start(scope, retry, () -> CloudProductOutcomes.taskAttempt(retry, Map.of(), null));
-        receipts.start(scope, retry, Map::of);
+        receipts.start(scope, first, Map.of());
+        receipts.start(scope, retry, Map.of());
+        receipts.start(scope, retry, Map.of());
         ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
         verify(sender).task(eq("pipeline_run_start"), eq(first), eq(first.startedAt()), any(), any());
         verify(sender).task(eq("pipeline_run_start"), eq(retry), eq(retry.startedAt()), parameters.capture(), any());
@@ -509,10 +509,10 @@ class PipelineOutcomeReceiptsTest {
         }).when(sender).task(anyString(), any(), any(), any(), any());
         var receipts = new PipelineOutcomeReceipts(sender, clock);
         var fields = new HashMap<String, Object>(Map.of("attempt_id", first.attemptId().toString(), "retry_count", 0));
-        receipts.start(scope, first, () -> Map.copyOf(fields));
+        receipts.start(scope, first, fields);
         receipts.rejectedStart(scope, first, at, () -> Map.copyOf(fields));
         fields.put("retry_count", 999);
-        receipts.start(scope, replacement, Map::of);
+        receipts.start(scope, replacement, Map.of());
         now.set(at.plusSeconds(30));
         receipts.retain(java.util.Set.of("orders"));
         assertThat(delivered).filteredOn(value -> first.attemptId().toString().equals(value.get("attempt_id")))

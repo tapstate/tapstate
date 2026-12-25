@@ -53,7 +53,7 @@ public final class MongoCachePipelineRunProgressStore {
 
     public Update confirmStartup(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
-        var first = observedStarts.first(access.scope, claim, attempt);
+        var first = observedStarts.evidence(access.scope, claim, attempt).at();
         var result = update(startRevision, seed, execution, change, attempt, first == null ? observedAt : first);
         if (result.confirmed() != null) observedStarts.committed(access.scope, claim, attempt);
         return result;
@@ -63,58 +63,46 @@ public final class MongoCachePipelineRunProgressStore {
 
     private Update update(long startRevision, PipelineRunProgress seed, Execution execution,
             UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
+        return access.transaction(session -> apply(session, startRevision, seed, execution, change, attempt, observedAt));
+    }
+
+    private Update apply(ClientSession session, long startRevision, PipelineRunProgress seed, Execution execution,
+            UnaryOperator<PipelineRunProgress> change, PipelineRunAttempt attempt, Instant observedAt) {
         var writer = java.util.Objects.requireNonNull(claim, "writer claim");
         var authority = new Document("generation", writer.executionGeneration())
                 .append("claim", writer.claimGeneration()).append("topology", writer.topologyRevision())
                 .append("node", writer.owner().nodeId()).append("boot", writer.owner().bootId());
-        return access.transaction(session -> {
-            var id = key(access.scope);
-            var preparation = MongoPipelinePreparationFacts.scope(access.scope);
-            var saved = rows().find(session, new Document("_id", id)).first();
-            var progress = prepareChange(saved, preparation, startRevision, seed, execution, change, authority);
-            if (progress == null) return new Update(false, null);
-            if (progress.unchanged() && attempt == null) return new Update(true, null);
-            var checkpoint = access.state(session, true);
-            boolean running = canConfirmStartup(checkpoint, attempt);
-            Instant first = running ? MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt) : null;
-            boolean needsProof = running && first == null;
-            if (progress.unchanged() && !needsProof) {
-                access.verifyOriginalClaim(session, true);
-                return new Update(true, first);
-            }
-            access.proveClaim(session, true);
-            if (needsProof) first = recordStartup(session, checkpoint, attempt, observedAt);
-            // A terminal checkpoint closes startup confirmation, not a validated display milestone.
-            if (!progress.unchanged()) {
-                saveProgress(session, saved, id, preparation, startRevision, progress.next(), progress.binding());
-            }
-            return new Update(true, first);
-        });
-    }
-
-    private static boolean canConfirmStartup(Document checkpoint, PipelineRunAttempt attempt) {
-        return attempt != null && StateJson.parse(checkpoint.getString("stateJson")) == PipelineState.RUNNING;
-    }
-
-    private record ProgressChange(PipelineRunProgress next, Document binding, boolean unchanged) {}
-
-    private ProgressChange prepareChange(Document saved, Document preparation, long startRevision,
-            PipelineRunProgress seed, Execution execution, UnaryOperator<PipelineRunProgress> change, Document authority) {
+        var id = key(access.scope);
+        var preparation = MongoPipelinePreparationFacts.scope(access.scope);
+        var saved = rows().find(session, new Document("_id", id)).first();
         boolean sameScope = saved != null && preparation.equals(saved.get(SCOPE));
-        if (sameScope && startRevision < saved.getLong(START_REVISION)) return null;
+        if (sameScope && startRevision < saved.getLong(START_REVISION)) return new Update(false, null);
         boolean same = sameScope && Long.valueOf(startRevision).equals(saved.get(START_REVISION));
         var bound = same ? saved.get("execution", Document.class) : null;
-        if (execution == Execution.REQUIRE_BOUND && !authority.equals(bound)) return null;
-        if (execution == Execution.BIND && claim.executionGeneration() == 0) throw MongoCachePipelineAccess.claimFenced();
+        if (execution == Execution.REQUIRE_BOUND && !authority.equals(bound)) return new Update(false, null);
+        if (execution == Execution.BIND && writer.executionGeneration() == 0) throw MongoCachePipelineAccess.claimFenced();
         var nextBinding = execution == Execution.BIND ? authority : bound;
         var previous = same ? decode(saved) : seed;
         if (!previous.runId().equals(seed.runId())) throw access.unreadable("runId");
         var next = change.apply(previous);
         boolean unchanged = same && next.equals(previous) && java.util.Objects.equals(nextBinding, bound);
-        return new ProgressChange(next, nextBinding, unchanged);
+        if (unchanged && attempt == null) return new Update(true, null);
+        var first = confirm(session, attempt, observedAt, unchanged);
+        if (!unchanged) saveProgress(session, saved, id, preparation, startRevision, next, nextBinding);
+        return new Update(true, first);
     }
 
-    private Instant recordStartup(ClientSession session, Document checkpoint, PipelineRunAttempt attempt, Instant observedAt) {
+    // A terminal checkpoint closes startup confirmation, not a validated display milestone.
+    private Instant confirm(ClientSession session, PipelineRunAttempt attempt, Instant observedAt, boolean unchanged) {
+        var checkpoint = access.state(session, true);
+        boolean running = attempt != null && StateJson.parse(checkpoint.getString("stateJson")) == PipelineState.RUNNING;
+        var first = running ? MongoPipelineRunAttempt.confirmedAt(checkpoint, attempt) : null;
+        if (unchanged && (!running || first != null)) {
+            access.verifyOriginalClaim(session, true);
+            return first;
+        }
+        access.proveClaim(session, true);
+        if (!running || first != null) return first;
         var proof = new Document("attemptId", attempt.attemptId().toString())
                 .append("observedMillis", observedAt.toEpochMilli());
         access.updateState(session, checkpoint, new Document(MongoPipelineRunAttempt.START_PROOF, proof), false);

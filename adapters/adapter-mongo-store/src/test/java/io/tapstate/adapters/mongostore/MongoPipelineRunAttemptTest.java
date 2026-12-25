@@ -98,7 +98,7 @@ class MongoPipelineRunAttemptTest {
 
     @Test void aCheckpointWithoutAnAttemptCannotIdentifyAStartupOutcome() {
         var terminal = new Document();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), null, false, AT);
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), null, false, AT, MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(null, null, terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(null, null, "unknown", null));
     }
@@ -114,7 +114,7 @@ class MongoPipelineRunAttemptTest {
         var retry = PipelineRunAttempt.started(AT.plusSeconds(1), attempt);
         observations.advanceAdmission(scope, original, aligned, attempt);
         assertThat(observations.evidence(scope, aligned, attempt).local()).isFalse();
-        observations.admitted(scope, original, attempt);
+        observations.observe(scope, original, attempt, null);
         observations.advanceAdmission(scope, original, aligned, retry);
         assertThat(observations.evidence(scope, aligned, retry).local()).isFalse();
         observations.advanceAdmission(scope, original, aligned, attempt);
@@ -124,7 +124,7 @@ class MongoPipelineRunAttemptTest {
         observations.observe(scope, submitted, attempt, AT);
         var later = new WorkloadClaimFence(original.key(), original.owner(), 1, 2, 4);
         observations.advanceAdmission(scope, submitted, later, attempt);
-        assertThat(observations.first(scope, submitted, attempt)).isEqualTo(AT);
+        assertThat(observations.evidence(scope, submitted, attempt).at()).isEqualTo(AT);
         assertThat(observations.evidence(scope, later, attempt).local()).isFalse();
     }
 
@@ -139,28 +139,28 @@ class MongoPipelineRunAttemptTest {
             var other = new PipelineIntentScope("cluster", 1, "cache", "other-" + index, 1);
             observations.observe(other, fence, PipelineRunAttempt.started(AT, null), AT);
         }
-        assertThat(observations.first(scope, fence, attempt)).isEqualTo(AT);
+        assertThat(observations.evidence(scope, fence, attempt).at()).isEqualTo(AT);
         var retry = PipelineRunAttempt.started(AT.plusSeconds(1), attempt);
         observations.observe(scope, fence, retry, AT.plusSeconds(2));
         observations.committed(scope, fence, attempt);
-        assertThat(observations.first(scope, fence, retry)).isEqualTo(AT.plusSeconds(2));
+        assertThat(observations.evidence(scope, fence, retry).at()).isEqualTo(AT.plusSeconds(2));
         observations.committed(scope, fence, retry);
-        assertThat(observations.first(scope, fence, retry)).isNull();
+        assertThat(observations.evidence(scope, fence, retry).at()).isNull();
         observations.observe(scope, fence, retry, AT.plusSeconds(3));
         observations.retain(java.util.Set.of());
-        assertThat(observations.first(scope, fence, retry)).isNull();
+        assertThat(observations.evidence(scope, fence, retry).at()).isNull();
     }
 
     @Test void aRestartCannotInferStartupFailureFromMissingProofOnARunningCheckpoint() {
         var attempt = PipelineRunAttempt.started(AT, null);
         var checkpoint = new Document("stateJson", "RUNNING");
         var terminal = new Document();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, checkpoint, attempt, false, AT.plusSeconds(2));
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, checkpoint, attempt, false, AT.plusSeconds(2), MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "unknown", null));
         checkpoint.put(MongoPipelineRunAttempt.START_PROOF, new Document("attemptId", attempt.attemptId().toString())
                 .append("observedMillis", AT.plusSeconds(1).toEpochMilli()));
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, checkpoint, attempt, false, AT.plusSeconds(2));
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, checkpoint, attempt, false, AT.plusSeconds(2), MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "running", AT.plusSeconds(1)));
     }
@@ -170,7 +170,7 @@ class MongoPipelineRunAttemptTest {
         var current = new Document(MongoPipelineRunAttempt.START_PROOF,
                 new Document("attemptId", attempt.attemptId().toString()).append("observedMillis", AT.plusSeconds(1).toEpochMilli()));
         var terminal = new Document();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, current, attempt, false, AT);
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, current, attempt, false, AT, MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "running", AT));
     }
@@ -182,11 +182,11 @@ class MongoPipelineRunAttemptTest {
         var known = new Document(MongoPipelineRunAttempt.START_PROOF, new Document("attemptId", attempt.attemptId().toString())
                 .append("observedMillis", actual.toEpochMilli()));
         var terminal = new Document();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, known, attempt, false, AT.plusSeconds(3));
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, known, attempt, false, AT.plusSeconds(3), MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(attempt, "x", terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, "x", "running", actual));
         terminal = new Document();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, known, retry, false, AT.plusSeconds(5));
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, known, retry, false, AT.plusSeconds(5), MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(retry, "x", terminal))
                 .isEqualTo(new MongoCacheDomain.PipelineTerminalAnalytics(retry, "x", "starting", null));
 
@@ -195,12 +195,12 @@ class MongoPipelineRunAttemptTest {
         var legacy = MongoPipelineRunAttempt.decode(new Document(MongoPipelineRunAttempt.FIELD, serialized));
         assertThat(legacy.tracksStartup()).isFalse();
         terminal = new Document();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), legacy, false, AT);
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), legacy, false, AT, MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, terminal).failurePhase()).isEqualTo("unknown");
         assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, null).failurePhase()).isEqualTo("unknown");
         var corrupt = new Document("failurePhase", "other").append("startedRunningMillis", "bad");
         assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, corrupt).startedRunningAt()).isNull();
-        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), legacy, true, AT.plusSeconds(6));
+        MongoPipelineRunAttempt.writeTerminalProof(terminal, new Document(), legacy, true, AT.plusSeconds(6), MongoPipelineRunAttempt.Evidence.NONE);
         assertThat(MongoPipelineRunAttempt.terminalEvidence(legacy, null, terminal).startedRunningAt()).isEqualTo(AT.plusSeconds(6));
         assertThat(MongoPipelineRunAttempt.confirmedAt(known, null)).isNull();
         known.get(MongoPipelineRunAttempt.START_PROOF, Document.class).remove("observedMillis");
