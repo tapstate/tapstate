@@ -156,7 +156,7 @@ class ColdClusterRecoveryIT {
     }
 
     static void assertTakeover(Path directory, Path release) throws Exception {
-        byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        byte[] connector = E2eConnectorJar.forColdRecovery(directory);
         Path source = Files.createDirectories(directory.resolve("source"));
         Path target = Files.createDirectories(directory.resolve("target"));
         Path stoppedTarget = Files.createDirectories(directory.resolve("stopped-target"));

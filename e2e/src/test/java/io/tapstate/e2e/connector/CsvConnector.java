@@ -23,8 +23,6 @@ import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.connection.TableInfo;
-import io.tapstate.core.logging.PipelineAttribution;
-import org.slf4j.MDC;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -519,7 +517,7 @@ public class CsvConnector implements TapConnector {
         consumer.streamReadEnded();
     }
 
-    private static void rejectExpiredOffset(TapConnectionContext context, String table, long offset) {
+    private void rejectExpiredOffset(TapConnectionContext context, String table, long offset) {
         Path holds = configuredDirectory(context, HOLD);
         if (holds == null) return;
         Path retentionFloor = holds.resolve("retained-from-" + table);
@@ -1275,11 +1273,11 @@ public class CsvConnector implements TapConnector {
      * A connection that named no witness directory notes nothing, so every other specification driving
      * this connector is untouched.
      */
-    private static void noteRead(TapConnectionContext context, String phase, String table, long value) {
+    private void noteRead(TapConnectionContext context, String phase, String table, long value) {
         noteWitness(context, READ_WITNESS, phase, table, value);
     }
 
-    private static void noteWitness(TapConnectionContext context, String setting, String phase, String table, long value) {
+    private void noteWitness(TapConnectionContext context, String setting, String phase, String table, long value) {
         Object configured = context.getConnectionConfig() == null
                 ? null
                 : context.getConnectionConfig().getObject(setting);
@@ -1301,17 +1299,9 @@ public class CsvConnector implements TapConnector {
         }
     }
 
-    // A process can host both a Pipeline reader and an independent Source log. Preserve both
-    // observations, and never let an unattributed callback disappear from the test.
-    private static String witnessPrefix(Path directory) {
-        var pipeline = directory.resolve("witness-pipeline");
-        if (!Files.exists(pipeline)) return "";
-        try {
-            var reader = Objects.requireNonNull(MDC.get(PipelineAttribution.MDC_KEY), "missing reader attribution");
-            return Files.readString(pipeline).equals(reader) ? "" : "other-";
-        } catch (IOException failure) {
-            throw new UncheckedIOException(failure);
-        }
+    /** Specialized fixtures may separate readers sharing the same process and directory. */
+    protected String witnessPrefix(Path directory) {
+        return "";
     }
 
     private static Path directory(TapConnectionContext context) {
