@@ -6,6 +6,9 @@ import java.util.Optional;
 /** Persistence contract for server-owned Pipeline authoring documents. */
 public interface PipelineDraftStore {
 
+    /** Present only when the draft and conversation share a verified atomic domain. */
+    default Optional<AiConversationStore> conversations() { return Optional.empty(); }
+
     Optional<PipelineDraft> get(String pipelineId);
 
     /** Metadata-only point lookup; adapters should avoid reading or decrypting graph and Wizard payloads. */

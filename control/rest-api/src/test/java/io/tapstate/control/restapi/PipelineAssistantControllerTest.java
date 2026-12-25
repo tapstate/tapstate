@@ -52,6 +52,60 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.*;
 
 class PipelineAssistantControllerTest {
+    @Test void durableValidatedCandidateExposesOnlyTheAuthoritativeModelQueryIdentity() {
+        var base = draft();
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(base);
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiled);
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
+        var mapper = JsonMapper.builder().build();
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
+        var result = controller(service).validateAuthorized(base, candidate,
+                Map.of("proposalEnabled", true, "sources", List.of(Map.of("sourceId", "src", "tables", List.of(
+                        Map.of("name", "orders"))))), java.util.Locale.ENGLISH);
+        assertThat(result).containsEntry("valid", true).containsEntry("modelQuery",
+                Map.of("revision", 1L, "nodeIds", List.of("dst_orders"))).doesNotContainKeys("outputShape", "modelShape");
+    }
+
+    @Test void durableGenerationUsesTheBudgetedBoundaryAndNeverPersistsReasoning() {
+        var beans = new DefaultListableBeanFactory();
+        var assistant = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
+                beans.getBeanProvider(SourceProjectionService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class), null,
+                new OpenAiCompatibleClient(), JsonMapper.builder().build());
+        var calls = new AtomicInteger();
+        var guards = new AtomicInteger();
+        AiProviderClient provider = new AiProviderClient() {
+            public void check(AiProviderSettings settings) { throw new AssertionError("no connection probe"); }
+            public Optional<Map<String, Object>> propose(AiProviderSettings settings, List<Map<String, String>> messages,
+                    Map<String, Object> context, java.util.function.Consumer<String> output) {
+                throw new AssertionError("durable generation must not use the legacy boundary");
+            }
+            public Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
+                    List<List<Map<String, String>>> history, String latest, Map<String, Object> context, Output output) {
+                calls.incrementAndGet();
+                assertThat(latest).isEqualTo("Explain the output");
+                assertThat(history).hasSize(1);
+                output.reasoning(new Reasoning("r", Reasoning.Phase.START, ""));
+                output.reasoning(new Reasoning("r", Reasoning.Phase.DELTA, "HIDDEN_SENTINEL"));
+                output.reasoning(new Reasoning("r", Reasoning.Phase.END, ""));
+                output.accept("Visible answer");
+                return Optional.empty();
+            }
+        };
+        var events = java.util.Collections.synchronizedList(new java.util.ArrayList<Map<String, Object>>());
+        var route = new AiProviderController.Route(new AiProviderSettings("openai-compatible", "https://api.openai.com/v1",
+                "test", "sk-test"), provider);
+        assistant.generateTurn(draft(), route, List.of(List.of(Map.of("role", "user", "content", "Previous"),
+                Map.of("role", "assistant", "content", "Previous answer"))), "Explain the output", Map.of(),
+                java.util.Locale.ENGLISH, guards::incrementAndGet, events::add);
+        assertThat(calls).hasValue(1);
+        assertThat(guards.get()).isGreaterThanOrEqualTo(3);
+        assertThat(events.toString()).contains("Visible answer", "finish").doesNotContain("HIDDEN_SENTINEL", "reasoning");
+    }
+
     @Test
     void assistantCandidatesKeepNodeSettingsOnTheSameInputAndHideThemFromProviderContext() {
         var config = Map.of("custom-root", Map.of("preImage", false), "child", Map.of("preImage", true));

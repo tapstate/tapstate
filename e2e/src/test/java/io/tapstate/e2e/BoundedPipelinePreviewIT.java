@@ -33,6 +33,118 @@ class BoundedPipelinePreviewIT {
     }
 
     @Test
+    void wizardCustomerProjectionPreservesOrderGrainAndItemsWhileExcludingFutureFields(@TempDir Path directory)
+            throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("model-source"));
+            Files.writeString(source.resolve("orders.csv"), """
+                    id,customer_id,status,total
+                    10086,2048,paid,727
+                    20000,4096,paid,50
+                    """);
+            Files.writeString(source.resolve("customers.csv"), """
+                    id,name,phone,city,level
+                    2048,Ada,555-0100,London,gold
+                    4096,Grace,555-0200,Boston,silver
+                    """);
+            Files.writeString(source.resolve("order_items.csv"), """
+                    id,order_id,product,quantity,price
+                    line-1,10086,keyboard,2,299
+                    line-2,10086,mouse,1,129
+                    line-3,20000,notebook,1,50
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            Path target = source.resolve("never-written-target");
+            control.apply(Map.of("source.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: preview_source
+                    connector: e2e_file
+                    config: { uri: "%s" }
+                    mode: cdc
+                    tables: [ orders, customers, order_items ]
+                    """.formatted(source), "target.tap.yml", targetYaml(target)));
+            var customer = Map.of("id", "customer", "parentId", "root", "sourceId", SOURCE_ID,
+                    "table", "customers", "preTransforms", List.of(), "relation", Map.of(
+                            "shape", "object", "path", "customer", "key", List.of("id"),
+                            "on", List.of(Map.of("childField", "id", "parentField", "customer_id"))));
+            var items = Map.of("id", "items", "parentId", "root", "sourceId", SOURCE_ID,
+                    "table", "order_items", "preTransforms", List.of(), "relation", Map.of(
+                            "shape", "array", "path", "items", "key", List.of("id"),
+                            "on", List.of(Map.of("childField", "order_id", "parentField", "id"))));
+            var draft = Map.<String, Object>of("pipelineId", PIPELINE_ID, "mode", "wizard", "name", "Order model",
+                    "wizard", Map.of("root", Map.of("id", "root", "sourceId", SOURCE_ID, "table", "orders",
+                                    "key", List.of("id"), "preTransforms", List.of()),
+                            "related", List.of(customer, items), "transforms", List.of(),
+                            "output", Map.of("kind", "source", "config", Map.of("sourceId", "preview_target",
+                                    "table", "order_documents", "syncId", "preview_sync", "writeMode", "upsert"))));
+            Map<String, Object> saved = control.createPipelineDraft(PIPELINE_ID, draft);
+            var artifactsBefore = control.artifactIds();
+            String originalDsl = compiledWizardPreview(control, null);
+            var originalEvents = control.preview(PIPELINE_ID, "preview_sync", 2, SAMPLE_ID + "-model-original",
+                    List.of(new ControlPlane.PreviewDraft("pipeline.tap.yml", originalDsl)));
+            var originalRows = documents(payload(originalEvents, "result.completed"));
+            assertThat(originalRows).hasSize(2);
+            Map<String, Object> originalOrder = documentBy(originalRows, "id", "10086");
+            assertThat((Map<?, ?>) originalOrder.get("customer")).hasSize(5);
+            assertThat((List<?>) originalOrder.get("items")).hasSize(2);
+
+            // The later source field is not named in any deletion rule or in the reviewed proposal.
+            Files.writeString(source.resolve("customers.csv"), """
+                    id,name,phone,city,level,future_field
+                    2048,Ada,555-0100,London,gold,future-private-value
+                    4096,Grace,555-0200,Boston,silver,other-private-value
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            var futureEvents = control.preview(PIPELINE_ID, "preview_sync", 2, SAMPLE_ID + "-model-future-control",
+                    List.of(new ControlPlane.PreviewDraft("pipeline.tap.yml", compiledWizardPreview(control, null))));
+            var futureRows = documents(payload(futureEvents, "result.completed"));
+            assertThat(futureRows).hasSize(2);
+            Map<String, Object> futureOrder = documentBy(futureRows, "id", "10086");
+            assertThat(((Map<?, ?>) futureOrder.get("customer")).get("future_field")).isEqualTo("future-private-value");
+
+            var candidate = new java.util.LinkedHashMap<>(saved);
+            var candidateWizard = new java.util.LinkedHashMap<>((Map<String, Object>) saved.get("wizard"));
+            candidateWizard.put("transforms", List.of(Map.of("id", "customer-only", "type", "map", "fields",
+                    Map.of("customer", "={'name': after.customer.name, 'phone': after.customer.phone}"))));
+            candidate.put("wizard", candidateWizard);
+            String projectedDsl = compiledWizardPreview(control, candidate);
+            assertThat(projectedDsl).contains("customer-only", "after.customer.name", "after.customer.phone")
+                    .doesNotContain("future_field", "future-private-value");
+            var projectedEvents = control.preview(PIPELINE_ID, "preview_sync", 2, SAMPLE_ID + "-model-projected",
+                    List.of(new ControlPlane.PreviewDraft("pipeline.tap.yml", projectedDsl)));
+            assertThat(projectedEvents).extracting(event -> event.get("kind"))
+                    .as("projected Wizard preview events: %s", projectedEvents)
+                    .endsWith("result.completed", "run.completed");
+            var projectedRows = documents(payload(projectedEvents, "result.completed"));
+            assertThat(projectedRows).hasSize(2);
+            for (String id : List.of("10086", "20000")) {
+                var before = documentBy(futureRows, "id", id);
+                var after = documentBy(projectedRows, "id", id);
+                var expected = new java.util.LinkedHashMap<>(before);
+                var beforeCustomer = (Map<?, ?>) before.get("customer");
+                expected.put("customer", Map.of("name", beforeCustomer.get("name"), "phone", beforeCustomer.get("phone")));
+                assertThat(after).isEqualTo(expected);
+                assertThat((List<?>) after.get("items")).containsExactlyInAnyOrderElementsOf((List) before.get("items"));
+            }
+            assertThat((List<?>) documentBy(projectedRows, "id", "10086").get("items")).hasSize(2);
+            assertThat(control.pipelineDraft(PIPELINE_ID)).hasValue(saved);
+            assertThat(control.artifactIds()).isEqualTo(artifactsBefore);
+            assertThat(target).doesNotExist();
+        }
+    }
+
+    private static String compiledWizardPreview(ControlPlane control, Map<String, Object> candidate) {
+        Map<String, Object> body = candidate == null ? null : Map.of("revision", 1, "candidate", candidate);
+        var response = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE_ID + "/draft:preview", body, null, 200);
+        return (String) ((Map<?, ?>) JsonReader.parse(response.body())).get("dsl");
+    }
+
+    @Test
     void aPlainMapKeyRenameCompletesADefaultSyncPreview(@TempDir Path directory) throws Exception {
         try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
             ControlPlane control = new ControlPlane(server.baseUrl());

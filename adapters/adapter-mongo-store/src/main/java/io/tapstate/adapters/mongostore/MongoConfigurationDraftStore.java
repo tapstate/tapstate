@@ -49,6 +49,23 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     private final EncryptedDraftCodec codec;
 
     private final ModelWatchTiming watchTiming;
+    private MongoAiConversationStore conversations;
+
+    @Override public Optional<io.tapstate.spi.store.AiConversationStore> conversations() {
+        return Optional.ofNullable(conversations);
+    }
+
+    void attach(MongoAiConversationStore store) {
+        if (conversations != null) throw new IllegalStateException("Conversation storage already bound");
+        conversations = Objects.requireNonNull(store);
+    }
+
+    PipelineDraftSummary conversationDraft(ClientSession session, String id) {
+        Document row = drafts.find(session, new Document("_id", id))
+                .projection(new Document("_id", 1).append("formatVersion", 1).append("revision", 1)
+                        .append(DELETED, 1).append("updatedAt", 1).append("summary", 1)).first();
+        return row == null || deleted(row) ? null : codec.summaryProjection(row);
+    }
 
     MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
             MongoConfigurationArtifactStore artifacts) {
@@ -235,18 +252,26 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         if (!id.equals(captured.pipelineId()) || captured.revision() != expectedRevision + 1) {
             throw new IllegalArgumentException("replacement must match the id and increment the draft revision by one");
         }
-        return transaction(session -> {
-            Document row = drafts.find(session, new Document("_id", id)).first();
-            if (row == null || deleted(row)) return PipelineDraftMutation.NOT_FOUND;
-            var current = codec.summary(row);
-            if (current.mode() != captured.mode()) return PipelineDraftMutation.MODE_CONFLICT;
-            if (current.revision() != expectedRevision || !Objects.equals(current.baseArtifactHash(), expectedBase)
-                    || !Objects.equals(current.publishedDraftRevision(), captured.publishedDraftRevision())
-                    || !Objects.equals(current.publishedArtifactHash(), captured.publishedArtifactHash())) return PipelineDraftMutation.REVISION_CONFLICT;
-            drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
-                    codec.encode(captured, session));
-            return PipelineDraftMutation.REPLACED;
-        });
+        return transaction(session -> replaceInSession(session, id, expectedRevision, expectedBase, captured));
+    }
+
+    PipelineDraftMutation reviewed(ClientSession session, PipelineDraft draft) {
+        return replaceInSession(session, draft.pipelineId(), draft.revision() - 1,
+                draft.baseArtifactHash(), codec.capture(draft));
+    }
+
+    private PipelineDraftMutation replaceInSession(ClientSession session, String id, long expectedRevision,
+                                                   String expectedBase, PipelineDraft captured) {
+        Document row = drafts.find(session, new Document("_id", id)).first();
+        if (row == null || deleted(row)) return PipelineDraftMutation.NOT_FOUND;
+        var current = codec.summary(row);
+        if (current.mode() != captured.mode()) return PipelineDraftMutation.MODE_CONFLICT;
+        if (current.revision() != expectedRevision || !Objects.equals(current.baseArtifactHash(), expectedBase)
+                || !Objects.equals(current.publishedDraftRevision(), captured.publishedDraftRevision())
+                || !Objects.equals(current.publishedArtifactHash(), captured.publishedArtifactHash())) return PipelineDraftMutation.REVISION_CONFLICT;
+        drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
+                codec.encode(captured, session));
+        return PipelineDraftMutation.REPLACED;
     }
 
     @Override public PipelineDraftMutation delete(String id, long expectedRevision) {
@@ -259,6 +284,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             var current = codec.summary(row);
             if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
             codec.verifyKeyForDeletion(session);
+            if (conversations != null) conversations.retire(session, id);
             drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
                     new Document("_id", id).append("formatVersion", 1).append("revision", expectedRevision)
                             .append("deleted", true).append("updatedAt", deletedAt));

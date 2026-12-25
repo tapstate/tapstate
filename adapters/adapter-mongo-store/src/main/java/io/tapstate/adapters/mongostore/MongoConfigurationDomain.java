@@ -74,7 +74,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private static final List<SystemCollections> DISPLAY_FOREIGN_KINDS = List.of(
             SystemCollections.TRANSFORM_DEFINITIONS, SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS);
     static final String LAYOUT = "three-layer-v1";
-    static final int SCHEMA_VERSION = MongoStartAdmissionSchema.VERSION;
+    static final int SCHEMA_VERSION = MongoAiConversationSchema.VERSION;
     private final MongoConnection connection;
     private final MongoConfigurationArtifactStore artifacts;
     private final MongoConfigurationCatalogStore catalog;
@@ -88,6 +88,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private final PersistentKey configurationKey;
     private final String clusterId;
     private final int installedSchemaVersion;
+    private final boolean admissionEnabled;
     private final boolean firstClearingStopEnabled;
     private final boolean durableStopCompletion;
     private final boolean openedWithAiOnlySchema;
@@ -112,6 +113,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
         }
         this.installedSchemaVersion = installed;
+        this.admissionEnabled = MongoStartAdmissionSchema.enabled(schema);
         this.firstClearingStopEnabled = MongoFirstClearingStopSchema.enabled(schema, clusterId);
         this.durableStopCompletion = MongoStartAdmissionSchema.baseVersion(schema) == MongoStopReservation.CONFIG_VERSION;
         this.openedWithAiOnlySchema = MongoValidationSchema.isAiOnlyVersion(schema);
@@ -143,6 +145,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 SystemCollections.CONFIGURATION_VERSION.on(database));
         this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
+        if (MongoAiConversationSchema.ready(schema, clusterId, key.current().activeKeyId())) {
+            MongoAiConversationSchema.verify(database);
+            drafts.attach(new MongoAiConversationStore(connection.client(), database, key, clusterId, firstAdmin, drafts));
+        }
     }
 
     private static int verifiedSchemaVersion(Document identity, Document schema, String clusterId) {
@@ -232,6 +238,28 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     /** Activates new admission records on an isolated installation. */
     public static boolean enableStartAdmission(MongoConnectionSettings settings, String expectedClusterId) {
         return activateOffline(settings, expectedClusterId, (schema, cluster) -> MongoStartAdmissionSchema.enablement(schema));
+    }
+
+    /** Isolated maintenance only. A retry resumes the original persisted operation. */
+    public static boolean enableBuilderConversations(MongoConnectionSettings settings, String expectedClusterId) {
+        try (var config = expectedClusterId == null ? openExisting(settings) : open(settings, expectedClusterId)) {
+            var connection = config.connection;
+            var cluster = config.clusterId;
+            var schema = openingFacts(connection.client(), connection.database()).schema();
+            var key = config.configurationKey.current().activeKeyId();
+            if (MongoAiConversationSchema.ready(schema, cluster, key)) return false;
+            String operation = schema.containsKey(MongoAiConversationSchema.FIELD)
+                    ? schema.get(MongoAiConversationSchema.FIELD, Document.class).getString("operationId")
+                    : UUID.randomUUID().toString();
+            if (!schema.containsKey(MongoAiConversationSchema.FIELD)) {
+                activateOffline(settings, cluster, (current, id) -> {
+                    if (!current.equals(schema)) throw startIntentFenced();
+                    return MongoAiConversationSchema.begin(current, id, key, operation);
+                });
+            }
+            MongoAiConversationSchema.prepare(connection, cluster, operation);
+            return true;
+        }
     }
 
     private static boolean activateOffline(MongoConnectionSettings settings, String expectedClusterId,
@@ -358,7 +386,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public String clusterId() { requireOpen(); return clusterId; }
     /** The CONFIG schema fact verified when this domain was opened, not a CACHE readiness signal. */
     public int schemaVersion() { requireOpen(); return installedSchemaVersion; }
-    public boolean startAdmissionEnabled() { return schemaVersion() == MongoStartAdmissionSchema.VERSION; }
+    public boolean startAdmissionEnabled() { requireOpen(); return admissionEnabled; }
     public boolean durableStopCompletionEnabled() { requireOpen(); return durableStopCompletion; }
 
     public io.tapstate.spi.store.SrsReplicaSettingsStore srsReplicaSettings() {

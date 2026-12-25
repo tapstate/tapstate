@@ -20,6 +20,27 @@ class MongoValidationAiSchemaCompositionIT {
     private static final String OWNER=JsonWriter.write(List.of("cloud","organization","cluster"));
     private static final AiProviderSettingsStore.Settings SETTING=new AiProviderSettingsStore.Settings("openai-compatible","https://api.example/v1","model","private-fixture-key");
 
+    @Test
+    void existingStoreDoesNotCreateHistoryUntilOfflinePreparationAndRetainsItsFeatureLevel() {
+        try (var f = new MongoValidationSchemaIT.Fixture(0, StorageBinding.Mode.OP, true)) {
+            var legacy = f.configSchema();
+            SystemCollections.AI_TURNS.on(f.configDb).drop();
+            try (var old = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(old.drafts().conversations()).isEmpty();
+                assertThat(f.configDb.listCollectionNames().into(new ArrayList<>()))
+                        .doesNotContain(SystemCollections.AI_TURNS.collectionName());
+            }
+            assertThat(MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster")).isTrue();
+            assertThat(MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster")).isFalse();
+            var enabled = f.configSchema();
+            assertThat(MongoStartAdmissionSchema.baseVersion(enabled)).isEqualTo(MongoStartAdmissionSchema.baseVersion(legacy));
+            assertThat(MongoStartAdmissionSchema.enabled(enabled)).isEqualTo(MongoStartAdmissionSchema.enabled(legacy));
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.drafts().conversations()).isPresent();
+            }
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void offlineStopCompletionPreservesTheFirstClearSwitchAndComponentVersion(boolean firstClear) {

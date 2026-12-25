@@ -27,6 +27,13 @@ public interface AiProviderClient {
         return true;
     }
 
+    /** Uses server-selected complete history groups and refuses unsupported model capacities. */
+    default Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
+            List<List<Map<String, String>>> history, String latestInput,
+            Map<String, Object> context, Output output) {
+        throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+    }
+
     interface Output extends Consumer<String> {
         default void reasoning(Reasoning part) { }
     }

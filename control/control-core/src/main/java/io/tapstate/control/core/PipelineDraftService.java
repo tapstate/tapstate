@@ -68,6 +68,10 @@ public final class PipelineDraftService {
         return this;
     }
 
+    public java.util.Optional<io.tapstate.spi.store.AiConversationStore> conversations() {
+        return store.conversations();
+    }
+
     public PipelineDraftService(PipelineDraftStore store) {
         this(store, new PipelineDraftCompiler(), new CanonicalWriter(), Clock.systemUTC(), null, null, null);
     }
@@ -206,6 +210,24 @@ public final class PipelineDraftService {
                 () -> saveOwned(pipelineId, expectedRevision, replacement, principal, settingsProvided));
     }
 
+    public <T> T auditedConversation(Operation operation, String principal, String id,
+                                     java.util.function.Supplier<T> action) {
+        return audited(operation, principal, id, action);
+    }
+
+    /** Applies the same authoring checks as saveDraft, without leaving the caller's CONFIG transaction. */
+    public PipelineDraft saveReviewed(io.tapstate.spi.store.AiConversationStore.Write tx, PipelineDraft current,
+                                      PipelineDraft replacement, String principal, boolean settingsProvided) {
+        if (!current.pipelineId().equals(replacement.pipelineId()) || current.mode() != replacement.mode()
+                || current.revision() != tx.draft().revision()
+                || !Objects.equals(current.publishedDraftRevision(), tx.draft().publishedDraftRevision())
+                || !Objects.equals(current.publishedArtifactHash(), tx.draft().publishedArtifactHash()))
+            throw ConversationState.changed();
+        var owned = ownedReplacement(current, replacement, principal, settingsProvided);
+        if (tx.replaceDraft(owned) != PipelineDraftMutation.REPLACED) throw ConversationState.changed();
+        return owned;
+    }
+
     private WriteResult saveOwned(String pipelineId, long expectedRevision,
             PipelineDraft replacement, String principal, boolean settingsProvided) {
         Objects.requireNonNull(pipelineId, "pipelineId");
@@ -220,15 +242,20 @@ public final class PipelineDraftService {
         if (current.revision() != expectedRevision) {
             return new WriteResult(PipelineDraftMutation.REVISION_CONFLICT, null);
         }
+        var serverOwned = ownedReplacement(current, replacement, principal, settingsProvided);
+        PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
+        return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
+    }
+
+    private PipelineDraft ownedReplacement(PipelineDraft current, PipelineDraft replacement, String principal,
+                                           boolean settingsProvided) {
         validateNewWizardMarkers(current.wizard(), replacement.wizard());
         validateSourceNodeConfigs(replacement);
-        PipelineDraft serverOwned = new PipelineDraft(pipelineId, replacement.schemaVersion(),
-                expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
+        return new PipelineDraft(current.pipelineId(), replacement.schemaVersion(),
+                current.revision() + 1, current.mode(), replacement.name(), replacement.description(),
                 replacement.graph(), replacement.wizard(), current.baseArtifactHash(),
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
                 Instant.now(clock), requirePrincipal(principal), editorSettings(current, replacement, settingsProvided));
-        PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
-        return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
     }
 
     private record WizardMarker(String nodeId, String stepId, String column) { }

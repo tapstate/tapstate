@@ -547,7 +547,8 @@ class MongoValidationIndependentPreparationIT {
                 // Historical validation-only layout; it has no AI configuration component.
                 SystemCollections.SCHEMA_MIGRATIONS.on(configDb).updateOne(new Document("_id", "config"),
                         new Document("$set", new Document("installedVersion", 1))
-                                .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")));
+                                .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")
+                                .append("builderConversations", "").append("conversationBaseVersion", "")));
                 SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(configDb).drop();
             }
             var master = new SourceResource("views", null, "mongodb", Map.of("uri", "mongodb://business.invalid/master"), null, null, null, null);

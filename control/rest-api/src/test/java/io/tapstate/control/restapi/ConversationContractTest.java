@@ -1,0 +1,89 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.AiConversationStore.*;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
+
+import static io.tapstate.control.core.ConversationState.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class ConversationContractTest {
+    private final JsonMapper json = JsonMapper.builder().build();
+    private final ConversationAccess access = new ConversationAccess(null, new Scope("local", "author", "orders-sync"),
+            "author", null, null, json, Locale.ENGLISH, () -> {});
+
+    @Test void reviewedWebMutationIncludesSettingsDestinationAndEveryRelationship() throws Exception {
+        var fixture = access.fields(new String(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(),
+                java.nio.charset.StandardCharsets.UTF_8));
+        var view = AssistantWizardJson.object(fixture.get("candidateWizard"));
+        var body = AssistantWizardJson.object(fixture.get("draft"));
+        var original = new LinkedHashMap<>(body);
+        var wizard = new LinkedHashMap<>(AssistantWizardJson.object(body.get("wizard")));
+        wizard.put("related", List.of());
+        original.put("wizard", wizard);
+        var base = PipelineDraftJson.read(json, original, "orders-sync", 1, "author");
+        var review = new ConversationReview(access);
+        review.checkMutation(base, view, body);
+        for (var changed : List.of("name", "description", "baseArtifactHash", "settings", "wizard")) {
+            var tampered = new LinkedHashMap<>(body);
+            tampered.put(changed, switch (changed) {
+                case "settings" -> Map.of("readMode", "snapshot_only");
+                case "wizard" -> wizard;
+                default -> "substitution";
+            });
+            assertThatThrownBy(() -> review.checkMutation(base, view, tampered)).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @Test void manualTitleSurvivesAutomaticIntentAndInterruptedWorkerCannotBeResumed() {
+        Head empty = Head.empty(null, "digest");
+        Head running = empty.progress(1, Path.empty().advance("turn", "main", null),
+                new Generation("turn", "1", "running"), Set.of("orders"), 80);
+        Head manual = running.rename(" Custom name ").nameIntent("Automatic");
+        assertThat(manual.title()).isEqualTo("Custom name");
+        assertThat(manual.titleSource()).isEqualTo("manual");
+        assertThat(running.nameIntent("Design").titleDependencies()).containsExactly("orders");
+        for (String bad : List.of("", "x".repeat(65), "secret=private", "invalid\nname"))
+            assertThatThrownBy(() -> running.rename(bad)).isInstanceOf(TapstateException.class);
+        var h = new Header("chat", "create", 4, 1L, access.encode(manual));
+        var run = new Run(new Basis("one","none"), "running", 5, Set.of("orders"), "answer", null, 42);
+        var lost = new Expired(h, new Attempt("turn", "1", 90, access.encode(run)));
+        assertThatThrownBy(() -> ConversationMaintenance.interrupt(json, lost, 89)).isInstanceOf(TapstateException.class);
+        var end = ConversationMaintenance.interrupt(json, lost, 90);
+        assertThat(end.terminal().seq()).isEqualTo(6);
+        assertThat(access.fields(end.terminal().data())).containsOnlyKeys("type", "state");
+        assertThat(access.head(end.header()).title()).isEqualTo("Custom name");
+        assertThat(access.run(end.attempt()).state()).isEqualTo("interrupted");
+        assertThatThrownBy(() -> ConversationMaintenance.interrupt(json, new Expired(end.header(), lost.attempt()), 91))
+                .isInstanceOf(TapstateException.class);
+    }
+
+    @Test void changesToRequirementsInvalidateTheSameRevisionAndCannotBleedIntoAnEditedParent() {
+        var original = Path.empty().advance("t1", "main", null);
+        var basis = new Basis("one", access.digest(original.requirements()));
+        var proposal = new Proposal("p", "t1", "1", 4, 1, basis, Set.of());
+        var confirmed = original.result(proposal, false).decide("confirm", new Requirement("r", "t1", "1"), 2);
+        var newBasis = new Basis("one", access.digest(confirmed.requirements()));
+        assertThat(proposalStatus(proposal, newBasis, null)).isEqualTo("stale");
+        assertThat(proposalStatus(proposal, newBasis, "rejected")).isEqualTo("rejected");
+        assertThat(original.requirements()).isEmpty();
+        assertThat(confirmed.decide("replace", new Requirement("r","t3","1"), 4).requirements())
+                .containsExactly(new Requirement("r","t3","1"));
+        assertThat(confirmed.decide("withdraw", new Requirement("r","t1","1"), 5).requirements()).isEmpty();
+    }
+
+    @Test void submissionRejectsExcessOrUnboundedReferencesAndOldClientsNeedNone() {
+        String raw = "{\"text\":\"Model\",\"clientTurnId\":\"key\",\"revision\":1,\"expectedVersion\":1}";
+        assertThat(json.readValue(raw, ConversationTurns.Submit.class).references()).isEmpty();
+        var refs = List.of(new Reference("db", "orders"));
+        assertThatThrownBy(() -> new ConversationTurns.Submit("key",1,"main","pipeline-assist",1,"tag",
+                "a".repeat(23999),null,null,null,null,null,refs)).isInstanceOf(TapstateException.class);
+    }
+}

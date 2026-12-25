@@ -15,6 +15,7 @@ import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.spi.store.AiConversationStore;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
@@ -806,6 +807,99 @@ class MongoConfigurationDraftStoreIT {
     private static MongoConnectionSettings settings(MongoDatabase database) {
         return new MongoConnectionSettings(MONGO.getReplicaSetUrl(database.getName()), null, Duration.ofSeconds(5));
     }
+    @Test
+    void privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation() {
+        withConfiguration((domain, database) -> {
+            var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
+            assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+            var store = domain.drafts().conversations().orElseThrow();
+            var a = new io.tapstate.spi.store.AiConversationStore.Scope("local", "a", "orders");
+            var b = new io.tapstate.spi.store.AiConversationStore.Scope("local", "b", "orders");
+            var head = new io.tapstate.spi.store.AiConversationStore.Header("chat", "key", 1, 1, "private-title");
+            var epoch = store.create(a, tx -> {
+                tx.create(head);
+                tx.append("chat", new io.tapstate.spi.store.AiConversationStore.Turn("t", 1, "k", "private-question"));
+                return tx.epoch();
+            });
+            boolean hidden = store.read(b, tx -> tx.header("chat").isEmpty() && tx.turn("chat", "t").isEmpty());
+            assertThat(hidden).isTrue();
+            assertThat(SystemCollections.AI_TURNS.on(database).find().first().toJson()).doesNotContain("private-question");
+            try (var reopened = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                var history = reopened.drafts().conversations().orElseThrow();
+                String text = history.read(a, tx -> tx.submitted("chat", "k").orElseThrow().data());
+                assertThat(text).isEqualTo("private-question");
+            }
+            var next = draft("orders", 2, PipelineDraft.Mode.WIZARD, null, null, null);
+            assertThatThrownBy(() -> store.write(a, tx -> {
+                assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
+                tx.record("chat", "apply", "saved");
+                throw new IllegalStateException("abort after both writes");
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(domain.drafts().get("orders").orElseThrow().revision()).isOne();
+            boolean rolledBack = store.read(a, tx -> tx.receipt("chat", "apply").isEmpty());
+            assertThat(rolledBack).isTrue();
+            assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+            assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+            String replacement = store.create(a, tx -> {
+                assertThat(tx.header("chat")).isEmpty();
+                return tx.epoch();
+            });
+            assertThat(replacement).isNotEqualTo(epoch);
+            long now = System.currentTimeMillis();
+            for (int n = 0; n < 5; n++) store.maintain(now, ignored -> { throw new AssertionError(); });
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isZero();
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find().first().toJson())
+                    .doesNotContain("private-title", "data").contains("cleaned");
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().first().getLong("bytes")).isZero();
+        });
+    }
+
+    @Test
+    void expiredAttemptIsSettledOnceAndDeletedPartsAreReclaimedByBoundedBatches() {
+        withConfiguration((domain, database) -> {
+            var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
+            assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("local", "a", "orders");
+            store.create(actor, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "active"));
+                tx.reserve("chat", 1, 8192);
+                tx.save("chat", new AiConversationStore.Attempt("turn", "1", 90, "running"));
+                for (int n = 1; n <= 65; n++)
+                    tx.append("chat", new AiConversationStore.Part("turn", "1", n, "private-reply"));
+                return true;
+            });
+            assertThat(store.maintain(89, ignored -> { throw new AssertionError(); })).isFalse();
+            assertThat(store.maintain(90, expired -> {
+                assertThat(expired.attempt().data()).isEqualTo("running");
+                return new AiConversationStore.Interruption(
+                        new AiConversationStore.Header("chat", "key", 2, 90, "done"),
+                        new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
+                        new AiConversationStore.Part("turn", "1", 66, "finish"), 4096);
+            })).isTrue();
+            assertThat(store.maintain(91, ignored -> { throw new AssertionError(); })).isFalse();
+            store.write(actor, tx -> {
+                assertThat(tx.parts("chat", "turn", "1", 65, 66, 1).getFirst().data()).isEqualTo("finish");
+                tx.delete(tx.header("chat").orElseThrow());
+                return true;
+            });
+            long now = System.currentTimeMillis();
+            store.maintain(now, ignored -> { throw new AssertionError(); });
+            assertThat(SystemCollections.AI_PARTS.on(database).countDocuments()).isEqualTo(2);
+            for (int n = 0; n < 4; n++) store.maintain(now, ignored -> { throw new AssertionError(); });
+            assertThat(SystemCollections.AI_PARTS.on(database).countDocuments()).isZero();
+            assertThat(SystemCollections.AI_ATTEMPTS.on(database).countDocuments()).isZero();
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find()
+                    .into(new java.util.ArrayList<>())).hasSize(2).allSatisfy(row -> {
+                assertThat(row.getLong("bytes")).isZero();
+                assertThat(row.getInteger("active")).isZero();
+            });
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).countDocuments()).isOne();
+            store.maintain(now + 91_000_000L, ignored -> { throw new AssertionError(); });
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).countDocuments()).isZero();
+        });
+    }
+
     private static void withConfiguration(Scenario scenario) {
         try (var admin = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var database = admin.getDatabase("config_drafts_" + UUID.randomUUID().toString().replace("-", ""));

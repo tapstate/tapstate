@@ -1,0 +1,298 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.control.core.ConversationState;
+import io.tapstate.spi.store.AiConversationStore;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static io.tapstate.control.core.ConversationState.*;
+import static io.tapstate.control.restapi.ConversationAccess.*;
+import static io.tapstate.spi.store.AiConversationStore.*;
+
+/** Scoped management operations. Reads do not acknowledge, re-run or select anything. */
+final class ConversationHistory {
+    private final ConversationAccess access;
+    private Set<String> visibleSources;
+
+    private boolean visible(Set<String> dependencies) {
+        if (dependencies.isEmpty()) return true;
+        if (visibleSources == null) visibleSources = access.assistant().visibleSources();
+        return visibleSources.containsAll(dependencies);
+    }
+
+    ConversationHistory(ConversationAccess access) { this.access = access; }
+
+    record Create(String createKey, String title) {}
+    record Position(long activity, String id) {}
+    record Previous(String tip, String branch, long before) {}
+    record Offset(long seq, long through, String state) {}
+    record Frames(List<Map<String,Object>> parts, long throughSeq, String resumeAfter, String state, String nextCursor) {}
+
+    Object create(Create input) {
+        String key = key(input.createKey());
+        int sep = key.indexOf(':');
+        if (sep != 13 || !key.substring(0, sep).matches("[0-9]+") || key.length() < 30) throw invalid();
+        long age = System.currentTimeMillis() - Long.parseLong(key.substring(0, sep));
+        if (age < -300_000 || age > 86_400_000) throw conflict();
+        String digest = access.digest(input);
+        Head initial = Head.empty(input.title(), digest);
+        access.guard().run();
+        String code = access.digest(key);
+        var result = access.store().create(access.scope(), db -> {
+            requireWizard(db);
+            var old = db.created(code).orElse(null);
+            if (old != null) {
+                if (old.data() == null || !access.head(old).creationDigest().equals(digest)) throw conflict();
+                return old.id();
+            }
+            var h = new Header(uuid(), code, 1, System.currentTimeMillis(), access.encode(initial));
+            db.create(h);
+            return h.id();
+        });
+        return detail(result);
+    }
+
+    Object rename(String id, long expected, String title) {
+        access.write(db -> {
+            Header h = access.header(db, id);
+            version(h, expected);
+            return access.update(db, h, access.head(h).rename(title), false);
+        });
+        return detail(id);
+    }
+
+    void delete(String id, long expected) {
+        access.write(db -> {
+            if (db.deleted(id)) return null;
+            Header h = access.header(db, id);
+            version(h, expected);
+            Head state = access.head(h);
+            var active = state.generation();
+            if (active.active()) {
+                ConversationTurns.terminate(access, db, h, state, "cancelled", null);
+                h = access.header(db, id);
+            }
+            db.delete(h);
+            return null;
+        });
+    }
+
+    Object list(int limit, String cursor) {
+        if (limit < 1 || limit > 50) throw invalid();
+        return access.read(db -> {
+            var from = cursor == null ? new Position(0, null) : access.cursor(db, "list", cursor, Position.class);
+            var rows = db.list(from.activity(), from.id(), limit + 1);
+            boolean more = rows.size() > limit;
+            var items = new ArrayList<Map<String,Object>>();
+            var page = rows.subList(0, Math.min(limit, rows.size()));
+            var decoded = new LinkedHashMap<Header,Head>();
+            var refs = new ArrayList<Ref>();
+            for (Header h : page) {
+                var head = access.head(h);
+                decoded.put(h, head);
+                var p = head.path().proposal();
+                if (p != null) refs.add(new Ref(h.id(), p.turn(), p.attempt()));
+            }
+            var runs = access.runs(db, refs);
+            decoded.forEach((h, head) -> items.add(view(db, h, head, runs)));
+            var last = more ? rows.get(limit - 1) : null;
+            return page(items, last == null ? null : access.cursor(db, "list", new Position(last.activity(), last.id())));
+        });
+    }
+
+    Object detail(String id) {
+        return access.read(db -> {
+            Header h = access.header(db, id);
+            return view(db, h, access.head(h), null);
+        });
+    }
+
+    private Map<String,Object> view(Read db, Header h, Head head, Map<Ref,Run> runs) {
+        boolean detail = runs == null;
+        var result = new LinkedHashMap<String,Object>();
+        result.put("id", h.id());
+        result.put("version", h.version());
+        result.put("activity", Instant.ofEpochMilli(h.activity()).toString());
+        result.put("scope", Map.of("pipelineId", db.draft().pipelineId(), "epoch", db.epoch()));
+        result.put("draftETag", DraftEntityTag.format(db.draft()));
+        result.put("draftRevision", db.draft().revision());
+        result.put("branchId", head.path().branch());
+        boolean title = visible(head.titleDependencies());
+        result.put("title", title ? head.title() : "Tapstate AI");
+        if (title) result.put("titleSource", head.titleSource());
+        var p = head.path().proposal();
+        if (!visible(head.dependencies()) || p != null && !visible(p.dependencies())) return result;
+        String status = detail || p == null ? access.status(db, h.id(), head)
+                : proposalStatus(p, access.basis(db, head.path()), runs.get(new Ref(h.id(), p.turn(), p.attempt())).disposition());
+        result.put("generation", head.generation());
+        result.put("nextAction", nextAction(head, status));
+        if (head.path().clarification() != null) result.put("clarificationTurnId", head.path().clarification());
+        if (p != null) result.put("proposal", Map.of("id", p.id(), "baseRevision", p.baseRevision(), "status", status));
+        if (detail) result.put("requirements", requirements(db, h.id(), head.path()));
+        return result;
+    }
+
+    List<Map<String,Object>> requirements(Read db, String id, Path path) {
+        var result = new ArrayList<Map<String,Object>>();
+        if (path.requirements().isEmpty()) return List.of();
+        var sources = new LinkedHashMap<String,Turn>();
+        db.byIds(id, path.requirements().stream().map(Requirement::sourceTurnId).toList())
+                .forEach(turn -> sources.put(turn.id(), turn));
+        var runs = access.runs(db, path.requirements().stream()
+                .map(ref -> new Ref(id, ref.sourceTurnId(), ref.attemptId())).toList());
+        for (Requirement ref : path.requirements()) {
+            var source = sources.get(ref.sourceTurnId());
+            if (source == null) throw missing();
+            var run = runs.get(new Ref(id, source.id(), ref.attemptId()));
+            if (!visible(run.dependencies())) throw changed();
+            result.add(Map.of("id", ref.id(), "sourceTurnId", source.id(), "text", access.question(source).text()));
+        }
+        return List.copyOf(result);
+    }
+
+    Object messages(String id, String branch, String before, int limit) {
+        if (limit < 1 || limit > 50) throw invalid();
+        return access.read(db -> {
+            var head = access.head(access.header(db, id));
+            String selected = branch == null ? head.path().branch() : branch;
+            Previous path;
+            if (before != null) {
+                path = access.cursor(db, "messages/" + id, before, Previous.class);
+                if (!path.branch().equals(selected)) throw changed();
+            } else if (selected.equals(head.path().branch())) {
+                path = new Previous(head.path().tip(), selected, head.lastSeq() + 1);
+            } else {
+                if (!selected.startsWith("previous.")) throw changed();
+                var original = db.turn(id, key(selected.substring("previous.".length())))
+                        .orElseThrow(ConversationState::missing);
+                path = new Previous(original.id(), selected, original.seq() + 1);
+            }
+            var items = new ArrayList<Map<String,Object>>();
+            String tip = path.tip();
+            int remaining = 1024 * 1024;
+            long boundary = path.before();
+            var batch = branch(access, db, id, tip, boundary, limit);
+            var runs = access.runs(db, batch.stream().map(Row::ref).toList());
+            var visible = new ArrayList<Ref>();
+            long budget = remaining;
+            for (Row row : batch) {
+                Run run = runs.get(row.ref());
+                if (!visible(run.dependencies())) continue;
+                budget -= run.bytes() + row.turn().data().length();
+                if (budget < 0 && !visible.isEmpty()) break;
+                visible.add(row.ref());
+            }
+            var parts = db.initialParts(visible, 64);
+            for (Row row : batch) {
+                Turn turn = row.turn();
+                Question question = row.question();
+                var run = runs.get(row.ref());
+                var item = new LinkedHashMap<String,Object>();
+                item.put("turnId", turn.id());
+                item.put("parentTurnId", question.parent());
+                item.put("attemptId", question.selected());
+                if (question.previousBranchId() != null) item.put("previousBranchId", question.previousBranchId());
+                if (!"1".equals(question.selected())) {
+                    item.put("previousAttemptId", Long.toString(Long.parseLong(question.selected()) - 1));
+                }
+                if (visible(run.dependencies())) {
+                    if (!visible.contains(row.ref())) break;
+                    var frames = frames(db, id, turn.id(), question.selected(), run, null, null,
+                            parts.getOrDefault(row.ref(), List.of()));
+                    item.put("text", question.text());
+                    if (!question.references().isEmpty()) item.put("references", question.references());
+                    item.put("state", run.state());
+                    item.put("parts", frames.parts());
+                    item.put("throughSeq", frames.throughSeq());
+                    item.put("resumeAfter", frames.resumeAfter());
+                    item.put("nextCursor", frames.nextCursor());
+                    if (question.decision() != null) item.put("decision", question.decision());
+                } else {
+                    item.put("state", "unavailable");
+                    item.put("parts", List.of());
+                    item.put("text", "");
+                }
+                remaining -= access.encode(item).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                if (remaining < 0 && !items.isEmpty()) break;
+                items.add(item);
+                boundary = turn.seq();
+                tip = question.parent();
+            }
+            Collections.reverse(items);
+            return page(items, tip == null ? null : access.cursor(db, "messages/" + id, new Previous(tip, selected, boundary)));
+        });
+    }
+
+    record Row(Turn turn, Question question, Ref ref) {}
+
+    static List<Row> branch(ConversationAccess a, Read db, String id, String tip, long before, int limit) {
+        var result = new ArrayList<Row>();
+        while (tip != null && result.size() < limit) {
+            var batch = db.turns(id, before, limit - result.size());
+            int start = result.size();
+            for (Turn row : batch) {
+                if (!row.id().equals(tip)) continue;
+                Question q = a.question(row);
+                result.add(new Row(row, q, new Ref(id, row.id(), q.selected())));
+                tip = q.parent();
+                before = row.seq();
+            }
+            if (start == result.size()) {
+                Turn target = db.turn(id, tip).orElseThrow(ConversationState::missing);
+                if (target.seq() >= before) throw changed();
+                Question q = a.question(target);
+                result.add(new Row(target, q, new Ref(id, tip, q.selected())));
+                tip = q.parent();
+                before = target.seq();
+            }
+        }
+        return result;
+    }
+
+    Frames snapshot(String id, String turn, String attempt, String cursor, String after) {
+        visibleSources = null;
+        return access.read(db -> {
+            access.header(db, id);
+            String selected = attempt == null
+                    ? access.question(db.turn(id, turn).orElseThrow(ConversationState::missing)).selected() : attempt;
+            var run = access.run(db, id, turn, selected);
+            if (!visible(run.dependencies())) throw missing();
+            return frames(db, id, turn, selected, run, cursor, after, null);
+        });
+    }
+
+    String eventId(String turn, String attempt, long seq) { return turn + "." + attempt + "." + seq; }
+
+    private Frames frames(Read db, String id, String turn, String attempt, Run run, String cursor, String after, List<Part> preload) {
+        String purpose = "snapshot/" + id + "/" + turn + "/" + attempt;
+        long seq = 0;
+        if (after != null) {
+            String prefix = eventId(turn, attempt, 0);
+            prefix = prefix.substring(0, prefix.length() - 1);
+            if (!after.startsWith(prefix) || !after.substring(prefix.length()).matches("[0-9]{1,12}")) throw invalid();
+            seq = Long.parseLong(after.substring(prefix.length()));
+        }
+        var offset = cursor == null ? new Offset(seq, run.through(), run.state())
+                : access.cursor(db, purpose, cursor, Offset.class);
+        if (offset.seq() > offset.through() || offset.through() > run.through()) throw changed();
+        var parts = new ArrayList<Map<String,Object>>();
+        long last = offset.seq();
+        if (last < offset.through()) {
+            for (var p : preload != null ? preload : db.parts(id, turn, attempt, last, offset.through(), 64)) {
+                if (p.seq() != ++last) throw changed();
+                var entry = access.fields(p.data());
+                entry.put("partSeq", last);
+                parts.add(entry);
+            }
+            if (last == offset.seq()) throw changed();
+        }
+        String next = last < offset.through()
+                ? access.cursor(db, purpose, new Offset(last, offset.through(), offset.state())) : null;
+        return new Frames(parts, offset.through(), last == 0 ? null : eventId(turn, attempt, last), offset.state(), next);
+    }
+}

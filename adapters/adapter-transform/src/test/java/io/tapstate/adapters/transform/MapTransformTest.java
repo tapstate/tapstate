@@ -59,6 +59,23 @@ class MapTransformTest {
         assertThat(evidence.fields().get("maybe").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
     }
 
+    @Test
+    void rebuildingNestedCustomerAfterAssemblyExcludesFutureFieldsAndPreservesOrderItems() {
+        var items = List.of(Map.of("product", "keyboard", "quantity", 2, "price", 299),
+                Map.of("product", "mouse", "quantity", 1, "price", 129));
+        var customer = Map.of("id", 2048, "name", "Ada", "phone", "555-0100",
+                "city", "London", "level", "gold", "future_field", "must-not-escape");
+        var order = Map.<String, Object>of("id", 10086, "customer_id", 2048, "total", 727,
+                "customer", customer, "items", items);
+        var transform = map(fields("customer", FieldRule.computed(
+                "{'name': after.customer.name, 'phone': after.customer.phone}")));
+        var output = transform.transform(Envelope.insert(1L, "orders", order, null));
+        assertThat(output).hasSize(1);
+        assertThat(output.getFirst().after()).containsEntry("id", 10086).containsEntry("total", 727)
+                .containsEntry("customer_id", 2048).containsEntry("items", items)
+                .containsEntry("customer", Map.of("name", "Ada", "phone", "555-0100"));
+    }
+
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
     }

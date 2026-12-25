@@ -1,0 +1,220 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.control.core.AssistantStructureInput;
+import io.tapstate.control.core.ConversationState;
+import io.tapstate.core.common.TapstateErrorCode;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static io.tapstate.control.core.ConversationState.*;
+import static io.tapstate.control.restapi.ConversationAccess.*;
+import static io.tapstate.spi.store.AiConversationStore.*;
+
+/** Admission and explicit user actions. Dispatch is separate and only follows a committed admission. */
+final class ConversationTurns {
+    static final long LEASE_MS = 90_000;
+    static final long ALLOWANCE = 1024 * 1024;
+    private final ConversationAccess access;
+
+    ConversationTurns(ConversationAccess access) { this.access = access; }
+
+    record Decision(String type, String sourceTurnId, String attemptId, String requirementId) {}
+    record Submit(String clientTurnId, long expectedVersion, String branchId, String capability, long revision,
+                  String draftETag, String text, String parentTurnId, String editedTurnId, String inputFormat,
+                  String replyToTurnId, Decision decision, List<Reference> references) {
+        Submit {
+            if (references == null) references = List.of();
+            if (references.size() > 40 || references.stream().anyMatch(java.util.Objects::isNull)
+                    || references.stream().distinct().count() != references.size()
+                    || references.stream().map(Reference::sourceId).distinct().count() > 3
+                    || !references.isEmpty() && (text == null || text.length()
+                    + references.stream().mapToInt(Reference::length).sum() > 24_000)) throw invalid();
+        }
+    }
+    record Action(String actionKey, String expectedAttempt, long expectedVersion) {}
+    record Accepted(String conversationId, String turnId, String attemptId, String state, long version) {}
+    record Admission(Accepted result, boolean dispatch) {}
+    record Receipt(String digest, Accepted result) {}
+
+    private static String text(Submit input) {
+        var value = input.text();
+        if (input.decision() != null && value == null) {
+            if (input.replyToTurnId() != null || input.editedTurnId() != null) throw invalid();
+            return "";
+        }
+        if (value == null || value.isBlank() || value.length() > 24_000) throw invalid();
+        if ("json".equals(input.inputFormat()) || value.stripLeading().startsWith("{"))
+            return AssistantStructureInput.normalize(value);
+        if (input.inputFormat() != null && !"text".equals(input.inputFormat()) || sensitive(value)) throw invalid();
+        return value;
+    }
+
+    Admission accept(String id, Submit input) {
+        String clientKey = key(input.clientTurnId());
+        String message = text(input);
+        String digest = access.digest(input);
+        if (!"pipeline-assist".equals(input.capability())) throw invalid();
+        access.assistant().checkReferences(input.references());
+        return access.write(db -> {
+            Header h = access.header(db, id);
+            var previous = db.submitted(id, clientKey).orElse(null);
+            if (previous != null) {
+                Question q = access.question(previous);
+                if (!q.digest().equals(digest)) throw conflict();
+                return new Admission(new Accepted(id, previous.id(), "1",
+                        message.isEmpty() ? "completed" : "accepted", q.acceptedVersion()), false);
+            }
+            version(h, input.expectedVersion());
+            Head head = access.head(h);
+            idle(head);
+            if (!head.path().branch().equals(input.branchId()) || db.draft().revision() != input.revision()
+                    || !DraftEntityTag.format(db.draft()).equals(input.draftETag())) throw changed();
+            String turn = uuid();
+            var parent = parent(db, id, input, head);
+            var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
+            long seq = head.lastSeq() + 1;
+            var decision = input.decision();
+            if (decision != null) path = apply(db, id, path, parent, decision, seq);
+            var q = new Question(message, digest, parent.tip(), "1", path, h.version() + 1,
+                    decision == null ? null : decision.type(), input.references(),
+                    input.editedTurnId() == null ? null : "previous." + head.path().tip(), input.replyToTurnId());
+            boolean local = message.isEmpty();
+            String state = local ? "completed" : "accepted";
+            long size = access.encode(q).getBytes(StandardCharsets.UTF_8).length;
+            var combined = new java.util.LinkedHashSet<>(head.dependencies());
+            input.references().forEach(ref -> combined.add(ref.sourceId()));
+            Set<String> dependencies = Set.copyOf(combined);
+            var run = new Run(access.basis(db, path), state, local ? 2 : 0, dependencies,
+                    local ? "answer" : null, null, 0);
+            db.reserve(id, local ? 0 : 1, size + (local ? 0 : ALLOWANCE));
+            db.append(id, new Turn(turn, seq, clientKey, access.encode(q)));
+            db.save(id, new Attempt(turn, "1", local ? 0 : deadline(), access.encode(run)));
+            if (local) {
+                db.append(id, new Part(turn, "1", 1, access.encode(Map.of("type", "data-decision",
+                        "data", Map.of("action", decision.type(), "sourceTurnId", decision.sourceTurnId())))));
+                db.append(id, new Part(turn, "1", 2, access.encode(Map.of("type", "finish", "state", state))));
+            }
+            Head updated = head.progress(seq, path, new Generation(turn, "1", state), dependencies, head.bytes() + size);
+            Header next = access.update(db, h, updated, true);
+            return new Admission(new Accepted(id, turn, "1", state, next.version()), !local);
+        });
+    }
+
+    private Path parent(Read db, String id, Submit input, Head head) {
+        if (input.editedTurnId() == null) {
+            if (input.parentTurnId() != null && !input.parentTurnId().equals(head.path().tip())) throw changed();
+            return head.path();
+        }
+        var original = ancestor(db, id, head.path(), key(input.editedTurnId()));
+        if (!java.util.Objects.equals(original.parent(), input.parentTurnId())) throw changed();
+        if (original.parent() == null) return Path.empty();
+        return access.question(db.turn(id, original.parent()).orElseThrow(ConversationState::missing)).path();
+    }
+
+    private Question ancestor(Read db, String id, Path path, String target) {
+        var targetRow = db.turn(id, target).orElseThrow(ConversationState::missing);
+        var question = access.question(targetRow);
+        if (path.branch().equals(question.path().branch()) && question.path().depth() <= path.depth()) return question;
+        String tip = path.tip();
+        long before = Long.MAX_VALUE;
+        while (tip != null && before > targetRow.seq()) {
+            var batch = ConversationHistory.branch(access, db, id, tip, before, 32);
+            if (batch.isEmpty()) break;
+            for (var row : batch) {
+                if (target.equals(row.turn().id())) return row.question();
+                if (row.turn().seq() < targetRow.seq()) throw changed();
+            }
+            tip = batch.getLast().question().parent();
+            before = batch.getLast().turn().seq();
+        }
+        throw changed();
+    }
+
+    private Path apply(Read db, String id, Path path, Path parent, Decision decision, long seq) {
+        String source = key(decision.sourceTurnId());
+        Question original = ancestor(db, id, parent, source);
+        if (original.text().isBlank() || !original.selected().equals(decision.attemptId())
+                || !access.visible(access.run(db, id, source, original.selected()).dependencies())) throw changed();
+        String ref = "confirm".equals(decision.type()) ? source : key(decision.requirementId());
+        if ("withdraw".equals(decision.type()) && parent.requirements().stream().noneMatch(r ->
+                r.id().equals(ref) && r.sourceTurnId().equals(source) && r.attemptId().equals(decision.attemptId()))) throw changed();
+        return path.decide(key(decision.type()), new Requirement(ref, source, original.selected()), seq);
+    }
+
+    static long deadline() { return System.currentTimeMillis() + LEASE_MS; }
+
+    Admission action(String id, String turn, Action input, boolean retry) {
+        String key = key(input.actionKey());
+        String digest = access.digest(List.of(turn, retry, input));
+        return access.write(db -> {
+            Header h = access.header(db, id);
+            var previous = db.receipt(id, key);
+            if (previous.isPresent()) {
+                var receipt = previous.get();
+                if (!digest.equals(access.fields(receipt).get("digest"))) throw conflict();
+                return new Admission(access.json().readValue(receipt, Receipt.class).result(), false);
+            }
+            Head head = access.head(h);
+            var gen = head.generation();
+            if (!turn.equals(gen.turnId()) || !key(input.expectedAttempt()).equals(gen.attemptId())) throw changed();
+            var old = access.run(db, id, turn, gen.attemptId());
+            if (!access.visible(old.dependencies())) throw missing();
+            String attempt = gen.attemptId();
+            String state = old.state();
+            if (retry) {
+                version(h, input.expectedVersion());
+                if (!gen.retryable() || !old.basis().equals(access.basis(db, head.path()))) throw changed();
+                Turn row = db.turn(id, turn).orElseThrow(ConversationState::missing);
+                Question q = access.question(row);
+                attempt = Long.toString(Long.parseLong(attempt) + 1);
+                state = "accepted";
+                db.reserve(id, 1, ALLOWANCE);
+                db.save(id, new Attempt(turn, attempt, deadline(), access.encode(
+                        new Run(old.basis(), state, 0, old.dependencies(), null, null, 0))));
+                db.select(id, new Turn(turn, row.seq(), row.clientKey(), access.encode(
+                        new Question(q.text(), q.digest(), q.parent(), attempt, q.path(), q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()))));
+                h = access.update(db, h, head.progress(head.lastSeq(), q.path(), new Generation(turn, attempt, state),
+                        old.dependencies(), head.bytes()), true);
+            } else if (gen.active()) {
+                version(h, input.expectedVersion());
+                state = "cancelled";
+                h = terminate(access, db, h, head, state, null);
+            }
+            var result = new Accepted(id, turn, attempt, state, h.version());
+            db.record(id, key, access.encode(new Receipt(digest, result)));
+            return new Admission(result, retry);
+        });
+    }
+
+    static Header terminate(ConversationAccess a, Write db, Header h, Head head, String state, TapstateErrorCode code) {
+        var gen = head.generation();
+        if (!gen.active()) throw conflict();
+        var run = a.run(db, h.id(), gen.turnId(), gen.attemptId());
+        long end = run.through() + 1;
+        var event = new java.util.LinkedHashMap<String,Object>();
+        event.put("type", "finish");
+        event.put("state", state);
+        if (code != null) event.put("code", code.code());
+        db.append(h.id(), new Part(gen.turnId(), gen.attemptId(), end, a.encode(event)));
+        var result = new Run(run.basis(), state, end, run.dependencies(),
+                "completed".equals(state) ? run.outcome() : null, null, run.bytes());
+        db.save(h.id(), new Attempt(gen.turnId(), gen.attemptId(), 0, a.encode(result)));
+        db.reserve(h.id(), -1, run.bytes() - ALLOWANCE);
+        var path = head.path();
+        if ("completed".equals(state)) {
+            var turn = db.turn(h.id(), gen.turnId()).orElseThrow(ConversationState::missing);
+            var q = a.question(turn);
+            path = q.path().result(path.proposal(), "input_required".equals(run.outcome()));
+            db.select(h.id(), new Turn(gen.turnId(), head.lastSeq(),
+                    turn.clientKey(),
+                    a.encode(new Question(q.text(), q.digest(), q.parent(), q.selected(), path,
+                            q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()))));
+        }
+        var next = head.progress(head.lastSeq(), path, new Generation(gen.turnId(), gen.attemptId(), state),
+                run.dependencies(), head.bytes() + run.bytes());
+        return a.update(db, h, next, true);
+    }
+}

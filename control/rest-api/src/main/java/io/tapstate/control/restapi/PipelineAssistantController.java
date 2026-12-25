@@ -4,6 +4,8 @@ import io.tapstate.control.core.AiProviderService;
 import io.tapstate.control.core.AiProviderClient;
 
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.ConversationState;
+import io.tapstate.control.core.ConversationState.Reference;
 import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.PipelineDraftService;
@@ -161,6 +163,126 @@ class PipelineAssistantController {
                 .contentType(MediaType.TEXT_EVENT_STREAM).body(stream);
     }
 
+    AiProviderController.Route captureRoute(HttpServletRequest request) {
+        var workspace = providers.workspace(request);
+        workspace.requireActive().run();
+        return providers.assistantRoute(workspace.owner(), client);
+    }
+
+    Map<String, Object> authorizedContext(PipelineDraft base,
+            List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
+            Map<String, Object> workingCandidate) {
+        return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, List.of());
+    }
+
+    void checkReferences(List<Reference> refs) {
+        if (refs.isEmpty()) return;
+        var ids = refs.stream().map(Reference::sourceId).collect(java.util.stream.Collectors.toSet());
+        if (!dependenciesVisible(ids)) throw ConversationState.missing();
+        var allowed = sourceTables(Map.of(SOURCES, sourceInventory(discoverSchemas(ids), Map.of(), false)));
+        for (Reference ref : refs) {
+            if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.missing();
+        }
+    }
+
+    Map<String, Object> authorizedContext(PipelineDraft base,
+            List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
+            Map<String, Object> workingCandidate, List<Reference> refs) {
+        Map<String, Object> result = new LinkedHashMap<>(context(base, Map.of(),
+                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, refs));
+        if (!refs.isEmpty()) {
+            var allowed = sourceTables(result);
+            for (var ref : refs) {
+                if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.changed();
+            }
+            result.put("references", refs.stream().map(r -> Map.of("sourceId", r.sourceId(), "table", r.table())).toList());
+        }
+        // These values are loaded and authorized by the conversation service, never from a browser.
+        if (!effectiveRequirements.isEmpty()) result.put("effectiveRequirements", List.copyOf(effectiveRequirements));
+        if (!necessaryClarification.isEmpty()) result.put("necessaryClarification", Map.copyOf(necessaryClarification));
+        if (result.containsKey(WORKING_WIZARD) && Objects.equals(
+                AssistantWizardJson.candidateView(wizard(base)), result.get(WORKING_WIZARD))) result.remove(WORKING_WIZARD);
+        return Map.copyOf(result);
+    }
+
+    Set<String> dependencies(Map<String, Object> context) {
+        Set<String> ids = new LinkedHashSet<>(sourceTables(context).keySet());
+        for (var entry : AssistantWizardJson.list(context.get(AVAILABLE_SOURCES))) {
+            String id = AssistantWizardJson.text(AssistantWizardJson.object(entry).get(SOURCE_ID));
+            if (!id.isBlank()) ids.add(id);
+        }
+        Map<String, Object> currentWizard = AssistantWizardJson.object(context.get("currentWizard"));
+        String target = AssistantWizardJson.text(currentWizard.get("destinationSourceId"));
+        if (!target.isBlank()) ids.add(target);
+        return Set.copyOf(ids);
+    }
+
+    boolean dependenciesVisible(Set<String> ids) {
+        return ids.isEmpty() || visibleSources().containsAll(ids);
+    }
+
+    Set<String> visibleSources() {
+        SourceProjectionService projection = sources.getIfAvailable();
+        if (projection == null) return Set.of();
+        return projection.list().stream().map(source -> source.id()).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    Map<String, Object> validateAuthorized(PipelineDraft base, Map<String, Object> candidate,
+            Map<String, Object> authorizedContext, Locale locale) {
+        Map<String, Object> validated = validate(base, base.pipelineId(), base.revision(), candidate, authorizedContext, locale);
+        if (!Boolean.TRUE.equals(validated.get(VALID))) return validated;
+        var wire = AssistantWizardJson.wire(AssistantWizardJson.object(validated.get("candidateWizard")), wizard(base));
+        var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
+        input.put(WIZARD, wire);
+        var normalized = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());
+        String output = PipelineDraftCompiler.wizardModelTarget(normalized.wizard());
+        if (output == null) return validated;
+        var result = new LinkedHashMap<>(validated);
+        result.put("modelQuery", Map.of("revision", base.revision(), "nodeIds", List.of(output)));
+        return Map.copyOf(result);
+    }
+
+    void generateTurn(PipelineDraft base, AiProviderController.Route route,
+            List<List<Map<String, String>>> authorizedHistoryGroups, String latestInput,
+            Map<String, Object> context, Locale locale, Runnable guard,
+            java.util.function.Consumer<Map<String, Object>> events) {
+        guard.run();
+        if (latestInput == null || latestInput.isBlank() || latestInput.length() > 24000) {
+            throw malformed("text must contain 1 to 24000 UTF-16 code units");
+        }
+        String textId = UUID.randomUUID().toString();
+        events.accept(Map.of("type", "text-start", "id", textId));
+        Optional<Map<String, Object>> candidate;
+        try (var text = new GuardedAssistantText(guard,
+                delta -> events.accept(Map.of("type", "text-delta", "id", textId, "delta", delta)),
+                ignored -> { })) {
+            try {
+                AiProviderClient.Output visible = text::accept;
+                candidate = route.client().proposeBudgeted(route.settings(), authorizedHistoryGroups, latestInput, context, visible);
+            } catch (RuntimeException failed) {
+                text.throwIfFailed();
+                throw failed;
+            }
+            text.finish();
+        }
+        guard.run();
+        events.accept(Map.of("type", "text-end", "id", textId));
+        if (candidate.isPresent()) {
+            var validated = validateAuthorized(base, candidate.orElseThrow(), context, locale);
+            guard.run();
+            if (Boolean.TRUE.equals(validated.get(VALID))) {
+                var proposal = new LinkedHashMap<>(validated);
+                proposal.put("baseRevision", base.revision());
+                events.accept(Map.of("type", "data-proposal", "data", proposal));
+            } else {
+                events.accept(Map.of("type", DATA_STATUS, "data", Map.of(STATE, "needs-input",
+                        STATUS, "needs-input", DIAGNOSTICS, diagnostics(validated))));
+            }
+        }
+        guard.run();
+        events.accept(Map.of("type", FINISH, FINISH_REASON, "stop"));
+    }
+
     private Optional<Map<String, Object>> propose(AiProviderController.Route route, List<Map<String, String>> messages,
             Map<String, Object> context, Runnable guard, AssistantStream events, String textId) {
         try (var text = new GuardedAssistantText(guard, delta ->
@@ -312,10 +434,23 @@ class PipelineAssistantController {
     private Map<String, Object> context(PipelineDraft base, Map<String, Object> focus,
             Object rawWorkingWizard, Object rawLastValidationDiagnostics,
             Predicate<Map<String, Object>> fitsRequest) {
+        return context(base, focus, rawWorkingWizard, rawLastValidationDiagnostics, fitsRequest, false);
+    }
+
+    private Map<String, Object> context(PipelineDraft base, Map<String, Object> focus,
+            Object rawWorkingWizard, Object rawLastValidationDiagnostics,
+            Predicate<Map<String, Object>> fitsRequest, boolean preserveMandatory) {
+        return context(base, focus, rawWorkingWizard, rawLastValidationDiagnostics, fitsRequest, preserveMandatory, List.of());
+    }
+
+    private Map<String, Object> context(PipelineDraft base, Map<String, Object> focus,
+            Object rawWorkingWizard, Object rawLastValidationDiagnostics,
+            Predicate<Map<String, Object>> fitsRequest, boolean preserveMandatory, List<Reference> refs) {
         Map<String, Object> currentWizard = AssistantWizardJson.view(wizard(base));
         List<Map<String, Object>> lastValidationDiagnostics = sanitizeLastValidationDiagnostics(rawLastValidationDiagnostics);
         SelectedInputScope selection = selectedInputScope(base);
-        boolean inputSelectionPending = !selection.rootTableSelected();
+        for (var ref : refs) addSelectedInput(ref.sourceId(), ref.table(), selection.sourceIds(), selection.tables());
+        boolean inputSelectionPending = !selection.rootTableSelected() && refs.isEmpty();
         Set<String> sourceIds = inputSources(selection);
         if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES) {
             Map<String, Object> scoped = new LinkedHashMap<>();
@@ -343,7 +478,7 @@ class PipelineAssistantController {
             }
             return result;
         }
-        boolean selectedOnly = tableCount > MAX_AUTO_TABLES;
+        boolean selectedOnly = !refs.isEmpty() || tableCount > MAX_AUTO_TABLES;
         ValidatedWorkingWizard workingWizard = discovered.isEmpty()
                 ? ValidatedWorkingWizard.EMPTY
                 : validateWorkingWizard(base, rawWorkingWizard, Map.of(
@@ -369,6 +504,7 @@ class PipelineAssistantController {
                     workingWizard.view(), lastValidationDiagnostics, focus);
             if (fitsContext(result, fitsRequest)) return result;
         }
+        if (preserveMandatory) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
         return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
                 lastValidationDiagnostics, focus, fitsRequest);
     }

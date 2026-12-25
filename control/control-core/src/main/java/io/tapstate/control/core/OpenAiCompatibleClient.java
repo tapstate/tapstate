@@ -109,6 +109,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private final int requestsPerMinute;
     private final String managedReasoningEffort;
     private final int managedMaxCompletionTokens;
+    private final Function<AiProviderSettings, AssistantRequestBudget.Capacity> capacityResolver;
     private long requestWindow = System.nanoTime();
     private int attemptsInWindow;
     private final java.util.concurrent.Semaphore managedConcurrency = new java.util.concurrent.Semaphore(4);
@@ -138,6 +139,15 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     OpenAiCompatibleClient(Function<String, URI> requestUriFactory, Duration responseTimeout,
             ManagedAiProvider.Signer signer, int requestsPerMinute,
             String managedReasoningEffort, int managedMaxCompletionTokens) {
+        this(requestUriFactory, responseTimeout, signer, requestsPerMinute,
+                managedReasoningEffort, managedMaxCompletionTokens, null);
+    }
+
+    OpenAiCompatibleClient(Function<String, URI> requestUriFactory, Duration responseTimeout,
+            ManagedAiProvider.Signer signer, int requestsPerMinute, String managedReasoningEffort,
+            int managedMaxCompletionTokens,
+            Function<AiProviderSettings, AssistantRequestBudget.Capacity> capacityResolver) {
+        this.capacityResolver = capacityResolver;
         this.signer = signer;
         this.requestsPerMinute = requestsPerMinute;
         this.managedReasoningEffort = java.util.Objects.requireNonNull(managedReasoningEffort);
@@ -274,6 +284,118 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         if (candidate.stream().anyMatch(value -> containsSecret(value, settings.apiKey()))) throw invalid();
         safeOutput.finish();
         return candidate;
+    }
+
+    @Override public Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
+            List<List<Map<String, String>>> history, String latestInput,
+            Map<String, Object> context, AiProviderClient.Output output) {
+        var capacity = capacityResolver == null ? modelCapacity(settings) : capacityResolver.apply(settings);
+        if (capacity == null) throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+        boolean enabled = !Boolean.FALSE.equals(context.get("proposalEnabled"));
+        var selected = budgetedBody(settings, capacity, history, latestInput, context, enabled);
+        LOG.log(System.Logger.Level.DEBUG, "AI request budget bytes={0} historyGroups={1} window={2} output={3}",
+                selected.bytes(), selected.historyGroups(), capacity.window(), capacity.output());
+        if (signer != null && !managedConcurrency.tryAcquire()) {
+            throw AiProviderService.error(ControlError.AI_OVERLOADED);
+        }
+        try {
+            // The durable caller owns retries. A lost stream must never dispatch the same turn again.
+            var safe = signer == null ? new RedactedOutput(settings.apiKey(), output) : null;
+            AiProviderClient.Output target = safe == null ? output : safe;
+            Optional<Map<String, Object>> candidate;
+            if (signer != null) {
+                candidate = readStreamAttempt(settings, selected.body(), target, enabled, STREAM_ATTEMPTS);
+            } else {
+                long deadline = System.nanoTime() + responseTimeout.toNanos();
+                var response = http.send(request(settings, selected.body()), HttpResponse.BodyHandlers.ofInputStream());
+                candidate = readStreamResponse(response, target, enabled, responses(settings), null, false, deadline);
+            }
+            if (safe != null) {
+                if (candidate.stream().anyMatch(value -> containsSecret(value, settings.apiKey()))) throw invalid();
+                safe.finish();
+            }
+            return candidate;
+        } catch (java.io.IOException | InterruptedException failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw failed();
+        } catch (RetryableStreamException failure) {
+            throw failed();
+        } catch (IllegalArgumentException | ClassCastException failure) {
+            throw invalid();
+        } finally {
+            if (signer != null) managedConcurrency.release();
+        }
+    }
+
+    private AssistantRequestBudget.Selected budgetedBody(AiProviderSettings settings,
+            AssistantRequestBudget.Capacity capacity, List<List<Map<String, String>>> history,
+            String latest, Map<String, Object> context, boolean enabled) {
+        try {
+            if (JsonWriter.write(context).length() > 120000) {
+                throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+            }
+            return AssistantRequestBudget.select(capacity, history, latest,
+                    messages -> budgetedProposalBody(settings, messages, context, enabled),
+                    body -> requestBytes(settings, body));
+        } catch (TapstateException failure) {
+            if (failure.code() != ControlError.AI_CONTEXT_TOO_LARGE) throw failure;
+            Map<String, Object> reduced = AssistantContextSelection.mandatory(context);
+            boolean reducedEnabled = !Boolean.FALSE.equals(reduced.get("proposalEnabled"));
+            if (JsonWriter.write(reduced).length() > 120000) {
+                throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+            }
+            return AssistantRequestBudget.select(capacity, history, latest,
+                    messages -> budgetedProposalBody(settings, messages, reduced, reducedEnabled),
+                    body -> requestBytes(settings, body));
+        }
+    }
+
+    private Map<String, Object> budgetedProposalBody(AiProviderSettings settings,
+            List<Map<String, String>> messages, Map<String, Object> context, boolean enabled) {
+        var body = new java.util.LinkedHashMap<>(proposalBody(settings, messages, context, enabled));
+        @SuppressWarnings("unchecked")
+        var original = (List<Map<String, String>>) body.get(JSON_MESSAGES);
+        var prompt = new ArrayList<>(original);
+        var system = original.getFirst();
+        prompt.set(0, Map.of("role", "system", JSON_CONTENT, system.get(JSON_CONTENT)
+                + " Output-model design rules: "
+                + "Keep relationship keys until assembly. To keep only specific nested fields, rebuild the entire object in a global map compute after nesting, for example customer = {'name': after.customer.name, 'phone': after.customer.phone}. Deleting known unwanted fields does not exclude future fields. Preserve untouched arrays and settings. "
+                + "Use primary keys, compatible types and confirmed relationship choices to establish the main table, direction and cardinality. Same-named columns alone prove no relationship or uniqueness. Ask a business clarification when evidence is absent. JSON placeholders describe intent, never database types or cardinality."));
+        body.put(JSON_MESSAGES, List.copyOf(prompt));
+        if (settings.model().startsWith("gpt-4o-")) body.remove(JSON_REASONING);
+        return Map.copyOf(body);
+    }
+
+    private static boolean officialOpenAiEndpoint(String baseUrl) {
+        URI uri = URI.create(baseUrl);
+        return "https".equals(uri.getScheme()) && "api.openai.com".equals(uri.getHost())
+                && (uri.getPort() == -1 || uri.getPort() == 443) && uri.getUserInfo() == null;
+    }
+
+    private AssistantRequestBudget.Capacity modelCapacity(AiProviderSettings settings) {
+        long window = 0;
+        if (signer != null && "bedrock-managed".equals(settings.providerId())) {
+            // Provider model cards pin these lower bounds; mutable aliases are not accepted.
+            // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-openai.html
+            if (List.of("openai.gpt-oss-120b-1:0", "openai.gpt-oss-20b-1:0").contains(settings.model())) {
+                if (managedMaxCompletionTokens > 16384) {
+                    throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+                }
+                window = 128000;
+            } else if (List.of("global.moonshotai.kimi-k3", "moonshotai.kimi-k3").contains(settings.model())) {
+                // https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k3.html
+                window = 1000000;
+            }
+        } else if (List.of("openai", "openai-compatible", "openai-responses").contains(settings.providerId())
+                && officialOpenAiEndpoint(settings.baseUrl())
+                && List.of("gpt-4o-2024-08-06", "gpt-4o-2024-11-20").contains(settings.model())) {
+            // https://developers.openai.com/api/docs/models/gpt-4o
+            window = 128000;
+        }
+        if (window == 0) throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+        return new AssistantRequestBudget.Capacity(window,
+                signer == null ? 8192 : managedMaxCompletionTokens, 2048,
+                signer == null ? MAX_BYTES : MANAGED_REQUEST_MAX_BYTES);
     }
 
     @Override public boolean proposalRequestFits(AiProviderSettings settings, List<Map<String, String>> messages,

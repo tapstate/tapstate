@@ -1,0 +1,244 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.control.core.AiProviderService;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.ConversationState;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.PipelineDraft;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Semaphore;
+
+import static io.tapstate.control.core.ConversationState.*;
+import static io.tapstate.control.restapi.ConversationAccess.*;
+import static io.tapstate.spi.store.AiConversationStore.*;
+
+/** One committed attempt, independent of the subscriber's socket. Never retries a provider call. */
+final class ConversationWorker {
+    private static final Semaphore CAPACITY = new Semaphore(4);
+    private final ConversationAccess a;
+    private final ConversationTurns.Accepted accepted;
+    private final String id;
+    private Set<String> sources = Set.of();
+    private final StringBuilder pending = new StringBuilder();
+    private long lastFlush;
+    private Map<String,Object> outcomeEvent;
+
+    private record Inputs(Question question, long sequence, Basis basis, List<Map<String,Object>> requirements,
+                          Map<String,Object> candidate, Map<String,Object> clarification) {}
+
+    ConversationWorker(ConversationAccess access, ConversationTurns.Accepted accepted) {
+        this.a = access;
+        this.accepted = accepted;
+        this.id = accepted.conversationId();
+    }
+
+    void launch(AiProviderController.Route route) {
+        if (!CAPACITY.tryAcquire()) {
+            fail(ControlError.AI_OVERLOADED);
+            return;
+        }
+        Thread.startVirtualThread(() -> {
+            try { execute(route); }
+            catch (TapstateException ex) { fail(ex.code()); }
+            catch (RuntimeException ex) { fail(ControlError.AI_PROVIDER_FAILED); }
+            finally { CAPACITY.release(); }
+        });
+    }
+
+    void fail(io.tapstate.core.common.TapstateErrorCode error) {
+        // The original authority may already be gone. Only the fenced reaper can then close the lease.
+        try {
+            a.write(db -> {
+                var h = a.header(db, id);
+                var head = a.head(h);
+                if (same(head)) ConversationTurns.terminate(a, db, h, head, "failed", error);
+                return null;
+            });
+        } catch (TapstateException unavailable) {
+            System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                    "Conversation finalization deferred to lease recovery: {0}", unavailable.code().code());
+        }
+    }
+
+    private boolean same(Head head) {
+        Generation g = head.generation();
+        return g.active() && accepted.turnId().equals(g.turnId()) && accepted.attemptId().equals(g.attemptId());
+    }
+    private Attempt owned(Read db, Head head) {
+        if (!same(head)) throw changed();
+        Attempt attempt = db.attempt(id, accepted.turnId(), accepted.attemptId()).orElseThrow(ConversationState::missing);
+        if (attempt.leaseUntil() <= System.currentTimeMillis()) throw changed();
+        return attempt;
+    }
+
+    private Inputs inputs(Read db) {
+        var head = a.head(a.header(db, id));
+        var run = a.run(owned(db, head));
+        if (!"accepted".equals(run.state()) || !run.basis().equals(a.basis(db, head.path()))) throw changed();
+        var question = a.question(db.turn(id, accepted.turnId()).orElseThrow(ConversationState::missing));
+        var requirements = new ConversationHistory(a).requirements(db, id, head.path());
+        Map<String,Object> candidate = Map.of();
+        var proposal = head.path().proposal();
+        if ("pending".equals(a.status(db, id, head))) {
+            if (!a.visible(proposal.dependencies())) throw changed();
+            candidate = ConversationReview.candidate(a, db, id, proposal);
+        }
+        Map<String,Object> clarification = Map.of();
+        String request = question.replyToTurnId() != null ? question.replyToTurnId() : head.path().clarification();
+        if (request != null) {
+            var earlier = db.turn(id, request).orElseThrow(ConversationState::missing);
+            var original = a.question(earlier);
+            if (!a.visible(a.run(db, id, earlier.id(), original.selected()).dependencies())) throw changed();
+            clarification = Map.of("turnId", earlier.id(), "text", original.text());
+        }
+        return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification);
+    }
+
+    private void execute(AiProviderController.Route route) {
+        Inputs input = a.read(this::inputs);
+        PipelineDraft draft = a.current(input.basis().tag());
+        var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.question().references());
+        sources = a.assistant().dependencies(context);
+        if (!a.visible(sources)) throw missing();
+        var groups = a.read(db -> history(db, input.question(), input.sequence()));
+        a.write(db -> {
+            var h = a.header(db, id);
+            var head = a.head(h);
+            var attempt = owned(db, head);
+            if (!"accepted".equals(a.run(attempt).state()) || !input.basis().equals(a.basis(db, head.path()))) throw changed();
+            var gen = new Generation(attempt.turn(), attempt.id(), "running");
+            var updated = head.progress(head.lastSeq(), head.path(), gen, sources, head.bytes());
+            db.update(new Header(id, h.createKey(), h.version(), h.activity(), a.encode(updated)), h.version());
+            var run = new Run(input.basis(), "running", 0, sources, "answer", null, 0);
+            db.save(id, new Attempt(attempt.turn(), attempt.id(), ConversationTurns.deadline(), a.encode(run)));
+            return null;
+        });
+        if (Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
+            emit(Map.of("type", "data-status", "data", Map.of("state", "needs-input", "reason", "select-tables")));
+            emit(Map.of("type", "finish"));
+            return;
+        }
+        a.assistant().generateTurn(draft, route, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
+    }
+
+    private List<List<Map<String,String>>> history(Read db, Question question, long sequence) {
+        var groups = new ArrayList<List<Map<String,String>>>();
+        var batch = ConversationHistory.branch(a, db, id, question.parent(), sequence, 64);
+        var runs = a.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
+        var eligible = new ArrayList<Ref>();
+        long budget = 512 * 1024;
+        for (var row : batch) {
+            var q = row.question();
+            if (row.turn().seq() < question.path().historyFloor()) break;
+            var run = runs.get(row.ref());
+            if (!"completed".equals(run.state()) || q.text().isBlank() || !sources.containsAll(run.dependencies())
+                    || !"answer".equals(run.outcome()) || run.through() > 256) continue;
+            budget -= run.bytes() + q.text().length();
+            if (budget < 0) break;
+            eligible.add(row.ref());
+        }
+        var parts = db.initialParts(eligible, 256);
+        for (var row : batch) {
+            if (!eligible.contains(row.ref())) continue;
+            var q = row.question();
+            var reply = new StringBuilder();
+            for (var part : parts.getOrDefault(row.ref(), List.of())) {
+                var f = a.fields(part.data());
+                if ("text-delta".equals(f.get("type"))) reply.append(f.get("delta"));
+            }
+            if (reply.isEmpty() || sensitive(reply.toString()) || sensitive(q.text())) continue;
+            groups.add(List.of(Map.of("role", "user", "content", q.text()),
+                    Map.of("role", "assistant", "content", reply.toString())));
+        }
+        Collections.reverse(groups);
+        return groups;
+    }
+
+    private void emit(Map<String,Object> event) {
+        String type = (String) event.get("type");
+        if ("text-delta".equals(type)) {
+            pending.append(event.get("delta"));
+            if (pending.length() < 1024 && System.nanoTime() - lastFlush < 250_000_000L) return;
+        }
+        if (!pending.isEmpty()) {
+            String text = pending.toString();
+            if (sensitive(text)) throw invalid();
+            writePart(Map.of("type","text-delta","delta",text));
+            pending.setLength(0);
+            lastFlush = System.nanoTime();
+        }
+        if ("data-proposal".equals(type) || "data-status".equals(type)) {
+            if (outcomeEvent != null) throw invalid();
+            outcomeEvent = event;
+        } else if (!"text-delta".equals(type)) {
+            writePart(event);
+        }
+    }
+
+    private String intent(Map<String,Object> data) {
+        Object changes = AssistantWizardJson.object(data.get("diff")).get("changes");
+        if (!(changes instanceof List<?> entries) || entries.isEmpty()) return null;
+        var paths = entries.stream().map(AssistantWizardJson::object).map(m -> m.get("path")).toList();
+        String key = paths.contains("wizard.related") ? "relationships" :
+                paths.contains("wizard.transforms") ? "fields" : "model";
+        try {
+            return java.util.ResourceBundle.getBundle("BuilderTitles", a.locale(),
+                    java.util.ResourceBundle.Control.getNoFallbackControl(java.util.ResourceBundle.Control.FORMAT_PROPERTIES))
+                    .getString(key);
+        } catch (java.util.MissingResourceException unavailable) {
+            return null;
+        }
+    }
+
+    private void writePart(Map<String,Object> event) {
+        if (!a.visible(sources)) throw missing();
+        a.write(db -> {
+            var h = a.header(db, id);
+            var head = a.head(h);
+            var current = owned(db, head);
+            var run = a.run(current);
+            if (!"running".equals(run.state())) throw changed();
+            boolean finish = "finish".equals(event.get("type"));
+            if (finish && outcomeEvent == null) {
+                ConversationTurns.terminate(a, db, h, head, "completed", null);
+                return null;
+            }
+            long seq = run.through() + 1;
+            var outcome = run.outcome();
+            var data = new LinkedHashMap<>(finish ? outcomeEvent : event);
+            String type = (String) data.get("type");
+            if ("data-proposal".equals(type)) {
+                var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
+                        ((Number)AssistantWizardJson.object(data.get("data")).get("baseRevision")).longValue(),
+                        run.basis(), sources);
+                data.put("proposalId", proposal.id());
+                head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
+                var named = head.nameIntent(intent(AssistantWizardJson.object(data.get("data"))));
+                if (named != head) {
+                    data.put("titleChanged", true);
+                    data.put("version", h.version() + 1);
+                    head = named;
+                }
+                outcome = "proposal";
+            } else if ("data-status".equals(type)) {
+                outcome = "input_required";
+            } else if (!Set.of("text-start", "text-end", "text-delta").contains(type)) throw invalid();
+            String encoded = a.encode(data);
+            long bytes = run.bytes() + encoded.getBytes(StandardCharsets.UTF_8).length;
+            if (bytes > ConversationTurns.ALLOWANCE || seq > 2048)
+                throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+            db.append(id, new Part(current.turn(), current.id(), seq, encoded));
+            var updated = new Run(run.basis(), "running", seq, sources, outcome, null, bytes);
+            db.save(id, new Attempt(current.turn(), current.id(), ConversationTurns.deadline(), a.encode(updated)));
+            if (finish) ConversationTurns.terminate(a, db, h, head, "completed", null);
+            return null;
+        });
+    }
+}

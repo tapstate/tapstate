@@ -35,7 +35,7 @@ class MongoConfigurationSchemaInspectionTest {
     @Test
     void reportsTheInstalledVersionWithoutAdvancingTheMarker() {
         var schema = MongoFirstClearingStopSchema.enablement(CLUSTER, 3);
-        assertThat(inspect(identity(), schema)).isEqualTo(new MongoConfigurationDomain.SchemaVersions(4, 6));
+        assertThat(inspect(identity(), schema)).isEqualTo(new MongoConfigurationDomain.SchemaVersions(4, 7));
     }
 
     @ParameterizedTest
@@ -110,9 +110,14 @@ class MongoConfigurationSchemaInspectionTest {
     }
 
     @Test
+    void refusesAnUnboundConversationVersion() {
+        assertUnreadable(identity(), new Document("installedVersion", 7), "config", "builderConversations");
+    }
+
+    @Test
     void reportsBothVersionsWhenTheStoreIsNewerThanTheBinary() {
-        assertThat(inspect(identity(), new Document("installedVersion", 7)))
-                .isEqualTo(new MongoConfigurationDomain.SchemaVersions(7, 6));
+        assertThat(inspect(identity(), new Document("installedVersion", 8)))
+                .isEqualTo(new MongoConfigurationDomain.SchemaVersions(8, 7));
     }
 
     private static Document identity() {

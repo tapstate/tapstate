@@ -7,6 +7,41 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.*;
 
 class AssistantWizardJsonTest {
+    @Test void postAssemblyObjectProjectionSurvivesTheActualWizardWireAndCompilerRoundTrip() {
+        var customer = new LinkedHashMap<>(relation("customer", List.of()));
+        customer.put("table", "customers");
+        customer.put("conditions", List.of(Map.of("childKey", "id", "parentKey", "customer_id")));
+        var items = new LinkedHashMap<>(relation("items", List.of()));
+        items.put("type", "sub_array");
+        items.put("conditions", List.of(Map.of("childKey", "order_id", "parentKey", "id")));
+        var candidate = new LinkedHashMap<>(view(List.of(customer, items)));
+        candidate.put("destinationSourceId", "dst");
+        candidate.put("destinationTable", "order_view");
+        candidate.put("transforms", List.of(Map.of("id", "customer-fields", "type", "map", "config", Map.of(
+                "map", Map.of("passthroughUnlisted", true, "fields", List.of(Map.of("id", "customer-rule",
+                        "outputField", "customer", "ruleType", "compute", "value",
+                        "={'name': after.customer.name, 'phone': after.customer.phone}")))))));
+        AssistantWizardJson.validateViewShape(candidate);
+        var wire = AssistantWizardJson.wire(candidate, Map.of());
+        var returned = AssistantWizardJson.candidateView(wire);
+        assertThat(AssistantWizardJson.wire(returned, wire)).isEqualTo(wire);
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        var draft = PipelineDraftJson.read(mapper, Map.of("pipelineId", "orders-projection", "mode", "wizard",
+                "wizard", wire), "orders-projection", 1, "test");
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+        assertThat(compiled.transforms()).hasSize(2);
+        assertThat(((io.tapstate.core.model.Step.Inline) compiled.transforms().getFirst()).body())
+                .isInstanceOf(io.tapstate.core.model.TransformBody.Nest.class);
+        var projection = (io.tapstate.core.model.TransformBody.MapProjection)
+                ((io.tapstate.core.model.Step.Inline) compiled.transforms().getLast()).body();
+        assertThat(projection.fields()).containsExactlyEntriesOf(Map.of("customer",
+                io.tapstate.core.model.FieldRule.computed("{'name': after.customer.name, 'phone': after.customer.phone}")));
+        var canonical = new io.tapstate.core.model.canonical.CanonicalWriter().write(compiled);
+        assertThat(new io.tapstate.core.model.canonical.CanonicalWriter().write(
+                new io.tapstate.core.dsl.DslParser().parse(canonical))).isEqualTo(canonical);
+        assertThat(draft.wizard().related()).allSatisfy(relation -> assertThat(relation.preTransforms()).isEmpty());
+    }
+
     @Test void anUnrelatedAssistantEditPreservesOrderedFallbacksInTheWireAndReturnedCandidate() {
         var alternatives = List.of(Map.of("hub_id", "hub_ref"),
                 Map.of("legacy_id", "legacy_ref", "tenant", "tenant"));

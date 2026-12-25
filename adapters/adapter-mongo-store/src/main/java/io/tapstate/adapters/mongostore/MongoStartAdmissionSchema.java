@@ -12,9 +12,10 @@ final class MongoStartAdmissionSchema {
     private MongoStartAdmissionSchema() {}
 
     static int baseVersion(Document schema) {
-        if (schema == null || !(schema.get("installedVersion") instanceof Integer installed)) {
+        if (schema == null || !(schema.get("installedVersion") instanceof Integer)) {
             throw unreadable();
         }
+        int installed = MongoAiConversationSchema.base(schema);
         if (installed != VERSION) {
             if (schema.containsKey(BASE)) throw unreadable();
             return installed;
@@ -27,12 +28,14 @@ final class MongoStartAdmissionSchema {
 
     static Document enablement(Document schema) {
         if (enabled(schema)) return null;
-        return new Document("installedVersion", VERSION).append(BASE, baseVersion(schema));
+        String field = schema.containsKey(MongoAiConversationSchema.BASE)
+                ? MongoAiConversationSchema.BASE : "installedVersion";
+        return new Document(field, VERSION).append(BASE, baseVersion(schema));
     }
 
     static Document updateBase(Document schema, Document update) {
-        if (enabled(schema) && update.containsKey("installedVersion")) {
-            update.append(BASE, update.remove("installedVersion"));
+        if (update.containsKey("installedVersion") && (enabled(schema) || schema.containsKey(MongoAiConversationSchema.BASE))) {
+            update.append(enabled(schema) ? BASE : MongoAiConversationSchema.BASE, update.remove("installedVersion"));
         }
         return update;
     }
@@ -43,7 +46,7 @@ final class MongoStartAdmissionSchema {
     }
 
     static boolean enabled(Document schema) {
-        return baseVersion(schema) != schema.getInteger("installedVersion");
+        return baseVersion(schema) != MongoAiConversationSchema.base(schema);
     }
 
     private static io.tapstate.core.common.TapstateException unreadable() {

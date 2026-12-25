@@ -1,0 +1,116 @@
+package io.tapstate.control.core;
+
+import io.tapstate.core.common.TapstateException;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/** Business facts carried by an encrypted conversation header or a turn on its parent chain. */
+public final class ConversationState {
+    private ConversationState() {}
+
+    private static final Pattern CREDENTIAL = Pattern.compile(
+            "(?i)(?:\\b(?:password|passwd|secret|authorization|api[_-]?key|access[_-]?token)\\s*[\"']?\\s*[:=]"
+                    + "|\\bbearer\\s+\\S+|://[^/\\s]+:[^/\\s]+@|-----BEGIN [A-Z ]*PRIVATE KEY|\\bsk-[\\w-]{16,})");
+
+    public record Basis(String tag, String requirements) {}
+    public record Generation(String turnId, String attemptId, String state) {
+        public boolean active() { return "accepted".equals(state) || "running".equals(state); }
+        public boolean retryable() { return "failed".equals(state) || "interrupted".equals(state); }
+    }
+    public record Proposal(String id, String turn, String attempt, long part, long baseRevision,
+                           Basis basis, Set<String> dependencies) {}
+    public record Requirement(String id, String sourceTurnId, String attemptId) {}
+    public record Path(String branch, String tip, long depth, List<Requirement> requirements,
+                       Proposal proposal, String clarification, long historyFloor) {
+        public static Path empty() { return new Path("main", null, 0, List.of(), null, null, 0); }
+        public Path advance(String id, String branchId, String replyTo) {
+            if (replyTo != null && !replyTo.equals(clarification)) throw conflict();
+            return new Path(branchId, id, depth + 1, requirements, proposal,
+                    replyTo == null ? clarification : null, historyFloor);
+        }
+        public Path result(Proposal candidate, boolean needsInput) {
+            return new Path(branch, tip, depth, requirements, candidate == null ? proposal : candidate,
+                    needsInput ? tip : clarification, historyFloor);
+        }
+        public Path decide(String action, Requirement updated, long seq) {
+            var remaining = new java.util.ArrayList<>(requirements);
+            boolean existing = remaining.removeIf(r -> r.id().equals(updated.id()));
+            switch (action) {
+                case "confirm" -> {
+                    if (existing || remaining.size() >= 16) throw conflict();
+                    remaining.add(updated);
+                }
+                case "replace", "withdraw" -> {
+                    if (!existing) throw conflict();
+                    if ("replace".equals(action)) remaining.add(updated);
+                }
+                default -> throw invalid();
+            }
+            return new Path(branch, tip, depth, List.copyOf(remaining), proposal, clarification, seq);
+        }
+    }
+    public record Head(String title, String titleSource, Set<String> titleDependencies, String creationDigest,
+                       long lastSeq, Path path, Generation generation, Set<String> dependencies, long bytes) {
+        public static Head empty(String title, String digest) {
+            return new Head(title == null ? "Tapstate AI" : checkedTitle(title),
+                    title == null ? "default" : "manual", Set.of(), digest, 0, Path.empty(),
+                    new Generation(null, null, "idle"), Set.of(), 0);
+        }
+        public Head rename(String name) {
+            return new Head(checkedTitle(name), "manual", Set.of(), creationDigest,
+                    lastSeq, path, generation, dependencies, bytes);
+        }
+        public Head progress(long seq, Path next, Generation run, Set<String> sources, long size) {
+            return new Head(title, titleSource, titleDependencies, creationDigest, seq, next, run, sources, size);
+        }
+        public Head nameIntent(String name) {
+            return name == null || !"default".equals(titleSource) ? this :
+                    new Head(name, "automatic", dependencies, creationDigest, lastSeq, path, generation, dependencies, bytes);
+        }
+    }
+
+    public record Reference(String sourceId, String table) {
+        public Reference {
+            if (sourceId == null || table == null || sourceId.isBlank() || table.isBlank()
+                    || sourceId.length() > 256 || table.length() > 256 || sensitive(sourceId) || sensitive(table)
+                    || sourceId.chars().anyMatch(Character::isISOControl)
+                    || table.chars().anyMatch(Character::isISOControl)) throw invalid();
+        }
+        public int length() { return sourceId.length() + table.length() + 2; }
+    }
+
+    public record Question(String text, String digest, String parent, String selected, Path path,
+                           long acceptedVersion, String decision, List<Reference> references, String previousBranchId, String replyToTurnId) {}
+    public record Run(Basis basis, String state, long through, Set<String> dependencies,
+                      String outcome, String disposition, long bytes) {}
+
+    public static String proposalStatus(Proposal proposal, Basis basis, String disposition) {
+        if (proposal == null) return null;
+        if (disposition != null) return disposition;
+        return proposal.basis().equals(basis) ? "pending" : "stale";
+    }
+
+    public static String nextAction(Head head, String status) {
+        if (head.generation().active()) return "none";
+        if (head.path().clarification() != null) return "provide_input";
+        if ("stale".equals(status)) return "regenerate";
+        return "pending".equals(status) ? "review" : "none";
+    }
+
+    public static String checkedTitle(String value) {
+        if (value == null || value.chars().anyMatch(Character::isISOControl)) throw invalid();
+        String title = value.strip();
+        if (title.isBlank() || title.length() > 64 || sensitive(title)) throw invalid();
+        return title;
+    }
+
+    public static boolean sensitive(String value) { return CREDENTIAL.matcher(value).find(); }
+    public static TapstateException invalid() {
+        return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", "invalid conversation input"), null);
+    }
+    public static TapstateException missing() { return AiProviderService.error(ControlError.AI_CONVERSATION_NOT_FOUND); }
+    public static TapstateException changed() { return AiProviderService.error(ControlError.AI_CONVERSATION_CHANGED); }
+    public static TapstateException conflict() { return AiProviderService.error(ControlError.AI_CONVERSATION_CONFLICT); }
+}
