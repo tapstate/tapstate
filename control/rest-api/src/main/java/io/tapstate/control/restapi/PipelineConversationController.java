@@ -71,7 +71,8 @@ final class PipelineConversationController {
         return resolve(id, request).orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
     }
 
-    private ConversationAccess retainedAccess(String id, HttpServletRequest request) {
+    /** Retained operations recheck session revocation through their final protected commit. */
+    ConversationAccess retainedAccess(String id, HttpServletRequest request) {
         return resolve(id, request, true)
                 .orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
     }

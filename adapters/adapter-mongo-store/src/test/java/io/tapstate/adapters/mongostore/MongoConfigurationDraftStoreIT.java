@@ -818,6 +818,27 @@ class MongoConfigurationDraftStoreIT {
         return new MongoConnectionSettings(MONGO.getReplicaSetUrl(database.getName()), null, Duration.ofSeconds(5));
     }
     @Test
+    void ongoingInspectionRequiresConversationCollectionsOnlyAfterActivation() {
+        withConfiguration((domain, database) -> {
+            var parts = SystemCollections.AI_PARTS.on(database);
+            String name = parts.getNamespace().getCollectionName();
+            parts.drop();
+            assertThat(domain.inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                    .anySatisfy(issue -> {
+                        assertThat(issue.collection()).isEqualTo(name);
+                        assertThat(issue.problem()).isEqualTo(MongoStructureInspection.Problem.COLLECTION_MISSING);
+                    });
+            var config = new Document("_id", "config");
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var schema = schemas.find(config).first();
+            schemas.updateOne(config, new Document("$set", new Document("installedVersion", schema.get(MongoAiConversationSchema.BASE)))
+                    .append("$unset", new Document(MongoAiConversationSchema.FIELD, "").append(MongoAiConversationSchema.BASE, "")));
+            assertThat(domain.inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                    .noneMatch(issue -> name.equals(issue.collection()));
+        });
+    }
+
+    @Test
     void firstConversationCreationCannotSurviveConcurrentDraftDeletionAndRecreation() {
         withConfiguration((domain, database) -> {
             var original = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);

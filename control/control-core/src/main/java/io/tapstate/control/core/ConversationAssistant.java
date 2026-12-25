@@ -9,7 +9,7 @@ import java.util.Set;
 
 /** Scoped Builder capabilities used by the conversation service. */
 public interface ConversationAssistant {
-    void checkReferences(List<Reference> refs);
+    void checkReferences(PipelineDraft base, List<Reference> refs);
     Set<String> visibleSources();
     boolean dependenciesVisible(Set<String> ids);
     default java.util.function.Predicate<Set<String>> dependencyVisibility() {

@@ -61,17 +61,25 @@ public final class ConversationTurns {
         String message = text(input);
         String digest = access.digest(input);
         if (!"pipeline-assist".equals(input.capability())) throw invalid();
-        access.assistant().checkReferences(input.references());
         var visible = access.visibility();
+        var tables = new java.util.HashMap<String, Set<String>>();
+        input.references().forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new java.util.HashSet<>()).add(ref.table()));
+        var referenced = ConversationDependencies.capture(Set.of(), tables);
+        if (!referenced.isEmpty()) {
+            if (!visible.test(referenced)) throw missing();
+            // A lost acceptance still identifies the same turn when discovery is offline.
+            var replay = access.read(db -> {
+                access.header(db, id);
+                return replay(db, id, clientKey, digest, false);
+            });
+            if (replay != null) return replay;
+            access.assistant().checkReferences(access.current(input.draftETag()), input.references());
+        }
         return access.write(db -> {
             Header h = access.header(db, id);
-            var previous = db.submitted(id, clientKey).orElse(null);
-            if (previous != null) {
-                Question q = access.question(previous);
-                if (!q.digest().equals(digest)) throw conflict();
-                return new Admission(new Accepted(id, previous.id(), "1",
-                        message.isEmpty() ? "completed" : "accepted", q.acceptedVersion()), false);
-            }
+            // Another request may have committed while the schema was being checked.
+            var replay = replay(db, id, clientKey, digest, message.isEmpty());
+            if (replay != null) return replay;
             version(h, input.expectedVersion());
             Head head = access.head(h);
             idle(head);
@@ -100,9 +108,7 @@ public final class ConversationTurns {
             String state = local ? "completed" : "accepted";
             long size = bytes(access.encode(q));
             var combined = new java.util.LinkedHashSet<>(head.dependencies());
-            var tables = new java.util.HashMap<String, Set<String>>();
-            input.references().forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new java.util.HashSet<>()).add(ref.table()));
-            combined.addAll(ConversationDependencies.capture(Set.of(), tables));
+            combined.addAll(referenced);
             Set<String> dependencies = Set.copyOf(combined);
             var run = new Run(access.basis(db, path), state, local ? 2 : 0, dependencies,
                     local ? "answer" : null, null, 0);
@@ -122,6 +128,15 @@ public final class ConversationTurns {
             Header next = access.update(db, h, updated, true);
             return new Admission(new Accepted(id, turn, "1", state, next.version()), !local);
         });
+    }
+
+    private Admission replay(Read db, String id, String clientKey, String digest, boolean local) {
+        var previous = db.submitted(id, clientKey).orElse(null);
+        if (previous == null) return null;
+        Question q = access.question(previous);
+        if (!q.digest().equals(digest)) throw conflict();
+        return new Admission(new Accepted(id, previous.id(), "1",
+                local ? "completed" : "accepted", q.acceptedVersion()), false);
     }
 
     private Path parent(Read db, String id, Submit input, Head head) {
@@ -195,12 +210,14 @@ public final class ConversationTurns {
                 state = "accepted";
                 var admitted = new Run(old.basis(), state, 0, old.dependencies(), null, null, 0);
                 checkBudget(access, id, turn, attempt, admitted);
-                db.reserve(id, 1, ALLOWANCE);
+                String selected = access.encode(new Question(q.text(), q.digest(), q.parent(), attempt, q.path(),
+                        q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()));
+                long turnDelta = bytes(selected) - bytes(row.data());
+                db.reserve(id, 1, ALLOWANCE + turnDelta);
                 db.save(id, new Attempt(turn, attempt, deadline(), access.encode(admitted)));
-                db.select(id, new Turn(turn, row.seq(), row.clientKey(), access.encode(
-                        new Question(q.text(), q.digest(), q.parent(), attempt, q.path(), q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()))));
+                db.select(id, new Turn(turn, row.seq(), row.clientKey(), selected));
                 h = access.update(db, h, head.progress(head.lastSeq(), q.path(), new Generation(turn, attempt, state),
-                        old.dependencies(), head.bytes()), true);
+                        old.dependencies(), head.bytes() + turnDelta), true);
             } else if (gen.active()) {
                 version(h, input.expectedVersion());
                 state = "cancelled";
@@ -225,6 +242,10 @@ public final class ConversationTurns {
 
     // The reservation covers all retained attempt material, including the possible stop receipt.
     static void checkBudget(ConversationAccess a, String id, String turn, String attempt, Run run) {
+        checkBudget(a, id, turn, attempt, run, 0);
+    }
+
+    private static void checkBudget(ConversationAccess a, String id, String turn, String attempt, Run run, long turnDelta) {
         // Bound every terminal state in one pass over the (potentially large) basis.
         // "interrupted" is longest, and at most a failure code and a stop receipt are needed.
         var upperRun = new Run(run.basis(), "interrupted", run.through() + 1, run.dependencies(),
@@ -232,7 +253,8 @@ public final class ConversationTurns {
         var terminal = Map.of("type", "finish", "state", "interrupted",
                 "code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
         var receipt = new Receipt("0".repeat(64), new Accepted(id, turn, attempt, "cancelled", Long.MAX_VALUE));
-        long upper = run.bytes() + bytes(a.encode(upperRun)) + bytes(a.encode(terminal)) + receiptBytes("x".repeat(128), a.encode(receipt));
+        long upper = run.bytes() + bytes(a.encode(upperRun)) + bytes(a.encode(terminal))
+                + receiptBytes("x".repeat(128), a.encode(receipt)) + Math.max(0, turnDelta);
         if (upper > ALLOWANCE) throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
     }
 
@@ -240,6 +262,20 @@ public final class ConversationTurns {
         var gen = head.generation();
         if (!gen.active()) throw conflict();
         var run = a.run(db, h.id(), gen.turnId(), gen.attemptId());
+        var path = head.path();
+        Turn replacement = null;
+        long turnDelta = 0;
+        if ("completed".equals(state)) {
+            var turn = db.turn(h.id(), gen.turnId()).orElseThrow(ConversationState::missing);
+            var q = a.question(turn);
+            path = q.path().result(path.proposal(), "input_required".equals(run.outcome()));
+            String selected = a.encode(new Question(q.text(), q.digest(), q.parent(), q.selected(), path,
+                    q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()));
+            replacement = new Turn(turn.id(), turn.seq(), turn.clientKey(), selected);
+            turnDelta = bytes(selected) - bytes(turn.data());
+            // A rejected completion leaves the previously committed attempt small enough to fail safely.
+            checkBudget(a, h.id(), gen.turnId(), gen.attemptId(), run, turnDelta);
+        }
         long end = run.through() + 1;
         var event = new java.util.LinkedHashMap<String,Object>();
         event.put("type", "finish");
@@ -251,18 +287,9 @@ public final class ConversationTurns {
                 "completed".equals(state) ? run.outcome() : null, null, run.bytes());
         String encoded = a.encode(result);
         db.save(h.id(), new Attempt(gen.turnId(), gen.attemptId(), 0, encoded));
-        long retained = run.bytes() + bytes(terminal) + bytes(encoded);
+        long retained = run.bytes() + bytes(terminal) + bytes(encoded) + turnDelta;
         db.reserve(h.id(), -1, retained - ALLOWANCE);
-        var path = head.path();
-        if ("completed".equals(state)) {
-            var turn = db.turn(h.id(), gen.turnId()).orElseThrow(ConversationState::missing);
-            var q = a.question(turn);
-            path = q.path().result(path.proposal(), "input_required".equals(run.outcome()));
-            db.select(h.id(), new Turn(gen.turnId(), head.lastSeq(),
-                    turn.clientKey(),
-                    a.encode(new Question(q.text(), q.digest(), q.parent(), q.selected(), path,
-                            q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()))));
-        }
+        if (replacement != null) db.select(h.id(), replacement);
         var next = head.progress(head.lastSeq(), path, new Generation(gen.turnId(), gen.attemptId(), state),
                 run.dependencies(), head.bytes() + retained);
         return a.update(db, h, next, true);

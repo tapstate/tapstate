@@ -67,8 +67,8 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
     }
 
     List<Reference> scope(List<Reference> selected) {
-        if (choices.isEmpty()) return selected.isEmpty() ? companions : selected;
-        if (!selected.isEmpty() && (selected.size() != 1 || !choices.contains(selected.getFirst()))) throw changed();
+        if (!choices.isEmpty() && !selected.isEmpty()
+                && (selected.size() != 1 || !choices.contains(selected.getFirst()))) throw changed();
         var scope = new LinkedHashSet<>(selected);
         scope.addAll(companions);
         return List.copyOf(scope);

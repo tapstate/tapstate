@@ -70,7 +70,8 @@ class BuilderConversationIT {
                 fixture.provider().release();
             }
             String attempt = attempt(path, accepted);
-            var stream = device.sourceRequest("GET", attempt + "/events", null, null, 200).body();
+            var reader = new EventReader(http, fixture.server().baseUrl());
+            var stream = reader.read(device, attempt);
             assertThat(stream).contains("data-proposal", "finish").doesNotContain("reasoning");
             var snapshot = get(author, attempt);
             assertThat(snapshot.get("state")).isEqualTo("completed");
@@ -106,7 +107,7 @@ class BuilderConversationIT {
             assertThat(fixture.provider().calls()).isOne();
             var next = post(device, path + "/turns", submit(stale, "Keep only customer name and phone."), 202);
             var second = attempt(path, next);
-            device.sourceRequest("GET", second + "/events", null, null, 200);
+            reader.read(device, second);
             var adjustedSnapshot = get(device, second);
             var proposal = ((List<?>)adjustedSnapshot.get("parts")).stream().map(BuilderConversationIT::object)
                     .filter(part -> "data-proposal".equals(part.get("type"))).findFirst().orElseThrow();
@@ -152,12 +153,48 @@ class BuilderConversationIT {
             verifyWindowAndReplay(fixture, device);
             verifyRejectionRace(fixture, device, http);
             verifyContestedDeletionAndPageBudget(fixture, device);
-            verifyRefinementBeforeApplicationAndAmbiguity(fixture, device);
+            verifyRefinementBeforeApplicationAndAmbiguity(fixture, device, reader);
+            var inputs = fixture.addUndiscoveredInputTables();
+            var budget = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+            String budgetPath = COLLECTION + "/" + budget.get("id");
+            var beforeBudget = get(device, budgetPath);
+            var oversized = submit(beforeBudget, "Add these inputs.");
+            oversized.put("references", inputs.stream().map(table ->
+                    Map.of("sourceId", "undiscovered", "table", table)).toList());
+            int callsBeforeBudget = fixture.provider().calls();
+            assertThat(author.sourceRequest("POST", budgetPath + "/turns", oversized, null, 422).body())
+                    .contains("TS0210042");
+            assertThat(get(device, budgetPath)).isEqualTo(beforeBudget);
+            assertThat(fixture.provider().calls()).isEqualTo(callsBeforeBudget);
         }
     }
 
-    private static void verifyRefinementBeforeApplicationAndAmbiguity(BuilderIntegrationFixture fixture, ControlPlane device)
-            throws Exception {
+    // Streams close after a bounded delivery window, including while validation is still running.
+    private record EventReader(HttpClient http, java.net.URI base) {
+        String read(ControlPlane api, String attempt) throws Exception {
+            var stream = new StringBuilder();
+            String after = null;
+            for (int window = 0; window < 3; window++) {
+                var request = HttpRequest.newBuilder(base.resolve(attempt + "/events"))
+                        .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + api.credential());
+                if (after != null) request.header("Last-Event-ID", after);
+                var reply = http.send(request.GET().build(), HttpResponse.BodyHandlers.ofString());
+                assertThat(reply.statusCode()).isEqualTo(200);
+                boolean finished = false;
+                for (var line : reply.body().lines().toList()) {
+                    if (line.startsWith("id: ")) after = line.substring(4);
+                    if (line.startsWith("data: ") && "finish".equals(object(JsonReader.parse(line.substring(6))).get("type")))
+                        finished = true;
+                }
+                stream.append(reply.body());
+                if (finished) return stream.toString();
+            }
+            throw new AssertionError("Attempt did not finish within three delivery windows");
+        }
+    }
+
+    private static void verifyRefinementBeforeApplicationAndAmbiguity(BuilderIntegrationFixture fixture,
+            ControlPlane device, EventReader reader) throws Exception {
         var author = fixture.control();
         var provider = fixture.provider();
         String pipeline = "builder_unapplied";
@@ -168,11 +205,11 @@ class BuilderConversationIT {
         String path = collection + "/" + head.get("id");
         provider.reset();
         var first = post(author, path + "/turns", submit(head, "Build an order with customer and line items."), 202);
-        assertThat(device.sourceRequest("GET", attempt(path, first) + "/events", null, null, 200).body())
+        assertThat(reader.read(device, attempt(path, first)))
                 .contains("data-proposal");
         var next = post(device, path + "/turns", submit(get(device, path), "Keep only customer name and phone."), 202);
         String second = attempt(path, next);
-        assertThat(author.sourceRequest("GET", second + "/events", null, null, 200).body()).contains("data-proposal");
+        assertThat(reader.read(author, second)).contains("data-proposal");
         var proposal = ((List<?>)get(author, second).get("parts")).stream().map(BuilderConversationIT::object)
                 .filter(part -> "data-proposal".equals(part.get("type"))).findFirst().orElseThrow();
         var changes = (List<?>)object(proposal.get("data")).get("outputFields");
@@ -186,7 +223,7 @@ class BuilderConversationIT {
         provider.invalidJoinNext();
         var invalidJoin = post(device, path + "/turns", submit(get(device, path), "Check the customer join."), 202);
         String deniedJoin = attempt(path, invalidJoin);
-        assertThat(author.sourceRequest("GET", deniedJoin + "/events", null, null, 200).body())
+        assertThat(reader.read(author, deniedJoin))
                 .contains("needs-input", io.tapstate.control.core.ControlError.AI_INVALID_PROPOSAL.code())
                 .doesNotContain("data-proposal");
         var stored = get(device, deniedJoin);
@@ -198,7 +235,7 @@ class BuilderConversationIT {
         additional.put("references", List.of(Map.of("sourceId", "alternate", "table", "customers")));
         provider.answerNext("Both sources are available.");
         var added = post(device, path + "/turns", additional, 202);
-        assertThat(author.sourceRequest("GET", attempt(path, added) + "/events", null, null, 200).body())
+        assertThat(reader.read(author, attempt(path, added)))
                 .contains("completed").doesNotContain("failed");
         var deltas = ((List<?>) get(device, attempt(path, added)).get("parts")).stream()
                 .map(BuilderConversationIT::object).filter(frame -> "text-delta".equals(frame.get("type")))
@@ -210,7 +247,7 @@ class BuilderConversationIT {
         var blank = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
         String other = collection + "/" + blank.get("id");
         var asked = post(author, other + "/turns", submit(blank, "Build an order with customer and line items."), 202);
-        var events = device.sourceRequest("GET", attempt(other, asked) + "/events", null, null, 200).body();
+        var events = reader.read(device, attempt(other, asked));
         assertThat(events).contains("ambiguous-table", "alternate", "orders_src").doesNotContain("data-proposal");
         var pending = get(device, other);
         assertThat(pending).containsEntry("nextAction", "provide_input");
@@ -218,7 +255,7 @@ class BuilderConversationIT {
         pickOrder.put("replyToTurnId", asked.get("turnId"));
         pickOrder.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
         var orderAnswer = post(device, other + "/turns", pickOrder, 202);
-        String customerQuestion = author.sourceRequest("GET", attempt(other, orderAnswer) + "/events", null, null, 200).body();
+        String customerQuestion = reader.read(author, attempt(other, orderAnswer));
         assertThat(customerQuestion).contains("ambiguous-table", "alternate", "customers").doesNotContain("data-proposal");
         assertThat(provider.requests().getLast()).contains("assistantQuestion", "One document per order",
                 "Build an order with customer and line items.", "@orders_src.orders");
@@ -226,7 +263,7 @@ class BuilderConversationIT {
         var help = submit(get(author, other), "Why do I need to pick one?");
         help.put("replyToTurnId", orderAnswer.get("turnId"));
         var explanation = post(author, other + "/turns", help, 202);
-        device.sourceRequest("GET", attempt(other, explanation) + "/events", null, null, 200);
+        reader.read(device, attempt(other, explanation));
         var stillOpen = get(device, other);
         assertThat(stillOpen).containsEntry("nextAction", "provide_input")
                 .containsEntry("clarificationTurnId", orderAnswer.get("turnId"));
@@ -247,7 +284,7 @@ class BuilderConversationIT {
         var plain = submit(get(author, other), "Please show the matching sources again.");
         plain.put("replyToTurnId", orderAnswer.get("turnId"));
         var repeated = post(author, other + "/turns", plain, 202);
-        assertThat(device.sourceRequest("GET", attempt(other, repeated) + "/events", null, null, 200).body())
+        assertThat(reader.read(device, attempt(other, repeated)))
                 .contains("ambiguous-table", "customers").doesNotContain("data-proposal");
         var selection = submit(get(device, other), "Use the selected customer table.");
         selection.put("replyToTurnId", repeated.get("turnId"));
@@ -267,13 +304,13 @@ class BuilderConversationIT {
         provider.unknownTableNext();
         var accepted = post(device, other + "/turns", selection, 202);
         assertThat(post(author, other + "/turns", selection, 202)).isEqualTo(accepted);
-        var reply = author.sourceRequest("GET", attempt(other, accepted) + "/events", null, null, 200).body();
+        var reply = reader.read(author, attempt(other, accepted));
         assertThat(reply).contains("needs-input", "diagnostics").doesNotContain("data-proposal");
         assertThat(provider.requests().getLast()).contains("necessaryClarification", "choices", "alternate",
                 "assistantQuestion", "Keep only customer name and phone.", "Use the selected customer table.",
                 "Build an order with customer and line items.");
         var repair = post(device, other + "/turns", submit(get(device, other), "Correct the table name."), 202);
-        assertThat(author.sourceRequest("GET", attempt(other, repair) + "/events", null, null, 200).body())
+        assertThat(reader.read(author, attempt(other, repair)))
                 .contains("data-proposal").doesNotContain("ambiguous-table");
         assertThat(provider.requests().getLast()).contains("Build an order with customer and line items.",
                 "Use the selected customer table.", "Correct the table name.", "orders_src", "references");
@@ -282,7 +319,7 @@ class BuilderConversationIT {
         device.sourceRequest("POST", other + "/turns", selection, null, 412);
         assertThat(provider.calls()).isEqualTo(7);
         var refinement = post(device, other + "/turns", submit(get(device, other), "Keep both line items."), 202);
-        var refined = author.sourceRequest("GET", attempt(other, refinement) + "/events", null, null, 200).body();
+        var refined = reader.read(author, attempt(other, refinement));
         assertThat(refined).contains("data-proposal").doesNotContain("ambiguous-table");
         assertThat(provider.requests().getLast()).contains("Correct the table name.", "workingWizard");
         assertThat(provider.calls()).isEqualTo(8);
@@ -293,7 +330,7 @@ class BuilderConversationIT {
         post(device, other + "/turns", confirm, 200);
         provider.answerNext("The selected customer table is retained.");
         var retained = post(author, other + "/turns", submit(get(device, other), "Which customer table did I confirm?"), 202);
-        assertThat(device.sourceRequest("GET", attempt(other, retained) + "/events", null, null, 200).body())
+        assertThat(reader.read(device, attempt(other, retained)))
                 .contains("completed").doesNotContain("failed");
         assertThat(provider.requests().getLast()).contains("effectiveRequirements", "Use the selected customer table.",
                 "\\\"references\\\":", "orders_src", "customers").doesNotContain("alternate", "\\\"workingWizard\\\":");
@@ -305,7 +342,7 @@ class BuilderConversationIT {
         append.put("references", List.of(Map.of("sourceId", "alternate", "table", "events")));
         var submitted = post(author, eventPath + "/turns", append, 202);
         String eventAttempt = attempt(eventPath, submitted);
-        assertThat(device.sourceRequest("GET", eventAttempt + "/events", null, null, 200).body())
+        assertThat(reader.read(device, eventAttempt))
                 .contains("data-proposal");
         var part = ((List<?>) get(device, eventAttempt).get("parts")).stream().map(BuilderConversationIT::object)
                 .filter(row -> "data-proposal".equals(row.get("type"))).findFirst().orElseThrow();
@@ -315,13 +352,33 @@ class BuilderConversationIT {
         review(device, eventPath, get(device, eventPath), BuilderFixtureWizard.candidate(original, view));
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
 
+        var joinHead = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String joinPath = collection + "/" + joinHead.get("id");
+        var initial = submit(joinHead, "Build an order with customer and line items.");
+        initial.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders"),
+                Map.of("sourceId", "orders_src", "table", "order_items")));
+        provider.unknownTableNext();
+        int beforeRepair = provider.calls();
+        var invalid = post(author, joinPath + "/turns", initial, 202);
+        assertThat(reader.read(device, attempt(joinPath, invalid)))
+                .contains("needs-input", "diagnostics").doesNotContain("data-proposal");
+        assertThat(post(device, joinPath + "/turns", initial, 202)).isEqualTo(invalid);
+        assertThat(provider.calls()).isEqualTo(beforeRepair + 1);
+        var correction = submit(get(device, joinPath), "Add customers to these inputs.");
+        correction.put("references", List.of(Map.of("sourceId", "orders_src", "table", "customers")));
+        var corrected = post(device, joinPath + "/turns", correction, 202);
+        assertThat(reader.read(author, attempt(joinPath, corrected)))
+                .contains("data-proposal").doesNotContain("ambiguous-table");
+        assertThat(provider.requests().getLast()).contains("orders_src", "order_items", "customers");
+        assertThat(provider.calls()).isEqualTo(beforeRepair + 2);
+
         fixture.addOtherInputs();
         var fresh = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
         String many = collection + "/" + fresh.get("id");
         int prior = provider.calls();
         for (String text : List.of("One shipment per customer.", "Which table should I select?")) {
             var waiting = post(author, many + "/turns", submit(get(author, many), text), 202);
-            assertThat(device.sourceRequest("GET", attempt(many, waiting) + "/events", null, null, 200).body())
+            assertThat(reader.read(device, attempt(many, waiting)))
                     .contains("select-tables").doesNotContain("data-proposal");
         }
         assertThat(provider.calls()).isEqualTo(prior);
@@ -329,7 +386,7 @@ class BuilderConversationIT {
         selected.put("references", List.of(Map.of("sourceId", "orders_src", "table", "customers")));
         provider.answerNext("I will use this customer table.");
         var ready = post(device, many + "/turns", selected, 202);
-        assertThat(author.sourceRequest("GET", attempt(many, ready) + "/events", null, null, 200).body())
+        assertThat(reader.read(author, attempt(many, ready)))
                 .contains("completed").doesNotContain("failed");
         assertThat(provider.requests().getLast()).contains("One shipment per customer.", "Which table should I select?",
                 "Use this customer table.", "originalRequest");

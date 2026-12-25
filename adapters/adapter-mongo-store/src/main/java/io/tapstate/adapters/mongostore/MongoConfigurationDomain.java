@@ -430,6 +430,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     && Integer.valueOf(MongoAlertStorageSchema.VERSION).equals(marker.get("installedVersion")))
                 required.addAll(MongoAlertStorageSchema.COLLECTIONS);
             else skipped.addAll(MongoAlertStorageSchema.COLLECTIONS);
+            if (MongoAiConversationSchema.ready(schema, clusterId, configurationKey.current().activeKeyId()))
+                required.addAll(MongoAiConversationSchema.TABLES);
+            else skipped.addAll(MongoAiConversationSchema.TABLES);
         }
         var selected = java.util.Arrays.stream(SystemCollections.values())
                 .filter(table -> table.database() == SystemCollections.Database.CONFIG && !skipped.contains(table))

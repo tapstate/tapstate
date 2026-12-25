@@ -175,16 +175,18 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, List.of());
     }
 
-    @Override public void checkReferences(List<Reference> refs) {
+    @Override public void checkReferences(PipelineDraft base, List<Reference> refs) {
         if (refs.isEmpty()) return;
+        requireTableBudget(selectedInputScope(base, refs));
         var ids = refs.stream().map(Reference::sourceId).collect(java.util.stream.Collectors.toSet());
-        var tables = new LinkedHashMap<String, Set<String>>();
-        refs.forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new LinkedHashSet<>()).add(ref.table()));
-        if (!dependenciesVisible(io.tapstate.control.core.ConversationDependencies.capture(ids, tables))) throw ConversationState.missing();
-        var allowed = sourceTables(Map.of(SOURCES, sourceInventory(discoverSchemas(ids), Map.of(), false)));
-        for (Reference ref : refs) {
-            if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.missing();
+        var remaining = new LinkedHashMap<String, Set<String>>();
+        for (var ref : refs)
+            remaining.computeIfAbsent(ref.sourceId(), ignored -> new LinkedHashSet<>()).add(ref.table());
+        for (var source : discoverSchemas(ids)) {
+            var names = remaining.get(source.sourceId());
+            for (var table : source.schema().tables()) names.remove(table.name());
         }
+        if (remaining.values().stream().anyMatch(names -> !names.isEmpty())) throw ConversationState.missing();
     }
 
     @Override public Map<String, Object> authorizedContext(PipelineDraft base,
@@ -506,8 +508,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             Predicate<Map<String, Object>> fitsRequest, boolean preserveMandatory, List<Reference> refs) {
         Map<String, Object> currentWizard = AssistantWizardJson.view(wizard(base));
         List<Map<String, Object>> lastValidationDiagnostics = sanitizeLastValidationDiagnostics(rawLastValidationDiagnostics);
-        SelectedInputScope selection = selectedInputScope(base);
-        for (var ref : refs) addSelectedInput(ref.sourceId(), ref.table(), selection.sourceIds(), selection.tables());
+        SelectedInputScope selection = selectedInputScope(base, refs);
         boolean inputSelectionPending = !selection.rootTableSelected() && refs.isEmpty();
         Set<String> sourceIds = inputSources(selection);
         if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES) {
@@ -521,9 +522,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             }
             return result;
         }
-        if (preserveMandatory && countSelectedTables(selection.tables()) > MAX_AUTO_TABLES) {
-            throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
-        }
+        if (preserveMandatory) requireTableBudget(selection);
         List<SourceSchemaInventory> discovered = discoverSchemas(sourceIds);
         long tableCount = discovered.stream().mapToLong(source -> source.schema().tables().size()).sum();
         long selectedTableCount = countSelectedTables(selection.tables());
@@ -897,6 +896,17 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             throw missing;
         }
     }
+    private static void requireTableBudget(SelectedInputScope selection) {
+        if (countSelectedTables(selection.tables()) > MAX_AUTO_TABLES)
+            throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+    }
+
+    private static SelectedInputScope selectedInputScope(PipelineDraft draft, List<Reference> refs) {
+        var selection = selectedInputScope(draft);
+        for (var ref : refs) addSelectedInput(ref.sourceId(), ref.table(), selection.sourceIds(), selection.tables());
+        return selection;
+    }
+
     private static SelectedInputScope selectedInputScope(PipelineDraft draft) {
         Set<String> sourceIds = new LinkedHashSet<>();
         Map<String, Set<String>> tables = new LinkedHashMap<>();

@@ -182,6 +182,117 @@ class ConversationContractTest {
         assertThat(fixture.parts).hasSize(1);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void completedTurnSettlementCountsTheSignedProposalRewriteDelta(boolean grow) {
+        var fixture = new QuotaFixture();
+        var dependencies = java.util.stream.IntStream.range(0, 1000).mapToObj(i -> "table-" + i + "x".repeat(240))
+                .collect(java.util.stream.Collectors.toSet());
+        var selections = List.of(new Reference("sales", "orders"));
+        var large = new Proposal("large", "t", "1", 4, 1, fixture.basis, dependencies, selections);
+        var small = new Proposal("small", "t", "1", 4, 1, fixture.basis, Set.of(), List.of());
+        var beforePath = fixture.path.result(grow ? small : large, false);
+        var afterPath = fixture.path.result(grow ? large : small, false);
+        var question = new Question("Design", "digest", null, "1", beforePath, 2, null, List.of(), null, null);
+        var original = new Turn("t", 1, "first", access.encode(question));
+        fixture.turns.put("first", original);
+        when(fixture.db.turn("c", "t")).thenAnswer(call -> Optional.of(fixture.turns.get("first")));
+        var run = new Run(fixture.basis, "running", 4, dependencies, "proposal", null, 120);
+        fixture.attempts.put("t/1", new Attempt("t", "1", ConversationTurns.deadline(), access.encode(run)));
+        long previous = 123_456 + ConversationTurns.bytes(original.data());
+        fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                afterPath, new Generation("t", "1", "running"), dependencies, previous)));
+        fixture.used = previous + ConversationTurns.ALLOWANCE;
+        fixture.limit = fixture.used;
+        fixture.active = 1;
+        fixture.header = fixture.scoped.write(db -> ConversationTurns.terminate(fixture.scoped, db, fixture.header,
+                fixture.scoped.head(fixture.header), "completed", null));
+        var rewritten = fixture.turns.get("first");
+        long turnDelta = ConversationTurns.bytes(rewritten.data()) - ConversationTurns.bytes(original.data());
+        assertThat(Math.abs(turnDelta)).isGreaterThan(240_000);
+        assertThat(turnDelta > 0).isEqualTo(grow);
+        long retainedAttempt = run.bytes() + ConversationTurns.bytes(fixture.attempts.get("t/1").data())
+                + ConversationTurns.bytes(fixture.parts.getLast().data());
+        assertThat(fixture.used).isEqualTo(previous + retainedAttempt + turnDelta).isLessThanOrEqualTo(fixture.limit);
+        assertThat(fixture.scoped.head(fixture.header).bytes()).isEqualTo(fixture.used);
+        assertThat(fixture.active).isZero();
+        assertThat(fixture.scoped.question(rewritten).path().proposal()).isEqualTo(grow ? large : small);
+    }
+
+    @Test void retrySelectionGrowthAtTheDigitBoundaryIsChargedOnlyOnce() {
+        var fixture = new QuotaFixture();
+        var question = new Question("Design", "digest", null, "9", fixture.path, 2, null, List.of(), null, null);
+        fixture.turns.put("first", new Turn("t", 1, "first", access.encode(question)));
+        when(fixture.db.turn("c", "t")).thenAnswer(call -> Optional.of(fixture.turns.get("first")));
+        fixture.attempts.put("t/9", new Attempt("t", "9", 0, access.encode(
+                new Run(fixture.basis, "failed", 2, Set.of(), null, null, 80))));
+        fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                fixture.path, new Generation("t", "9", "failed"), Set.of(), 1000)));
+        fixture.used = 1000;
+        var request = new ConversationTurns.Action("retry-ten", "9", 2);
+        var turns = new ConversationTurns(fixture.scoped);
+        assertThat(turns.action("c", "t", request, true).result().attemptId()).isEqualTo("10");
+        assertThat(fixture.scoped.question(fixture.turns.get("first")).selected()).isEqualTo("10");
+        String receipt = fixture.receipts.get("retry-ten");
+        assertThat(fixture.used).isEqualTo(1000 + ConversationTurns.ALLOWANCE + 1
+                + AiConversationStore.receiptBytes("retry-ten", receipt));
+        assertThat(fixture.scoped.head(fixture.header).bytes()).isEqualTo(1000 + 1 + ConversationTurns.bytes(receipt));
+        long charged = fixture.used;
+        assertThat(turns.action("c", "t", request, true).dispatch()).isFalse();
+        assertThat(fixture.used).isEqualTo(charged);
+    }
+
+    @Test void oversizedProposalTurnRewriteFailsWithoutStrandingTheWorkerOrLosingPriorUsage() throws Exception {
+        var fixture = new QuotaFixture();
+        var tables = java.util.stream.IntStream.range(0, 2300).mapToObj(i -> "table" + i + "x".repeat(245))
+                .collect(java.util.stream.Collectors.toSet());
+        var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", tables));
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
+        when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(dependencies);
+        var draft = mock(PipelineDraft.class);
+        when(draft.revision()).thenReturn(1L);
+        when(draft.publishedDraftRevision()).thenReturn(null);
+        when(fixture.drafts.find("orders-sync")).thenReturn(Optional.of(draft));
+        var question = new Question("Design", "digest", null, "1", fixture.path, 2, null, List.of(), null, null);
+        var original = new Turn("t", 1, "first", access.encode(question));
+        fixture.turns.put("first", original);
+        when(fixture.db.turn("c", "t")).thenAnswer(call -> Optional.of(fixture.turns.get("first")));
+        long previous = 123_456 + ConversationTurns.bytes(original.data());
+        fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                fixture.path, new Generation("t", "1", "accepted"), Set.of(), previous)));
+        fixture.attempts.put("t/1", new Attempt("t", "1", ConversationTurns.deadline(), access.encode(
+                new Run(fixture.basis, "accepted", 0, Set.of(), null, null, 0))));
+        fixture.used = previous + ConversationTurns.ALLOWANCE;
+        fixture.limit = fixture.used;
+        fixture.active = 1;
+        var ended = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            fixture.header = call.getArgument(0);
+            if (!fixture.scoped.head(fixture.header).generation().active()) ended.countDown();
+            return null;
+        }).when(fixture.db).update(any(), anyLong());
+        var called = new java.util.concurrent.atomic.AtomicInteger();
+        ConversationAssistant.Generator generator = (base, history, text, context, locale, guard, events) -> {
+            called.incrementAndGet();
+            events.accept(Map.of("type", "data-proposal", "data", Map.of("baseRevision", 1)));
+            events.accept(Map.of("type", "finish"));
+        };
+        new ConversationWorker(fixture.scoped, new ConversationTurns.Accepted("c", "t", "1", "accepted", 2)).launch(generator);
+        assertThat(ended.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(called).hasValue(1);
+        assertThat(fixture.scoped.head(fixture.header).generation().state()).isEqualTo("failed");
+        assertThat(fixture.active).isZero();
+        assertThat(fixture.turns.get("first")).isEqualTo(original);
+        assertThat(fixture.parts).noneSatisfy(part -> assertThat(access.fields(part.data())).containsEntry("type", "data-proposal"));
+        assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "failed")
+                .containsEntry("code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
+        var failed = fixture.scoped.run(fixture.attempts.get("t/1"));
+        long retained = failed.bytes() + ConversationTurns.bytes(fixture.attempts.get("t/1").data())
+                + ConversationTurns.bytes(fixture.parts.getLast().data());
+        assertThat(fixture.used).isEqualTo(previous + retained).isLessThanOrEqualTo(fixture.limit);
+        assertThat(fixture.scoped.head(fixture.header).bytes()).isEqualTo(fixture.used);
+    }
+
     @Test void oversizedWorkerMetadataFailsWithoutCallingTheProviderOrStrandingTheAttempt() throws Exception {
         var fixture = new QuotaFixture();
         var tables = java.util.stream.IntStream.range(0, 4000).mapToObj(i -> "table" + i + "x".repeat(245))
@@ -217,6 +328,38 @@ class ConversationContractTest {
                 .containsEntry("code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
         assertThat(fixture.used).isBetween(1L, 2000L);
         verifyNoInteractions(generator);
+    }
+
+    @Test void correctingAnInvalidCandidateAddsInputsWithoutDiscardingCompanions() {
+        var orders = new Reference("src", "orders");
+        var customers = new Reference("src", "customers");
+        var feedback = new ConversationClarification(Map.of(), List.of(), List.of(orders));
+        assertThat(feedback.scope(List.of(customers))).containsExactlyInAnyOrder(orders, customers);
+        assertThat(feedback.scope(List.of(orders, customers))).containsExactlyInAnyOrder(orders, customers);
+    }
+
+    @Test void acceptedReferenceReplayNeedsAuthorizationButNotSchemaDiscovery() {
+        var f = new QuotaFixture();
+        when(f.assistant.dependencyVisibility()).thenReturn(ignored -> true);
+        var draft = mock(PipelineDraft.class);
+        when(draft.revision()).thenReturn(1L);
+        when(draft.publishedDraftRevision()).thenReturn(null);
+        when(f.drafts.find("orders-sync")).thenReturn(Optional.of(draft));
+        var refs = List.of(new Reference("src", "orders"));
+        var request = new ConversationTurns.Submit("design", 2, "main", "pipeline-assist", 1,
+                f.basis.tag(), "Design orders", null, null, null, null, null, refs);
+        var turns = new ConversationTurns(f.scoped);
+        var first = turns.accept("c", request);
+        assertThat(first.dispatch()).isTrue();
+        doThrow(ConversationState.missing()).when(f.assistant).checkReferences(draft, refs);
+        var replay = turns.accept("c", request);
+        assertThat(replay.result()).isEqualTo(first.result());
+        assertThat(replay.dispatch()).isFalse();
+        verify(f.assistant, times(1)).checkReferences(draft, refs);
+        when(f.assistant.dependencyVisibility()).thenReturn(ignored -> false);
+        assertThatThrownBy(() -> turns.accept("c", request)).isInstanceOfSatisfying(TapstateException.class,
+                e -> assertThat(e.code()).isEqualTo(ControlError.AI_CONVERSATION_NOT_FOUND));
+        assertThat(f.turns).hasSize(1);
     }
 
     private final class QuotaFixture {
@@ -280,6 +423,8 @@ class ConversationContractTest {
                     .when(db).save(eq("c"), any(Attempt.class));
             doAnswer(call -> { Turn t = call.getArgument(1); turns.put(t.clientKey(), t); return null; })
                     .when(db).append(eq("c"), any(Turn.class));
+            doAnswer(call -> { Turn t = call.getArgument(1); turns.put(t.clientKey(), t); return null; })
+                    .when(db).select(eq("c"), any(Turn.class));
             doAnswer(call -> { parts.add(call.getArgument(1)); return null; }).when(db).append(eq("c"), any(Part.class));
             doAnswer(call -> {
                 String key = call.getArgument(1);

@@ -258,6 +258,78 @@ class BuilderCloudConversationIT {
         throw new AssertionError("Conversation stream did not finish");
     }
 
+    @Test
+    void revocationDuringReviewedSaveCannotApplyOrRecordAReceipt() throws Exception {
+        var proposal = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean();
+        io.tapstate.control.core.AiProviderClient provider = new io.tapstate.control.core.AiProviderClient() {
+            public void check(io.tapstate.control.core.AiProviderSettings settings) { }
+            public java.util.Optional<Map<String, Object>> propose(io.tapstate.control.core.AiProviderSettings settings,
+                    java.util.List<Map<String, String>> messages, Map<String, Object> context,
+                    java.util.function.Consumer<String> output) { return java.util.Optional.of(proposal.get()); }
+            public java.util.Optional<Map<String, Object>> proposeBudgeted(io.tapstate.control.core.AiProviderSettings settings,
+                    java.util.List<java.util.List<Map<String, String>>> history, String text,
+                    Map<String, Object> context, io.tapstate.control.core.AiProviderClient.Output output) {
+                return java.util.Optional.of(proposal.get());
+            }
+        };
+        try (var storage = PreparedNativeStore.createCloud(); var runtime = new AtlasRuntime(storage);
+                var server = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(), provider);
+                var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
+                        new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null,
+                                java.time.Duration.ofSeconds(5)), storage.clusterId());
+                var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
+                        java.time.Duration.ofSeconds(5), "review-revocation-models");
+                var http = java.net.http.HttpClient.newHttpClient()) {
+            var author = runtime.control(server, true);
+            var device = cloudDevice(runtime, server);
+            proposal.set(seedDraft(configuration.artifacts(), cache.schemas(
+                    configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {}), author));
+            var original = conversationGet(author, "/api/pipelines/blank_auto/draft");
+            author.sourceRequest("PUT", "/api/ai-provider-settings", Map.of("providerId", "openai-compatible",
+                    "model", "e2e-model", "apiKey", TEST_KEY), null, 204);
+            var head = conversationPost(author, "/api/pipelines/blank_auto/ai/conversations", Map.of(
+                    "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID()), 201);
+            String path = "/api/pipelines/blank_auto/ai/conversations/" + head.get("id");
+            var accepted = conversationPost(author, path + "/turns", conversationInput(head, "Select orders."), 202);
+            device.sourceRequest("GET", path + "/turns/" + accepted.get("turnId") + "/attempts/"
+                    + accepted.get("attemptId") + "/events", null, null, 200);
+            head = conversationGet(device, path);
+            var mutation = io.tapstate.control.restapi.BuilderFixtureWizard.candidate(original, proposal.get());
+            String proposalId = (String) ((Map<?, ?>) head.get("proposal")).get("id");
+            var proof = conversationPost(author, path + "/proposals/" + proposalId + ":review", Map.of(
+                    "draft", mutation, "draftETag", head.get("draftETag"), "expectedVersion", head.get("version")), 200);
+            try (var observation = runtime.observeManagedAuthorization(server, thread -> {
+                boolean validating = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                        frame.getClassName().equals("io.tapstate.control.core.ConversationReview")
+                                && frame.getMethodName().equals("validate")));
+                if (validating && armed.compareAndSet(true, false)) {
+                    entered.countDown();
+                    try { if (!release.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("save not released"); }
+                    catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw new AssertionError(ex); }
+                }
+            }, (thread, snapshot) -> {})) {
+                String action = UUID.randomUUID().toString();
+                armed.set(true);
+                var saving = http.sendAsync(java.net.http.HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines/blank_auto/draft"))
+                        .timeout(java.time.Duration.ofSeconds(25)).header("Cookie", author.credential())
+                        .header("Origin", server.baseUrl().toString()).header("Content-Type", "application/json")
+                        .header("If-Match", (String) proof.get("draftETag")).header("X-AI-Review", (String) proof.get("reviewToken"))
+                        .header("X-AI-Action-Key", action).PUT(java.net.http.HttpRequest.BodyPublishers.ofString(JsonWriter.write(mutation))).build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString());
+                assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).as("save reached proposal revalidation").isTrue();
+                author.sourceRequest("POST", "/auth/logout", null, null, 204);
+                release.countDown();
+                assertThat(saving.get(15, java.util.concurrent.TimeUnit.SECONDS).statusCode()).isEqualTo(401);
+                assertThat(conversationGet(device, "/api/pipelines/blank_auto/draft")).isEqualTo(original);
+                assertThat(((Map<?, ?>) conversationGet(device, path).get("proposal")).get("status")).isEqualTo("pending");
+                device.sourceRequest("GET", path + "/actions/" + action, null, null, 404);
+            }
+        } finally { release.countDown(); }
+    }
+
     private static ControlPlane cloudDevice(AtlasRuntime runtime, ServerHandle server) {
         var device = new ControlPlane(server.baseUrl());
         device.exchangeCloudCode(runtime.issueExchangeCode(server));

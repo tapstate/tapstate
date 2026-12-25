@@ -127,6 +127,22 @@ final class BuilderIntegrationFixture implements AutoCloseable {
         control.discoverSchema("alternate", "mysql", settings);
     }
 
+    List<String> addUndiscoveredInputTables() {
+        var tables = java.util.stream.IntStream.range(0, 40).mapToObj(i -> "unused_" + i).toList();
+        var config = Map.of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
+                "database", "alternate", "username", mysql.getUsername(), "password", mysql.getPassword());
+        control.apply(Map.of("undiscovered.tap.yml", """
+                version: tapstate/v1
+                kind: source
+                id: undiscovered
+                connector: mysql
+                mode: cdc
+                tables: %s
+                config: %s
+                """.formatted(JsonWriter.write(tables), JsonWriter.write(config))));
+        return tables;
+    }
+
     void addOtherInputs() throws Exception {
         var config = Map.of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
                 "database", "alternate", "username", mysql.getUsername(), "password", mysql.getPassword());

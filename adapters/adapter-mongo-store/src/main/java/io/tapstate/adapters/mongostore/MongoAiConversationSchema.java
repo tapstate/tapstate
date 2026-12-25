@@ -17,7 +17,7 @@ final class MongoAiConversationSchema {
     static final String FIELD = "builderConversations";
     private static final String READY = "READY";
     private static final String PREPARING = "PREPARING";
-    private static final List<SystemCollections> TABLES = List.of(
+    static final List<SystemCollections> TABLES = List.of(
             SystemCollections.AI_PIPELINE_BINDINGS, SystemCollections.AI_CONVERSATIONS,
             SystemCollections.AI_TURNS, SystemCollections.AI_ATTEMPTS, SystemCollections.AI_PARTS,
             SystemCollections.AI_ACTIONS, SystemCollections.AI_USAGE_LIMITS);
