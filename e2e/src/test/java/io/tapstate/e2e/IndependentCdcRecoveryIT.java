@@ -464,6 +464,7 @@ class IndependentCdcRecoveryIT {
                         return active(lines) && lines.contains("OWNER " + directOwner(root))
                                 && Long.parseLong(lines.getFirst().split(" ")[1]) < 3;
                     }), () -> streamText(fixture));
+            streams.assertActive();
             assertThat(Await.answered("the restarted Direct execution's first observation", TIMEOUT,
                     () -> control.errorCount(ROOT_PIPELINE))).isZero();
         } finally {
