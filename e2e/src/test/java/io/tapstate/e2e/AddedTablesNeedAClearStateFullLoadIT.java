@@ -291,6 +291,64 @@ class AddedTablesNeedAClearStateFullLoadIT {
     }
 
     @Test
+    void retainedDirectFallbackSurvivesAnUnrelatedSourceDescriptionEdit() throws Exception {
+        Path orders = Files.createDirectory(temporary.resolve("orders"));
+        Path customers = Files.createDirectory(temporary.resolve("customers"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(orders.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        FileEndpoints.replaceTable(customers.resolve(CUSTOMERS + ".csv"), "id,priority\n1,peer\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (var storage = PreparedNativeStore.create();
+                var documents = new NativeSrsDocuments(storage);
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+            String peer = "customer_source";
+            var files = snapshotTwoSourceResources(orders, customers, peer, target, true);
+            files.compute(PIPELINE + ".tap.yml", (id, yaml) -> yaml.replace("snapshot_only", "snapshot_and_cdc"));
+            control.apply(files);
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", orders.toString()));
+            control.discoverSchema(peer, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", customers.toString()));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.RUNNING);
+            awaitPriority(control, target, CUSTOMERS, "1", "peer");
+            awaitPriority(control, target, ORDERS, "1", "initial");
+            CdcRecoveryFixture.change(orders, 1, ORDERS, "1", "initial", "shared");
+            awaitPriority(control, target, ORDERS, "1", "shared");
+            Await.until("shared ACK", BOUND, () -> hasCdcAck(state(documents, true, 1)),
+                    () -> String.valueOf(state(documents, true, 1)));
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(control, PipelineState.PAUSED);
+            String file = SOURCE + ".tap.yml";
+            control.apply(Map.of(file, files.get(file) + "srs: {enabled: false}\n"));
+            CdcRecoveryFixture.change(orders, 2, ORDERS, "1", "shared", "direct");
+            control.lifecycle(PIPELINE, LifecycleVerb.RESUME);
+            awaitState(control, PipelineState.RUNNING);
+            awaitPriority(control, target, ORDERS, "1", "direct");
+            Await.until("direct ACK", BOUND, () -> hasCdcAck(state(documents, false, 1)),
+                    () -> String.valueOf(state(documents, false, 1)));
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(control, PipelineState.PAUSED);
+            var paused = state(documents, false, 1);
+            var original = intent(storage);
+            var previous = control.contentHash(peer);
+            String peerFile = peer + ".tap.yml";
+            control.apply(Map.of(peerFile, files.get(peerFile) + "metadata: {description: updated}\n"));
+            assertThat(control.contentHash(peer)).isNotEqualTo(previous);
+            assertThat(intent(storage)).isEqualTo(original);
+            CdcRecoveryFixture.change(orders, 3, ORDERS, "1", "direct", "queued");
+            var response = postLifecycle(server, control, LifecycleVerb.RESUME);
+            assertThat(response.statusCode()).as("resume retained fallback: %s", response.body()).isEqualTo(200);
+            awaitState(control, PipelineState.RUNNING);
+            awaitPriority(control, target, ORDERS, "1", "queued");
+            assertThat(intent(storage).scope()).isEqualTo(original.scope());
+            assertThat(state(documents, false, 1).key()).isEqualTo(paused.key());
+        }
+    }
+
+    @Test
     void racingSourceEdit() throws Exception {
         for (boolean shared : List.of(true, false)) {
             Path scenario = Files.createDirectory(temporary.resolve(shared ? "shared" : "direct"));

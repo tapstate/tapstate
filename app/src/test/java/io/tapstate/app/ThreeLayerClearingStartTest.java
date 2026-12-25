@@ -591,6 +591,9 @@ class ThreeLayerClearingStartTest {
         var store = new ThreeLayerStorePort(configuration, bound, ignored -> {
             throw new AssertionError("A retained resume must not prepare a new generation");
         }).desired();
+        var retained = PipelinePreparationInputs.of(scope, pipeline, Map.of("input", source), Map.of("input", Set.of("orders")));
+        when(cache.resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any()))
+                .thenAnswer(call -> call.<java.util.function.UnaryOperator<PipelinePreparationInputs>>getArgument(1).apply(retained));
         when(configuration.commitRetainedResume(eq(scope), eq(7L), eq(running), any(), eq(false),
                 eq(PipelineIntentStore.RunAnalytics.NONE), any())).thenReturn(true);
         var stale = new DesiredState("pipeline", PipelineState.RUNNING, "e".repeat(64), false);
@@ -604,12 +607,11 @@ class ThreeLayerClearingStartTest {
         assertThat(store.commitRetainedTransition(running, original)).isTrue();
         assertThat(store.commitRetainedTransition(reassembled, original)).isTrue();
         var order = inOrder(cache, configuration);
-        order.verify(cache).verifyRetainedTableSelection(eq(scope),
-                argThat(inputs -> inputs.selectedTables().equals(Map.of("input", Set.of("orders", "customers")))),
-                eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
-        order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(running), any(), eq(false),
-                eq(PipelineIntentStore.RunAnalytics.NONE), any());
-        order.verify(cache).verifyRetainedTableSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
+        order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
+        order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(running),
+                argThat(admitted -> admitted.inputs().selectedTables().equals(Map.of("input", Set.of("orders", "customers")))),
+                eq(false), eq(PipelineIntentStore.RunAnalytics.NONE), any());
+        order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
         order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(reassembled), any(), eq(true),
                 eq(PipelineIntentStore.RunAnalytics.NONE), any());
     }

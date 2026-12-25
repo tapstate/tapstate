@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -1243,8 +1244,16 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.PipelinePreparationInputs expected, io.tapstate.core.model.ReadMode expectedMode,
             boolean requireUnchangedSources, Runnable requireActive) {
-        pipelineAccess(scope, null, requireActive).transaction(session -> {
+        resolveAndVerifyRetainedSelection(scope, ignored -> expected, expectedMode, requireUnchangedSources, requireActive);
+    }
+
+    /** Resolve effective routes against the same retained claim used for the selection check. */
+    public PipelinePreparationInputs resolveAndVerifyRetainedSelection(PipelineIntentScope scope,
+            java.util.function.UnaryOperator<PipelinePreparationInputs> resolve, io.tapstate.core.model.ReadMode expectedMode,
+            boolean requireUnchangedSources, Runnable requireActive) {
+        return pipelineAccess(scope, null, requireActive).transaction(session -> {
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
+            var expected = resolve.apply(retained);
             MongoCachePipelinePreparations.verifyTableSelection(
                     scope, expected, retained, expectedMode, requireUnchangedSources);
             // The configuration transaction commits RUNNING only after this retained CACHE check.
@@ -1253,7 +1262,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 MongoCachePipelinePreparations.verifyCaptureOrder(scope, expected, retained, expectedMode,
                         MongoSnapshotStateStore.order(session, database, scope));
             }
-            return null;
+            return expected;
         });
     }
 

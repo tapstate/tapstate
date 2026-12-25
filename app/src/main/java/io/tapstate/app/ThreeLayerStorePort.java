@@ -916,10 +916,11 @@ final class ThreeLayerStorePort implements StorePort {
             var sources = new LinkedHashMap<String, io.tapstate.core.model.SourceResource>();
             for (String id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
             var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), startSchemas());
-            var inputs = models.preparationInputs(scope, pipeline, expanded, sources);
-            if (!desired.revision().equals(inputs.pipelineHash())) throw refused();
-            bound.cache().verifyRetainedTableSelection(scope, inputs, io.tapstate.core.model.ReadMode.effective(pipeline),
-                    false, ThreeLayerStorePort.this::active);
+            if (!desired.revision().equals(io.tapstate.core.model.canonical.CanonicalHash.of(pipeline))) throw refused();
+            var inputs = bound.cache().resolveAndVerifyRetainedSelection(scope,
+                    retained -> models.withDirectOverrides(RetainedSourceRoutes.directOverrides(pipeline, expanded, sources, retained))
+                            .preparationInputs(scope, pipeline, expanded, sources),
+                    io.tapstate.core.model.ReadMode.effective(pipeline), false, ThreeLayerStorePort.this::active);
             var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> new TapstateException(
                     io.tapstate.control.core.SourceError.VERSION_CONFLICT, Map.of("id", id), null));
             return configuration.commitRetainedResume(scope, revision, desired, admitted, explicitStart, analytics,
