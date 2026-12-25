@@ -23,6 +23,8 @@ import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.connection.TableInfo;
+import io.tapstate.core.logging.PipelineAttribution;
+import org.slf4j.MDC;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -315,7 +317,8 @@ public class CsvConnector implements TapConnector {
                 .supportTimestampToStreamOffset((context, startTime) -> {
                     Path holds = configuredDirectory(context, HOLD);
                     if (holds != null) {
-                        waitWhileHeld(holds.resolve("offset"), holds.resolve("held-offset-" + ProcessHandle.current().pid()));
+                        waitWhileHeld(holds.resolve("offset"), holds.resolve(
+                                witnessPrefix(holds) + "held-offset-" + ProcessHandle.current().pid()));
                     }
                     return highWaterMarks(context, tableNames(context));
                 })
@@ -1285,13 +1288,27 @@ public class CsvConnector implements TapConnector {
         }
         long pid = ProcessHandle.current().pid();
         String ledgerType = phase.equals("offsets") ? "offsets" : "reads";
-        Path ledger = Path.of(String.valueOf(configured)).resolve(ledgerType + "-" + pid + ".tsv");
+        Path directory = Path.of(String.valueOf(configured));
+        Path ledger = directory.resolve(witnessPrefix(directory) + ledgerType + "-" + pid + ".tsv");
         String line = pid + "\t" + phase + "\t" + table + "\t" + value + System.lineSeparator();
         try {
             Files.createDirectories(ledger.getParent());
             try (FileOutputStream out = new FileOutputStream(ledger.toFile(), true)) {
                 out.write(line.getBytes(StandardCharsets.UTF_8));
             }
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    // A process can host both a Pipeline reader and an independent Source log. Preserve both
+    // observations, and never let an unattributed callback disappear from the test.
+    private static String witnessPrefix(Path directory) {
+        var pipeline = directory.resolve("witness-pipeline");
+        if (!Files.exists(pipeline)) return "";
+        try {
+            var reader = Objects.requireNonNull(MDC.get(PipelineAttribution.MDC_KEY), "missing reader attribution");
+            return Files.readString(pipeline).equals(reader) ? "" : "other-";
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
