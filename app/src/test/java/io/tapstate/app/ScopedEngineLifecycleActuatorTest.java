@@ -6,9 +6,11 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.LifecycleError;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.engine.EngineError;
@@ -412,6 +414,7 @@ class ScopedEngineLifecycleActuatorTest {
 
         var result = converger.convergeScoped(pass.intent(), state, actor, recovery, ignored -> {}, () -> true);
         assertThat(result.status()).isEqualTo(io.tapstate.runtime.scheduler.ConvergeStatus.SUPERSEDED);
+        verify(state, never()).fail(anyString(), anyLong(), any(), any());
         verify(state, never()).compareAndSwap(anyString(), anyLong(), any(), any());
         verify(queue, never()).result(any(), any(), anyBoolean(), any(), any());
         verify(ownership).beginExecution(eq(SCOPE), any());
@@ -427,6 +430,45 @@ class ScopedEngineLifecycleActuatorTest {
                     assertThat(failure.args()).containsEntry("check", "recovery")
                             .containsEntry("subject", "capture-preparation");
                 });
+        verify(queue).result(pass.intent(), claim(2), false, LifecycleError.START_BLOCKED.code(),
+                new ClusterProperties().getWorkloadClaimTtl());
+        verify(ownership).beginExecution(eq(SCOPE), any());
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void aCurrentReaderTimeoutCommitsTheBlockedCaptureDiagnosticWithTheFailedCheckpoint() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var actor = recoveryWaitingForReader(queue, false);
+        var store = spy(new InMemoryStateStore());
+        store.create("p", StateJson.of(PipelineState.RUNNING), Instant.EPOCH);
+        var checkpoint = store.read("p").orElseThrow();
+        when(views.pipelineStates(SCOPE)).thenReturn(store);
+        when(views.pipelineStates(eq(SCOPE), eq(claim(2)), any())).thenReturn(store);
+        var committed = new ArrayList<ObservationFailure>();
+        pass.metricState().observeCheckpoints((written, failure) -> {
+            assertThat(store.read("p")).contains(written);
+            committed.add(failure);
+        }, ignored -> {});
+        var recovery = mock(RebuildAdmission.class);
+        when(recovery.durable()).thenReturn(true);
+        when(recovery.orphan("p", checkpoint)).thenReturn(RebuildAdmission.Orphan.REBUILD);
+        var converger = new io.tapstate.runtime.scheduler.PipelineConverger(mock(DesiredStore.class),
+                pass.state(), actor, Clock.systemUTC());
+
+        var result = converger.convergeScoped(pass.intent(), pass.state(), actor, recovery, ignored -> {},
+                () -> true, false, fact -> PipelineFailures.of("p", fact.cause(), fact.diagnostic(), fact.publicFailure()));
+
+        assertThat(result.status()).isEqualTo(io.tapstate.runtime.scheduler.ConvergeStatus.FAILED);
+        var failed = store.read("p").orElseThrow();
+        assertThat(result.checkpoint()).contains(failed);
+        assertThat(failed.epoch()).isEqualTo(checkpoint.epoch() + 1);
+        assertThat(StateJson.parse(failed.stateJson())).isEqualTo(PipelineState.FAILED);
+        assertThat(committed).singleElement().satisfies(failure -> {
+            assertThat(failure.code()).isEqualTo(LifecycleError.START_BLOCKED.code());
+            assertThat(failure.params()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "pipeline", "p", "count", "1", "check", "recovery", "subject", "capture-preparation"));
+            verify(store).fail(eq("p"), eq(checkpoint.epoch()), any(), eq(failure));
+        });
         verify(queue).result(pass.intent(), claim(2), false, LifecycleError.START_BLOCKED.code(),
                 new ClusterProperties().getWorkloadClaimTtl());
         verify(ownership).beginExecution(eq(SCOPE), any());
