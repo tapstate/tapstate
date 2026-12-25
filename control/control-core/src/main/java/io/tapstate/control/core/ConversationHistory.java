@@ -1,6 +1,5 @@
-package io.tapstate.control.restapi;
+package io.tapstate.control.core;
 
-import io.tapstate.control.core.ConversationState;
 import io.tapstate.spi.store.AiConversationStore;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -11,11 +10,11 @@ import java.util.Map;
 import java.util.Set;
 
 import static io.tapstate.control.core.ConversationState.*;
-import static io.tapstate.control.restapi.ConversationAccess.*;
+import static io.tapstate.control.core.ConversationAccess.*;
 import static io.tapstate.spi.store.AiConversationStore.*;
 
 /** Scoped management operations. Reads do not acknowledge, re-run or select anything. */
-final class ConversationHistory {
+public final class ConversationHistory {
     private final ConversationAccess access;
     private Set<String> visibleSources;
 
@@ -24,20 +23,20 @@ final class ConversationHistory {
         return visibleSources.containsAll(dependencies);
     }
 
-    ConversationHistory(ConversationAccess access) { this.access = access; }
+    public ConversationHistory(ConversationAccess access) { this.access = access; }
 
     ConversationHistory(ConversationAccess access, Set<String> visibleSources) {
         this.access = access;
         this.visibleSources = visibleSources;
     }
 
-    record Create(String createKey, String title) {}
+    public record Create(String createKey, String title) {}
     record Position(long activity, String id) {}
     record Previous(String tip, String branch, long before) {}
     record Offset(long seq, long through, String state) {}
-    record Frames(List<Map<String,Object>> parts, long throughSeq, String resumeAfter, String state, String nextCursor) {}
+    public record Frames(List<Map<String,Object>> parts, long throughSeq, String resumeAfter, String state, String nextCursor) {}
 
-    Object create(Create input) {
+    public Object create(Create input) {
         String key = key(input.createKey());
         int sep = key.indexOf(':');
         if (sep != 13 || !key.substring(0, sep).matches("[0-9]+") || key.length() < 30) throw invalid();
@@ -47,7 +46,7 @@ final class ConversationHistory {
         Head initial = Head.empty(input.title(), digest);
         access.guard().run();
         String code = access.digest(key);
-        var result = access.store().create(access.scope(), access.guard(), db -> {
+        var result = access.create(db -> {
             requireWizard(db);
             var old = db.created(code).orElse(null);
             if (old != null) {
@@ -61,7 +60,7 @@ final class ConversationHistory {
         return detail(result);
     }
 
-    Object rename(String id, long expected, String title) {
+    public Object rename(String id, long expected, String title) {
         access.write(db -> {
             Header h = access.header(db, id);
             version(h, expected);
@@ -70,7 +69,7 @@ final class ConversationHistory {
         return detail(id);
     }
 
-    void delete(String id, long expected) {
+    public void delete(String id, long expected) {
         access.write(db -> {
             Header h = db.deletionTarget(id).orElseThrow(ConversationState::missing);
             if (h.data() == null) return null;
@@ -85,7 +84,7 @@ final class ConversationHistory {
         });
     }
 
-    Object list(int limit, String cursor) {
+    public Object list(int limit, String cursor) {
         if (limit < 1 || limit > 50) throw invalid();
         visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
@@ -109,7 +108,7 @@ final class ConversationHistory {
         });
     }
 
-    Object detail(String id) {
+    public Object detail(String id) {
         visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
             Header h = access.header(db, id);
@@ -124,7 +123,7 @@ final class ConversationHistory {
         result.put("version", h.version());
         result.put("activity", Instant.ofEpochMilli(h.activity()).toString());
         result.put("scope", Map.of("pipelineId", db.draft().pipelineId(), "epoch", db.epoch()));
-        result.put("draftETag", DraftEntityTag.format(db.draft()));
+        result.put("draftETag", DraftVersionTag.format(db.draft()));
         result.put("draftRevision", db.draft().revision());
         result.put("branchId", head.path().branch());
         boolean title = visible(head.titleDependencies());
@@ -161,7 +160,7 @@ final class ConversationHistory {
         return List.copyOf(result);
     }
 
-    Object messages(String id, String branch, String before, int limit) {
+    public Object messages(String id, String branch, String before, int limit) {
         if (limit < 1 || limit > 50) throw invalid();
         visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
@@ -261,7 +260,7 @@ final class ConversationHistory {
         return result;
     }
 
-    Frames snapshot(String id, String turn, String attempt, String cursor, String after) {
+    public Frames snapshot(String id, String turn, String attempt, String cursor, String after) {
         visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
             access.header(db, id);
@@ -273,7 +272,7 @@ final class ConversationHistory {
         });
     }
 
-    String eventId(String turn, String attempt, long seq) { return turn + "." + attempt + "." + seq; }
+    public String eventId(String turn, String attempt, long seq) { return turn + "." + attempt + "." + seq; }
 
     private Frames frames(Read db, String id, String turn, String attempt, Run run, String cursor, String after, List<Part> preload) {
         String purpose = "snapshot/" + id + "/" + turn + "/" + attempt;

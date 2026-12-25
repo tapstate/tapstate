@@ -1,8 +1,5 @@
-package io.tapstate.control.restapi;
+package io.tapstate.control.core;
 
-import io.tapstate.control.core.AiProviderService;
-import io.tapstate.control.core.ControlError;
-import io.tapstate.control.core.ConversationState;
 import io.tapstate.spi.store.AiConversationStore.Read;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -11,10 +8,10 @@ import java.util.Map;
 import java.util.Set;
 
 import static io.tapstate.control.core.ConversationState.*;
-import static io.tapstate.control.restapi.AssistantWizardJson.*;
+import static io.tapstate.control.core.ConversationCodec.object;
 
 /** Reconstructs the visible question from the selected attempt. No browser-supplied history or tool frames. */
-record ConversationClarification(Map<String,Object> context, List<Reference> choices, List<Reference> companions) {
+public record ConversationClarification(Map<String,Object> context, List<Reference> choices, List<Reference> companions) {
     static ConversationClarification read(ConversationAccess a, Read db, String id, String turn,
                                           Set<String> visible, Set<String> dependencies) {
         var original = a.question(db.turn(id, turn).orElseThrow(ConversationState::missing));
@@ -52,12 +49,16 @@ record ConversationClarification(Map<String,Object> context, List<Reference> cho
         return new ConversationClarification(Map.copyOf(fields), refs(feedback.get("choices")), refs(feedback.get("companionTables")));
     }
 
+    private static String text(Object value) { return value instanceof String s ? s : ""; }
+
     private static List<Reference> refs(Object raw) {
-        return list(raw).stream().map(AssistantWizardJson::object)
+        if (raw == null) return List.of();
+        if (!(raw instanceof List<?> values)) throw invalid();
+        return values.stream().map(ConversationCodec::object)
                 .map(item -> new Reference(text(item.get("sourceId")), text(item.get("table")))).toList();
     }
 
-    static List<Reference> inventory(Map<String,Object> clarification, List<Reference> selected) {
+    public static List<Reference> inventory(Map<String,Object> clarification, List<Reference> selected) {
         var available = new LinkedHashSet<>(selected);
         available.addAll(refs(clarification.get("unresolvedTables")));
         var choices = refs(clarification.get("choices"));

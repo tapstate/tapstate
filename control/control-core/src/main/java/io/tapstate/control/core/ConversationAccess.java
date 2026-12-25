@@ -1,17 +1,10 @@
-package io.tapstate.control.restapi;
+package io.tapstate.control.core;
 
-import io.tapstate.control.core.AiProviderService;
-import io.tapstate.control.core.ControlError;
-import io.tapstate.control.core.CredentialType;
-import io.tapstate.control.core.Operation;
-import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.AiConversationStore;
+import io.tapstate.spi.store.AiConversationStore.Scope;
 import io.tapstate.spi.store.PipelineDraft;
-import jakarta.servlet.http.HttpServletRequest;
-import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.SerializationFeature;
 
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -26,28 +19,56 @@ import static io.tapstate.control.core.ConversationState.*;
 import static io.tapstate.spi.store.AiConversationStore.*;
 
 /** Authorization, canonicalization and codec shared by one request and its explicitly captured worker. */
-record ConversationAccess(AiConversationStore store, Scope scope, String actor, PipelineDraftService drafts,
-                          PipelineAssistantController assistant, ObjectMapper json, Locale locale, Runnable guard) {
-    static Optional<ConversationAccess> resolve(String id, HttpServletRequest request, PipelineDraftService drafts,
-            AiProviderController providers, PipelineAssistantController assistant, ObjectMapper json) {
-        var principal = AuthenticatedCaller.principal();
-        if (principal.credentialType() == CredentialType.MACHINE_TOKEN || drafts == null) return Optional.empty();
-        var store = drafts.conversations().orElse(null);
-        if (store == null) return Optional.empty();
-        var workspace = providers.workspace(request);
-        var original = AuthenticatedCaller.requestGuard();
-        Runnable active = principal.credentialType() == CredentialType.CLOUD_SESSION
-                ? () -> { original.run(); workspace.requireActive().run(); } : original;
-        active.run();
-        String account = principal.credentialType() == CredentialType.CLOUD_SESSION
-                ? principal.subject() : store.localAccount(principal.subject()).orElse(null);
-        if (account == null) return Optional.empty();
-        var context = new Scope(workspace.owner(), principal.credentialType().name() + "/" + account, id);
-        return Optional.of(new ConversationAccess(store, context, principal.subject(), drafts,
-                assistant, json, ApiExceptionHandler.localeFor(request), active));
+public final class ConversationAccess {
+    private final AiConversationStore store;
+    private final Scope scope;
+    private final String actor;
+    private final PipelineDraftService drafts;
+    private final ConversationAssistant assistant;
+    private final ConversationCodec json;
+    private final Locale locale;
+    private final Runnable guard;
+
+    ConversationAccess(AiConversationStore store, Scope scope, String actor, PipelineDraftService drafts,
+                       ConversationAssistant assistant, ConversationCodec json, Locale locale, Runnable guard) {
+        this.store = store;
+        this.scope = scope;
+        this.actor = actor;
+        this.drafts = drafts;
+        this.assistant = assistant;
+        this.json = json;
+        this.locale = locale;
+        this.guard = guard;
     }
 
-    <T> T audit(Operation operation, Supplier<T> action) {
+    Scope scope() { return scope; }
+    public String actor() { return actor; }
+    PipelineDraftService drafts() { return drafts; }
+    ConversationAssistant assistant() { return assistant; }
+    ConversationCodec json() { return json; }
+    Locale locale() { return locale; }
+    public Runnable guard() { return guard; }
+
+    <T> T create(Function<Write,T> action) { return store.create(scope, guard, action); }
+
+
+    public static Optional<ConversationAccess> open(String pipeline, String workspace, String subject,
+            CredentialType type, PipelineDraftService drafts, ConversationAssistant assistant,
+            ConversationCodec codec, Locale locale, Runnable active) {
+        var store = drafts.conversations().orElse(null);
+        if (store == null || type == CredentialType.MACHINE_TOKEN) return Optional.empty();
+        active.run();
+        String account = type == CredentialType.CLOUD_SESSION ? subject : store.localAccount(subject).orElse(null);
+        if (account == null) return Optional.empty();
+        var scope = new Scope(workspace, type.name() + "/" + account, pipeline);
+        return Optional.of(new ConversationAccess(store, scope, subject, drafts, assistant, codec, locale, active));
+    }
+
+    public boolean available() {
+        return store.read(scope, db -> db.draft() != null && db.draft().mode() == PipelineDraft.Mode.WIZARD);
+    }
+
+    public <T> T audit(Operation operation, Supplier<T> action) {
         return drafts.auditedConversation(operation, actor, scope.pipelineId(), action);
     }
     <T> T read(Function<Read,T> action) {
@@ -71,15 +92,14 @@ record ConversationAccess(AiConversationStore store, Scope scope, String actor, 
     }
     PipelineDraft current(String tag) {
         var draft = drafts.find(scope.pipelineId()).orElseThrow(ConversationAccess::absent);
-        if (!DraftEntityTag.format(draft).equals(tag)) throw changed();
+        if (!DraftVersionTag.format(draft).equals(tag)) throw changed();
         return draft;
     }
     static TapstateException absent() { return missing(); }
     static String uuid() { return UUID.randomUUID().toString(); }
-    String encode(Object data) { return json.writeValueAsString(data); }
+    public String encode(Object data) { return json.writeValueAsString(data); }
     String digest(Object data) {
-        return CanonicalHash.ofText(json.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
-                .writeValueAsString(data));
+        return CanonicalHash.ofText(json.canonical(data));
     }
     String cursor(Read db, String purpose, Object value) {
         return db.seal("cursor/" + purpose, (System.currentTimeMillis() + 3_600_000) + "/" + encode(value));
@@ -92,7 +112,7 @@ record ConversationAccess(AiConversationStore store, Scope scope, String actor, 
             if (split < 1 || Long.parseLong(decoded.substring(0, split)) < System.currentTimeMillis()) throw invalid();
             return json.readValue(decoded.substring(split + 1), type);
         }
-        catch (TapstateException | IllegalArgumentException | tools.jackson.core.JacksonException ex) {
+        catch (TapstateException | IllegalArgumentException ex) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", "invalid conversation cursor"), ex);
         }
     }
@@ -104,7 +124,7 @@ record ConversationAccess(AiConversationStore store, Scope scope, String actor, 
         return run(db.attempt(id, turn, attempt).orElseThrow(ConversationAccess::absent));
     }
     Basis basis(Read db, Path path) {
-        return new Basis(DraftEntityTag.format(db.draft()), digest(java.util.List.of(path.historyFloor(), path.requirements())));
+        return new Basis(DraftVersionTag.format(db.draft()), digest(java.util.List.of(path.historyFloor(), path.requirements())));
     }
     java.util.Map<Ref, Run> runs(Read db, java.util.List<Ref> refs) {
         var runs = new java.util.HashMap<Ref, Run>();

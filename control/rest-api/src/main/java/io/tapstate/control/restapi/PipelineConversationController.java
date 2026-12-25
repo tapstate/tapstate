@@ -5,7 +5,12 @@ import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.control.core.Scope;
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.control.core.ConversationAccess;
+import io.tapstate.control.core.ConversationHistory;
+import io.tapstate.control.core.ConversationReview;
+import io.tapstate.control.core.ConversationTurns;
+import io.tapstate.control.core.ConversationWorker;
+import io.tapstate.control.core.CredentialType;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
@@ -45,7 +50,15 @@ final class PipelineConversationController {
     }
 
     private Optional<ConversationAccess> resolve(String id, HttpServletRequest request) {
-        return ConversationAccess.resolve(id, request, drafts.getIfAvailable(), providers, assistant, json);
+        var principal = AuthenticatedCaller.principal();
+        var service = drafts.getIfAvailable();
+        if (principal.credentialType() == CredentialType.MACHINE_TOKEN || service == null) return Optional.empty();
+        var workspace = providers.workspace(request);
+        var original = AuthenticatedCaller.requestGuard();
+        Runnable active = principal.credentialType() == CredentialType.CLOUD_SESSION
+                ? () -> { original.run(); workspace.requireActive().run(); } : original;
+        return ConversationAccess.open(id, workspace.owner(), principal.subject(), principal.credentialType(),
+                service, assistant, new ConversationJson(json), ApiExceptionHandler.localeFor(request), active);
     }
 
     ConversationAccess access(String id, HttpServletRequest request) {
@@ -60,8 +73,7 @@ final class PipelineConversationController {
     @GetMapping(ROOT + "/capabilities")
     ResponseEntity<Object> capabilities(@PathVariable("id") String id, HttpServletRequest request) {
         var a = resolve(id, request);
-        boolean enabled = a.isPresent() && a.get().store().read(a.get().scope(),
-                db -> db.draft() != null && db.draft().mode() == PipelineDraft.Mode.WIZARD);
+        boolean enabled = a.map(ConversationAccess::available).orElse(false);
         return result(200, Map.of("persistentConversations", enabled, "protectedApply",
                 enabled && AuthenticatedCaller.permits(Scope.WRITE), "scope", Map.of("pipelineId", id)));
     }
@@ -140,7 +152,11 @@ final class PipelineConversationController {
                                             HttpServletRequest request) {
         if (admission.dispatch()) {
             var worker = new ConversationWorker(a, admission.result());
-            try { worker.launch(assistant.captureRoute(request)); }
+            try {
+                var route = assistant.captureRoute(request);
+                worker.launch((draft, history, text, context, locale, guard, events) ->
+                        assistant.generateTurn(draft, route, history, text, context, locale, guard, events));
+            }
             catch (TapstateException ex) { worker.fail(ex.code()); }
         }
         return result("accepted".equals(admission.result().state()) ? 202 : 200, admission.result());

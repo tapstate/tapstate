@@ -1,7 +1,5 @@
-package io.tapstate.control.restapi;
+package io.tapstate.control.core;
 
-import io.tapstate.control.core.AssistantStructureInput;
-import io.tapstate.control.core.ConversationState;
 import io.tapstate.core.common.TapstateErrorCode;
 
 import java.nio.charset.StandardCharsets;
@@ -10,22 +8,22 @@ import java.util.Map;
 import java.util.Set;
 
 import static io.tapstate.control.core.ConversationState.*;
-import static io.tapstate.control.restapi.ConversationAccess.*;
+import static io.tapstate.control.core.ConversationAccess.*;
 import static io.tapstate.spi.store.AiConversationStore.*;
 
 /** Admission and explicit user actions. Dispatch is separate and only follows a committed admission. */
-final class ConversationTurns {
+public final class ConversationTurns {
     static final long LEASE_MS = 90_000;
     static final long ALLOWANCE = 1024 * 1024;
     private final ConversationAccess access;
 
-    ConversationTurns(ConversationAccess access) { this.access = access; }
+    public ConversationTurns(ConversationAccess access) { this.access = access; }
 
-    record Decision(String type, String sourceTurnId, String attemptId, String requirementId) {}
-    record Submit(String clientTurnId, long expectedVersion, String branchId, String capability, long revision,
+    public record Decision(String type, String sourceTurnId, String attemptId, String requirementId) {}
+    public record Submit(String clientTurnId, long expectedVersion, String branchId, String capability, long revision,
                   String draftETag, String text, String parentTurnId, String editedTurnId, String inputFormat,
                   String replyToTurnId, Decision decision, List<Reference> references) {
-        Submit {
+        public Submit {
             if (references == null) references = List.of();
             if (references.size() > 40 || references.stream().anyMatch(java.util.Objects::isNull)
                     || references.stream().distinct().count() != references.size()
@@ -34,10 +32,14 @@ final class ConversationTurns {
                     + references.stream().mapToInt(Reference::length).sum() > 24_000)) throw invalid();
         }
     }
-    record Action(String actionKey, String expectedAttempt, long expectedVersion) {}
-    record Accepted(String conversationId, String turnId, String attemptId, String state, long version) {}
-    record Admission(Accepted result, boolean dispatch) {}
+    public record Action(String actionKey, String expectedAttempt, long expectedVersion) {}
+    public record Accepted(String conversationId, String turnId, String attemptId, String state, long version) {}
+    public record Admission(Accepted result, boolean dispatch) {}
     record Receipt(String digest, Accepted result) {}
+
+    // Keep field paths such as items[] usable while refusing pasted sample arrays in prose.
+    private static final java.util.regex.Pattern EMBEDDED_ARRAY = java.util.regex.Pattern.compile(
+            "\\[\\s*(?:[\"\\[\\d-]|true\\b|false\\b|null\\b)");
 
     private static String text(Submit input) {
         var value = input.text();
@@ -47,13 +49,14 @@ final class ConversationTurns {
         }
         if (value == null || value.isBlank() || value.length() > 24_000) throw invalid();
         if (input.inputFormat() != null && !Set.of("text", "json").contains(input.inputFormat())) throw invalid();
-        if ("json".equals(input.inputFormat()) || value.indexOf('{') >= 0 || value.stripLeading().startsWith("["))
+        if ("json".equals(input.inputFormat()) || value.indexOf('{') >= 0 || value.stripLeading().startsWith("[")
+                || EMBEDDED_ARRAY.matcher(value).find())
             return AssistantStructureInput.normalize(value);
         if (sensitive(value)) throw invalid();
         return value;
     }
 
-    Admission accept(String id, Submit input) {
+    public Admission accept(String id, Submit input) {
         String clientKey = key(input.clientTurnId());
         String message = text(input);
         String digest = access.digest(input);
@@ -74,7 +77,7 @@ final class ConversationTurns {
             Head head = access.head(h);
             idle(head);
             if (!head.path().branch().equals(input.branchId()) || db.draft().revision() != input.revision()
-                    || !DraftEntityTag.format(db.draft()).equals(input.draftETag())) throw changed();
+                    || !DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
             String turn = uuid();
             var parent = parent(db, id, input, head);
             var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
@@ -157,7 +160,7 @@ final class ConversationTurns {
 
     static long deadline() { return System.currentTimeMillis() + LEASE_MS; }
 
-    Admission action(String id, String turn, Action input, boolean retry) {
+    public Admission action(String id, String turn, Action input, boolean retry) {
         String key = key(input.actionKey());
         String digest = access.digest(List.of(turn, retry, input));
         var visible = access.assistant().visibleSources();

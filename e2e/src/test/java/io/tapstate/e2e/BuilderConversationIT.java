@@ -42,7 +42,8 @@ class BuilderConversationIT {
             var sibling = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
                     "title", "Second conversation"), 201);
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
-            for (String mixed : List.of("Use {\"name\":\"private-sample\"}", "[{\"id\":42}]")) {
+            int beforeInvalid = fixture.provider().calls();
+            for (String mixed : List.of("Use {\"name\":\"private-sample\"}", "[{\"id\":42}]", "Use numbers [10086, 20000]")) {
                 var unsafe = submit(first, mixed);
                 for (var explicit : List.of(false, true)) {
                     if (explicit) unsafe.put("inputFormat", "text");
@@ -51,6 +52,7 @@ class BuilderConversationIT {
                 }
             }
             assertThat(get(device, path)).containsEntry("version", first.get("version"));
+            assertThat(fixture.provider().calls()).isEqualTo(beforeInvalid);
             assertThat(fixture.provider().requests()).noneMatch(r -> r.contains("private-sample"));
             var input = submit(first, "Build an order document with customer and line items.");
             fixture.provider().reset();
@@ -181,6 +183,18 @@ class BuilderConversationIT {
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
 
         fixture.addSecondCustomerSource();
+        var additional = submit(get(device, path), "Check the other customer source before applying.");
+        additional.put("references", List.of(Map.of("sourceId", "alternate", "table", "customers")));
+        provider.answerNext("Both sources are available.");
+        var added = post(device, path + "/turns", additional, 202);
+        assertThat(author.sourceRequest("GET", attempt(path, added) + "/events", null, null, 200).body())
+                .contains("completed").doesNotContain("failed");
+        var deltas = ((List<?>) get(device, attempt(path, added)).get("parts")).stream()
+                .map(BuilderConversationIT::object).filter(frame -> "text-delta".equals(frame.get("type")))
+                .map(frame -> (String) frame.get("delta")).collect(java.util.stream.Collectors.joining());
+        assertThat(deltas).isEqualTo("Both sources are available.");
+        assertThat(provider.requests().getLast()).contains("workingWizard", "alternate", "orders_src");
+        assertThat(author.pipelineDraft(pipeline)).hasValue(original);
         provider.reset();
         var blank = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
         String other = collection + "/" + blank.get("id");
@@ -218,6 +232,7 @@ class BuilderConversationIT {
                 "assistantQuestion", "Keep only customer name and phone.", "Use the selected customer table.",
                 "Build an order with customer and line items.");
         selection.put("clientTurnId", key());
+        selection.put("expectedVersion", get(device, other).get("version"));
         device.sourceRequest("POST", other + "/turns", selection, null, 412);
         assertThat(provider.calls()).isEqualTo(4);
         var refinement = post(device, other + "/turns", submit(get(device, other), "Keep both line items."), 202);
@@ -349,6 +364,13 @@ class BuilderConversationIT {
         assertThat(get(device, attempt(path, unsafe)).toString()).doesNotContain("private-output-canary");
         assertThat(get(author, path + "/messages").toString()).doesNotContain("private-output-canary");
         assertThat(provider.calls()).isEqualTo(baseline + 7);
+        provider.answerNext("safe ".repeat(240) + "https://user:private-uri-canary", "@host");
+        var leaking = post(device, path + "/turns", submit(get(device, path), "Inspect the link."), 202);
+        String target = attempt(path, leaking);
+        assertThat(author.sourceRequest("GET", target + "/events", null, null, 200).body())
+                .contains("failed").doesNotContain("private-uri-canary");
+        assertThat(get(device, target).toString()).doesNotContain("private-uri-canary");
+        assertThat(get(author, path + "/messages").toString()).doesNotContain("private-uri-canary");
     }
 
     private static Map<String,Object> answer(BuilderIntegrationFixture fixture, String path, String text) {

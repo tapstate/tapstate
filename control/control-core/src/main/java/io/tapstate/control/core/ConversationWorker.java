@@ -1,8 +1,5 @@
-package io.tapstate.control.restapi;
+package io.tapstate.control.core;
 
-import io.tapstate.control.core.AiProviderService;
-import io.tapstate.control.core.ControlError;
-import io.tapstate.control.core.ConversationState;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.PipelineDraft;
 
@@ -16,11 +13,11 @@ import java.util.Set;
 import java.util.concurrent.Semaphore;
 
 import static io.tapstate.control.core.ConversationState.*;
-import static io.tapstate.control.restapi.ConversationAccess.*;
+import static io.tapstate.control.core.ConversationAccess.*;
 import static io.tapstate.spi.store.AiConversationStore.*;
 
 /** One committed attempt, independent of the subscriber's socket. Never retries a provider call. */
-final class ConversationWorker {
+public final class ConversationWorker {
     private static final Semaphore CAPACITY = new Semaphore(4);
     private final ConversationAccess a;
     private final ConversationTurns.Accepted accepted;
@@ -34,11 +31,22 @@ final class ConversationWorker {
     static final class TextBoundary {
         private final StringBuilder visible = new StringBuilder();
 
-        void check(String delta) {
+        private int published;
+
+        String accept(String delta, boolean end) {
             if (delta.length() > ConversationTurns.ALLOWANCE - visible.length())
                 throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
             visible.append(delta);
             if (sensitive(visible.toString())) throw invalid();
+            // A split URI can expose the password before the terminating @ arrives.
+            // Publish only complete tokens until the provider closes this text.
+            int limit = visible.length();
+            if (!end) {
+                while (limit > published && !Character.isWhitespace(visible.charAt(limit - 1))) limit--;
+            }
+            String safe = visible.substring(published, limit);
+            published = limit;
+            return safe;
         }
     }
     private long lastFlush;
@@ -47,32 +55,35 @@ final class ConversationWorker {
     private record Inputs(Question question, long sequence, Basis basis, List<Map<String,Object>> requirements,
                           Map<String,Object> candidate, Map<String,Object> clarification, List<Reference> scope, Set<String> dependencies) {}
 
-    ConversationWorker(ConversationAccess access, ConversationTurns.Accepted accepted) {
+    public ConversationWorker(ConversationAccess access, ConversationTurns.Accepted accepted) {
         this.a = access;
         this.accepted = accepted;
         this.id = accepted.conversationId();
     }
 
-    void launch(AiProviderController.Route route) {
+    public void launch(ConversationAssistant.Generator generator) {
         if (!CAPACITY.tryAcquire()) {
             fail(ControlError.AI_OVERLOADED);
             return;
         }
         Thread.startVirtualThread(() -> {
-            try { execute(route); }
+            try { execute(generator); }
             catch (TapstateException ex) { fail(ex.code()); }
             catch (RuntimeException ex) { fail(ControlError.AI_PROVIDER_FAILED); }
             finally { CAPACITY.release(); }
         });
     }
 
-    void fail(io.tapstate.core.common.TapstateErrorCode error) {
+    public void fail(io.tapstate.core.common.TapstateErrorCode error) {
         // The original authority may already be gone. Only the fenced reaper can then close the lease.
         try {
             a.write(db -> {
                 var h = a.header(db, id);
                 var head = a.head(h);
-                if (same(head)) ConversationTurns.terminate(a, db, h, head, "failed", error);
+                if (!same(head)) return null;
+                var attempt = db.attempt(id, accepted.turnId(), accepted.attemptId()).orElse(null);
+                if (attempt != null && attempt.leaseUntil() > System.currentTimeMillis())
+                    ConversationTurns.terminate(a, db, h, head, "failed", error);
                 return null;
             });
         } catch (TapstateException unavailable) {
@@ -118,7 +129,7 @@ final class ConversationWorker {
         return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification, scope, Set.copyOf(dependencies));
     }
 
-    private void execute(AiProviderController.Route route) {
+    private void execute(ConversationAssistant.Generator generator) {
         var visible = a.assistant().visibleSources();
         Inputs input = a.read(db -> inputs(db, visible));
         PipelineDraft draft = a.current(input.basis().tag());
@@ -158,11 +169,11 @@ final class ConversationWorker {
             return;
         }
         requireActive();
-        a.assistant().generateTurn(draft, route, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
+        generator.generate(draft, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
     }
 
     private void appendStage(Write db, Attempt attempt, Run run, String state) {
-        String data = a.encode(PipelineAssistantController.progress("sources", state));
+        String data = a.encode(ConversationAssistant.progress("sources", state));
         long sequence = run.through() + 1;
         db.append(id, new Part(attempt.turn(), attempt.id(), sequence, data));
         var updated = new Run(run.basis(), run.state(), sequence, run.dependencies(), run.outcome(), null,
@@ -231,10 +242,9 @@ final class ConversationWorker {
             pending.append(event.get("delta"));
             if (pending.length() < 1024 && System.nanoTime() - lastFlush < 250_000_000L) return;
         }
-        if (!pending.isEmpty()) {
-            String text = pending.toString();
-            boundary.check(text);
-            writePart(Map.of("type","text-delta","delta",text));
+        if (!pending.isEmpty() || "text-end".equals(type)) {
+            String text = boundary.accept(pending.toString(), "text-end".equals(type));
+            if (!text.isEmpty()) writePart(Map.of("type","text-delta","delta",text));
             pending.setLength(0);
             lastFlush = System.nanoTime();
         }
@@ -248,9 +258,9 @@ final class ConversationWorker {
     }
 
     private String intent(Map<String,Object> data) {
-        Object changes = AssistantWizardJson.object(data.get("diff")).get("changes");
+        Object changes = ConversationCodec.object(data.get("diff")).get("changes");
         if (!(changes instanceof List<?> entries) || entries.isEmpty()) return null;
-        var paths = entries.stream().map(AssistantWizardJson::object).map(m -> m.get("path")).toList();
+        var paths = entries.stream().map(ConversationCodec::object).map(m -> m.get("path")).toList();
         String key = paths.contains("wizard.related") ? "relationships" :
                 paths.contains("wizard.transforms") ? "fields" : "model";
         try {
@@ -285,11 +295,11 @@ final class ConversationWorker {
             String type = (String) data.get("type");
             if ("data-proposal".equals(type)) {
                 var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
-                        ((Number)AssistantWizardJson.object(data.get("data")).get("baseRevision")).longValue(),
+                        ((Number)ConversationCodec.object(data.get("data")).get("baseRevision")).longValue(),
                         run.basis(), sources, selections);
                 data.put("proposalId", proposal.id());
                 head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
-                var named = head.nameIntent(intent(AssistantWizardJson.object(data.get("data"))));
+                var named = head.nameIntent(intent(ConversationCodec.object(data.get("data"))));
                 if (named != head) {
                     data.put("titleChanged", true);
                     data.put("version", h.version() + 1);

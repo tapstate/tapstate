@@ -30,7 +30,7 @@ public final class ConversationState {
                        Proposal proposal, String clarification, long historyFloor) {
         public static Path empty() { return new Path("main", null, 0, List.of(), null, null, 0); }
         public Path advance(String id, String branchId, String replyTo) {
-            if (replyTo != null && !replyTo.equals(clarification)) throw conflict();
+            if (replyTo != null && !replyTo.equals(clarification)) throw changed();
             return new Path(branchId, id, depth + 1, requirements, proposal,
                     replyTo == null ? clarification : null, historyFloor);
         }

@@ -1,0 +1,30 @@
+package io.tapstate.control.core;
+
+import io.tapstate.control.core.ConversationState.Reference;
+import io.tapstate.spi.store.PipelineDraft;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/** Scoped Builder capabilities used by the conversation service. */
+public interface ConversationAssistant {
+    void checkReferences(List<Reference> refs);
+    Set<String> visibleSources();
+    boolean dependenciesVisible(Set<String> ids);
+    Set<String> dependencies(Map<String,Object> context);
+    Map<String,Object> authorizedContext(PipelineDraft draft, List<Map<String,Object>> requirements,
+            Map<String,Object> clarification, Map<String,Object> candidate, List<Reference> refs);
+    Map<String,Object> validateAuthorized(PipelineDraft base, Map<String,Object> candidate,
+            Map<String,Object> context, Locale locale);
+
+    @FunctionalInterface
+    interface Generator {
+        void generate(PipelineDraft draft, List<List<Map<String,String>>> history, String text,
+                Map<String,Object> context, Locale locale, Runnable guard,
+                java.util.function.Consumer<Map<String,Object>> events);
+    }
+    static Map<String,Object> progress(String stage, String state) {
+        return Map.of("type", "data-progress", "data", Map.of("stage", stage, "state", state));
+    }
+}

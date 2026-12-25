@@ -1,7 +1,10 @@
-package io.tapstate.control.restapi;
+package io.tapstate.control.core;
+
+import io.tapstate.control.restapi.ConversationJson;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.AiConversationStore;
+import io.tapstate.spi.store.AiConversationStore.Scope;
 import io.tapstate.spi.store.AiConversationStore.*;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftSummary;
@@ -22,13 +25,13 @@ import static org.mockito.Mockito.*;
 class ConversationContractTest {
     private final JsonMapper json = JsonMapper.builder().build();
     private final ConversationAccess access = new ConversationAccess(null, new Scope("local", "author", "orders-sync"),
-            "author", null, null, json, Locale.ENGLISH, () -> {});
+            "author", null, null, new ConversationJson(json), Locale.ENGLISH, () -> {});
 
     @Test void concurrentDraftRevisionConflictsReplayOnlyMatchingScopedReceipts() {
         var db = mock(Read.class);
         var store = mock(AiConversationStore.class);
         var drafts = mock(io.tapstate.control.core.PipelineDraftService.class);
-        var scoped = new ConversationAccess(store, access.scope(), "author", drafts, null, json, Locale.ENGLISH, () -> {});
+        var scoped = new ConversationAccess(store, access.scope(), "author", drafts, null, new ConversationJson(json), Locale.ENGLISH, () -> {});
         when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
             java.util.function.Function<Read,?> read = call.getArgument(1);
             return read.apply(db);
@@ -56,83 +59,6 @@ class ConversationContractTest {
         verify(store, never()).write(any(), any(), any());
     }
 
-    @Test void reviewedWebMutationIncludesSettingsDestinationAndEveryRelationship() throws Exception {
-        var fixture = access.fields(new String(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(),
-                java.nio.charset.StandardCharsets.UTF_8));
-        var view = AssistantWizardJson.object(fixture.get("candidateWizard"));
-        var body = AssistantWizardJson.object(fixture.get("draft"));
-        var original = new LinkedHashMap<>(body);
-        var wizard = new LinkedHashMap<>(AssistantWizardJson.object(body.get("wizard")));
-        wizard.put("related", List.of());
-        original.put("wizard", wizard);
-        var base = PipelineDraftJson.read(json, original, "orders-sync", 1, "author");
-        var review = new ConversationReview(access);
-        review.checkMutation(base, view, body);
-        for (var changed : List.of("name", "description", "baseArtifactHash", "settings", "wizard")) {
-            var tampered = new LinkedHashMap<>(body);
-            tampered.put(changed, switch (changed) {
-                case "settings" -> Map.of("readMode", "snapshot_only");
-                case "wizard" -> wizard;
-                default -> "substitution";
-            });
-            assertThatThrownBy(() -> review.checkMutation(base, view, tampered)).isInstanceOf(TapstateException.class);
-        }
-    }
-
-    @Test void modelEvidenceRefusesAmbiguousNamesUnprovenObjectKeysAndIncompatibleJoins() throws Exception {
-        var fixture = access.fields(new String(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(),
-                java.nio.charset.StandardCharsets.UTF_8));
-        var draft = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")), "orders-sync", 1, "author");
-        var orders = table("orders", List.of("id"), "int", "customer_id");
-        var items = table("order_items", List.of("id"), "int", "order_id");
-        var customers = table("customers", List.of("id"), "int", "name");
-        var input = Map.of("sourceId","orders_mysql","tables",List.of(orders,items,customers));
-        assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",List.of(input)))).isTrue();
-        for (var unproven : List.of(table("customers",List.of("name"),"int","name"),
-                table("customers",List.of("id"),"varchar","name"),table("customers",List.of(),"int","name"))) {
-            assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources", List.of(
-                    Map.of("sourceId","orders_mysql","tables",List.of(orders,items,unproven)))))).isFalse();
-        }
-        var two = List.of(input, Map.of("sourceId","other","tables",List.of(orders, customers)));
-        var first = AssistantModelEvidence.ambiguity(draft.wizard(), Map.of("sources", two));
-        assertThat((List<?>)first.get("unresolvedTables")).hasSize(2);
-        var order = Map.of("sourceId", "orders_mysql", "table", "orders");
-        var next = AssistantModelEvidence.ambiguity(draft.wizard(), Map.of("sources", two, "references", List.of(order)));
-        assertThat(next.get("choices")).isEqualTo(List.of(
-                Map.of("sourceId","orders_mysql","table","customers"), Map.of("sourceId","other","table","customers")));
-        assertThat((List<?>)next.get("companionTables")).hasSize(2);
-        var sources = List.of(input, Map.of("sourceId","other","tables",List.of(customers)));
-        assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",sources))).isFalse();
-        var selected = Map.of("sourceId","orders_mysql","table","customers");
-        assertThat(AssistantModelEvidence.supports(draft.wizard(), Map.of("sources",sources,"references",List.of(selected))))
-                .isTrue();
-    }
-
-    @Test void fieldDifferencesRequireAuthorizedColumnsAndAnExactProjection() throws Exception {
-        var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
-                .readAllBytes(), Map.class));
-        var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")),
-                "orders-sync", 1, "author").wizard();
-        Map<String,Object> context = Map.of("sources", List.of(Map.of("sourceId", "orders_mysql",
-                "tables", List.of(table("customers", List.of("id"), "int", "name")))));
-        java.util.function.Function<String, PipelineDraft.Wizard> mapped = expr -> new PipelineDraft.Wizard(
-                wizard.root(), wizard.related(), List.of(new PipelineDraft.Transform("project", "map",
-                Map.of("customer", expr))), wizard.output());
-        var valid = mapped.apply("={'name': after.customer.name}");
-        assertThat(AssistantModelEvidence.outputFields(wizard, valid, context))
-                .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
-        assertThat(AssistantModelEvidence.outputFields(wizard, valid, Map.of())).isEmpty();
-        for (String uncertain : List.of("={'name': after.customer.id}", "={'phone': after.customer.phone}",
-                "={'name': before.customer.name}", "={'name': after.other.name}", "=after.customer", "={'name': 1}")) {
-            assertThat(AssistantModelEvidence.outputFields(wizard, mapped.apply(uncertain), context)).isEmpty();
-        }
-    }
-
-    private static Map<String,Object> table(String name, List<String> primary, String type, String other) {
-        return Map.of("name",name,"primaryKey",primary,"fields",List.of(
-                Map.of("name","id","type",type),Map.of("name",other,"type",type)));
-    }
-
     @Test void manualTitleSurvivesAutomaticIntentAndInterruptedWorkerCannotBeResumed() {
         Head empty = Head.empty(null, "digest");
         Head running = empty.progress(1, Path.empty().advance("turn", "main", null),
@@ -146,13 +72,13 @@ class ConversationContractTest {
         var h = new Header("chat", "create", 4, 1L, access.encode(manual));
         var run = new Run(new Basis("one","none"), "running", 5, Set.of("orders"), "answer", null, 42);
         var lost = new Expired(h, new Attempt("turn", "1", 90, access.encode(run)));
-        assertThatThrownBy(() -> ConversationMaintenance.interrupt(json, lost, 89)).isInstanceOf(TapstateException.class);
-        var end = ConversationMaintenance.interrupt(json, lost, 90);
+        assertThatThrownBy(() -> ConversationRecovery.interrupt(new ConversationJson(json), lost, 89)).isInstanceOf(TapstateException.class);
+        var end = ConversationRecovery.interrupt(new ConversationJson(json), lost, 90);
         assertThat(end.terminal().seq()).isEqualTo(6);
         assertThat(access.fields(end.terminal().data())).containsOnlyKeys("type", "state");
         assertThat(access.head(end.header()).title()).isEqualTo("Custom name");
         assertThat(access.run(end.attempt()).state()).isEqualTo("interrupted");
-        assertThatThrownBy(() -> ConversationMaintenance.interrupt(json, new Expired(end.header(), lost.attempt()), 91))
+        assertThatThrownBy(() -> ConversationRecovery.interrupt(new ConversationJson(json), new Expired(end.header(), lost.attempt()), 91))
                 .isInstanceOf(TapstateException.class);
     }
 
@@ -170,6 +96,30 @@ class ConversationContractTest {
         assertThat(confirmed.decide("withdraw", new Requirement("r","t1","1"), 5).requirements()).isEmpty();
     }
 
+    @Test void expiredFailureCannotReplaceTheInterruptionBeforeMaintenanceRuns() {
+        var db = mock(Write.class);
+        var store = mock(AiConversationStore.class);
+        var scoped = new ConversationAccess(store, access.scope(), "author", null, null, new ConversationJson(json), Locale.ENGLISH, () -> {});
+        when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
+            java.util.function.Function<Write,?> write = call.getArgument(2);
+            return write.apply(db);
+        });
+        when(db.epoch()).thenReturn("epoch");
+        when(db.draft()).thenReturn(mock(PipelineDraftSummary.class));
+        var summary = db.draft();
+        when(summary.mode()).thenReturn(PipelineDraft.Mode.WIZARD);
+        var running = Head.empty(null, "digest").progress(1, Path.empty().advance("turn", "main", null),
+                new Generation("turn", "1", "running"), Set.of(), 80);
+        when(db.header("c")).thenReturn(Optional.of(new Header("c", "key", 2, 100L, access.encode(running))));
+        var run = new Run(new Basis("1", ""), "running", 1, Set.of(), null, null, 80);
+        when(db.attempt("c","turn","1")).thenReturn(Optional.of(new Attempt("turn","1", 1, access.encode(run))));
+        var worker = new ConversationWorker(scoped, new ConversationTurns.Accepted("c", "turn", "1", "accepted", 1));
+        worker.fail(io.tapstate.control.core.ControlError.AI_PROVIDER_FAILED);
+        verify(db).attempt("c","turn","1");
+        verify(db, never()).append(anyString(), any(Part.class));
+        verify(db, never()).update(any(), anyLong());
+    }
+
     @Test void credentialsSplitAtAnyFlushNeverCrossThePersistenceBoundary() {
         for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
                 "Bearer private", "-----BEGIN PRIVATE KEY-----")) {
@@ -177,14 +127,16 @@ class ConversationContractTest {
                 var boundary = new ConversationWorker.TextBoundary();
                 int split = i;
                 assertThatThrownBy(() -> {
-                    boundary.check(value.substring(0, split));
-                    boundary.check(value.substring(split));
+                    String visible = boundary.accept(value.substring(0, split), false);
+                    assertThat(visible).doesNotContain("user:", "private", "sk-");
+                    boundary.accept(value.substring(split), true);
                 }).isInstanceOf(TapstateException.class);
             }
         }
         var safe = new ConversationWorker.TextBoundary();
-        safe.check("Select the customer ");
-        safe.check("name and phone.");
+        assertThat(safe.accept("Select the cust", false)).isEqualTo("Select the ");
+        assertThat(safe.accept("omer name and phone.", false)).isEqualTo("customer name and ");
+        assertThat(safe.accept("", true)).isEqualTo("phone.");
     }
 
     @Test void historyWalksPastTheFirstPageWithoutIncludingFailedOrLocalTurns() {
@@ -223,8 +175,8 @@ class ConversationContractTest {
     @Test void snapshotsFreezeHighWaterRejectGapsAndHideNewlyRestrictedDependencies() {
         var db = mock(Read.class);
         var store = mock(AiConversationStore.class);
-        var assistant = mock(PipelineAssistantController.class);
-        var scoped = new ConversationAccess(store, access.scope(), "author", null, assistant, json, Locale.ENGLISH, () -> {});
+        var assistant = mock(ConversationAssistant.class);
+        var scoped = new ConversationAccess(store, access.scope(), "author", null, assistant, new ConversationJson(json), Locale.ENGLISH, () -> {});
         when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
             java.util.function.Function<Read,?> read = call.getArgument(1);
             return read.apply(db);

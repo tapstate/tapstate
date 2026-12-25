@@ -68,7 +68,7 @@ public final class PipelineDraftService {
         return this;
     }
 
-    public java.util.Optional<io.tapstate.spi.store.AiConversationStore> conversations() {
+    java.util.Optional<io.tapstate.spi.store.AiConversationStore> conversations() {
         return store.conversations();
     }
 
@@ -210,13 +210,13 @@ public final class PipelineDraftService {
                 () -> saveOwned(pipelineId, expectedRevision, replacement, principal, settingsProvided));
     }
 
-    public <T> T auditedConversation(Operation operation, String principal, String id,
+    <T> T auditedConversation(Operation operation, String principal, String id,
                                      java.util.function.Supplier<T> action) {
         return audited(operation, principal, id, action);
     }
 
     /** Applies the same authoring checks as saveDraft, without leaving the caller's CONFIG transaction. */
-    public PipelineDraft saveReviewed(io.tapstate.spi.store.AiConversationStore.Write tx, PipelineDraft current,
+    PipelineDraft saveReviewed(io.tapstate.spi.store.AiConversationStore.Write tx, PipelineDraft current,
                                       PipelineDraft replacement, String principal, boolean settingsProvided) {
         if (!current.pipelineId().equals(replacement.pipelineId()) || current.mode() != replacement.mode()
                 || current.revision() != tx.draft().revision()

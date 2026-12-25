@@ -69,6 +69,10 @@ final class MongoAiConversationSchema {
 
     /** Only bootstrap and isolated maintenance enter here. Persist a cursor after each verified DDL. */
     static void prepare(MongoConnection connection, String cluster, String operation) {
+        StoreIo.run(() -> prepareInStore(connection, cluster, operation));
+    }
+
+    private static void prepareInStore(MongoConnection connection, String cluster, String operation) {
         var db = connection.database();
         var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(db);
         var selector = new Document("_id", "config");

@@ -87,6 +87,8 @@ final class MongoAiConversationStore implements AiConversationStore {
     private static TapstateException invalid() { return MongoAiConversationSchema.refused(); }
 
     void retire(ClientSession session, String pipeline) {
+        // Contend with the first binding insertion even when this snapshot has no binding yet.
+        ConfigurationVersion.advance(session, CONFIGURATION_VERSION.on(db), client);
         var table = AI_PIPELINE_BINDINGS.on(db);
         var row = table.findOneAndDelete(session, id(hash(cluster, pipeline)));
         if (row != null) {
@@ -122,16 +124,18 @@ final class MongoAiConversationStore implements AiConversationStore {
                     var row = bindings.find(session, binding).first();
                     if (row != null && (!Integer.valueOf(1).equals(row.get(FORMAT))
                             || !(row.get(EPOCH) instanceof String epoch) || epoch.isBlank())) throw invalid();
-                    if (write && draft != null && draft.mode() == PipelineDraft.Mode.WIZARD) {
-                        ConfigurationVersion.advance(session, CONFIGURATION_VERSION.on(db), client);
-                        if (!keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
-                        if (create && row == null) {
-                            row = new Document(binding).append(FORMAT, 1).append(EPOCH, UUID.randomUUID().toString());
-                            bindings.insertOne(session, row);
-                        }
+                    boolean insertBinding = write && create && row == null && draft != null && draft.mode() == PipelineDraft.Mode.WIZARD;
+                    if (insertBinding) row = new Document(binding).append(FORMAT, 1).append(EPOCH, UUID.randomUUID().toString());
+                    var snapshot = new Snapshot(session, scope, draft, row == null ? null : row.getString(EPOCH),
+                            key.providerSecrets(), write, () -> {
+                                ConfigurationVersion.advance(session, CONFIGURATION_VERSION.on(db), client);
+                                if (!keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
+                            });
+                    if (insertBinding) {
+                        snapshot.requireWrite();
+                        bindings.insertOne(session, row);
                     }
-                    var result = action.apply(new Snapshot(session, scope, draft, row == null ? null : row.getString(EPOCH),
-                            key.providerSecrets(), write));
+                    var result = action.apply(snapshot);
                     requireActive.run();
                     return result;
                 }, OPTIONS);
@@ -189,7 +193,7 @@ final class MongoAiConversationStore implements AiConversationStore {
 
     private Snapshot maintenance(ClientSession session, ProviderSecretCipher cipher, Document row) {
         return new Snapshot(session, null, row.getString(EPOCH), cipher, row.getString("workspace"),
-                row.getString("account"), null, row.getString(SCOPE), true);
+                row.getString("account"), null, row.getString(SCOPE), true, () -> {});
     }
 
     private final class Snapshot implements Write {
@@ -201,15 +205,17 @@ final class MongoAiConversationStore implements AiConversationStore {
         private final String account;
         private final String workspace;
         private final boolean writable;
+        private final Runnable prepareWrite;
+        private boolean writeStarted;
 
         Snapshot(ClientSession session, Scope actor, PipelineDraftSummary draft, String epoch,
-                 ProviderSecretCipher cipher, boolean write) {
+                 ProviderSecretCipher cipher, boolean write, Runnable prepareWrite) {
             this(session, draft, epoch, cipher, hash(cluster, actor.workspace()),
-                    hash(hash(cluster, actor.workspace()), actor.account()), actor.pipelineId(), null, write);
+                    hash(hash(cluster, actor.workspace()), actor.account()), actor.pipelineId(), null, write, prepareWrite);
         }
 
         Snapshot(ClientSession session, PipelineDraftSummary draft, String epoch, ProviderSecretCipher cipher,
-                 String workspace, String account, String pipeline, String scoped, boolean write) {
+                 String workspace, String account, String pipeline, String scoped, boolean write, Runnable prepareWrite) {
             this.session = session;
             this.draft = draft;
             this.epoch = epoch;
@@ -218,6 +224,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             this.account = account;
             this.scope = scoped == null ? hash(account, pipeline, epoch == null ? "" : epoch) : scoped;
             this.writable = write && epoch != null && (scoped != null || draft != null && draft.mode() == PipelineDraft.Mode.WIZARD);
+            this.prepareWrite = prepareWrite;
         }
 
         @Override public PipelineDraftSummary draft() { return draft; }
@@ -272,6 +279,10 @@ final class MongoAiConversationStore implements AiConversationStore {
         private MongoCollection<Document> table(SystemCollections name) { return name.on(db); }
         private void requireWrite() {
             if (!writable) throw invalid();
+            if (!writeStarted) {
+                prepareWrite.run();
+                writeStarted = true;
+            }
         }
         private String readPayload(Document d, String purpose) {
             if (!Integer.valueOf(1).equals(d.get(FORMAT)) || !scope.equals(d.get(SCOPE))) throw invalid();

@@ -817,6 +817,85 @@ class MongoConfigurationDraftStoreIT {
         return new MongoConnectionSettings(MONGO.getReplicaSetUrl(database.getName()), null, Duration.ofSeconds(5));
     }
     @Test
+    void firstConversationCreationCannotSurviveConcurrentDraftDeletionAndRecreation() {
+        withConfiguration((domain, database) -> {
+            var original = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
+            domain.drafts().create(original);
+            var readBinding = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var witness = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equals("find") && event.getCommand().getString("find").getValue()
+                            .equals(SystemCollections.AI_PIPELINE_BINDINGS.collectionName()) && first.compareAndSet(true, false)) {
+                        readBinding.countDown();
+                        try { assertThat(release.await(15, TimeUnit.SECONDS)).isTrue(); }
+                        catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new AssertionError(failure); }
+                    }
+                }
+            };
+            try (var observed = MongoClients.create(MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(witness).build());
+                    var worker = Executors.newSingleThreadExecutor()) {
+                var target = observed.getDatabase(database.getName());
+                var ciphers = SourceConfigCipherProvider.fixed(cipher(database));
+                var drafts = new MongoConfigurationDraftStore(observed, target, ciphers, new MongoConfigurationArtifactStore(observed, target, ciphers));
+                var admin = new MongoFirstAdminStore(observed, target, new MongoStorageBindingStore(observed, target, ciphers));
+                var history = new MongoAiConversationStore(observed, target, ciphers, "cluster-a", admin, drafts);
+                var scope = new AiConversationStore.Scope("local", "owner", "orders");
+                var creation = worker.submit(() -> history.create(scope, () -> {}, tx -> {
+                    if (tx.draft() != null) tx.create(new AiConversationStore.Header("old", "key", 1, 1, "old-history"));
+                    return true;
+                }));
+                try {
+                    assertThat(readBinding.await(15, TimeUnit.SECONDS)).isTrue();
+                    assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+                } finally { release.countDown(); }
+                assertThat(creation.get(15, TimeUnit.SECONDS)).isTrue();
+                assertThat(domain.drafts().create(original)).isEqualTo(PipelineDraftMutation.CREATED);
+                boolean hidden = history.read(scope, tx -> tx.header("old").isEmpty());
+                assertThat(hidden).isTrue();
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"create", "createIndexes"})
+    void deniedConversationPreparationDdlIsCodedAndRetainsItsCursor(String command) {
+        withConfiguration((domain, database) -> {
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var schema = schemas.find(new Document("_id", "config")).first();
+            var marker = schema.get(MongoAiConversationSchema.FIELD, Document.class);
+            marker.put("phase", "PREPARING"); marker.put("cursor", 0);
+            schemas.updateOne(new Document("_id", "config"), new Document("$set", new Document(MongoAiConversationSchema.FIELD, marker)));
+            var table = SystemCollections.AI_PIPELINE_BINDINGS.on(database);
+            if (command.equals("create")) table.drop(); else table.dropIndexes();
+            String process = "conversation-ddl-" + UUID.randomUUID();
+            var settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(database.getName()), null, Duration.ofSeconds(5), process);
+            try (var connection = MongoConnection.forConfiguration(settings); var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+                connection.verifyConnectivity();
+                var admin = client.getDatabase("admin");
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                        .append("data", new Document("failCommands", List.of(command)).append("errorCode", 13)
+                                .append("appName", MongoConnection.processTag(process))));
+                try {
+                    assertThatThrownBy(() -> MongoAiConversationSchema.prepare(connection, "cluster-a", marker.getString("operationId")))
+                            .isInstanceOfSatisfying(TapstateException.class, error -> {
+                                assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
+                                assertThat(error.args().get("detail")).asString().contains("code=13");
+                            });
+                    assertThat(schemas.find(new Document("_id", "config")).first().get(MongoAiConversationSchema.FIELD)).isEqualTo(marker);
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+                MongoAiConversationSchema.prepare(connection, "cluster-a", marker.getString("operationId"));
+                assertThat(schemas.find(new Document("_id", "config")).first().get(MongoAiConversationSchema.FIELD, Document.class))
+                        .containsEntry("phase", "READY").containsEntry("operationId", marker.getString("operationId"));
+            }
+        });
+    }
+
+    @Test
     void privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation() {
         withConfiguration((domain, database) -> {
             var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);

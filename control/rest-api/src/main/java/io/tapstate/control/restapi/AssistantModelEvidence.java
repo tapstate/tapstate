@@ -74,8 +74,11 @@ final class AssistantModelEvidence {
             var child = nodes.get(input.id());
             if (parent == null || relation.on().isEmpty()) return false;
             if (relation.orOn() != null && !relation.orOn().isEmpty()
-                    && !authoredFallback(saved, wizard, input)) return false;
+                    && !authoredBinding(saved, wizard, input)) return false;
             if (relation.shape().holdsRows()) {
+                // An explicit array key overrides the primary key during assembly.
+                if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey())
+                        && !authoredBinding(saved, wizard, input)) return false;
                 if (!child.key(relation.key()) || !parent.key(relation.on().stream()
                         .map(PipelineDraft.FieldPair::parentField).toList())) return false;
             } else if (!child.key(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
@@ -90,8 +93,8 @@ final class AssistantModelEvidence {
         return true;
     }
 
-    // Fallback order and both sides of its binding must already belong to the saved Wizard.
-    private static boolean authoredFallback(PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate,
+    // The relation and both sides of its binding must already belong to the saved Wizard.
+    private static boolean authoredBinding(PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate,
                                              PipelineDraft.Related input) {
         if (saved == null || saved.root() == null || !saved.related().contains(input)) return false;
         if (input.parentId().equals(candidate.root().id())) return saved.root().equals(candidate.root());

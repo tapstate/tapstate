@@ -51,7 +51,7 @@ import java.util.function.Predicate;
 
 /** Produces transient proposals only; existing draft CAS remains the sole Apply write. */
 @RestController
-class PipelineAssistantController {
+class PipelineAssistantController implements io.tapstate.control.core.ConversationAssistant {
     private static final String ERROR = "error";
     private static final String DATA_STATUS = "data-status";
     private static final String STATE = "state";
@@ -175,7 +175,7 @@ class PipelineAssistantController {
         return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, List.of());
     }
 
-    void checkReferences(List<Reference> refs) {
+    @Override public void checkReferences(List<Reference> refs) {
         if (refs.isEmpty()) return;
         var ids = refs.stream().map(Reference::sourceId).collect(java.util.stream.Collectors.toSet());
         if (!dependenciesVisible(ids)) throw ConversationState.missing();
@@ -185,12 +185,19 @@ class PipelineAssistantController {
         }
     }
 
-    Map<String, Object> authorizedContext(PipelineDraft base,
+    @Override public Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs) {
-        var inventory = ConversationClarification.inventory(necessaryClarification, refs);
+        var inventory = new LinkedHashSet<>(io.tapstate.control.core.ConversationClarification.inventory(necessaryClarification, refs));
+        // Only the authorized server-side proposal may extend discovery. Its tables are
+        // evidence for validation, not new user selections resolving ambiguous names.
+        if (!workingCandidate.isEmpty()) {
+            var working = AssistantWizardJson.wire(workingCandidate, wizard(base));
+            wireSelectedTables(working).forEach((source, tables) ->
+                    tables.forEach(table -> inventory.add(new Reference(source, table))));
+        }
         Map<String, Object> result = new LinkedHashMap<>(context(base, Map.of(),
-                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, inventory));
+                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, List.copyOf(inventory)));
         if (!inventory.isEmpty()) {
             var allowed = sourceTables(result);
             for (var ref : inventory) {
@@ -208,7 +215,7 @@ class PipelineAssistantController {
         return Map.copyOf(result);
     }
 
-    Set<String> dependencies(Map<String, Object> context) {
+    @Override public Set<String> dependencies(Map<String, Object> context) {
         Set<String> ids = new LinkedHashSet<>(sourceTables(context).keySet());
         for (var entry : AssistantWizardJson.list(context.get(AVAILABLE_SOURCES))) {
             String id = AssistantWizardJson.text(AssistantWizardJson.object(entry).get(SOURCE_ID));
@@ -220,17 +227,17 @@ class PipelineAssistantController {
         return Set.copyOf(ids);
     }
 
-    boolean dependenciesVisible(Set<String> ids) {
+    @Override public boolean dependenciesVisible(Set<String> ids) {
         return ids.isEmpty() || visibleSources().containsAll(ids);
     }
 
-    Set<String> visibleSources() {
+    @Override public Set<String> visibleSources() {
         SourceProjectionService projection = sources.getIfAvailable();
         if (projection == null) return Set.of();
         return projection.list().stream().map(source -> source.id()).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
-    Map<String, Object> validateAuthorized(PipelineDraft base, Map<String, Object> candidate,
+    @Override public Map<String, Object> validateAuthorized(PipelineDraft base, Map<String, Object> candidate,
             Map<String, Object> authorizedContext, Locale locale) {
         Map<String, Object> validated = validate(base, base.pipelineId(), base.revision(), candidate, authorizedContext, locale);
         if (!Boolean.TRUE.equals(validated.get(VALID))) return validated;
@@ -262,7 +269,7 @@ class PipelineAssistantController {
     }
 
     static Map<String,Object> progress(String stage, String state) {
-        return Map.of("type", "data-progress", "data", Map.of("stage", stage, "state", state));
+        return io.tapstate.control.core.ConversationAssistant.progress(stage, state);
     }
 
     void generateTurn(PipelineDraft base, AiProviderController.Route route,
