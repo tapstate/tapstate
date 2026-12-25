@@ -75,8 +75,9 @@ class MongoPipelineObservationReadTest {
         verify(fixture.session).close();
     }
 
-    @ParameterizedTest @ValueSource(strings = {"members", "offsets", "models", "contexts", "bounds", "events",
-            "members-large", "offsets-large", "models-large", "contexts-large", "bounds-large", "events-large", "missing", "other"})
+    @ParameterizedTest @ValueSource(strings = {"members", "offsets", "models", "contexts", "heads", "tails", "events",
+            "members-large", "offsets-large", "models-large", "contexts-large", "heads-large", "tails-large", "events-large",
+            "missing", "other"})
     void chainClosureMustFitInTheSameSnapshotBeforeItCanPublishAnObservation(String fault) {
         var fixture = new Fixture();
         var root = root();
