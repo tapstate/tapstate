@@ -253,7 +253,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "dueIntentsIsolationUsesDeliveryDueIndexAndSkipsHistoricalV1AndV2Rows"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "planningIfVersionChangedWakesOnAlertFenceOrAuthoringRevisionAndRejectsAuthorityDamage"},
   {"module": "e2e", "class": "io.tapstate.e2e.StoppedPipelineStatusIT"},
-  {"module": "e2e", "class": "io.tapstate.e2e.SettledStopSkipsClaimIT"},
   {"module": "e2e", "class": "io.tapstate.e2e.AddedTablesNeedAClearStateFullLoadIT", "method": "racingSourceEdit"},
-  {"module": "e2e", "class": "io.tapstate.e2e.AddedTablesNeedAClearStateFullLoadIT", "method": "unchangedSelectionResumesFromThePausedPosition"}
+  {"module": "e2e", "class": "io.tapstate.e2e.AddedTablesNeedAClearStateFullLoadIT", "method": "unchangedSelectionResumesFromThePausedPosition"},
+  {"module": "e2e", "class": "io.tapstate.e2e.SettledStopSkipsClaimIT"}
 ]
