@@ -544,9 +544,18 @@ class MongoCachePipelineStoresIT {
             assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT)).isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
             assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(1))).isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
             var failure = new ObservationFailure("test.failed", Map.of());
-            assertThat(state.fail("orders", 1, AT.plusSeconds(2), failure)).isInstanceOf(CasOutcome.Applied.class);
-            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE))
-                    .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure.code(), "running", AT));
+            var result = state.fail("orders", 1, AT.plusSeconds(2), failure);
+            assertThat(result).isInstanceOf(CasOutcome.Applied.class);
+            var committed = ((CasOutcome.Applied) result).next();
+            var expected = new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure.code(), "running", AT);
+            var view = (io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) state;
+            assertThat(view.terminalFor(committed)).isEqualTo(expected);
+            var replay = f.domain().pipelineStates(SCOPE);
+            var restored = ((StateStore.MetricReader) replay).readForMetrics("orders").orElseThrow().state();
+            assertThat(restored).isEqualTo(committed).isNotSameAs(committed);
+            assertThat(view.terminalFor(restored)).isNull();
+            assertThat(((io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) replay).terminalFor(restored)).isEqualTo(expected);
+            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE)).contains(expected);
             var claimRows = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database());
             var filter = new Document("_id", MongoWorkloadClaimStore.id(KEY));
             var before = claimRows.find(filter).first();

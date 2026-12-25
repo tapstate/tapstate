@@ -32,7 +32,8 @@ import java.util.function.Supplier;
 import java.util.Optional;
 
 /** Writes the native checkpoint within each caller's original CACHE transaction. */
-final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader, StateStore.StopReservations {
+final class MongoCachePipelineStateStore implements StateStore, StateStore.MetricReader, StateStore.StopReservations,
+        PipelineRunAttempt.TerminalSource {
     private static final String TOUCH_MILLIS = "touchMillis";
     private static final String LEASE_RECOVERY = "leaseRecovery";
     private static final String STATE_JSON = "stateJson";
@@ -130,6 +131,14 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
     private final MongoStructureProof structures;
     private final PipelineRunAttempt runAttempt;
     private final MongoPipelineRunAttempt.Observations observedStarts;
+    private record TerminalSnapshot(CheckpointDoc checkpoint, Supplier<PipelineRunAttempt.Terminal> read) {}
+    private volatile TerminalSnapshot observedTerminal;
+
+    @Override public PipelineRunAttempt.Terminal terminalFor(CheckpointDoc checkpoint) {
+        var captured = observedTerminal;
+        // Only the exact object returned by this operation can consume its snapshot.
+        return captured != null && captured.checkpoint() == checkpoint ? captured.read().get() : null;
+    }
 
     MongoCachePipelineStateStore(MongoCachePipelineAccess access, MongoStructureProof structures) {
         this(access, structures, null, null);
@@ -189,7 +198,15 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
     @Override public Optional<ResumeMetrics.Checkpoint> readForMetrics(String pipelineId) {
         access.requirePipeline(pipelineId);
-        return Optional.of(access.readCheckpoint(structures, true, row -> MongoResumeWindow.checkpoint(access, row)));
+        return Optional.of(access.readCheckpoint(structures, true, (row, claim) -> {
+            var reading = MongoResumeWindow.checkpoint(access, row);
+            var checkpoint = reading.state();
+            String state = checkpoint.stateJson();
+            observedTerminal = StateJson.of(PipelineState.FAILED).equals(state) || StateJson.of(PipelineState.COMPLETED).equals(state)
+                    ? new TerminalSnapshot(checkpoint, () -> MongoCachePipelineAccess.terminalAnalytics(row, claim, checkpoint))
+                    : null;
+            return reading;
+        }));
     }
 
     @Override public Reading readStop(String pipelineId) {
@@ -303,12 +320,12 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
         boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
         boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
-        record Transition(CasOutcome outcome, boolean admitted) {}
+        record Transition(CasOutcome outcome, boolean admitted, Document terminal) {}
         var result = access.checkpointWithPreparedState((session, current) -> {
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) {
-                return new Transition(new CasOutcome.Fenced(epoch), false);
+                return new Transition(new CasOutcome.Fenced(epoch), false, null);
             }
             boolean admitted = StateJson.of(PipelineState.RUNNING).equals(nextStateJson)
                     && !nextStateJson.equals(current.get(STATE_JSON));
@@ -322,8 +339,12 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             access.updateState(session, current, values, true);
             var applied = new CasOutcome.Applied(new CheckpointDoc(pipelineId, nextStateJson, epoch + 1,
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
-            return new Transition(applied, admitted);
+            return new Transition(applied, admitted, values.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class));
         });
+        observedTerminal = result.terminal() != null && result.outcome() instanceof CasOutcome.Applied applied
+                ? new TerminalSnapshot(applied.next(),
+                        () -> MongoPipelineRunAttempt.terminalEvidence(runAttempt, failure == null ? null : failure.code(), result.terminal()))
+                : null;
         return trackTransition(result.outcome(), result.admitted(), failed || completed);
     }
 

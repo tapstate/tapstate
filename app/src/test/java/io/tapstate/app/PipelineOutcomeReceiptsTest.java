@@ -176,6 +176,39 @@ class PipelineOutcomeReceiptsTest {
                 new RequiredNoteScope(owner, 1), null, null);
     }
 
+    @Test void replayUsesTheScopedCheckpointEvidenceWithoutLookingUpThePipelineAgain() {
+        var at = Instant.parse("2026-12-01T00:00:10Z");
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(2), null,
+                new PipelineRunAttempt.Dimensions("mysql", "mysql", "view"));
+        var intent = new PipelineIntentSnapshot(scope, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)), attempt);
+        var checkpoint = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
+        var state = mock(io.tapstate.spi.store.StateStore.class, withSettings().extraInterfaces(PipelineRunAttempt.TerminalSource.class));
+        when(state.read("orders")).thenReturn(Optional.of(checkpoint));
+        var proof = new MongoCacheDomain.PipelineTerminalAnalytics(attempt, null, "running", at.minusSeconds(1));
+        when(((PipelineRunAttempt.TerminalSource) state).terminalFor(same(checkpoint))).thenReturn(proof);
+        var views = mock(PipelineStoreViews.class);
+        when(views.pipelineStates(scope)).thenReturn(state);
+        var scoped = new ScopedPipelineStateStore(intent, () -> null, views, () -> {});
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var cache = mock(MongoCacheDomain.class);
+        var intents = mock(PipelineIntentStore.class);
+        var sender = mock(CloudProductOutcomes.class);
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), intents, () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC)))) {
+            publisher.observeTransitions(intent, scoped);
+            assertThat(scoped.read("orders")).contains(checkpoint);
+            assertThat(scoped.terminalFor(checkpoint)).isNull();
+            verify(sender).task(eq("pipeline_start_success"), eq(attempt), eq(at.minusSeconds(1)), any(), any());
+            ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
+            verify(sender).pipeline(eq("pipeline_run_failed"), eq(scope), eq(8L), eq(at), parameters.capture(), any());
+            assertThat(parameters.getValue().get()).containsEntry("failure_phase", "running")
+                    .containsEntry("attempt_id", attempt.attemptId().toString()).containsEntry("source_type", "mysql");
+            verifyNoInteractions(cache, intents);
+        }
+    }
+
     @Test void replaysOnlyTheStoredFailureCodeForTheObservedCheckpoint() {
         var at = Instant.now();
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);

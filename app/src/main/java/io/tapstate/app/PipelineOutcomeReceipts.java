@@ -78,7 +78,7 @@ final class PipelineOutcomeReceipts {
         final long epoch;
         final Instant at;
         final PipelineRunAttempt attempt;
-        private final Supplier<Map<String, Object>> readParameters;
+        private Supplier<Map<String, Object>> readParameters;
         private Map<String, Object> parameters;
         private RuntimeException captureFailure;
         Instant nextAttempt = Instant.MIN;
@@ -98,7 +98,7 @@ final class PipelineOutcomeReceipts {
         // The checkpoint and its claim may have been replaced by the time the sender runs.
         void captureParameters() {
             try {
-                parameters = Map.copyOf(readParameters.get());
+                parameters();
             } catch (RuntimeException unavailable) {
                 // Report through the normal delivery retry path, never fail a committed transition.
                 captureFailure = unavailable;
@@ -111,7 +111,11 @@ final class PipelineOutcomeReceipts {
                 captureFailure = null;
                 throw failure;
             }
-            if (parameters == null) parameters = Map.copyOf(readParameters.get());
+            if (parameters == null) {
+                parameters = Map.copyOf(readParameters.get());
+                // Keep the small immutable event only, never a completed pass or its original storage view.
+                readParameters = null;
+            }
             return parameters;
         }
     }

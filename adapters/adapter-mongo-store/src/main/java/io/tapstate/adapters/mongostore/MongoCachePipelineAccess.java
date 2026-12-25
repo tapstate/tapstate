@@ -125,15 +125,24 @@ final class MongoCachePipelineAccess {
             if (checkpoint.epoch() != expected.epoch() || !checkpoint.touchTime().equals(expected.touchTime())
                     || !checkpoint.stateJson().equals(expected.stateJson())) return Optional.empty();
             var claim = requirePreparedClaim(session, true);
-            var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
-            var failure = actual == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
-            if (attempt == null && failure == null) return Optional.empty();
-            var terminal = attempt == null ? null : state.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class);
-            return Optional.of(MongoPipelineRunAttempt.terminalEvidence(attempt, failure == null ? null : failure.code(), terminal));
+            var evidence = terminalAnalytics(state, claim, expected);
+            return evidence.attempt() == null && evidence.errorCode() == null ? Optional.empty() : Optional.of(evidence);
         });
     }
 
+    static MongoCacheDomain.PipelineTerminalAnalytics terminalAnalytics(Document state, Document claim, CheckpointDoc expected) {
+        var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
+        var failure = StateJson.parse(expected.stateJson()) == PipelineState.FAILED
+                ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
+        var terminal = attempt == null ? null : state.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class);
+        return MongoPipelineRunAttempt.terminalEvidence(attempt, failure == null ? null : failure.code(), terminal);
+    }
+
     <T> T readCheckpoint(MongoStructureProof structures, boolean resume, Function<Document, T> decode) {
+        return readCheckpoint(structures, resume, (state, claim) -> decode.apply(state));
+    }
+
+    <T> T readCheckpoint(MongoStructureProof structures, boolean resume, java.util.function.BiFunction<Document, Document, T> decode) {
         try {
             if (!unpreparedModels && authoringModels == null && StoreIo.call(() -> MongoReadBudget.supportsSnapshotReads(client))) {
                 var facts = MongoStructureFailureScope.inspectOnFailure(client, () -> StoreIo.call(() -> {
@@ -145,15 +154,14 @@ final class MongoCachePipelineAccess {
                     requireActive.run();
                     return captured;
                 }));
-                if (facts != null) return decode.apply(facts.checkpoint());
+                if (facts != null) return decode.apply(facts.checkpoint(), facts.claim());
             }
             return transaction(session -> {
-                if (!resume) return decode.apply(state(session, true));
+                if (!resume) return decode.apply(state(session, true), null);
                 var state = SystemCollections.CACHE_PIPELINE_STATE.on(database).aggregate(session, java.util.List.of(
                         new Document("$match", new Document("_id", scope.pipelineId())), MongoResumeWindow.lookup("$$ROOT"))).first();
                 validateState(state);
-                requirePreparedClaim(session, true);
-                return decode.apply(state);
+                return decode.apply(state, requirePreparedClaim(session, true));
             });
         }
         catch (RuntimeException failure) {

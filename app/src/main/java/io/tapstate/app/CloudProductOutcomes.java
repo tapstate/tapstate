@@ -12,7 +12,6 @@ import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.common.ProductErrorModule;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.ConnectorRunBindings;
@@ -32,7 +31,6 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -45,7 +43,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /** Internal occurrence keys are used by the control plane's existing event-center unique index. */
 final class CloudProductOutcomes implements AutoCloseable {
@@ -147,27 +144,21 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     private static Map<String, Object> connectionDimensions(String connectorId) {
-        String connector = connectorType(connectorId);
-        return Map.of("source_type", sourceType(connector), "connector_type", connector);
+        return sourceFields(PipelineRunAttempt.Dimensions.sources(java.util.stream.Stream.of(connectorId), null));
+    }
+
+    private static Map<String, Object> sourceFields(PipelineRunAttempt.Dimensions dimensions) {
+        return dimensions.sourceType() == null ? Map.of()
+                : Map.of("source_type", dimensions.sourceType(), "connector_type", dimensions.connectorType());
     }
 
     static Map<String, Object> executionSourceDimensions(ConnectorRunBindings bindings) {
-        Set<String> connectors = bindings.effective().stream()
-                .filter(binding -> binding.purpose() == PipelineNode.Purpose.CAPTURE)
-                .map(binding -> connectorType(binding.connectorId()))
-                .collect(Collectors.toUnmodifiableSet());
-        if (connectors.isEmpty()) return Map.of();
-        Set<String> sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
-        return Map.of("source_type", singleOrMixed(sources), "connector_type", singleOrMixed(connectors));
+        return sourceFields(PipelineRunAttempt.Dimensions.execution(bindings, null));
     }
 
     static PipelineRunAttempt.Dimensions plannedTaskDimensions(PipelineResource pipeline,
             Collection<io.tapstate.core.model.SourceResource> selected) {
-        var connectors = selected.stream().map(source -> connectorType(source.connector()))
-                .collect(Collectors.toUnmodifiableSet());
-        var sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
-        return new PipelineRunAttempt.Dimensions(sources.isEmpty() ? null : singleOrMixed(sources),
-                connectors.isEmpty() ? null : singleOrMixed(connectors), pipelineType(pipeline));
+        return PipelineRunAttempt.Dimensions.sources(selected.stream().map(source -> source.connector()), pipelineType(pipeline));
     }
 
     static Map<String, Object> taskFailureDimensions(String code) {
@@ -185,30 +176,6 @@ final class CloudProductOutcomes implements AutoCloseable {
             stage = "destination_write";
         }
         return Map.of("error_code", code, "failure_stage", stage);
-    }
-
-    private static String singleOrMixed(Set<String> values) {
-        return values.size() == 1 ? values.iterator().next() : "mixed";
-    }
-
-    private static String connectorType(String value) {
-        String connectorId = value.toLowerCase(Locale.ROOT);
-        return switch (connectorId) {
-            case "postgres", "postgresql" -> "postgresql";
-            case "mssql", "sqlserver" -> "sqlserver";
-            case "mongodb", "mongodb-atlas", "oracle", "mysql", "aws-rds-mysql", "mysql-pxc", "db2", "db2i", "dummy" -> connectorId;
-            default -> "other";
-        };
-    }
-
-    private static String sourceType(String connector) {
-        return switch (connector) {
-            case "mongodb-atlas" -> "mongodb";
-            case "aws-rds-mysql", "mysql-pxc" -> "mysql";
-            case "db2i" -> "db2";
-            case "dummy" -> "other";
-            default -> connector;
-        };
     }
 
     void created(PipelineResource pipeline) {

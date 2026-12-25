@@ -29,6 +29,7 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -38,6 +39,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -52,6 +54,76 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 class NativePipelineRunProgressPublisherTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acceptedStartUsesItsSnapshotWithoutReadingConfigOnTheConvergenceWorker(boolean planned) {
+        var at = Instant.now();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var dimensions = planned ? new PipelineRunAttempt.Dimensions("mysql", "mysql", "view")
+                : PipelineRunAttempt.Dimensions.EMPTY;
+        var attempt = PipelineRunAttempt.started(at, null, dimensions);
+        var intent = new PipelineIntentSnapshot(scope, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)), attempt);
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var intents = mock(PipelineIntentStore.class);
+        var sender = mock(CloudProductOutcomes.class);
+        try (var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), intents, () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, java.time.Clock.systemUTC()))) {
+            publisher.requested(intent);
+            publisher.requested(intent);
+            ArgumentCaptor<java.util.function.Supplier<Map<String, Object>>> fields = ArgumentCaptor.captor();
+            verify(sender).task(eq("pipeline_run_start"), eq(attempt), eq(attempt.startedAt()), fields.capture(), any());
+            var sent = fields.getValue().get();
+            assertThat(sent).containsEntry("attempt_id", attempt.attemptId().toString());
+            if (planned) assertThat(sent).containsEntry("connector_type", "mysql").containsEntry("source_type", "mysql");
+            else assertThat(sent).doesNotContainKeys("connector_type", "source_type");
+            org.mockito.Mockito.verifyNoInteractions(intents);
+        }
+    }
+
+    @Test
+    void runningSamplesAreSuppressedOnlyUntilTheExecutionChangesOrThePipelineLeaves() throws Exception {
+        var at = Instant.parse("2026-12-01T10:08:00Z");
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var attempt = PipelineRunAttempt.started(at, null);
+        var intent = new PipelineIntentSnapshot(scope, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)), attempt);
+        var key = new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "orders");
+        var owner = new WorkloadOwner("node", "boot");
+        var first = new WorkloadClaimFence(key, owner, 1, 2, 3);
+        var next = new WorkloadClaimFence(key, owner, 1, 3, 3);
+        var cache = mock(MongoCacheDomain.class);
+        var store = mock(MongoCachePipelineRunProgressStore.class);
+        when(cache.pipelineRunProgress(eq(scope), any(), any())).thenReturn(store);
+        var intents = mock(PipelineIntentStore.class);
+        when(intents.executionBindings(scope)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(
+                new ConnectorRunBindings(scope, 4, List.of(), null), 4)));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var seen = new ConcurrentHashMap<Instant, Integer>();
+        when(store.confirmStartup(eq(4L), any(), any(), any(), eq(attempt), any())).thenAnswer(call -> {
+            Instant observed = call.getArgument(5);
+            seen.merge(observed, 1, Integer::sum);
+            return new MongoCachePipelineRunProgressStore.Update(true, observed);
+        });
+        // A second operation on the single writer proves the preceding sample has finished.
+        var finished = new java.util.concurrent.LinkedBlockingQueue<Boolean>();
+        when(store.update(eq(4L), any(), any(), any())).thenAnswer(call -> finished.add(true));
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), intents, () -> {}, member, mock())
+                .withOutcomes(mock(PipelineOutcomeReceipts.class))) {
+            for (int i = 0; i < 4; i++) {
+                var claim = i < 2 ? first : next;
+                publisher.retainPipelines(i == 3 ? Set.of() : Set.of("orders"));
+                publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.ENGINE_RUNNING,
+                        PipelineRunProgressEvents.Edge.REACHED, at.plusSeconds(i), 4));
+                publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.CONNECTORS_READY,
+                        PipelineRunProgressEvents.Edge.ENTERED, at.plusSeconds(i), 4));
+                assertThat(finished.poll(5, TimeUnit.SECONDS)).isTrue();
+            }
+            assertThat(seen).containsExactlyInAnyOrderEntriesOf(Map.of(at, 1, at.plusSeconds(2), 1, at.plusSeconds(3), 1));
+            verify(intents, times(7)).executionBindings(scope);
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(value = PipelineState.class, names = {"FAILED", "STOPPED"})
     void terminalObservationRetainsPreparationAfterTheMilestoneAndBindingWritesFail(PipelineState terminal) throws Exception {

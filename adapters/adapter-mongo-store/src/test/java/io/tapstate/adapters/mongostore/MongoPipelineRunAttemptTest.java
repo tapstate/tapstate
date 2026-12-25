@@ -1,6 +1,13 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineNode;
+import io.tapstate.spi.store.ConnectorRunBindings;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineRunAttempt;
+import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.RequiredNoteScope;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -10,6 +17,7 @@ import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,6 +55,45 @@ class MongoPipelineRunAttemptTest {
         assertThat(unconsentedDoc.containsKey("analyticsActorId")).isFalse();
         assertThat(MongoPipelineRunAttempt.decode(new Document(MongoPipelineRunAttempt.FIELD, unconsentedDoc)))
                 .isEqualTo(unconsented);
+    }
+
+    @Test void theActuationSnapshotCapturesOnlyMatchingPublishedSourcesWithoutChangingTheSavedAttempt() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(scope, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)));
+        var attempt = PipelineRunAttempt.started(AT, null);
+        var purpose = PipelineNode.Purpose.CAPTURE;
+        var owner = RequiredNoteOwner.forNode(1, new PipelineNode("orders", "source"), purpose, 1);
+        var source = new ConnectorRunBindings.Binding("source", purpose, "mongodb-atlas", "1", "a".repeat(64),
+                new RequiredNoteScope(owner, 1), null, null);
+        var bindings = new ConnectorRunBindings(scope, 4, List.of(source), null);
+        var row = new Document("_id", "orders").append("stateGeneration", 1L)
+                .append("runAnalytics", MongoPipelineRunAttempt.mapping(attempt, 1, 4))
+                .append("connectorBindings", MongoPipelineStateMappings.connectorBindings(bindings));
+        var captured = MongoPipelineRunAttempt.forActuation(row, intent).runAttempt();
+        assertThat(captured.dimensions()).isEqualTo(new PipelineRunAttempt.Dimensions("mongodb", "mongodb-atlas", null));
+        assertThat(captured.attemptId()).isEqualTo(attempt.attemptId());
+        assertThat(MongoPipelineRunAttempt.decode(row.get("runAnalytics", Document.class))).isEqualTo(attempt);
+
+        var published = new ConnectorRunBindings(scope, 4, List.of(source),
+                new ConnectorRunBindings.Handoff(4, ConnectorRunBindings.Phase.PUBLISHED, List.of(source), List.of()));
+        var current = MongoPipelineStateMappings.connectorBindings(published);
+        row.put("connectorBindings", current);
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isEqualTo(captured);
+        current.get("handoff", Document.class).put("phase", "PREPARED");
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isEqualTo(attempt);
+        current.put("handoff", null);
+        current.get("scope", Document.class).put("cacheIncarnation", "other");
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isEqualTo(attempt);
+        var pending = new ConnectorRunBindings(scope, 3, List.of(source),
+                new ConnectorRunBindings.Handoff(4, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
+        row.put("connectorBindings", MongoPipelineStateMappings.connectorBindings(pending));
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isEqualTo(attempt);
+        row.put("connectorBindings", MongoPipelineStateMappings.connectorBindings(new ConnectorRunBindings(scope, 5, List.of(source), null)));
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isEqualTo(attempt);
+        row.put("connectorBindings", new Document("invalid", true));
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isEqualTo(attempt);
+        row.get("runAnalytics", Document.class).put("intentRevision", 5L);
+        assertThat(MongoPipelineRunAttempt.forActuation(row, intent).runAttempt()).isNull();
     }
 
     @Test void aCheckpointWithoutAnAttemptCannotIdentifyAStartupOutcome() {

@@ -1214,7 +1214,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         observedStarts.retain(activePipelines);
     }
 
-    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode, String failurePhase, java.time.Instant startedRunningAt) {
+    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode, String failurePhase, java.time.Instant startedRunningAt)
+            implements PipelineRunAttempt.Terminal {
         public PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) { this(attempt, errorCode, "unknown", null); }
     }
 

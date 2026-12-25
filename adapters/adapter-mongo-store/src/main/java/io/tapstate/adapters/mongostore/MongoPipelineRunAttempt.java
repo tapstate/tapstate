@@ -2,6 +2,8 @@ package io.tapstate.adapters.mongostore;
 
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.PipelineNode;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
@@ -102,6 +104,39 @@ final class MongoPipelineRunAttempt {
         var analytics = mappingFor(mapping, intent);
         if (analytics == null) return intent;
         return new PipelineIntentSnapshot(intent.scope(), intent.intentRevision(), intent.desired(), decode(analytics), intent.startAdmission());
+    }
+
+    // The actuation read already has this revision's mapping. Never refetch CONFIG on a Start callback.
+    static PipelineIntentSnapshot forActuation(Document mapping, PipelineIntentSnapshot intent) {
+        var snapshot = attach(mapping, intent);
+        var attempt = snapshot.runAttempt();
+        if (attempt == null || attempt.stoppedAfterFailure() || attempt.dimensions().sourceType() != null
+                || mapping == null || !(mapping.get("connectorBindings") instanceof Document bindings)) return snapshot;
+        var dimensions = publishedSources(bindings, snapshot, attempt.dimensions().pipelineType());
+        if (dimensions == null || dimensions.sourceType() == null) return snapshot;
+        var captured = new PipelineRunAttempt(attempt.operationId(), attempt.attemptId(), attempt.retryCount(),
+                attempt.startedAt(), false, dimensions, attempt.analyticsActorId(), attempt.tracksStartup());
+        return new PipelineIntentSnapshot(snapshot.scope(), snapshot.intentRevision(), snapshot.desired(), captured,
+                snapshot.startAdmission());
+    }
+
+    // This projection is only for labels. Do not rebuild every artifact, note and handoff on each pass.
+    private static PipelineRunAttempt.Dimensions publishedSources(Document row, PipelineIntentSnapshot intent, String pipelineType) {
+        if (!Integer.valueOf(1).equals(row.get("formatVersion"))
+                || !Long.valueOf(intent.intentRevision()).equals(row.get("effectiveIntentRevision"))
+                || !MongoPipelinePreparationFacts.scope(intent.scope()).equals(row.get("scope"))
+                || !published(row.get("handoff"), intent.intentRevision())
+                || !(row.get("effective") instanceof java.util.List<?> effective)) return null;
+        return PipelineRunAttempt.Dimensions.sources(effective.stream()
+                .filter(Document.class::isInstance).map(Document.class::cast)
+                .filter(value -> PipelineNode.Purpose.CAPTURE.name().equals(value.get("purpose")))
+                .map(value -> value.get("connectorId")).filter(String.class::isInstance).map(String.class::cast), pipelineType);
+    }
+
+    private static boolean published(Object handoff, long revision) {
+        return handoff == null || handoff instanceof Document row
+                && ConnectorRunBindings.Phase.PUBLISHED.name().equals(row.get("phase"))
+                && Long.valueOf(revision).equals(row.get("intentRevision"));
     }
 
     /** Optional telemetry must never make the operational record unreadable. */
