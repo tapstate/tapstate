@@ -1,11 +1,15 @@
 package io.tapstate.control.restapi;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.AiConversationStore;
 import io.tapstate.spi.store.AiConversationStore.*;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftSummary;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
@@ -13,6 +17,7 @@ import tools.jackson.databind.json.JsonMapper;
 import static io.tapstate.control.core.ConversationState.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
 
 class ConversationContractTest {
     private final JsonMapper json = JsonMapper.builder().build();
@@ -123,7 +128,7 @@ class ConversationContractTest {
     }
 
     @Test void historyWalksPastTheFirstPageWithoutIncludingFailedOrLocalTurns() {
-        var db = org.mockito.Mockito.mock(Read.class);
+        var db = mock(Read.class);
         var worker = new ConversationWorker(access, new ConversationTurns.Accepted("c", "next", "1", "accepted", 1));
         var turns = new java.util.ArrayList<Turn>();
         var runs = new java.util.HashMap<Ref, Attempt>();
@@ -140,17 +145,68 @@ class ConversationContractTest {
             frames.put(ref, List.of(new Part(id, "1", 1, access.encode(Map.of("type","text-delta","delta","reply " + n))),
                     new Part(id, "1", 2, access.encode(Map.of("type","finish")))));
         }
-        org.mockito.Mockito.when(db.turns("c", 69, 64)).thenReturn(turns.subList(0,64));
-        org.mockito.Mockito.when(db.turns("c", 5, 64)).thenReturn(turns.subList(64,68));
-        org.mockito.Mockito.when(db.attempts(org.mockito.ArgumentMatchers.anyList())).thenReturn(runs);
-        org.mockito.Mockito.when(db.initialParts(org.mockito.ArgumentMatchers.anyList(),
-                org.mockito.ArgumentMatchers.anyInt())).thenReturn(frames);
+        when(db.turns("c", 69, 64)).thenReturn(turns.subList(0,64));
+        when(db.turns("c", 5, 64)).thenReturn(turns.subList(64,68));
+        when(db.attempts(anyList())).thenReturn(runs);
+        when(db.initialParts(anyList(),
+                anyInt())).thenReturn(frames);
         var current = new Question("next", "digest", "t68", "1", Path.empty(), 69, null, List.of(), null, null);
         var groups = worker.history(db, current, 69);
         assertThat(groups).hasSize(66);
         assertThat(groups.getFirst().getFirst()).containsEntry("content", "Question 1");
         assertThat(groups.get(1).getFirst()).containsEntry("content", "Question 4");
         assertThat(groups.getLast().getLast()).containsEntry("content", "reply 68");
+    }
+
+    @Test void snapshotsFreezeHighWaterRejectGapsAndHideNewlyRestrictedDependencies() {
+        var db = mock(Read.class);
+        var store = mock(AiConversationStore.class);
+        var assistant = mock(PipelineAssistantController.class);
+        var scoped = new ConversationAccess(store, access.scope(), "author", null, assistant, json, Locale.ENGLISH, () -> {});
+        when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
+            java.util.function.Function<Read,?> read = call.getArgument(1);
+            return read.apply(db);
+        });
+        var now = java.time.Instant.EPOCH;
+        when(db.epoch()).thenReturn("epoch-1");
+        when(db.draft()).thenReturn(new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD, "Orders",
+                "", 1L, null, null, null, now, now, "author"));
+        var head = Head.empty(null, "first").progress(1, Path.empty(),
+                new Generation("t","1","running"), Set.of("orders"), 0).nameIntent("Order details");
+        when(db.header("c")).thenReturn(Optional.of(new Header("c", "key", 2, 100L, scoped.encode(head))));
+        var basis = new Basis("1", "requirement");
+        var active = new Run(basis, "running", 65, Set.of("orders"), "answer", null, 2048);
+        var done = new Run(basis, "completed", 66, Set.of("orders"), "answer", null, 2096);
+        when(db.attempt("c","t","1")).thenReturn(Optional.of(new Attempt("t","1",999,scoped.encode(active))))
+                .thenReturn(Optional.of(new Attempt("t","1",0,scoped.encode(done))));
+        when(assistant.visibleSources()).thenReturn(Set.of("orders"));
+        var history = new ConversationHistory(scoped);
+        when(db.seal(eq("cursor/snapshot/c/t/1"), anyString())).thenAnswer(c -> c.getArgument(1));
+        when(db.unseal(eq("cursor/snapshot/c/t/1"), anyString())).thenAnswer(c -> c.getArgument(1));
+        var delta = scoped.encode(Map.of("type","text-delta","delta","authorized"));
+        when(db.parts("c","t","1",0,65,64)).thenReturn(java.util.stream.LongStream.rangeClosed(1,64)
+                .mapToObj(i -> new Part("t","1",i,delta)).toList());
+        when(db.parts("c","t","1",64,65,64)).thenReturn(List.of(new Part("t","1",65,delta)));
+        when(db.parts("c","t","1",65,66,64)).thenReturn(List.of(new Part("t","1",66,
+                scoped.encode(Map.of("type","finish","state","completed")))));
+        var first = history.snapshot("c","t","1",null,null);
+        assertThat(first.parts()).hasSize(64);
+        var last = history.snapshot("c","t","1",first.nextCursor(),null);
+        assertThat(last.parts()).hasSize(1);
+        assertThat(last.state()).isEqualTo("running");
+        assertThat(last.throughSeq()).isEqualTo(65);
+        var resumed = history.snapshot("c","t","1",null,last.resumeAfter());
+        assertThat(resumed.parts().getFirst()).containsEntry("type","finish").containsEntry("partSeq",66L);
+        assertThat(resumed.state()).isEqualTo("completed");
+        when(db.parts("c","t","1",63,66,64)).thenReturn(List.of(new Part("t","1",65,delta)));
+        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.1.63")).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.2.63")).isInstanceOf(TapstateException.class);
+        assertThat(history.detail("c").toString()).contains("Order details");
+        when(assistant.visibleSources()).thenReturn(Set.of());
+        assertThat(history.detail("c").toString()).contains("Tapstate AI").doesNotContain("Order details", "generation");
+        assertThatThrownBy(() -> history.snapshot("c","t","1",null,null)).isInstanceOf(TapstateException.class);
+        verify(store, never()).write(any(), any(), any());
+        verify(store, never()).create(any(), any(), any());
     }
 
     @Test void submissionRejectsExcessOrUnboundedReferencesAndOldClientsNeedNone() {
