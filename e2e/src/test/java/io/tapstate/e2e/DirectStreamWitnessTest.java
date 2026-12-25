@@ -27,6 +27,23 @@ class DirectStreamWitnessTest {
         assertThat(streams.delivered(1)).isTrue();
         write(source, "overlap", "support@1", "");
         assertThatThrownBy(streams::assertActive).isInstanceOf(AssertionError.class);
+        assertThat(streams.delivered(1)).isFalse();
+    }
+
+    @Test
+    void batchDeliveryRequiresExactlyTheExpectedReadersEvenWhenAnExtraReaderIsIdle(@TempDir Path source)
+            throws Exception {
+        var streams = new IndependentCdcRecoveryIT.DirectStreams(source, LOG, DIRECT);
+        write(source, "mail", "mail@1", "BATCH 2 20 18 0\n");
+        write(source, "support", "support@1", "BATCH 2 20 18 0\n");
+        write(source, "log", LOG, "");
+        assertThat(streams.delivered(20)).isTrue();
+        for (String extra : List.of("support@1", "mail@2", "srs-capture-other", LOG)) {
+            write(source, "extra", extra, "");
+            assertThat(streams.delivered(20)).as("extra active reader %s", extra).isFalse();
+            write(source, "extra", extra, "END 0\n");
+            assertThat(streams.delivered(20)).isTrue();
+        }
     }
 
     @Test

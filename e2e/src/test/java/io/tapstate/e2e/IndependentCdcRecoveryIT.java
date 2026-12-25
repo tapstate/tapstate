@@ -1004,15 +1004,18 @@ class IndependentCdcRecoveryIT {
         }
 
         boolean ready() {
-            return activeOwners(0).equals(owners);
+            return activeOwners(activeReaders()).equals(owners);
         }
 
         void assertActive() {
-            assertThat(activeOwners(0)).as("active Direct readers in %s", source).containsExactlyElementsOf(owners);
+            assertThat(activeOwners(activeReaders())).as("active Direct readers in %s", source)
+                    .containsExactlyElementsOf(owners);
         }
 
         boolean delivered(long through) {
-            return activeOwners(through).equals(owners);
+            var readers = activeReaders();
+            return activeOwners(readers).equals(owners)
+                    && readers.stream().allMatch(reader -> reader.delivered(through));
         }
 
         void awaitBatch(long through) {
@@ -1020,20 +1023,33 @@ class IndependentCdcRecoveryIT {
                     () -> delivered(through), () -> "expected " + owners + ", streams=" + streamText(source));
         }
 
-        private List<String> activeOwners(long through) {
-            var found = new java.util.ArrayList<String>();
+        private record Reader(String owner, List<String> lines) {
+            boolean delivered(long through) {
+                return lines.stream().anyMatch(line -> line.startsWith("BATCH ")
+                        && Long.parseLong(line.split(" ")[2]) == through);
+            }
+        }
+
+        private static List<String> activeOwners(List<Reader> readers) {
+            return readers.stream().map(Reader::owner).sorted().toList();
+        }
+
+        private List<Reader> activeReaders() {
+            var readers = new java.util.ArrayList<Reader>();
+            boolean skippedSourceLog = false;
             for (Path file : CdcRecoveryFixture.streams(source)) {
                 var lines = CdcRecoveryFixture.lines(file);
                 if (!active(lines)) continue;
-                if (through > 0 && lines.stream().noneMatch(line -> line.startsWith("BATCH ")
-                        && Long.parseLong(line.split(" ")[2]) == through)) continue;
-                found.add(lines.stream().filter(line -> line.startsWith("OWNER ")).map(line -> line.substring(6))
-                        .findFirst().orElseThrow(() -> new AssertionError("unattributed stream " + file + ": " + lines)));
+                String owner = lines.stream().filter(line -> line.startsWith("OWNER ")).map(line -> line.substring(6))
+                        .findFirst().orElseThrow(() -> new AssertionError("unattributed stream " + file + ": " + lines));
+                // A saved CDC source can mine its own log. Keep every duplicate and unexpected reader.
+                if (!skippedSourceLog && sourceLog.equals(owner)) {
+                    skippedSourceLog = true;
+                    continue;
+                }
+                readers.add(new Reader(owner, lines));
             }
-            // A saved CDC source can mine its own log even when both pipelines use Direct.
-            // Exclude only that capture, once. Keep every duplicate and unexpected reader.
-            found.remove(sourceLog);
-            return found.stream().sorted().toList();
+            return readers;
         }
     }
 
