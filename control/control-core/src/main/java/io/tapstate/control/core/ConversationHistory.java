@@ -137,12 +137,27 @@ public final class ConversationHistory {
         result.put("nextAction", nextAction(head, status));
         if (head.path().clarification() != null) result.put("clarificationTurnId", head.path().clarification());
         if (p != null) result.put("proposal", Map.of("id", p.id(), "baseRevision", p.baseRevision(), "status", status));
-        if (detail) result.put("requirements", requirements(db, h.id(), head.path(), new java.util.HashSet<>()));
+        if (detail) result.put("requirements", requirements(db, h.id(), head.path(), new java.util.HashSet<>())
+                .stream().map(ResolvedRequirement::summary).toList());
         return result;
     }
 
-    List<Map<String,Object>> requirements(Read db, String id, Path path, Set<String> dependencies) {
-        var result = new ArrayList<Map<String,Object>>();
+    record ResolvedRequirement(String id, String sourceTurnId, String text, List<Reference> references) {
+        Map<String,Object> summary() {
+            return Map.of("id", id, "sourceTurnId", sourceTurnId, "text", text);
+        }
+
+        Map<String,Object> modelContext() {
+            if (references.isEmpty()) return summary();
+            var context = new LinkedHashMap<>(summary());
+            context.put("references", references.stream()
+                    .map(ref -> Map.of("sourceId", ref.sourceId(), "table", ref.table())).toList());
+            return Map.copyOf(context);
+        }
+    }
+
+    List<ResolvedRequirement> requirements(Read db, String id, Path path, Set<String> dependencies) {
+        var result = new ArrayList<ResolvedRequirement>();
         if (path.requirements().isEmpty()) return List.of();
         var sources = new LinkedHashMap<String,Turn>();
         db.byIds(id, path.requirements().stream().map(Requirement::sourceTurnId).toList())
@@ -155,7 +170,8 @@ public final class ConversationHistory {
             var run = runs.get(new Ref(id, source.id(), ref.attemptId()));
             if (!visible(run.dependencies())) throw changed();
             dependencies.addAll(run.dependencies());
-            result.add(Map.of("id", ref.id(), "sourceTurnId", source.id(), "text", access.question(source).text()));
+            var question = access.question(source);
+            result.add(new ResolvedRequirement(ref.id(), source.id(), question.text(), question.references()));
         }
         return List.copyOf(result);
     }

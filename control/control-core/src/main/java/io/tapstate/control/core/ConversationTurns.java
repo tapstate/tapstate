@@ -80,14 +80,14 @@ public final class ConversationTurns {
             String turn = uuid();
             var parent = parent(db, id, input, head);
             var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
-            String replyTo = input.replyToTurnId() == null && input.decision() == null
+            String replyTo = input.replyToTurnId() == null && !message.isEmpty()
                     ? parent.clarification() : input.replyToTurnId();
             if (replyTo != null) {
                 var prior = ConversationClarification.read(access, db, id, replyTo, visible,
                         new java.util.HashSet<>());
                 if (!prior.choices().isEmpty()) {
-                    if (input.decision() != null) throw invalid();
                     prior.scope(input.references());
+                    if (input.decision() != null) throw invalid();
                 }
             }
             long seq = head.lastSeq() + 1;

@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.spi.store.PipelineDraft;
 import java.util.ArrayList;
@@ -22,6 +23,13 @@ final class AssistantModelEvidence {
         boolean key(List<String> declared) {
             return !primary.isEmpty() && types.keySet().containsAll(declared)
                     && primary.equals(declared.stream().map(origins::get).toList());
+        }
+        boolean coversKey(List<String> fields) {
+            if (!types.keySet().containsAll(fields)) return false;
+            var on = new LinkedHashMap<String,String>();
+            fields.forEach(field -> on.put(field, origins.get(field)));
+            // Join predicates may reorder key columns or add equalities; declarations still use key().
+            return NestJoinSplit.coversParentKey(on, primary.stream().map(Object::toString).toList());
         }
         boolean preserves(String field) {
             return origins.containsKey(field) && (!catalogFields.contains(field) || field.equals(origins.get(field)));
@@ -127,9 +135,9 @@ final class AssistantModelEvidence {
                 // Older saved row collections can carry just the assembly key.
                 var key = relation.key().isEmpty() && authoredBinding(saved, wizard, input)
                         ? relation.arrayKey() : relation.key();
-                if (!child.key(key) || !parent.key(relation.on().stream()
+                if (!child.key(key) || !parent.coversKey(relation.on().stream()
                         .map(PipelineDraft.FieldPair::parentField).toList())) return false;
-            } else if (!child.key(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
+            } else if (!child.coversKey(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
                 return false;
             }
             var joinFields = new ArrayList<>(relation.on());

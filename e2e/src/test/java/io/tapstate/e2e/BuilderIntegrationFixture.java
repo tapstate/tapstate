@@ -126,6 +126,22 @@ final class BuilderIntegrationFixture implements AutoCloseable {
         control.discoverSchema("alternate", "mysql", settings);
     }
 
+    void addOtherInputs() throws Exception {
+        var config = Map.of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
+                "database", "alternate", "username", mysql.getUsername(), "password", mysql.getPassword());
+        for (String source : List.of("warehouse_a", "warehouse_b")) {
+            control.apply(Map.of(source + ".tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: mysql
+                    mode: cdc
+                    tables: [ customers ]
+                    config: %s
+                    """.formatted(source, JsonWriter.write(config))));
+        }
+    }
+
     private void seed() throws Exception {
         try (var connection = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
                 var sql = connection.createStatement()) {

@@ -145,14 +145,19 @@ public final class ConversationReview {
         PipelineDraft current = a.current(tag);
         if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();
         validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
-        var visible = a.visibility();
-        return a.write(db -> {
+        var dependencies = new java.util.concurrent.atomic.AtomicReference<java.util.Set<String>>(java.util.Set.of());
+        return a.write(() -> {
+            a.guard().run();
+            if (!a.visible(dependencies.get())) throw missing();
+        }, db -> {
             Header h = a.header(db, id);
             var previous = db.receipt(id, action);
             if (previous.isPresent()) {
                 return replay(previous.get(), digest);
             }
-            Head head = pending(db, h, proof.version(), proof.proposal(), true, visible);
+            Head head = pending(db, h, proof.version(), proof.proposal(), true, a.visibility());
+            // Refresh on every attempt; the store repeats the guard immediately before commit.
+            dependencies.set(head.path().proposal().dependencies());
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
                     || !proof.basis().equals(a.basis(db, head.path()))) throw changed();
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);

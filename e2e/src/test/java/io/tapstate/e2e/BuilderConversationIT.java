@@ -248,6 +248,11 @@ class BuilderConversationIT {
         author.sourceRequest("POST", other + "/turns", forged, null, 412);
         forged.remove("replyToTurnId");
         author.sourceRequest("POST", other + "/turns", forged, null, 412);
+        var beforeForgery = get(device, other);
+        forged.put("decision", Map.of("type", "confirm", "sourceTurnId", asked.get("turnId"),
+                "attemptId", asked.get("attemptId")));
+        author.sourceRequest("POST", other + "/turns", forged, null, 412);
+        assertThat(get(device, other)).isEqualTo(beforeForgery);
         assertThat(provider.calls()).isEqualTo(5);
         provider.unknownTableNext();
         var accepted = post(device, other + "/turns", selection, 202);
@@ -271,6 +276,36 @@ class BuilderConversationIT {
         assertThat(refined).contains("data-proposal").doesNotContain("ambiguous-table");
         assertThat(provider.requests().getLast()).contains("Correct the table name.", "workingWizard");
         assertThat(provider.calls()).isEqualTo(8);
+
+        var confirm = submit(get(device, other), null);
+        confirm.put("decision", Map.of("type", "confirm", "sourceTurnId", accepted.get("turnId"),
+                "attemptId", accepted.get("attemptId")));
+        post(device, other + "/turns", confirm, 200);
+        provider.answerNext("The selected customer table is retained.");
+        var retained = post(author, other + "/turns", submit(get(device, other), "Which customer table did I confirm?"), 202);
+        assertThat(device.sourceRequest("GET", attempt(other, retained) + "/events", null, null, 200).body())
+                .contains("completed").doesNotContain("failed");
+        assertThat(provider.requests().getLast()).contains("effectiveRequirements", "Use the selected customer table.",
+                "\\\"references\\\":", "orders_src", "customers").doesNotContain("alternate", "\\\"workingWizard\\\":");
+
+        fixture.addOtherInputs();
+        var fresh = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String many = collection + "/" + fresh.get("id");
+        int prior = provider.calls();
+        for (String text : List.of("One shipment per customer.", "Which table should I select?")) {
+            var waiting = post(author, many + "/turns", submit(get(author, many), text), 202);
+            assertThat(device.sourceRequest("GET", attempt(many, waiting) + "/events", null, null, 200).body())
+                    .contains("select-tables").doesNotContain("data-proposal");
+        }
+        assertThat(provider.calls()).isEqualTo(prior);
+        var selected = submit(get(device, many), "Use this customer table.");
+        selected.put("references", List.of(Map.of("sourceId", "orders_src", "table", "customers")));
+        provider.answerNext("I will use this customer table.");
+        var ready = post(device, many + "/turns", selected, 202);
+        assertThat(author.sourceRequest("GET", attempt(many, ready) + "/events", null, null, 200).body())
+                .contains("completed").doesNotContain("failed");
+        assertThat(provider.requests().getLast()).contains("One shipment per customer.", "Which table should I select?",
+                "Use this customer table.", "originalRequest");
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
     }
 

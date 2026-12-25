@@ -126,7 +126,11 @@ public final class ConversationWorker {
             clarification = prior.context();
             scope = prior.scope(scope);
         }
-        return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification, scope, Set.copyOf(dependencies));
+        var selected = new java.util.LinkedHashSet<>(scope);
+        for (var requirement : requirements) selected.addAll(requirement.references());
+        return new Inputs(question, head.lastSeq(), run.basis(),
+                requirements.stream().map(ConversationHistory.ResolvedRequirement::modelContext).toList(),
+                candidate, clarification, List.copyOf(selected), Set.copyOf(dependencies));
     }
 
     private void execute(ConversationAssistant.Generator generator) {
@@ -165,7 +169,9 @@ public final class ConversationWorker {
             return null;
         });
         if (Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
-            emit(Map.of("type", "data-status", "data", Map.of("state", "needs-input", "reason", "select-tables")));
+            Object origin = input.clarification().getOrDefault("originTurnId", accepted.turnId());
+            emit(Map.of("type", "data-status", "data", Map.of("state", "needs-input",
+                    "reason", "select-tables", "originTurnId", origin)));
             emit(Map.of("type", "finish"));
             return;
         }

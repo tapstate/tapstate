@@ -59,6 +59,109 @@ class ConversationContractTest {
         verify(store, never()).write(any(), any(), any());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"before-attempt", "retry", "before-commit", "unrelated-table"})
+    void reviewedSaveRollsBackWhenTableAccessNarrows(String boundary) {
+        var db = mock(Write.class);
+        var store = mock(AiConversationStore.class);
+        var drafts = mock(PipelineDraftService.class);
+        var assistant = mock(ConversationAssistant.class);
+        var codec = spy(new ConversationJson(json));
+        doNothing().when(codec).checkMutation(any(), anyMap(), anyMap(), anyString());
+        var scoped = new ConversationAccess(store, access.scope(), "author", drafts, assistant,
+                codec, Locale.ENGLISH, () -> {});
+        var now = java.time.Instant.EPOCH;
+        var summary = new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD, "Orders",
+                "", 1L, null, null, null, now, now, "author");
+        var original = mock(PipelineDraft.class);
+        var replacement = mock(PipelineDraft.class);
+        when(original.revision()).thenReturn(1L);
+        when(original.publishedDraftRevision()).thenReturn(null);
+        when(replacement.publishedDraftRevision()).thenReturn(null);
+        when(replacement.revision()).thenReturn(2L);
+        when(db.draft()).thenReturn(summary);
+        when(db.epoch()).thenReturn("epoch");
+        when(drafts.find("orders-sync")).thenReturn(Optional.of(original));
+        var full = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
+                List.of(io.tapstate.core.model.TableRef.literal("orders"),
+                        io.tapstate.core.model.TableRef.literal("customers")), null, null);
+        var narrowed = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
+                List.of(io.tapstate.core.model.TableRef.literal("unrelated-table".equals(boundary) ? "customers" : "orders")), null, null);
+        var inventory = new java.util.concurrent.atomic.AtomicReference<>(full);
+        when(assistant.dependencyVisibility()).thenAnswer(call ->
+                ConversationDependencies.visibility(Map.of("sales", inventory.get())));
+        when(assistant.dependenciesVisible(anySet())).thenAnswer(call ->
+                ConversationDependencies.visibility(Map.of("sales", inventory.get())).test(call.getArgument(0)));
+        var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", Set.of("customers")));
+        var path = Path.empty().advance("t", "main", null);
+        var basis = new Basis(DraftVersionTag.format(summary), scoped.digest(List.of(path.historyFloor(), path.requirements())));
+        var proposal = new Proposal("p", "t", "1", 1, 1, basis, dependencies, List.of());
+        var head = Head.empty(null, "first").progress(1, path.result(proposal, false),
+                new Generation("t", "1", "completed"), dependencies, 0);
+        var header = new Header("c", "key", 2, 100L, scoped.encode(head));
+        var attempt = new Attempt("t", "1", 0,
+                scoped.encode(new Run(basis, "completed", 1, dependencies, "proposal", null, 30)));
+        when(db.header("c")).thenReturn(Optional.of(header));
+        when(db.attempt("c", "t", "1")).thenReturn(Optional.of(attempt));
+        var candidatePart = new Part("t", "1", 1, scoped.encode(Map.of("proposalId", "p",
+                "type", "data-proposal", "data", Map.of("candidateWizard", Map.of()))));
+        when(db.parts("c", "t", "1", 0, 1, 1)).thenReturn(List.of(candidatePart));
+        when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
+        when(assistant.validateAuthorized(any(), anyMap(), anyMap(), any())).thenReturn(Map.of("valid", true));
+        var body = Map.<String,Object>of();
+        var proof = new ConversationReview.Proof("c", "p", "main", 2, basis, scoped.digest(body), Long.MAX_VALUE);
+        String encodedProof = scoped.encode(proof);
+        when(db.unseal("apply", "token")).thenReturn(encodedProof);
+        when(db.receipt("c", "action")).thenReturn(Optional.empty());
+        when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
+            java.util.function.Function<Read,?> read = call.getArgument(1);
+            return read.apply(db);
+        });
+        Object[] staged = {original, header, attempt, null};
+        Object[] committed = staged.clone();
+        when(drafts.saveReviewed(eq(db), eq(original), eq(replacement), eq("author"), eq(false)))
+                .thenAnswer(call -> { staged[0] = replacement; return replacement; });
+        doAnswer(call -> { staged[1] = call.getArgument(0); return null; }).when(db).update(any(), anyLong());
+        doAnswer(call -> { staged[2] = call.getArgument(1); return null; }).when(db).save(eq("c"), any(Attempt.class));
+        doAnswer(call -> { staged[3] = call.getArgument(2); return null; }).when(db).record(eq("c"), eq("action"), anyString());
+        when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
+            Runnable guard = call.getArgument(1);
+            java.util.function.Function<Write,?> write = call.getArgument(2);
+            if ("before-attempt".equals(boundary)) inventory.set(narrowed);
+            guard.run();
+            Object result = write.apply(db);
+            if ("retry".equals(boundary)) {
+                // Discard the first transaction's writes before replaying its callback.
+                System.arraycopy(committed, 0, staged, 0, staged.length);
+                inventory.set(narrowed);
+                guard.run();
+                result = write.apply(db);
+            }
+            if ("before-commit".equals(boundary) || "unrelated-table".equals(boundary)) inventory.set(narrowed);
+            guard.run();
+            System.arraycopy(staged, 0, committed, 0, staged.length);
+            return result;
+        });
+        if ("unrelated-table".equals(boundary)) {
+            assertThat(new ConversationReview(scoped).apply(basis.tag(), "token", "action", body, replacement).saved())
+                    .isSameAs(replacement);
+            assertThat(committed[0]).isSameAs(replacement);
+            assertThat(scoped.run((Attempt) committed[2]).disposition()).isEqualTo("applied");
+            assertThat(scoped.fields((String) committed[3])).containsEntry("status", "applied");
+        } else {
+            assertThatThrownBy(() -> new ConversationReview(scoped).apply(basis.tag(), "token", "action", body, replacement))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            ex -> assertThat(ex.code()).isEqualTo(missing().code()));
+            assertThat(committed).containsExactly(original, header, attempt, null);
+        }
+        assertThat(ConversationDependencies.visibility(Map.of("sales", inventory.get()))
+                .test(ConversationDependencies.capture(Set.of("sales"), Map.of()))).isTrue();
+        if (!"before-attempt".equals(boundary)) {
+            verify(drafts).saveReviewed(db, original, replacement, "author", false);
+            verify(db).save(eq("c"), any(Attempt.class));
+        }
+    }
+
     @Test void manualTitleSurvivesAutomaticIntentAndInterruptedWorkerCannotBeResumed() {
         Head empty = Head.empty(null, "digest");
         Head running = empty.progress(1, Path.empty().advance("turn", "main", null),

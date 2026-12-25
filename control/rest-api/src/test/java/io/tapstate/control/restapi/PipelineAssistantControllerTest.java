@@ -101,6 +101,51 @@ class PipelineAssistantControllerTest {
         assertThat(AssistantModelEvidence.supports(base.wizard(), context)).isFalse();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = PipelineDraft.Shape.class, names = {"ARRAY", "OBJECT"})
+    void durableDestinationEditAcceptsReorderedJoinKeysAndExtraEqualityPredicates(PipelineDraft.Shape shape) {
+        var root = new PipelineDraft.Root("root", "src", "orders", List.of("id", "region"), List.of());
+        var on = shape.holdsRows()
+                ? List.of(new PipelineDraft.FieldPair("order_region", "region"),
+                        new PipelineDraft.FieldPair("order_id", "id"), new PipelineDraft.FieldPair("tenant", "tenant"))
+                : List.of(new PipelineDraft.FieldPair("region", "customer_region"),
+                        new PipelineDraft.FieldPair("id", "customer_id"), new PipelineDraft.FieldPair("tenant", "tenant"));
+        var relation = new PipelineDraft.Relation(on, shape, "customers", List.of("id", "region"), List.of());
+        var related = new PipelineDraft.Related("customers", "root", "src", "customers", relation, List.of());
+        var wizard = new PipelineDraft.Wizard(root, List.of(related), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "target", "table", "orders", "writeMode", "upsert")));
+        var original = draft();
+        var base = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                wizard, null, null, null, original.createdAt(), original.updatedAt(), "author");
+        var fields = List.of("id", "region", "tenant", "order_id", "order_region", "customer_id", "customer_region")
+                .stream().map(name -> Map.of("name", name, "type", "int")).toList();
+        var tables = List.of("orders", "customers").stream().map(name -> Map.of("name", name,
+                "primaryKey", List.of("id", "region"), "fields", fields)).toList();
+        Map<String, Object> context = Map.of("proposalEnabled", true,
+                "sources", List.of(Map.of("sourceId", "src", "tables", tables)));
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(base);
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiled);
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
+        var mapper = JsonMapper.builder().build();
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
+        candidate.put("destinationTable", "archived_orders");
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .containsEntry("valid", true);
+
+        var incomplete = new PipelineDraft.Relation(on.subList(1, on.size()), shape, "customers",
+                List.of("id", "region"), List.of());
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root,
+                List.of(new PipelineDraft.Related("customers", "root", "src", "customers", incomplete, List.of())),
+                List.of(), wizard.output()), context, wizard)).isFalse();
+        var changed = new PipelineDraft.Related("customers", "root", "src", "customers", relation,
+                List.of(new PipelineDraft.Transform("replace-tenant", "map", Map.of("tenant", "=1"))));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root, List.of(changed), List.of(),
+                wizard.output()), context, wizard)).isFalse();
+    }
+
     @Test void durableGenerationUsesTheBudgetedBoundaryAndNeverPersistsReasoning() {
         var beans = new DefaultListableBeanFactory();
         var assistant = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
