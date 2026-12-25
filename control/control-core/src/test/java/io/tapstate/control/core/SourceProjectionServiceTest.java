@@ -58,6 +58,49 @@ class SourceProjectionServiceTest {
             new SourceRepresentation(() -> catalog));
 
     @Test
+    void conversationVisibilityRechecksTablesWithOneTypedInventoryPerBoundary() {
+        var customer = ConversationDependencies.capture(java.util.Set.of("sales"), Map.of("sales", java.util.Set.of("customers")));
+        var orders = ConversationDependencies.capture(java.util.Set.of("sales"), Map.of("sales", java.util.Set.of("orders")));
+        var sourceOnly = ConversationDependencies.capture(java.util.Set.of("sales"), Map.of());
+        var queries = new ArtifactQueryService(store);
+        var projection = new SourceProjectionService(
+                new ApplyService(() -> catalog, store, new AuditGate(record -> {}, Clock.systemUTC()),
+                        schemas, PlanAdvisories.none(), SchemaDerivation.none()), queries,
+                new ArtifactMutationService(store, new EmptyDesiredStore(), new EmptyStateStore(),
+                        new EmptyObservationStore(), new EmptySrsMetaStore(),
+                        new AuditGate(record -> {}, Clock.systemUTC()), DataBrowserFollows.NONE),
+                new SourceRepresentation(() -> { throw new AssertionError("visibility must not render the catalog"); }));
+        java.util.function.Consumer<List<io.tapstate.core.model.TableRef>> configure = tables -> store.seed(
+                new SourceResource("sales", null, "mongodb", Map.of(), null, tables, null, null));
+        configure.accept(List.of(io.tapstate.core.model.TableRef.literal("orders"),
+                io.tapstate.core.model.TableRef.spec("customers", null, null)));
+        var before = projection.conversationVisibility();
+        for (int i = 0; i < 100; i++) {
+            assertThat(before.test(customer)).isTrue();
+            assertThat(before.test(orders)).isTrue();
+        }
+        assertThat(store.inventoryReads).isEqualTo(1);
+        assertThat(before.test(java.util.Set.of("sales"))).isFalse();
+        configure.accept(List.of(io.tapstate.core.model.TableRef.literal("orders")));
+        var narrowed = projection.conversationVisibility();
+        assertThat(narrowed.test(customer)).isFalse();
+        assertThat(narrowed.test(orders)).isTrue();
+        assertThat(narrowed.test(sourceOnly)).isTrue();
+        configure.accept(List.of(io.tapstate.core.model.TableRef.regex("customer.*")));
+        assertThat(projection.conversationVisibility().test(customer)).isTrue();
+        assertThat(projection.conversationVisibility().test(orders)).isFalse();
+        configure.accept(List.of(io.tapstate.core.model.TableRef.regex("[")));
+        assertThat(projection.conversationVisibility().test(customer)).isFalse();
+        configure.accept(null);
+        assertThat(projection.conversationVisibility().test(java.util.Set.of("sales"))).isTrue();
+        assertThat(projection.conversationVisibility().test(customer)).isTrue();
+        store.resources.clear();
+        assertThat(projection.conversationVisibility().test(customer)).isFalse();
+        assertThat(projection.conversationVisibility().test(sourceOnly)).isFalse();
+        assertThat(ConversationDependencies.sourceIds(customer)).containsExactly("sales");
+    }
+
+    @Test
     void managedTargetDisplayComesFromAuthorityAndCannotBeSelectedAsAnInput() {
         store.managedDefault = "views";
         store.seed(new SourceResource("views", null, "mongodb", Map.of("uri", "mongodb://user:private@host/master"), null, null, null, null));
@@ -239,6 +282,11 @@ class SourceProjectionServiceTest {
     }
 
     private static final class RecordingArtifactStore implements ArtifactStore {
+        int inventoryReads;
+        @Override public ReadableInventory readableInventory(String kind) {
+            inventoryReads++;
+            return ArtifactStore.super.readableInventory(kind);
+        }
         String managedDefault;
         @Override public Optional<String> managedDefaultSourceId() { return Optional.ofNullable(managedDefault); }
 

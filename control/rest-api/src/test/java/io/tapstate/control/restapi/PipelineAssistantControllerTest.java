@@ -46,6 +46,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -406,7 +407,21 @@ class PipelineAssistantControllerTest {
                 providerController(fake), fake, mapper);
 
         var missingInventory = Map.<String, Object>of("currentWizard", Map.of("destinationSourceId", "dst"));
-        assertThat(controller.dependencies(base, missingInventory)).containsExactlyInAnyOrder("src0", "src1", "dst");
+        var dependencies = controller.dependencies(base, missingInventory);
+        assertThat(io.tapstate.control.core.ConversationDependencies.sourceIds(dependencies))
+                .containsExactlyInAnyOrder("src0", "src1", "dst");
+        assertThat(controller.dependenciesVisible(dependencies)).isTrue();
+        var withCustomerSchema = controller.dependencies(base, Map.of("sources", List.of(Map.of(
+                "sourceId", "src0", "tables", List.of(Map.of("name", "customers"))))));
+        var withCustomerCandidate = controller.dependencies(base, Map.of("workingWizard", Map.of(
+                "root", Map.of("source", "src0", "table", "customers", "keys", List.of("id")),
+                "relations", List.of(), "transforms", List.of())));
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: src0\nconnector: mysql\nmode: cdc\nconfig: {}\ntables: [orders]\n");
+        assertThat(controller.dependenciesVisible(dependencies)).isTrue();
+        assertThat(controller.dependenciesVisible(withCustomerSchema)).isFalse();
+        assertThat(controller.dependenciesVisible(withCustomerCandidate)).isFalse();
+        assertThat(controller.dependenciesVisible(Set.of("src0"))).isFalse();
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: src0\nconnector: mysql\nmode: cdc\nconfig: {}\n");
         var response = controller.assistant("union", Map.of("revision", 1,
                 "messages", List.of(Map.of("role", "user", "text", "Add a filter to orders"))),
                 new MockHttpServletRequest("POST", "/pipelines/union/draft:assistant"), new org.springframework.mock.web.MockHttpServletResponse());
@@ -1412,6 +1427,9 @@ class PipelineAssistantControllerTest {
                 "config", Map.of("filter", Map.of("expr", "after.id > 0")))));
         proposal.put("root", root);
 
+        var authorized = controller.authorizedContext(base, List.of(), Map.of(), Map.of());
+        assertThat(controller.validateAuthorized(base, proposal, authorized, java.util.Locale.ROOT))
+                .containsEntry("valid", true);
         Map<String, Object> result = controller.validate("orders", 1, proposal);
         assertThat(result).containsEntry("valid", true);
         Map<String, Object> candidateRelation = AssistantWizardJson.object(
@@ -2096,6 +2114,14 @@ class PipelineAssistantControllerTest {
                 new MockHttpServletRequest("POST", "/pipelines/orders/draft:assistant"),
                 new MockHttpServletResponse()).getBody().writeTo(out);
 
+        var current = stored.wizard();
+        var withSettings = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                new PipelineDraft.Wizard(current.root(), current.related(), current.transforms(), current.output(),
+                        Map.of("root", Map.of("preImage", true))),
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        var followUp = controller.authorizedContext(withSettings, List.of(), Map.of(), clearedWorkingWizard);
+        assertThat(followUp).containsKey("workingWizard");
+        assertThat(mapper.writeValueAsString(followUp)).doesNotContain("sourceNodeConfigs", "preImage");
         Map<String, Object> forwarded = capturedWorkingWizard.get();
         assertThat(forwarded)
                 .containsEntry("destinationCreateMatchIndex", false)

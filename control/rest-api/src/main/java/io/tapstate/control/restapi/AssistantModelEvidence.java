@@ -124,7 +124,10 @@ final class AssistantModelEvidence {
                 // An explicit array key overrides the primary key during assembly.
                 if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey())
                         && !authoredBinding(saved, wizard, input)) return false;
-                if (!child.key(relation.key()) || !parent.key(relation.on().stream()
+                // Older saved row collections can carry just the assembly key.
+                var key = relation.key().isEmpty() && authoredBinding(saved, wizard, input)
+                        ? relation.arrayKey() : relation.key();
+                if (!child.key(key) || !parent.key(relation.on().stream()
                         .map(PipelineDraft.FieldPair::parentField).toList())) return false;
             } else if (!child.key(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
                 return false;
@@ -146,7 +149,14 @@ final class AssistantModelEvidence {
     private static boolean authoredBinding(PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate,
                                              PipelineDraft.Related input) {
         if (saved == null || saved.root() == null || !saved.related().contains(input)) return false;
-        if (input.parentId().equals(candidate.root().id())) return saved.root().equals(candidate.root());
+        if (input.parentId().equals(candidate.root().id())) {
+            // Preprocessing can change without rebinding a table. Key and join provenance are
+            // checked separately against the processed rows, including each fallback join.
+            var prior = saved.root();
+            var next = candidate.root();
+            return prior.id().equals(next.id()) && prior.sourceId().equals(next.sourceId())
+                    && prior.table().equals(next.table()) && prior.key().equals(next.key());
+        }
         return candidate.related().stream().anyMatch(parent -> parent.id().equals(input.parentId())
                 && saved.related().contains(parent));
     }

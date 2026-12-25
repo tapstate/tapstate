@@ -16,16 +16,16 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 /** Scoped management operations. Reads do not acknowledge, re-run or select anything. */
 public final class ConversationHistory {
     private final ConversationAccess access;
-    private Set<String> visibleSources;
+    private java.util.function.Predicate<Set<String>> visibleSources;
 
     private boolean visible(Set<String> dependencies) {
         if (dependencies.isEmpty()) return true;
-        return visibleSources.containsAll(dependencies);
+        return visibleSources.test(dependencies);
     }
 
     public ConversationHistory(ConversationAccess access) { this.access = access; }
 
-    ConversationHistory(ConversationAccess access, Set<String> visibleSources) {
+    ConversationHistory(ConversationAccess access, java.util.function.Predicate<Set<String>> visibleSources) {
         this.access = access;
         this.visibleSources = visibleSources;
     }
@@ -86,7 +86,7 @@ public final class ConversationHistory {
 
     public Object list(int limit, String cursor) {
         if (limit < 1 || limit > 50) throw invalid();
-        visibleSources = access.assistant().visibleSources();
+        visibleSources = access.visibility();
         return access.read(db -> {
             var from = cursor == null ? new Position(0, null) : access.cursor(db, "list", cursor, Position.class);
             var rows = db.list(from.activity(), from.id(), limit + 1);
@@ -109,7 +109,7 @@ public final class ConversationHistory {
     }
 
     public Object detail(String id) {
-        visibleSources = access.assistant().visibleSources();
+        visibleSources = access.visibility();
         return access.read(db -> {
             Header h = access.header(db, id);
             return view(db, h, access.head(h), null);
@@ -162,7 +162,7 @@ public final class ConversationHistory {
 
     public Object messages(String id, String branch, String before, int limit) {
         if (limit < 1 || limit > 50) throw invalid();
-        visibleSources = access.assistant().visibleSources();
+        visibleSources = access.visibility();
         return access.read(db -> {
             var head = access.head(access.header(db, id));
             String selected = branch == null ? head.path().branch() : branch;
@@ -261,7 +261,7 @@ public final class ConversationHistory {
     }
 
     public Frames snapshot(String id, String turn, String attempt, String cursor, String after) {
-        visibleSources = access.assistant().visibleSources();
+        visibleSources = access.visibility();
         return access.read(db -> {
             access.header(db, id);
             String selected = attempt == null

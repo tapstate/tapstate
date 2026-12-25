@@ -178,7 +178,9 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     @Override public void checkReferences(List<Reference> refs) {
         if (refs.isEmpty()) return;
         var ids = refs.stream().map(Reference::sourceId).collect(java.util.stream.Collectors.toSet());
-        if (!dependenciesVisible(ids)) throw ConversationState.missing();
+        var tables = new LinkedHashMap<String, Set<String>>();
+        refs.forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new LinkedHashSet<>()).add(ref.table()));
+        if (!dependenciesVisible(io.tapstate.control.core.ConversationDependencies.capture(ids, tables))) throw ConversationState.missing();
         var allowed = sourceTables(Map.of(SOURCES, sourceInventory(discoverSchemas(ids), Map.of(), false)));
         for (Reference ref : refs) {
             if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.missing();
@@ -211,7 +213,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         if (!effectiveRequirements.isEmpty()) result.put("effectiveRequirements", List.copyOf(effectiveRequirements));
         if (!necessaryClarification.isEmpty()) result.put("necessaryClarification", Map.copyOf(necessaryClarification));
         if (result.containsKey(WORKING_WIZARD) && Objects.equals(
-                AssistantWizardJson.candidateView(wizard(base)), result.get(WORKING_WIZARD))) result.remove(WORKING_WIZARD);
+                AssistantWizardJson.workingView(wizard(base)), result.get(WORKING_WIZARD))) result.remove(WORKING_WIZARD);
         return Map.copyOf(result);
     }
 
@@ -226,11 +228,23 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         Map<String, Object> currentWizard = AssistantWizardJson.object(context.get("currentWizard"));
         String target = AssistantWizardJson.text(currentWizard.get("destinationSourceId"));
         if (!target.isBlank()) ids.add(target);
-        return Set.copyOf(ids);
+        var tables = new LinkedHashMap<String, Set<String>>();
+        selectedInputScope(base).tables().forEach((id, names) -> tables.put(id, new LinkedHashSet<>(names)));
+        sourceTables(context).forEach((id, names) -> tables.computeIfAbsent(id, ignored -> new LinkedHashSet<>()).addAll(names));
+        if (context.containsKey(WORKING_WIZARD)) {
+            var working = AssistantWizardJson.wire(AssistantWizardJson.object(context.get(WORKING_WIZARD)), wizard(base));
+            wireSelectedTables(working).forEach((id, names) -> tables.computeIfAbsent(id, ignored -> new LinkedHashSet<>()).addAll(names));
+        }
+        return io.tapstate.control.core.ConversationDependencies.capture(ids, tables);
+    }
+
+    @Override public java.util.function.Predicate<Set<String>> dependencyVisibility() {
+        SourceProjectionService projection = sources.getIfAvailable();
+        return projection == null ? Set::isEmpty : projection.conversationVisibility();
     }
 
     @Override public boolean dependenciesVisible(Set<String> ids) {
-        return ids.isEmpty() || visibleSources().containsAll(ids);
+        return ids.isEmpty() || dependencyVisibility().test(ids);
     }
 
     @Override public Set<String> visibleSources() {
@@ -313,8 +327,14 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             } else if (validated.containsKey("clarification")) {
                 events.accept(Map.of("type", DATA_STATUS, "data", validated.get("clarification")));
             } else {
-                events.accept(Map.of("type", DATA_STATUS, "data", Map.of(STATE, "needs-input",
-                        STATUS, "needs-input", DIAGNOSTICS, diagnostics(validated))));
+                var feedback = new LinkedHashMap<String, Object>();
+                feedback.put(STATE, "needs-input");
+                feedback.put(STATUS, "needs-input");
+                feedback.put(DIAGNOSTICS, diagnostics(validated));
+                var prior = AssistantWizardJson.object(context.get("necessaryClarification"));
+                if (prior.containsKey("originTurnId")) feedback.put("originTurnId", prior.get("originTurnId"));
+                if (context.containsKey("references")) feedback.put("companionTables", context.get("references"));
+                events.accept(Map.of("type", DATA_STATUS, "data", feedback));
             }
         }
         guard.run();
@@ -589,7 +609,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             AssistantWizardJson.validateViewShape(candidate);
             Map<String, Object> wire = AssistantWizardJson.wire(candidate, wizard(base));
             enforceScope(base, wire, scopeContext);
-            return new ValidatedWorkingWizard(AssistantWizardJson.candidateView(wire), wireSelectedTables(wire));
+            return new ValidatedWorkingWizard(AssistantWizardJson.workingView(wire), wireSelectedTables(wire));
         } catch (AssistantWizardJson.InvalidField invalid) {
             throw malformed("workingWizard: " + invalid.safeReason());
         } catch (IllegalArgumentException invalid) {

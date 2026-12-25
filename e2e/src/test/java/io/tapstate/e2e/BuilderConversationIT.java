@@ -246,23 +246,31 @@ class BuilderConversationIT {
         forged.put("text", "@orders_src.orders");
         forged.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
         author.sourceRequest("POST", other + "/turns", forged, null, 412);
+        forged.remove("replyToTurnId");
+        author.sourceRequest("POST", other + "/turns", forged, null, 412);
         assertThat(provider.calls()).isEqualTo(5);
+        provider.unknownTableNext();
         var accepted = post(device, other + "/turns", selection, 202);
         assertThat(post(author, other + "/turns", selection, 202)).isEqualTo(accepted);
         var reply = author.sourceRequest("GET", attempt(other, accepted) + "/events", null, null, 200).body();
-        assertThat(reply).contains("data-proposal");
+        assertThat(reply).contains("needs-input", "diagnostics").doesNotContain("data-proposal");
         assertThat(provider.requests().getLast()).contains("necessaryClarification", "choices", "alternate",
                 "assistantQuestion", "Keep only customer name and phone.", "Use the selected customer table.",
                 "Build an order with customer and line items.");
+        var repair = post(device, other + "/turns", submit(get(device, other), "Correct the table name."), 202);
+        assertThat(author.sourceRequest("GET", attempt(other, repair) + "/events", null, null, 200).body())
+                .contains("data-proposal").doesNotContain("ambiguous-table");
+        assertThat(provider.requests().getLast()).contains("Build an order with customer and line items.",
+                "Use the selected customer table.", "Correct the table name.", "orders_src", "references");
         selection.put("clientTurnId", key());
         selection.put("expectedVersion", get(device, other).get("version"));
         device.sourceRequest("POST", other + "/turns", selection, null, 412);
-        assertThat(provider.calls()).isEqualTo(6);
+        assertThat(provider.calls()).isEqualTo(7);
         var refinement = post(device, other + "/turns", submit(get(device, other), "Keep both line items."), 202);
         var refined = author.sourceRequest("GET", attempt(other, refinement) + "/events", null, null, 200).body();
         assertThat(refined).contains("data-proposal").doesNotContain("ambiguous-table");
-        assertThat(provider.requests().getLast()).contains("Use the selected customer table.", "workingWizard");
-        assertThat(provider.calls()).isEqualTo(7);
+        assertThat(provider.requests().getLast()).contains("Correct the table name.", "workingWizard");
+        assertThat(provider.calls()).isEqualTo(8);
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
     }
 

@@ -62,8 +62,7 @@ public final class ConversationTurns {
         String digest = access.digest(input);
         if (!"pipeline-assist".equals(input.capability())) throw invalid();
         access.assistant().checkReferences(input.references());
-        var visible = input.decision() == null && input.replyToTurnId() == null
-                ? Set.<String>of() : access.assistant().visibleSources();
+        var visible = access.visibility();
         return access.write(db -> {
             Header h = access.header(db, id);
             var previous = db.submitted(id, clientKey).orElse(null);
@@ -81,11 +80,13 @@ public final class ConversationTurns {
             String turn = uuid();
             var parent = parent(db, id, input, head);
             var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
-            if (input.replyToTurnId() != null) {
-                var prior = ConversationClarification.read(access, db, id, input.replyToTurnId(), visible,
+            String replyTo = input.replyToTurnId() == null && input.decision() == null
+                    ? parent.clarification() : input.replyToTurnId();
+            if (replyTo != null) {
+                var prior = ConversationClarification.read(access, db, id, replyTo, visible,
                         new java.util.HashSet<>());
                 if (!prior.choices().isEmpty()) {
-                    if (input.decision() != null || input.editedTurnId() != null) throw invalid();
+                    if (input.decision() != null) throw invalid();
                     prior.scope(input.references());
                 }
             }
@@ -94,12 +95,14 @@ public final class ConversationTurns {
             if (decision != null) path = apply(db, id, path, parent, decision, seq, visible);
             var q = new Question(message, digest, parent.tip(), "1", path, h.version() + 1,
                     decision == null ? null : decision.type(), input.references(),
-                    input.editedTurnId() == null ? null : "previous." + head.path().tip(), input.replyToTurnId());
+                    input.editedTurnId() == null ? null : "previous." + head.path().tip(), replyTo);
             boolean local = message.isEmpty();
             String state = local ? "completed" : "accepted";
             long size = access.encode(q).getBytes(StandardCharsets.UTF_8).length;
             var combined = new java.util.LinkedHashSet<>(head.dependencies());
-            input.references().forEach(ref -> combined.add(ref.sourceId()));
+            var tables = new java.util.HashMap<String, Set<String>>();
+            input.references().forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new java.util.HashSet<>()).add(ref.table()));
+            combined.addAll(ConversationDependencies.capture(Set.of(), tables));
             Set<String> dependencies = Set.copyOf(combined);
             var run = new Run(access.basis(db, path), state, local ? 2 : 0, dependencies,
                     local ? "answer" : null, null, 0);
@@ -147,11 +150,11 @@ public final class ConversationTurns {
         throw changed();
     }
 
-    private Path apply(Read db, String id, Path path, Path parent, Decision decision, long seq, Set<String> visible) {
+    private Path apply(Read db, String id, Path path, Path parent, Decision decision, long seq, java.util.function.Predicate<Set<String>> visible) {
         String source = key(decision.sourceTurnId());
         Question original = ancestor(db, id, parent, source);
         if (original.text().isBlank() || !original.selected().equals(decision.attemptId())
-                || !visible.containsAll(access.run(db, id, source, original.selected()).dependencies())) throw changed();
+                || !visible.test(access.run(db, id, source, original.selected()).dependencies())) throw changed();
         String ref = "confirm".equals(decision.type()) ? source : key(decision.requirementId());
         if ("withdraw".equals(decision.type()) && parent.requirements().stream().noneMatch(r ->
                 r.id().equals(ref) && r.sourceTurnId().equals(source) && r.attemptId().equals(decision.attemptId()))) throw changed();
@@ -163,7 +166,7 @@ public final class ConversationTurns {
     public Admission action(String id, String turn, Action input, boolean retry) {
         String key = key(input.actionKey());
         String digest = access.digest(List.of(turn, retry, input));
-        var visible = access.assistant().visibleSources();
+        var visible = access.visibility();
         return access.write(db -> {
             Header h = access.header(db, id);
             var previous = db.receipt(id, key);
@@ -176,7 +179,7 @@ public final class ConversationTurns {
             var gen = head.generation();
             if (!turn.equals(gen.turnId()) || !key(input.expectedAttempt()).equals(gen.attemptId())) throw changed();
             var old = access.run(db, id, turn, gen.attemptId());
-            if (!visible.containsAll(old.dependencies())) throw missing();
+            if (!visible.test(old.dependencies())) throw missing();
             String attempt = gen.attemptId();
             String state = old.state();
             if (retry) {

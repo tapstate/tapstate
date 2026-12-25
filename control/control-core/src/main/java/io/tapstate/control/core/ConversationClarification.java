@@ -13,10 +13,10 @@ import static io.tapstate.control.core.ConversationCodec.object;
 /** Reconstructs the visible question from the selected attempt. No browser-supplied history or tool frames. */
 public record ConversationClarification(Map<String,Object> context, List<Reference> choices, List<Reference> companions) {
     static ConversationClarification read(ConversationAccess a, Read db, String id, String turn,
-                                          Set<String> visible, Set<String> dependencies) {
+                                          java.util.function.Predicate<Set<String>> visible, Set<String> dependencies) {
         var original = a.question(db.turn(id, turn).orElseThrow(ConversationState::missing));
         var run = a.run(db, id, turn, original.selected());
-        if (!visible.containsAll(run.dependencies()) || !"completed".equals(run.state())
+        if (!visible.test(run.dependencies()) || !"completed".equals(run.state())
                 || !"input_required".equals(run.outcome()) || run.through() < 2 || run.through() > 2049) throw changed();
         dependencies.addAll(run.dependencies());
         var question = new StringBuilder();
@@ -67,7 +67,7 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
     }
 
     List<Reference> scope(List<Reference> selected) {
-        if (choices.isEmpty()) return selected;
+        if (choices.isEmpty()) return selected.isEmpty() ? companions : selected;
         if (!selected.isEmpty() && (selected.size() != 1 || !choices.contains(selected.getFirst()))) throw changed();
         var scope = new LinkedHashSet<>(selected);
         scope.addAll(companions);

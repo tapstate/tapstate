@@ -103,7 +103,7 @@ public final class ConversationWorker {
         return attempt;
     }
 
-    private Inputs inputs(Read db, Set<String> visible) {
+    private Inputs inputs(Read db, java.util.function.Predicate<Set<String>> visible) {
         var head = a.head(a.header(db, id));
         var run = a.run(owned(db, head));
         if (!"accepted".equals(run.state()) || !run.basis().equals(a.basis(db, head.path()))) throw changed();
@@ -113,7 +113,7 @@ public final class ConversationWorker {
         Map<String,Object> candidate = Map.of();
         var proposal = head.path().proposal();
         if ("pending".equals(a.status(db, id, head))) {
-            if (!visible.containsAll(proposal.dependencies())) throw changed();
+            if (!visible.test(proposal.dependencies())) throw changed();
             dependencies.addAll(proposal.dependencies());
             candidate = ConversationReview.candidate(a, db, id, proposal);
         }
@@ -124,13 +124,13 @@ public final class ConversationWorker {
         if (request != null) {
             var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
             clarification = prior.context();
-            if (question.replyToTurnId() != null) scope = prior.scope(scope);
+            scope = prior.scope(scope);
         }
         return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification, scope, Set.copyOf(dependencies));
     }
 
     private void execute(ConversationAssistant.Generator generator) {
-        var visible = a.assistant().visibleSources();
+        var visible = a.visibility();
         Inputs input = a.read(db -> inputs(db, visible));
         PipelineDraft draft = a.current(input.basis().tag());
         a.write(db -> {
@@ -145,11 +145,12 @@ public final class ConversationWorker {
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.scope());
         var dependencies = new java.util.HashSet<>(a.assistant().dependencies(draft, context));
         dependencies.addAll(input.dependencies());
-        if (dependencies.size() > 64) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+        if (ConversationDependencies.sourceIds(dependencies).size() > 64 || dependencies.size() > 4224) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
         sources = Set.copyOf(dependencies);
         selections = input.scope();
         if (!a.visible(sources)) throw missing();
-        var groups = a.read(db -> history(db, input.question(), input.sequence()));
+        var historyVisibility = a.visibility();
+        var groups = a.read(db -> history(db, input.question(), input.sequence(), historyVisibility));
         a.write(db -> {
             var h = a.header(db, id);
             var head = a.head(h);
@@ -181,13 +182,14 @@ public final class ConversationWorker {
         db.save(id, new Attempt(attempt.turn(), attempt.id(), ConversationTurns.deadline(), a.encode(updated)));
     }
 
-    private boolean eligible(Run run, Question question) {
+    static boolean eligible(Run run, Question question, Set<String> sources, java.util.function.Predicate<Set<String>> visible) {
         return "completed".equals(run.state()) && !question.text().isBlank()
-                && sources.containsAll(run.dependencies())
+                && sources.containsAll(run.dependencies()) && (run.dependencies().isEmpty() || visible.test(run.dependencies()))
                 && ("answer".equals(run.outcome()) || "proposal".equals(run.outcome()));
     }
 
-    List<List<Map<String,String>>> history(Read db, Question question, long sequence) {
+    List<List<Map<String,String>>> history(Read db, Question question, long sequence,
+            java.util.function.Predicate<Set<String>> visible) {
         var groups = new ArrayList<List<Map<String,String>>>();
         String tip = question.parent();
         // This is the largest wire envelope, not a count of messages. Only charge a lower
@@ -202,7 +204,7 @@ public final class ConversationWorker {
             for (var row : batch) {
                 if (row.turn().seq() < question.path().historyFloor()) break;
                 var run = runs.get(row.ref());
-                if (!eligible(run, row.question())) continue;
+                if (!eligible(run, row.question(), sources, visible)) continue;
                 if (!eligible.isEmpty() && fetched + run.bytes() > 1024 * 1024) break;
                 eligible.add(row.ref());
                 fetched += run.bytes();
@@ -212,7 +214,7 @@ public final class ConversationWorker {
                 var q = row.question();
                 if (row.turn().seq() < question.path().historyFloor()) break pages;
                 var run = runs.get(row.ref());
-                if (!eligible.contains(row.ref()) && eligible(run, q)) break;
+                if (!eligible.contains(row.ref()) && eligible(run, q, sources, visible)) break;
                 tip = q.parent();
                 sequence = row.turn().seq();
                 if (!eligible.contains(row.ref())) continue;

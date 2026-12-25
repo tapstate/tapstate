@@ -32,6 +32,9 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
     public void answerNext(String... deltas) { answer.set(List.of(deltas)); }
 
     private final AtomicInteger failure = new AtomicInteger();
+    private final AtomicBoolean invalidInput = new AtomicBoolean();
+
+    public void unknownTableNext() { invalidInput.set(true); }
     private final java.util.concurrent.atomic.AtomicReference<Gate> queued = new java.util.concurrent.atomic.AtomicReference<>();
     private volatile Gate last;
     private final java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(
@@ -88,10 +91,17 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
                             List.of(Map.of("delta", Map.of(), "finish_reason", "stop"))))).append("\n\ndata: [DONE]\n\n");
                     response = stream.toString();
                 } else {
+                    var candidate = new java.util.LinkedHashMap<>(candidates.apply(call));
+                    if (invalidInput.getAndSet(false)) {
+                        var root = new java.util.LinkedHashMap<String, Object>();
+                        ((Map<?, ?>)candidate.get("root")).forEach((key, value) -> root.put((String)key, value));
+                        root.put("table", "not-in-the-discovered-schema");
+                        candidate.put("root", root);
+                    }
                     String arguments = JsonWriter.write(Map.of("explanation", call == 0
                             ? "One document per order, with a customer object and an items array."
                             : "Keep only customer name and phone. Preserve every line item and the existing settings.",
-                            "candidateWizard", candidates.apply(call)));
+                            "candidateWizard", candidate));
                     response = "data: " + JsonWriter.write(Map.of("choices", List.of(Map.of("delta", Map.of(
                             "tool_calls", List.of(Map.of("index", 0, "function", Map.of("name", "propose_pipeline", "arguments", arguments)))),
                             "finish_reason", "tool_calls")))) + "\n\ndata: [DONE]\n\n";
@@ -115,6 +125,7 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
         }
         window = 1_000_000;
         answer.set(null);
+        invalidInput.set(false);
         calls.set(0);
         failure.set(0);
         requests.clear();

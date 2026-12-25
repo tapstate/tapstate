@@ -25,7 +25,7 @@ import static org.mockito.Mockito.*;
 class ConversationContractTest {
     private final JsonMapper json = JsonMapper.builder().build();
     private final ConversationAccess access = new ConversationAccess(null, new Scope("local", "author", "orders-sync"),
-            "author", null, null, new ConversationJson(json), Locale.ENGLISH, () -> {});
+            "author", null, mock(ConversationAssistant.class, CALLS_REAL_METHODS), new ConversationJson(json), Locale.ENGLISH, () -> {});
 
     @Test void concurrentDraftRevisionConflictsReplayOnlyMatchingScopedReceipts() {
         var db = mock(Read.class);
@@ -164,7 +164,7 @@ class ConversationContractTest {
         when(db.initialParts(anyList(),
                 anyInt())).thenReturn(frames);
         var current = new Question("next", "digest", "t68", "1", Path.empty(), 69, null, List.of(), null, null);
-        var groups = worker.history(db, current, 69);
+        var groups = worker.history(db, current, 69, access.visibility());
         assertThat(groups).hasSize(66);
         assertThat(groups.getFirst().getFirst()).containsEntry("content", "Question 1");
         assertThat(groups.get(1).getFirst()).containsEntry("content", "Question 4");
@@ -175,7 +175,7 @@ class ConversationContractTest {
     @Test void snapshotsFreezeHighWaterRejectGapsAndHideNewlyRestrictedDependencies() {
         var db = mock(Read.class);
         var store = mock(AiConversationStore.class);
-        var assistant = mock(ConversationAssistant.class);
+        var assistant = mock(ConversationAssistant.class, CALLS_REAL_METHODS);
         var scoped = new ConversationAccess(store, access.scope(), "author", null, assistant, new ConversationJson(json), Locale.ENGLISH, () -> {});
         when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
             java.util.function.Function<Read,?> read = call.getArgument(1);
@@ -193,7 +193,7 @@ class ConversationContractTest {
         var done = new Run(basis, "completed", 66, Set.of("orders"), "answer", null, 2096);
         when(db.attempt("c","t","1")).thenReturn(Optional.of(new Attempt("t","1",999,scoped.encode(active))))
                 .thenReturn(Optional.of(new Attempt("t","1",0,scoped.encode(done))));
-        when(assistant.visibleSources()).thenReturn(Set.of("orders"));
+        when(assistant.dependenciesVisible(Set.of("orders"))).thenReturn(true);
         var history = new ConversationHistory(scoped);
         when(db.seal(eq("cursor/snapshot/c/t/1"), anyString())).thenAnswer(c -> c.getArgument(1));
         when(db.unseal(eq("cursor/snapshot/c/t/1"), anyString())).thenAnswer(c -> c.getArgument(1));
@@ -216,11 +216,58 @@ class ConversationContractTest {
         assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.1.63")).isInstanceOf(TapstateException.class);
         assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.2.63")).isInstanceOf(TapstateException.class);
         assertThat(history.detail("c").toString()).contains("Order details");
-        when(assistant.visibleSources()).thenReturn(Set.of());
+        when(assistant.dependenciesVisible(Set.of("orders"))).thenReturn(false);
         assertThat(history.detail("c").toString()).contains("Tapstate AI").doesNotContain("Order details", "generation");
         assertThatThrownBy(() -> history.snapshot("c","t","1",null,null)).isInstanceOf(TapstateException.class);
         verify(store, never()).write(any(), any(), any());
         verify(store, never()).create(any(), any(), any());
+    }
+
+    @Test void retainedSourceCannotReleaseHistoryAfterItsCustomerTableIsRemoved() {
+        var db = mock(Read.class);
+        var store = mock(AiConversationStore.class);
+        var assistant = mock(ConversationAssistant.class, CALLS_REAL_METHODS);
+        var scoped = new ConversationAccess(store, access.scope(), "author", null, assistant,
+                new ConversationJson(json), Locale.ENGLISH, () -> {});
+        when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
+            java.util.function.Function<Read,?> read = call.getArgument(1);
+            return read.apply(db);
+        });
+        var now = java.time.Instant.EPOCH;
+        when(db.epoch()).thenReturn("epoch");
+        when(db.draft()).thenReturn(new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD, "Orders",
+                "", 1L, null, null, null, now, now, "author"));
+        var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", Set.of("customers")));
+        var full = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
+                List.of(io.tapstate.core.model.TableRef.literal("orders"), io.tapstate.core.model.TableRef.literal("customers")), null, null);
+        var narrowed = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
+                List.of(io.tapstate.core.model.TableRef.literal("orders")), null, null);
+        when(assistant.dependencyVisibility()).thenReturn(ConversationDependencies.visibility(Map.of("sales", narrowed)));
+        var path = Path.empty().advance("t", "main", null);
+        var head = Head.empty(null, "first").progress(1, path,
+                new Generation("t", "1", "completed"), dependencies, 0).nameIntent("Customer model");
+        when(db.header("c")).thenReturn(Optional.of(new Header("c", "key", 2, 100L, scoped.encode(head))));
+        var question = new Question("Customer details", "digest", null, "1", path, 2, null, List.of(), null, null);
+        var turn = new Turn("t", 1, "key", scoped.encode(question));
+        var run = new Run(new Basis("1", ""), "completed", 1, dependencies, "answer", null, 30);
+        var attempt = new Attempt("t", "1", 0, scoped.encode(run));
+        when(db.turns("c", 2, 10)).thenReturn(List.of(turn));
+        when(db.turn("c", "t")).thenReturn(Optional.of(turn));
+        when(db.attempt("c", "t", "1")).thenReturn(Optional.of(attempt));
+        when(db.attempts(anyList())).thenReturn(Map.of(new Ref("c", "t", "1"), attempt));
+        when(assistant.visibleSources()).thenReturn(Set.of("sales"));
+        assertThat(ConversationWorker.eligible(run, question, dependencies,
+                ConversationDependencies.visibility(Map.of("sales", full)))).isTrue();
+        assertThat(ConversationWorker.eligible(run, question, dependencies, assistant.dependencyVisibility())).isFalse();
+        var history = new ConversationHistory(scoped);
+        assertThat(history.detail("c").toString()).doesNotContain("Customer model", "generation");
+        assertThat(history.messages("c", null, null, 10).toString())
+                .contains("unavailable").doesNotContain("Customer details");
+        assertThatThrownBy(() -> history.snapshot("c", "t", "1", null, null))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        ex -> assertThat(ex.code()).isEqualTo(missing().code()));
+        verify(db, never()).initialParts(argThat(refs -> !refs.isEmpty()), anyInt());
+        verify(db, never()).parts(anyString(), anyString(), anyString(), anyLong(), anyLong(), anyInt());
     }
 
     @Test void submissionRejectsExcessOrUnboundedReferencesAndOldClientsNeedNone() {

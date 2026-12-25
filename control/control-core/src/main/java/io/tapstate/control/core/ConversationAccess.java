@@ -143,6 +143,7 @@ public final class ConversationAccess {
         db.update(next, old.version());
         return next;
     }
+    java.util.function.Predicate<Set<String>> visibility() { return assistant.dependencyVisibility(); }
     boolean visible(Set<String> ids) { return ids.isEmpty() || assistant.dependenciesVisible(ids); }
     static void version(Header h, long expected) { if (h.version() != expected) throw changed(); }
     static void idle(Head h) {
