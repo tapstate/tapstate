@@ -8,6 +8,7 @@ import io.tapstate.spi.sink.TargetTable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
+import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,6 +89,34 @@ class MongoIdentityKeysTest {
                 new ConvertedValue(instant, "DATE", "TapDateValue", null, "invalid"),
                 new ConvertedValue("not a date", "DATE", "TapStringValue", null, time))) {
             assertThatThrownBy(() -> key(invalid)).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @Test
+    void exactPdkNumbersAndSourceZonedTimesRemainValidMongoKeys() {
+        var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+        var conversions = new PdkValueConversions(codecs);
+        var numberEvent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("original", "p", "k", io.tapdata.entity.schema.value.TapNumberValue.ofNumber(42L)));
+        var numberRow = TapEventCodec.decodeChange(numberEvent, codecs, Map.of()).after();
+        var numberEnvelope = Envelope.insert(1L, "orders", numberRow, null);
+        var number = numberRow.get("k");
+        assertThat(key(number)).isEqualTo(Map.of("$eq", Map.of("$numberLong", "42")));
+        MongoIdentityKeys.verifyEncoded(conversions, PLAN, numberEnvelope,
+                (io.tapdata.entity.event.dml.TapRecordEvent) TapEventCodec.encode(numberEnvelope, conversions));
+
+        var sourceTime = ZonedDateTime.ofInstant(Instant.ofEpochMilli(1700000000123L),
+                java.time.ZoneId.of("Asia/Kathmandu"));
+        for (Object temporal : List.of(sourceTime, sourceTime.toOffsetDateTime())) {
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+                    .after(Map.of("original", "p", "k", temporal));
+            var row = TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+            var envelope = Envelope.insert(1L, "orders", row, null);
+            assertThat(key(row.get("k")))
+                    .isEqualTo(Map.of("$eq", Map.of("$date", Map.of("$numberLong", "1700000000123"))));
+            MongoIdentityKeys.verifyEncoded(conversions, PLAN, envelope,
+                    io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+                            .after(Map.of("original", "p", "k", new java.util.Date(1700000000123L))));
         }
     }
 

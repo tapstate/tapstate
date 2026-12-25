@@ -39,7 +39,7 @@ final class MongoIdentityKeys {
         String kind = carrier == null ? null : carrier.valueKind();
         if (value instanceof Instant instant) return instant(plan, carrier, instant);
         if (carrier != null && carrier.temporalDescription() != null) throw unsupported(plan);
-        if (value instanceof Long number && (kindMatches(kind, "TapNumberValue") || carrier != null && SourceNumbers.marked(carrier))) {
+        if (value instanceof Long number && (numericKeyKind(kind) || carrier != null && SourceNumbers.marked(carrier))) {
             return Map.of("$numberLong", number.toString());
         }
         if (value instanceof Boolean bool && kindMatches(kind, "TapBooleanValue")) return bool;
@@ -64,8 +64,11 @@ final class MongoIdentityKeys {
             if (carrier.temporalDescription() != null) throw unsupported(plan);
             return instantValue(plan, instant);
         }
-        if (!List.of("TapDateTimeValue", "TapDateValue", "TapTimeValue").contains(kind)) throw unsupported(plan);
-        validateCarriedTime(plan, carrier, instant);
+        if (!List.of("TapDateTimeValue", "TapDateValue", "TapTimeValue",
+                "ZonedDateTime", "OffsetDateTime", "RawZonedDateTime", "RawOffsetDateTime").contains(kind)) {
+            throw unsupported(plan);
+        }
+        if (carrier.temporalDescription() != null) validateCarriedTime(plan, carrier, instant);
         return instantValue(plan, instant);
     }
 
@@ -152,6 +155,10 @@ final class MongoIdentityKeys {
 
     private static boolean kindMatches(String actual, String expected) {
         return actual == null || actual.equals(expected);
+    }
+
+    private static boolean numericKeyKind(String actual) {
+        return kindMatches(actual, "TapNumberValue") || "ExactNumber".equals(actual);
     }
 
     static Map<String, Object> storedTypes(TargetIdentityPlan plan) {
