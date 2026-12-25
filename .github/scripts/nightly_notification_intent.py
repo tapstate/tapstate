@@ -143,7 +143,7 @@ def reserved_group_message(message, saved, *, repo=None):
     if card is not None:
         try:
             replay = with_group_card(message, card)
-        except (KeyError, TypeError) as error:
+        except (KeyError, IndexError, TypeError) as error:
             raise ValueError('Basic report reservation has an invalid card') from error
     elif 'card' in message:
         if repo is None:
@@ -248,46 +248,51 @@ def prepare_group(repo, message, terminal, scope, *, counts_path=None, reconcile
     return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps))
 
 
-def webhook_code(response):
+def read_webhook_code(response, status):
     # A bounded HTTPResponse.read can return an early EOF without raising IncompleteRead.
     remaining = getattr(response, 'length', None)
-    raw = response.read(MAX_WEBHOOK_REPLY_BYTES + 1)
+    try:
+        raw = response.read(MAX_WEBHOOK_REPLY_BYTES + 1)
+    except (HTTPException, OSError, ValueError) as error:
+        raise GroupWebhookFailure('The scheduled Basic group webhook response could not be read',
+                                  kind=type(error).__name__, status=status) from error
     if len(raw) > MAX_WEBHOOK_REPLY_BYTES:
-        raise ValueError('The scheduled Basic group webhook response exceeds the reply limit')
+        raise GroupWebhookFailure('The scheduled Basic group webhook response exceeds the reply limit',
+                                  kind='ReplyTooLarge', status=status)
     if remaining is not None and len(raw) != remaining:
-        raise ValueError('The scheduled Basic group webhook returned an incomplete response')
-    acknowledgement = json.loads(raw)
+        raise GroupWebhookFailure('The scheduled Basic group webhook returned an incomplete response',
+                                  kind='IncompleteReply', status=status)
+    try:
+        acknowledgement = json.loads(raw)
+    except ValueError as error:
+        raise GroupWebhookFailure('The scheduled Basic group webhook response is not valid JSON',
+                                  kind=type(error).__name__, status=status) from error
     code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
     if type(code) is not int:
-        raise ValueError('The scheduled Basic group webhook returned an ambiguous response')
+        raise GroupWebhookFailure('The scheduled Basic group webhook returned an ambiguous response',
+                                  kind='AmbiguousReply', status=status)
     return code
-
-
-def read_webhook_code(response, status):
-    try:
-        return webhook_code(response)
-    except (HTTPException, OSError, ValueError) as error:
-        raise GroupWebhookFailure(str(error), kind=type(error).__name__, status=status) from error
 
 
 def post_group(request):
     try:
         response = urlopen(request, timeout=20)
     except HTTPError as error:
-        try:
-            if error.code == 429:
-                code = read_webhook_code(error, error.code)
-                if code in FEISHU_RATE_LIMIT_CODES:
-                    return code, error.code
+        response = error
+    try:
+        if isinstance(response, HTTPError):
+            status = response.code
+            code = read_webhook_code(response, status) if status == 429 else None
+            if code in FEISHU_RATE_LIMIT_CODES:
+                return code, status
             raise GroupWebhookFailure('The scheduled Basic group webhook returned an HTTP error',
-                                      kind='HTTPError', status=error.code) from error
-        finally:
-            # Cleanup must not replace the bounded response evidence.
-            with suppress(OSError):
-                error.close()
-    with response:
+                                      kind='HTTPError', status=status, code=code) from response
         status = getattr(response, 'status', None)
         return read_webhook_code(response, status), status
+    finally:
+        # Cleanup must not replace the bounded response evidence.
+        with suppress(OSError):
+            response.close()
 
 
 def claim_transport(repo, key, digest, sha):

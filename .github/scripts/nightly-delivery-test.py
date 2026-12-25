@@ -583,7 +583,7 @@ class TransportTest(DeliveryFixture):
     def test_reconciliation_preserves_http_status_without_exposing_transport_details(self):
         group = self.planned()[0]
         sha = self.context['tested_sha']
-        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01', '2026-11-30']
+        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01', '2026-11-30', '2026-11-29']
         messages = [dict(group, batch_id=slot, key=f"{group['key']}-{slot}") for slot in slots]
         records = {
             notifier.batch.START_REF: ({'first_slot': slots[-1]}, sha),
@@ -593,6 +593,12 @@ class TransportTest(DeliveryFixture):
             f"nightly-control/delivery/{messages[1]['key']}": (
                 {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256'],
                  'card': {}}, sha),
+            f"nightly-control/delivery/{messages[2]['key']}": (
+                {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256'],
+                 'card': {'header': {'title': {'content': 'Saved card'}},
+                          'body': {'elements': [{'tag': 'table',
+                                                 'columns': [{'name': 5, 'display_name': 'Result'}],
+                                                 'rows': [[]]}]}}}, sha),
         }
         secret = 'fixture-secret'
         errors = [HTTPError(f'https://example.test/{secret}', status, secret,
@@ -615,9 +621,9 @@ class TransportTest(DeliveryFixture):
                     notifier.reconcile_group('o/r', {'repository': {}}, 'https://example.test/unused-webhook',
                                              self.destinations, now)
             for diagnostic in (output.getvalue(), summary.read_text()):
-                for slot in slots[:2]:
+                for slot in slots[:3]:
                     self.assertRegex(diagnostic, rf'{slot}`?: ValueError')
-                for slot, status in zip(slots[2:], (403, 503)):
+                for slot, status in zip(slots[3:], (403, 503)):
                     self.assertRegex(diagnostic, rf'{slot}`?: HTTPError \(HTTP {status}\)')
                 self.assertNotIn(secret, diagnostic)
                 self.assertNotIn('Authorization', diagnostic)
@@ -637,7 +643,8 @@ class TransportTest(DeliveryFixture):
         for body, missing, reject_code in ((b'{"code":11232}', 0, 11232),
                                            (b'{"code":99991400}', 0, 99991400),
                                            (b'<html>fixture-private-transport-detail</html>', 0, None),
-                                           (b'{"code":11232}', 10, None)):
+                                           (b'{"code":11232}', 10, None),
+                                           (b'{"code":19024}', 0, None)):
             with self.subTest(body=body, missing=missing), tempfile.TemporaryDirectory() as directory:
                 records = {notifier.batch.START_REF: ({'first_slot': slot}, sha)}
                 wire = self.wire_reply(429, body, missing=missing)
@@ -670,6 +677,8 @@ class TransportTest(DeliveryFixture):
                         self.assertIn(marker + '-retry-2-accepted', records)
                 for diagnostic in (output.getvalue(), summary.read_text()):
                     self.assertIn('HTTP 429', diagnostic)
+                    if body == b'{"code":19024}':
+                        self.assertIn('Feishu code 19024', diagnostic)
                     self.assertNotIn(secret, diagnostic)
 
     def test_reconciliation_distinguishes_webhook_evidence_from_github_failures(self):
@@ -681,13 +690,16 @@ class TransportTest(DeliveryFixture):
         api_error = subprocess.CalledProcessError(1, 'gh api')
         api_error.__cause__ = HTTPError('https://api.example.test/private-fixture', 403, 'Forbidden', {}, None)
 
-        for body, missing, github_error, expected in (
-            (b'{"code":19024}', 0, None, 'Feishu code 19024'),
-            (b'not JSON', 0, None, 'HTTP 200'),
-            (b'{"code":0}', 10, None, 'HTTP 200'),
-            (b'{"code":0}', 0, api_error, 'CalledProcessError'),
+        for body, missing, github_error, close_fails, expected in (
+            (b'{"code":19024}', 0, None, False, 'Feishu code 19024'),
+            (b'not JSON', 0, None, False, 'HTTP 200'),
+            (b'not JSON', 0, None, True, 'HTTP 200'),
+            (b'{"code":0}', 10, None, False, 'IncompleteReply (HTTP 200)'),
+            (b' ' * (notifier.MAX_WEBHOOK_REPLY_BYTES + 1), 0, None, False, 'ReplyTooLarge (HTTP 200)'),
+            (b'{"code":"unknown"}', 0, None, False, 'AmbiguousReply (HTTP 200)'),
+            (b'{"code":0}', 0, api_error, False, 'CalledProcessError'),
         ):
-            with self.subTest(body=body, missing=missing, github=github_error is not None):
+            with self.subTest(expected=expected, close_fails=close_fails):
                 records = {notifier.batch.START_REF: ({'first_slot': slot}, sha)}
 
                 def read(_, key):
@@ -696,15 +708,20 @@ class TransportTest(DeliveryFixture):
                     return records.get(key)
 
                 output = io.StringIO()
+                response = self.wire_reply(200, body, missing=missing)
+                if close_fails:
+                    response.close = Mock(side_effect=OSError('private-fixture'))
                 with patch.object(notifier.batch, 'record', side_effect=read), \
                         patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
                                      records.setdefault(key, (value, source))), \
                         patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
                         patch.object(notifier, 'exhausted_group_message', return_value=group), \
-                        patch.object(notifier, 'urlopen', return_value=self.wire_reply(200, body, missing=missing)) as request, \
+                        patch.object(notifier, 'urlopen', return_value=response) as request, \
                         redirect_stdout(output):
                     with self.assertRaisesRegex(ValueError, 'reconciliation requires attention'):
                         notifier.reconcile_group('o/r', {'repository': {}}, webhook, self.destinations, now)
+                if close_fails:
+                    response.close.assert_called_once_with()
                 self.assertIn(expected, output.getvalue())
                 self.assertNotIn('HTTP 403', output.getvalue())
                 self.assertNotIn('private-fixture', output.getvalue())
