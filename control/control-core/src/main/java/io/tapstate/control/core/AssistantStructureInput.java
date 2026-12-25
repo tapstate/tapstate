@@ -38,7 +38,8 @@ public final class AssistantStructureInput {
             for (var entry : object.entrySet()) {
                 String key = (String) entry.getKey();
                 String normalized = key.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
-                if (key.isBlank() || key.length() > 128 || key.codePoints().anyMatch(Character::isISOControl)
+                if (key.isBlank() || key.length() > 128 || ConversationState.sensitive(key)
+                        || key.codePoints().anyMatch(Character::isISOControl)
                         || SECRET_NAMES.contains(normalized) || normalized.endsWith("password")
                         || normalized.endsWith("secret") || normalized.endsWith("token")
                         || normalized.endsWith("apikey") || normalized.endsWith("privatekey")) throw invalid();

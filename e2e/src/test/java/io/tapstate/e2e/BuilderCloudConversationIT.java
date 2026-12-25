@@ -83,14 +83,13 @@ class BuilderCloudConversationIT {
                 var accepted = conversationPost(author, firstPath + "/turns",
                         conversationInput(first, "First private question."), 202);
                 attemptPath = firstPath + "/turns/" + accepted.get("turnId") + "/attempts/" + accepted.get("attemptId");
-                String replay = device.sourceRequest("GET", attemptPath + "/events", null, null, 200).body();
-                assertThat(replay).contains("Private completed answer.", "finish");
+                assertCompletedReply(server, device, attemptPath);
                 assertThat(conversationGet(author, attemptPath)).containsEntry("state", "completed");
                 var siblingAccepted = conversationPost(device, siblingPath + "/turns",
                         conversationInput(sibling, "Second independent question."), 202);
                 String siblingAttempt = siblingPath + "/turns/" + siblingAccepted.get("turnId")
                         + "/attempts/" + siblingAccepted.get("attemptId");
-                author.sourceRequest("GET", siblingAttempt + "/events", null, null, 200);
+                assertCompletedReply(server, author, siblingAttempt);
                 var firstHead = conversationGet(author, firstPath);
                 device.sourceRequest("PATCH", firstPath, Map.of("title", "Manually named private discussion"),
                         "\"" + firstHead.get("version") + "\"", 200);
@@ -134,13 +133,12 @@ class BuilderCloudConversationIT {
                 assertThat(conversationGet(restored, firstPath)).containsEntry("title", "Manually named private discussion");
                 assertThat(conversationGet(device, firstPath + "/messages")).isEqualTo(firstMessages);
                 assertThat(conversationGet(device, siblingPath + "/messages")).isEqualTo(siblingMessages);
-                assertThat(device.sourceRequest("GET", attemptPath + "/events", null, null, 200).body())
-                        .contains("Private completed answer.");
+                assertCompletedReply(restarted, device, attemptPath);
                 for (String path : java.util.List.of(firstPath, siblingPath)) {
                     var continued = conversationPost(device, path + "/turns", conversationInput(
                             conversationGet(device, path), "Continue this private discussion."), 202);
-                    device.sourceRequest("GET", path + "/turns/" + continued.get("turnId")
-                            + "/attempts/" + continued.get("attemptId") + "/events", null, null, 200);
+                    assertCompletedReply(restarted, device, path + "/turns/" + continued.get("turnId")
+                            + "/attempts/" + continued.get("attemptId"));
                 }
                 assertThat(JsonWriter.write(requests.get(2))).contains("First private question.")
                         .doesNotContain("Second independent question.");
@@ -156,6 +154,108 @@ class BuilderCloudConversationIT {
                 assertThat(calls).hasValue(4);
             }
         }
+    }
+
+    @Test
+    void revokingTheInitiatingSessionStopsBlockedGenerationAndAnOpenStream() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var returned = new java.util.concurrent.CountDownLatch(1);
+        String sentinel = "RevocationLeakSentinel";
+        var emitted = new java.util.concurrent.atomic.AtomicBoolean();
+        io.tapstate.control.core.AiProviderClient provider = new io.tapstate.control.core.AiProviderClient() {
+            public void check(io.tapstate.control.core.AiProviderSettings settings) { }
+            public java.util.Optional<Map<String, Object>> propose(io.tapstate.control.core.AiProviderSettings settings,
+                    java.util.List<Map<String, String>> messages, Map<String, Object> context,
+                    java.util.function.Consumer<String> output) { throw new AssertionError("budgeted entry required"); }
+            public java.util.Optional<Map<String, Object>> proposeBudgeted(io.tapstate.control.core.AiProviderSettings settings,
+                    java.util.List<java.util.List<Map<String, String>>> history, String text,
+                    Map<String, Object> context, io.tapstate.control.core.AiProviderClient.Output output) {
+                entered.countDown();
+                try {
+                    if (!release.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("provider not released");
+                    emitted.set(true);
+                    output.accept(sentinel + " ");
+                    return java.util.Optional.empty();
+                } catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw new AssertionError(ex); }
+                finally { returned.countDown(); }
+            }
+        };
+        try (var storage = PreparedNativeStore.createCloud(); var runtime = new AtlasRuntime(storage);
+                var server = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(), provider);
+                var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
+                        new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null,
+                                java.time.Duration.ofSeconds(5)), storage.clusterId());
+                var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
+                        java.time.Duration.ofSeconds(5), "revocation-models");
+                var http = java.net.http.HttpClient.newHttpClient();
+                var readers = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var author = runtime.control(server, true);
+            var device = cloudDevice(runtime, server);
+            seedDraft(configuration.artifacts(), cache.schemas(
+                    configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {}), author);
+            author.sourceRequest("PUT", "/api/ai-provider-settings", Map.of("providerId", "openai-compatible",
+                    "model", "e2e-model", "apiKey", TEST_KEY), null, 204);
+            var head = conversationPost(author, "/api/pipelines/blank_auto/ai/conversations", Map.of(
+                    "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID()), 201);
+            String path = "/api/pipelines/blank_auto/ai/conversations/" + head.get("id");
+            var accepted = conversationPost(author, path + "/turns", conversationInput(head, "Explain my draft."), 202);
+            assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            String attempt = path + "/turns/" + accepted.get("turnId") + "/attempts/" + accepted.get("attemptId");
+            var response = http.send(java.net.http.HttpRequest.newBuilder(server.baseUrl().resolve(attempt + "/events"))
+                    .timeout(java.time.Duration.ofSeconds(15)).header("Cookie", author.credential()).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofInputStream());
+            assertThat(response.statusCode()).isEqualTo(200);
+            try (var input = response.body()) {
+                var reader = new java.io.BufferedReader(new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+                assertThat(reader.readLine()).startsWith("id:");
+                author.sourceRequest("POST", "/auth/logout", null, null, 204);
+                author.sourceRequest("GET", path, null, null, 401);
+                var remaining = readers.submit(() -> {
+                    var body = new StringBuilder();
+                    for (String line; (line = reader.readLine()) != null;) {
+                        body.append(line);
+                        if (line.contains(sentinel)) break;
+                    }
+                    return body.toString();
+                });
+                release.countDown();
+                assertThat(returned.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThat(emitted).as("provider attempted late output after explicit release").isTrue();
+                assertThat(remaining.get(10, java.util.concurrent.TimeUnit.SECONDS)).doesNotContain(sentinel);
+                assertThat(JsonWriter.write(conversationGet(device, attempt))).doesNotContain(sentinel);
+                assertThat(conversationGet(device, "/api/pipelines/blank_auto/draft")).containsEntry("revision", 1L);
+            }
+        } finally { release.countDown(); }
+    }
+
+    private static void assertCompletedReply(ServerHandle server, ControlPlane user, String attempt) throws Exception {
+        var text = new StringBuilder();
+        String after = null;
+        long sequence = 0;
+        // A subscription has a bounded lifetime. Resume an incomplete window at the last received frame.
+        try (var http = java.net.http.HttpClient.newHttpClient()) {
+            for (int window = 0; window < 3; window++) {
+                var request = java.net.http.HttpRequest.newBuilder(server.baseUrl().resolve(attempt + "/events"))
+                        .header("Cookie", user.credential()).timeout(java.time.Duration.ofSeconds(30));
+                if (after != null) request.header("Last-Event-ID", after);
+                var response = http.send(request.GET().build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+                assertThat(response.statusCode()).isEqualTo(200);
+                for (String line : response.body().lines().toList()) {
+                    if (line.startsWith("id: ")) after = line.substring(4);
+                    if (!line.startsWith("data: ")) continue;
+                    var part = object(line.substring(6));
+                    assertThat(((Number) part.get("partSeq")).longValue()).isEqualTo(++sequence);
+                    if ("text-delta".equals(part.get("type"))) text.append(part.get("delta"));
+                    if ("finish".equals(part.get("type"))) {
+                        assertThat(part).containsEntry("state", "completed");
+                        assertThat(text.toString()).isEqualTo("Private completed answer.");
+                        return;
+                    }
+                }
+            }
+        }
+        throw new AssertionError("Conversation stream did not finish");
     }
 
     private static ControlPlane cloudDevice(AtlasRuntime runtime, ServerHandle server) {

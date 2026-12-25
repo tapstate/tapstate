@@ -12,7 +12,7 @@ public interface ConversationAssistant {
     void checkReferences(List<Reference> refs);
     Set<String> visibleSources();
     boolean dependenciesVisible(Set<String> ids);
-    Set<String> dependencies(Map<String,Object> context);
+    Set<String> dependencies(PipelineDraft base, Map<String,Object> context);
     Map<String,Object> authorizedContext(PipelineDraft draft, List<Map<String,Object>> requirements,
             Map<String,Object> clarification, Map<String,Object> candidate, List<Reference> refs);
     Map<String,Object> validateAuthorized(PipelineDraft base, Map<String,Object> candidate,

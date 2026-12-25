@@ -405,6 +405,8 @@ class PipelineAssistantControllerTest {
                 beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
                 providerController(fake), fake, mapper);
 
+        var missingInventory = Map.<String, Object>of("currentWizard", Map.of("destinationSourceId", "dst"));
+        assertThat(controller.dependencies(base, missingInventory)).containsExactlyInAnyOrder("src0", "src1", "dst");
         var response = controller.assistant("union", Map.of("revision", 1,
                 "messages", List.of(Map.of("role", "user", "text", "Add a filter to orders"))),
                 new MockHttpServletRequest("POST", "/pipelines/union/draft:assistant"), new org.springframework.mock.web.MockHttpServletResponse());

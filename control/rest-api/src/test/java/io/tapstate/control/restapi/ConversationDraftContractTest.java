@@ -91,6 +91,77 @@ class ConversationDraftContractTest {
         }
     }
 
+    @Test void preprocessingMustPreserveItemIdentityAndBothJoinSides() throws Exception {
+        var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(), Map.class));
+        var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")), "orders-sync", 1, "author").wizard();
+        var context = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "orders_mysql", "tables", List.of(
+                table("orders", List.of("id"), "int", "customer_id"),
+                table("customers", List.of("id"), "int", "name"),
+                table("order_items", List.of("id"), "int", "order_id")))));
+        var program = dev.cel.runtime.CelRuntimeFactory.standardCelRuntimeBuilder().build()
+                .createProgram(io.tapstate.core.dsl.RowExpressions.valueAst("after.order_id"));
+        var rows = List.of(Map.of("id", 1L, "order_id", 10086L), Map.of("id", 2L, "order_id", 10086L));
+        assertThat(rows).extracting(row -> row.get("id")).containsExactly(1L, 2L);
+        assertThat(List.of(program.eval(Map.of("after", rows.getFirst())), program.eval(Map.of("after", rows.getLast()))))
+                .containsExactly(10086L, 10086L);
+        for (String field : List.of("id", "order_id")) {
+            var items = wizard.related().get(1);
+            var changed = new PipelineDraft.Related(items.id(), items.parentId(), items.sourceId(), items.table(), items.relation(),
+                    List.of(new PipelineDraft.Transform("colliding-items", "map", Map.of(field, "=after.order_id"))));
+            var candidate = new PipelineDraft.Wizard(wizard.root(), List.of(wizard.related().getFirst(), changed), List.of(), wizard.output());
+            // Distinct original item IDs 1 and 2 now both become their common order ID 10086.
+            assertThat(AssistantModelEvidence.supports(candidate, context)).as("changed item %s", field).isFalse();
+            assertThat(AssistantModelEvidence.supports(candidate, context, candidate)).as("saved transforms still need evidence").isFalse();
+        }
+        var extraItems = Map.of("name", "order_items", "primaryKey", List.of("id"), "fields", List.of(
+                Map.of("name", "id", "type", "int"), Map.of("name", "order_id", "type", "int"),
+                Map.of("name", "other_order", "type", "int")));
+        var overwritten = wizard.related().get(1);
+        var overwrittenJoin = new PipelineDraft.Related(overwritten.id(), overwritten.parentId(), overwritten.sourceId(),
+                overwritten.table(), overwritten.relation(), List.of(new PipelineDraft.Transform("replace-join", "map",
+                        Map.of("order_id", "$other_order"))));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(),
+                List.of(wizard.related().getFirst(), overwrittenJoin), List.of(), wizard.output()),
+                Map.of("sources", List.of(Map.of("sourceId", "orders_mysql", "tables", List.of(
+                        table("orders", List.of("id"), "int", "customer_id"),
+                        table("customers", List.of("id"), "int", "name"), extraItems)))))).isFalse();
+        var relation = overwritten.relation();
+        var customArray = new PipelineDraft.Related(overwritten.id(), overwritten.parentId(), overwritten.sourceId(),
+                overwritten.table(), new PipelineDraft.Relation(relation.on(), relation.shape(), relation.path(),
+                        relation.key(), List.of("other_order")), List.of(new PipelineDraft.Transform("collapse-array", "map",
+                        Map.of("other_order", "=after.order_id"))));
+        var authoredArray = new PipelineDraft.Wizard(wizard.root(), List.of(wizard.related().getFirst(), customArray), List.of(), wizard.output());
+        assertThat(AssistantModelEvidence.supports(authoredArray,
+                Map.of("sources", List.of(Map.of("sourceId", "orders_mysql", "tables", List.of(
+                        table("orders", List.of("id"), "int", "customer_id"),
+                        table("customers", List.of("id"), "int", "name"), extraItems)))), authoredArray)).isFalse();
+        var originalItems = wizard.related().get(1);
+        var originalRelation = originalItems.relation();
+        var renamedKey = new PipelineDraft.Related(originalItems.id(), originalItems.parentId(), originalItems.sourceId(),
+                originalItems.table(), new PipelineDraft.Relation(originalRelation.on(), originalRelation.shape(), originalRelation.path(),
+                        List.of("item_key"), List.of()), List.of(new PipelineDraft.Transform("rename-key", "map", Map.of("item_key", "$id"))));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(),
+                List.of(wizard.related().getFirst(), renamedKey), List.of(), wizard.output()), context)).isTrue();
+        var root = wizard.root();
+        var changedRoot = new PipelineDraft.Root(root.id(), root.sourceId(), root.table(), root.key(),
+                List.of(new PipelineDraft.Transform("change-join", "map", Map.of("customer_id", 42))));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(changedRoot, wizard.related(), List.of(), wizard.output()), context)).isFalse();
+        var safeRoot = new PipelineDraft.Root(root.id(), root.sourceId(), root.table(), root.key(),
+                List.of(new PipelineDraft.Transform("filter", "filter", Map.of("expr", "id > 0")),
+                        new PipelineDraft.Transform("copy", "map", Map.of("id", "$id", "label", "safe"))));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(safeRoot, wizard.related(), List.of(), wizard.output()), context)).isTrue();
+    }
+
+    @Test void consumedNestedRenameCannotLeaveEvidenceAtTheOldPath() throws Exception {
+        var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(), Map.class));
+        var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")), "orders-sync", 1, "author").wizard();
+        var renamed = new PipelineDraft.Wizard(wizard.root(), wizard.related(), List.of(
+                new PipelineDraft.Transform("rename", "map", Map.of("buyer", "$customer"))), wizard.output());
+        var context = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "orders_mysql", "tables", List.of(
+                table("customers", List.of("id"), "int", "name")))));
+        assertThat(AssistantModelEvidence.outputFields(wizard, renamed, context)).isEmpty();
+    }
+
     private static Map<String,Object> table(String name, List<String> primary, String type, String other) {
         return Map.of("name",name,"primaryKey",primary,"fields",List.of(
                 Map.of("name","id","type",type),Map.of("name",other,"type",type)));

@@ -43,7 +43,8 @@ class BuilderConversationIT {
                     "title", "Second conversation"), 201);
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
             int beforeInvalid = fixture.provider().calls();
-            for (String mixed : List.of("Use {\"name\":\"private-sample\"}", "[{\"id\":42}]", "Use numbers [10086, 20000]")) {
+            for (String mixed : List.of("Use {\"name\":\"private-sample\"}", "[{\"id\":42}]", "Use numbers [10086, 20000]",
+                    "{\"customer\":{\"https://user:private-sample\\u0040host\":1}}")) {
                 var unsafe = submit(first, mixed);
                 for (var explicit : List.of(false, true)) {
                     if (explicit) unsafe.put("inputFormat", "text");
@@ -211,6 +212,28 @@ class BuilderConversationIT {
         assertThat(customerQuestion).contains("ambiguous-table", "alternate", "customers").doesNotContain("data-proposal");
         assertThat(provider.requests().getLast()).contains("assistantQuestion", "One document per order",
                 "Build an order with customer and line items.", "@orders_src.orders");
+        provider.answerNext("Please choose a source.");
+        var help = submit(get(author, other), "Why do I need to pick one?");
+        help.put("replyToTurnId", orderAnswer.get("turnId"));
+        var explanation = post(author, other + "/turns", help, 202);
+        device.sourceRequest("GET", attempt(other, explanation) + "/events", null, null, 200);
+        var stillOpen = get(device, other);
+        assertThat(stillOpen).containsEntry("nextAction", "provide_input")
+                .containsEntry("clarificationTurnId", orderAnswer.get("turnId"));
+        var choice = submit(stillOpen, "Use this customer table.");
+        choice.put("replyToTurnId", orderAnswer.get("turnId"));
+        choice.put("references", List.of(Map.of("sourceId", "orders_src", "table", "customers")));
+        provider.holdNext();
+        try {
+            var held = post(device, other + "/turns", choice, 202);
+            assertThat(provider.awaitEntered(Duration.ofSeconds(12))).isTrue();
+            post(author, other + "/turns/" + held.get("turnId") + ":stop", Map.of("actionKey", key(),
+                    "expectedVersion", get(device, other).get("version"), "expectedAttempt", held.get("attemptId")), 200);
+            assertThat(get(author, other)).containsEntry("nextAction", "provide_input")
+                    .containsEntry("clarificationTurnId", orderAnswer.get("turnId"));
+        } finally {
+            provider.release();
+        }
         var plain = submit(get(author, other), "Please show the matching sources again.");
         plain.put("replyToTurnId", orderAnswer.get("turnId"));
         var repeated = post(author, other + "/turns", plain, 202);
@@ -223,7 +246,7 @@ class BuilderConversationIT {
         forged.put("text", "@orders_src.orders");
         forged.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
         author.sourceRequest("POST", other + "/turns", forged, null, 412);
-        assertThat(provider.calls()).isEqualTo(3);
+        assertThat(provider.calls()).isEqualTo(5);
         var accepted = post(device, other + "/turns", selection, 202);
         assertThat(post(author, other + "/turns", selection, 202)).isEqualTo(accepted);
         var reply = author.sourceRequest("GET", attempt(other, accepted) + "/events", null, null, 200).body();
@@ -234,12 +257,12 @@ class BuilderConversationIT {
         selection.put("clientTurnId", key());
         selection.put("expectedVersion", get(device, other).get("version"));
         device.sourceRequest("POST", other + "/turns", selection, null, 412);
-        assertThat(provider.calls()).isEqualTo(4);
+        assertThat(provider.calls()).isEqualTo(6);
         var refinement = post(device, other + "/turns", submit(get(device, other), "Keep both line items."), 202);
         var refined = author.sourceRequest("GET", attempt(other, refinement) + "/events", null, null, 200).body();
         assertThat(refined).contains("data-proposal").doesNotContain("ambiguous-table");
         assertThat(provider.requests().getLast()).contains("Use the selected customer table.", "workingWizard");
-        assertThat(provider.calls()).isEqualTo(5);
+        assertThat(provider.calls()).isEqualTo(7);
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
     }
 

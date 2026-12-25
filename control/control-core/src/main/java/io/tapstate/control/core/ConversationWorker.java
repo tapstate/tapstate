@@ -143,7 +143,7 @@ public final class ConversationWorker {
             return null;
         });
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.scope());
-        var dependencies = new java.util.HashSet<>(a.assistant().dependencies(context));
+        var dependencies = new java.util.HashSet<>(a.assistant().dependencies(draft, context));
         dependencies.addAll(input.dependencies());
         if (dependencies.size() > 64) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
         sources = Set.copyOf(dependencies);

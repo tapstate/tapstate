@@ -215,8 +215,10 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return Map.copyOf(result);
     }
 
-    @Override public Set<String> dependencies(Map<String, Object> context) {
-        Set<String> ids = new LinkedHashSet<>(sourceTables(context).keySet());
+    @Override public Set<String> dependencies(PipelineDraft base, Map<String, Object> context) {
+        // Discovery may omit an input that is still present in the saved Wizard sent to the model.
+        Set<String> ids = new LinkedHashSet<>(selectedInputScope(base).sourceIds());
+        ids.addAll(sourceTables(context).keySet());
         for (var entry : AssistantWizardJson.list(context.get(AVAILABLE_SOURCES))) {
             String id = AssistantWizardJson.text(AssistantWizardJson.object(entry).get(SOURCE_ID));
             if (!id.isBlank()) ids.add(id);

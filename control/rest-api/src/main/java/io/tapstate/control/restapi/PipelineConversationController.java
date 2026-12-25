@@ -50,19 +50,30 @@ final class PipelineConversationController {
     }
 
     private Optional<ConversationAccess> resolve(String id, HttpServletRequest request) {
-        var principal = AuthenticatedCaller.principal();
+        return resolve(id, request, false);
+    }
+
+    private Optional<ConversationAccess> resolve(String id, HttpServletRequest request, boolean retained) {
+        var credentialType = AuthenticatedCaller.credentialType();
         var service = drafts.getIfAvailable();
-        if (principal.credentialType() == CredentialType.MACHINE_TOKEN || service == null) return Optional.empty();
+        if (credentialType == CredentialType.MACHINE_TOKEN || service == null) return Optional.empty();
         var workspace = providers.workspace(request);
         var original = AuthenticatedCaller.requestGuard();
-        Runnable active = principal.credentialType() == CredentialType.CLOUD_SESSION
-                ? () -> { original.run(); workspace.requireActive().run(); } : original;
-        return ConversationAccess.open(id, workspace.owner(), principal.subject(), principal.credentialType(),
+        Runnable session = retained && credentialType == CredentialType.CLOUD_SESSION
+                ? workspace.requireSession() : () -> {};
+        Runnable active = credentialType == CredentialType.CLOUD_SESSION
+                ? () -> { original.run(); workspace.requireActive().run(); session.run(); } : original;
+        return ConversationAccess.open(id, workspace.owner(), AuthenticatedCaller.subject(), credentialType,
                 service, assistant, new ConversationJson(json), ApiExceptionHandler.localeFor(request), active);
     }
 
     ConversationAccess access(String id, HttpServletRequest request) {
         return resolve(id, request).orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
+    }
+
+    private ConversationAccess retainedAccess(String id, HttpServletRequest request) {
+        return resolve(id, request, true)
+                .orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
     }
 
     private static ResponseEntity<Object> result(int code, Object body) {
@@ -143,7 +154,7 @@ final class PipelineConversationController {
     @PostMapping(HEAD + "/turns")
     ResponseEntity<Object> submit(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @RequestBody ConversationTurns.Submit input) {
-        var a = access(id, request);
+        var a = retainedAccess(id, request);
         var admission = a.audit(AI_CONVERSATION_SUBMIT, () -> new ConversationTurns(a).accept(conversation, input));
         return dispatch(a, admission, request);
     }
@@ -167,7 +178,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> retry(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @RequestBody ConversationTurns.Action body) {
-        var a = access(id, request);
+        var a = retainedAccess(id, request);
         return dispatch(a, a.audit(AI_CONVERSATION_RETRY,
                 () -> new ConversationTurns(a).action(conversation, turn, body, true)), request);
     }
@@ -195,10 +206,11 @@ final class PipelineConversationController {
     @Verb("ai-conversation.read")
     @GetMapping(value=ATTEMPT + "/events", produces=MediaType.TEXT_EVENT_STREAM_VALUE)
     ResponseEntity<StreamingResponseBody> events(@PathVariable("id") String id, HttpServletRequest request,
+            jakarta.servlet.http.HttpServletResponse response,
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @PathVariable("attempt") String attempt,
             @RequestHeader(name="Last-Event-ID", required=false) String after) {
-        var a = access(id, request);
+        var a = retainedAccess(id, request);
         var history = new ConversationHistory(a);
         var first = history.snapshot(conversation, turn, attempt, null, after);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().noTransform())
@@ -207,21 +219,28 @@ final class PipelineConversationController {
             String position = after;
             var frames = first;
             int delay = 100;
-            while (true) {
-                a.guard().run();
-                for (var part : frames.parts()) {
-                    position = history.eventId(turn, attempt, ((Number)part.get("partSeq")).longValue());
-                    output.write(("id: " + position + "\ndata: " + a.encode(part) + "\n\n").getBytes(StandardCharsets.UTF_8));
+            try {
+                while (true) {
+                    a.guard().run();
+                    for (var part : frames.parts()) {
+                        position = history.eventId(turn, attempt, ((Number)part.get("partSeq")).longValue());
+                        output.write(("id: " + position + "\ndata: " + a.encode(part) + "\n\n").getBytes(StandardCharsets.UTF_8));
+                    }
+                    output.flush();
+                    response.flushBuffer();
+                    if (System.nanoTime() >= end) return;
+                    if (frames.nextCursor() == null) {
+                        if (!"running".equals(frames.state()) && !"accepted".equals(frames.state())) return;
+                        try { Thread.sleep(delay); }
+                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                        delay = frames.parts().isEmpty() ? Math.min(delay * 2, 1500) : 100;
+                    }
+                    frames = history.snapshot(conversation, turn, attempt, null, position);
                 }
-                output.flush();
-                if (System.nanoTime() >= end) return;
-                if (frames.nextCursor() == null) {
-                    if (!"running".equals(frames.state()) && !"accepted".equals(frames.state())) return;
-                    try { Thread.sleep(delay); }
-                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
-                    delay = frames.parts().isEmpty() ? Math.min(delay * 2, 1500) : 100;
-                }
-                frames = history.snapshot(conversation, turn, attempt, null, position);
+            } catch (TapstateException failure) {
+                // A committed event stream cannot be converted to an authentication error body.
+                // End it cleanly. The next request must pass authentication again.
+                if (!response.isCommitted() || failure.code() != ControlError.UNAUTHENTICATED) throw failure;
             }
         });
     }

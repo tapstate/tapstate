@@ -15,9 +15,50 @@ import static io.tapstate.control.restapi.AssistantWizardJson.*;
 /** Only the authorized catalog can prove a Wizard join. Model-supplied field names are not evidence. */
 final class AssistantModelEvidence {
     private record Name(String source, String table) {}
-    private record Table(List<?> primary, Map<String,String> types) {
+    private record Table(List<?> primary, Map<String,String> types, Map<String,String> origins, Set<String> catalogFields) {
+        Table(List<?> primary, Map<String,String> types) {
+            this(primary, types, types.keySet().stream().collect(java.util.stream.Collectors.toMap(name -> name, name -> name)), Set.copyOf(types.keySet()));
+        }
         boolean key(List<String> declared) {
-            return !primary.isEmpty() && primary.equals(declared) && types.keySet().containsAll(primary);
+            return !primary.isEmpty() && types.keySet().containsAll(declared)
+                    && primary.equals(declared.stream().map(origins::get).toList());
+        }
+        boolean preserves(String field) {
+            return origins.containsKey(field) && (!catalogFields.contains(field) || field.equals(origins.get(field)));
+        }
+        Table processed(List<PipelineDraft.Transform> steps) {
+            var knownTypes = new LinkedHashMap<>(types);
+            var knownOrigins = new LinkedHashMap<>(origins);
+            for (var step : steps) {
+                if ("filter".equals(step.type())) continue;
+                if (!"map".equals(step.type())) return new Table(primary, Map.of(), Map.of(), catalogFields);
+                var beforeTypes = new LinkedHashMap<>(knownTypes);
+                var beforeOrigins = new LinkedHashMap<>(knownOrigins);
+                // Every rule reads the original row; a rename consumes its source even when another
+                // rule also writes that source name. Never update provenance in rule iteration order.
+                for (var rule : step.fields().entrySet()) {
+                    knownTypes.remove(rule.getKey());
+                    knownOrigins.remove(rule.getKey());
+                    if (rule.getValue() instanceof String value && value.startsWith("$")) {
+                        knownTypes.remove(value.substring(1));
+                        knownOrigins.remove(value.substring(1));
+                    }
+                }
+                for (var rule : step.fields().entrySet()) {
+                    if (rule.getValue() instanceof String value && value.startsWith("$")) {
+                        String source = value.substring(1);
+                        if (beforeTypes.containsKey(source) && beforeOrigins.containsKey(source)) {
+                            knownTypes.put(rule.getKey(), beforeTypes.get(source));
+                            knownOrigins.put(rule.getKey(), beforeOrigins.get(source));
+                        }
+                    }
+                }
+                if (step.softDelete() != null) {
+                    knownTypes.remove(step.softDelete());
+                    knownOrigins.remove(step.softDelete());
+                }
+            }
+            return new Table(primary, knownTypes, knownOrigins, catalogFields);
         }
     }
 
@@ -59,13 +100,15 @@ final class AssistantModelEvidence {
         var root = wizard.root();
         if (root == null) return false;
         var table = inventory.get(new Name(root.sourceId(),root.table()));
-        if (table == null || !table.key(root.key())) return false;
+        if (table == null) return false;
+        table = table.processed(root.preTransforms());
+        if (!table.key(root.key())) return false;
         if (ambiguous.contains(root.table()) && !selected(context,root.sourceId(),root.table())) return false;
         Map<String,Table> nodes = new HashMap<>();
         nodes.put(root.id(),table);
         for (var input : wizard.related()) {
             var child = inventory.get(new Name(input.sourceId(), input.table()));
-            if (child == null || nodes.putIfAbsent(input.id(),child) != null) return false;
+            if (child == null || nodes.putIfAbsent(input.id(),child.processed(input.preTransforms())) != null) return false;
             if (ambiguous.contains(input.table()) && !selected(context,input.sourceId(),input.table())) return false;
         }
         for (var input : wizard.related()) {
@@ -75,6 +118,8 @@ final class AssistantModelEvidence {
             if (parent == null || relation.on().isEmpty()) return false;
             if (relation.orOn() != null && !relation.orOn().isEmpty()
                     && !authoredBinding(saved, wizard, input)) return false;
+            if (!relation.key().isEmpty() && !child.key(relation.key())) return false;
+            if (relation.arrayKey().stream().anyMatch(field -> !child.preserves(field))) return false;
             if (relation.shape().holdsRows()) {
                 // An explicit array key overrides the primary key during assembly.
                 if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey())
@@ -84,9 +129,13 @@ final class AssistantModelEvidence {
             } else if (!child.key(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
                 return false;
             }
-            for (var pair : relation.on()) {
+            var joinFields = new ArrayList<>(relation.on());
+            if (relation.orOn() != null) relation.orOn().forEach(alternative -> alternative.forEach(
+                    (childField, parentField) -> joinFields.add(new PipelineDraft.FieldPair(childField, parentField))));
+            for (var pair : joinFields) {
                 String type = parent.types().get(pair.parentField());
-                if (type == null || type.isBlank() || "unknown".equals(type)
+                if (!parent.preserves(pair.parentField()) || !child.preserves(pair.childField())
+                        || type == null || type.isBlank() || "unknown".equals(type)
                         || !type.equals(child.types().get(pair.childField()))) return false;
             }
         }
@@ -135,11 +184,19 @@ final class AssistantModelEvidence {
         for (var step : wizard.transforms()) {
             if ("filter".equals(step.type())) continue;
             if (!"map".equals(step.type())) return Map.of();
+            var beforeStep = new LinkedHashMap<>(fields);
+            for (var rule : step.fields().entrySet()) {
+                fields.remove(rule.getKey());
+                if (rule.getValue() instanceof String value && value.startsWith("$")) {
+                    fields.remove(value.substring(1));
+                }
+            }
+            if (step.softDelete() != null) fields.remove(step.softDelete());
             for (var rule : step.fields().entrySet()) {
                 var path = rule.getKey();
                 if (path.contains(".")) return Map.of();
-                var current = fields.remove(path);
-                if (current == null || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
+                var current = beforeStep.get(path);
+                if (path.equals(step.softDelete()) || current == null || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
                 RowExpressions.directObjectProjection(value.substring(1), path)
                         .filter(current::containsAll).ifPresent(names -> fields.put(path, names));
             }

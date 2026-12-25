@@ -31,12 +31,14 @@ public final class ConversationState {
         public static Path empty() { return new Path("main", null, 0, List.of(), null, null, 0); }
         public Path advance(String id, String branchId, String replyTo) {
             if (replyTo != null && !replyTo.equals(clarification)) throw changed();
-            return new Path(branchId, id, depth + 1, requirements, proposal,
-                    replyTo == null ? clarification : null, historyFloor);
+            // Admission alone cannot satisfy a clarification. Cancellation and retry keep its source turn.
+            return new Path(branchId, id, depth + 1, requirements, proposal, clarification, historyFloor);
         }
         public Path result(Proposal candidate, boolean needsInput) {
+            boolean resolved = candidate != null && candidate.turn().equals(tip);
+            String outstanding = needsInput ? tip : resolved ? null : clarification;
             return new Path(branch, tip, depth, requirements, candidate == null ? proposal : candidate,
-                    needsInput ? tip : clarification, historyFloor);
+                    outstanding, historyFloor);
         }
         public Path decide(String action, Requirement updated, long seq) {
             var remaining = new java.util.ArrayList<>(requirements);
