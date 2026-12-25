@@ -1699,7 +1699,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         source.replacing = null;
         // Keep the owner reserved until even an interrupted caller's publication has settled.
         awaitOwnerClose(source.owner, () -> {
-            if (!cancelled || live.tail.cancelReplacement(source.freshFull)) closePhysical(source.owner, live);
+            if (cancelled && !live.tail.cancelReplacement(source.freshFull)) return;
+            // A superseded stream cannot spend the new epoch's retry budget.
+            try {
+                closePhysical(live.owner, live);
+            } finally {
+                live.owner.retry.recovered();
+            }
         });
     }
 
@@ -2511,6 +2517,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var opened = tail;
             return opened == null ? Optional.empty() : opened.health().failureFact();
         }
+        // Serialize the liveness test with the retry reset after retirement.
+        void interrupted(FailureFact failure) {
+            synchronized (owner.retry) {
+                if (owner.physical == this && live.get()) owner.retry.interrupted(failure);
+            }
+        }
+        void recovered() {
+            synchronized (owner.retry) {
+                if (owner.physical == this && live.get()) owner.retry.recovered();
+            }
+        }
         void require(){owner.require();if(!live.get())throw refused();}
         void finishCheckpointing() { if (tail != null) tail.finishCheckpointing(); }
         void requireLocal(){active();if(!live.get() || owner.ended.get())throw refused();execution.authorization().requireCaptureLocal(stores.scope(),owner.fence);}
@@ -2760,11 +2777,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
             if(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk){
                 pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
-                        .withStreamRecovery(failure -> {
-                            if (owner.physical == physical && physical.live.get()) owner.retry.interrupted(failure);
-                        }, () -> {
-                            if (owner.physical == physical && physical.live.get()) owner.retry.recovered();
-                        }, owner.retry::inProgress);
+                        .withStreamRecovery(physical::interrupted, physical::recovered, owner.retry::inProgress);
                 if (lockedStartup) pdk.withDeferredPreflightClose(SrsBaselineModelMismatch.class::isInstance);
                 if (owner.identity != null) {
                     physical.reports=operations.open(owner.identity,owner.prepared.captureId()+":stream",physical::requireReport,physical::requireReportLocal);

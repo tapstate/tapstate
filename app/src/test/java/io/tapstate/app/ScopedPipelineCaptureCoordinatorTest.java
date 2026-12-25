@@ -2376,6 +2376,50 @@ class ScopedPipelineCaptureCoordinatorTest {
         return retry;
     }
 
+    @Test void anInterruptionDuringPublicationCannotRetireTheSuccessor() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var port = mock(PdkCapturePort.class, RETURNS_SELF);
+            var interrupted = new AtomicReference<java.util.function.Consumer<io.tapstate.core.common.FailureFact>>();
+            doAnswer(call -> { interrupted.set(call.getArgument(0)); return port; })
+                    .when(port).withStreamRecovery(any(), any(), any());
+            f.portOverride.set(port);
+            var held = ownedShared(f, true);
+            var interruption = new io.tapstate.core.common.FailureFact(new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of("connector", "fixture", "detail", "retiring stream interrupted"), null));
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var full = prepareLiveChange(f, held, "input");
+            var owner = ownerOf(f, held);
+            var next = mock(NativeSrsCaptureRunUnit.Tail.class);
+            when(next.health()).thenReturn(new CaptureHealth());
+            doReturn(next).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
+            var progress = mock(SrsConsumerProgress.class);
+            var model = new SrsModelKey(held.chain(), "orders", "cache", 2, 0);
+            when(progress.snapshot()).thenReturn(new SrsSnapshotPin(2, "new-cut", Map.of("orders", model)));
+            when(progress.ringDoneThrough()).thenReturn(Map.of("orders", 13L));
+            var receipt = mock(SrsFreshFullReceipt.class);
+            doReturn(full.originalChain()).when(receipt).chain();
+            when(receipt.progress()).thenReturn(progress);
+            doAnswer(call -> {
+                interrupted.get().accept(interruption);
+                java.util.function.Consumer<SrsFreshFullReceipt> callback = call.getArgument(8);
+                callback.accept(receipt);
+                return healthyCaptureRun();
+            }).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            restart.startCapture("flow", f.snapshot(), f.models());
+            verify(held.tail()).close();
+            assertThat(restart.captureBindings().logged().get("input").snapshotEpoch()).isEqualTo(2);
+            interrupted.get().accept(interruption);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintainOwner", owner);
+            verify(next, never()).finishCheckpointing();
+            verify(next, never()).close();
+        }
+    }
+
     @Test void aRecoveringStreamDefersTheClearedReaderBeforeInspection() throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");

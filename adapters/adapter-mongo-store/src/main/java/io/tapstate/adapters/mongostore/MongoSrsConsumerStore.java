@@ -428,6 +428,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         private final CapturePreparation prepared;
         private final View before;
         private final SrsChainState target;
+        private boolean commitPossible;
         private SrsFreshFullReceipt proposed;
         private Document proposedRoot;
         private String fixedPosition;
@@ -442,9 +443,8 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
         @Override public SrsChainState originalChain() { return target; }
 
-        // The transaction callback records its candidate before returning control to the driver
-        // for commit. Once staged, even an old-epoch read cannot rule out a delayed commit.
-        @Override public synchronized boolean publicationExcluded() { return proposed == null; }
+        // Once any attempt can reach commit, a later rejection cannot rule out a lost reply.
+        @Override public synchronized boolean publicationExcluded() { return !commitPossible; }
 
         @Override public synchronized SrsFreshFullReceipt publish(long snapshotEpoch, String sourcePosition,
                 Map<String, SourceTable> actualTables, java.time.Instant preparedAt) {
@@ -456,8 +456,10 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             if (fixedPosition == null) { fixedPosition = sourcePosition; fixedTables = actual; fixedAt = at; }
             else if (!fixedPosition.equals(sourcePosition) || !fixedTables.equals(actual)) throw fullUnproven(chain);
             requireCaptureCurrent();
-            var result = changingTheConsumer(() -> checkpointTransaction(original.scope().pipelineId(),
-                    session -> publishInSession(session, snapshotEpoch, sourcePosition, actual)));
+            var result = changingTheConsumer(() -> MongoCachePipelineStateStore.writeTransaction(client,
+                    original.scope().pipelineId(), () -> transaction(false,
+                            session -> publishInSession(session, snapshotEpoch, sourcePosition, actual),
+                            () -> commitPossible = true)));
             requireCaptureCurrent();
             return result;
         }
@@ -3113,10 +3115,14 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private <T> T transaction(boolean structureChecked, Function<ClientSession, T> action) {
+        return transaction(structureChecked, action, () -> {});
+    }
+
+    private <T> T transaction(boolean structureChecked, Function<ClientSession, T> action, Runnable beforeCommit) {
         return inTransaction(session -> {
             validateStore(session, structureChecked);
             return action.apply(session);
-        });
+        }, beforeCommit);
     }
 
     private void validateStore(ClientSession session, boolean structureChecked) {
@@ -3154,6 +3160,10 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         });
     }
     private <T> T inTransaction(Function<ClientSession, T> action) {
+        return inTransaction(action, () -> {});
+    }
+
+    private <T> T inTransaction(Function<ClientSession, T> action, Runnable beforeCommit) {
         return MongoStructureFailureScope.inspectOnFailure(client, () -> StoreIo.call(() -> {
             try {
                 requireActive.run();
@@ -3161,7 +3171,10 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                     return session.withTransaction(() -> {
                         MongoStructureFailureScope.beginCallback();
                         requireActive.run();
-                        T result = action.apply(session); requireActive.run(); return result;
+                        T result = action.apply(session);
+                        requireActive.run();
+                        beforeCommit.run();
+                        return result;
                     }, TRANSACTION);
                 }
             } catch (RuntimeException failure) {

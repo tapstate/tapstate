@@ -215,6 +215,36 @@ class MongoCachePipelineRebuildsIT {
                 0, java.util.Set.of("orders", "quiet"), fence).orElseThrow();
     }
 
+    @Test void losingAuthorizationAtTheFinalPublicationGuardRollsBackTheLiveChange() {
+        var actual = Map.of("orders", table("orders", true), "quiet", table("quiet", false));
+        // Measure the final activity check on an equivalent successful transaction.
+        var checks = new AtomicInteger();
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f, true);
+            var live = shared.chains.load(shared.chain).orElseThrow();
+            var frozen = shared.consumers.guardedBy(checks::incrementAndGet)
+                    .inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
+            checks.set(0);
+            frozen.publish(2, "new-cut", actual, AT);
+        });
+        assertThat(checks.get()).isPositive();
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f, true);
+            var live = shared.chains.load(shared.chain).orElseThrow();
+            var remaining = new AtomicInteger();
+            var frozen = shared.consumers.guardedBy(() -> {
+                if (remaining.decrementAndGet() == 0)
+                    throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            }).inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
+            var before = f.snapshot();
+            remaining.set(checks.get());
+            assertCode(() -> frozen.publish(2, "new-cut", actual, AT), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(frozen.publicationExcluded()).isTrue();
+            assertCanCheckpoint(shared, live);
+        });
+    }
+
     @Test void aStopAfterLiveInspectionLeavesTheSourceFreeToCheckpoint() {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f, true);
@@ -228,12 +258,16 @@ class MongoCachePipelineRebuildsIT {
                     "quiet", table("quiet", false)), AT), IoError.PIPELINE_INTENT_FENCED);
             assertThat(frozen.publicationExcluded()).isTrue();
             assertThat(f.snapshot()).isEqualTo(before);
-            var next = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(
-                    new io.tapstate.core.event.SourceOrder(1, 2), "still-live"), live.checkpoint().tables());
-            var saved = shared.chains.checkpoint(shared.chain, live.checkpointRevision(), next, shared.capture).orElseThrow();
-            assertThat(saved.epoch()).isEqualTo(live.epoch());
-            assertThat(saved.checkpoint()).isEqualTo(next);
+            assertCanCheckpoint(shared, live);
         });
+    }
+
+    private static void assertCanCheckpoint(SharedFull shared, SrsChainState live) {
+        var next = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(
+                new io.tapstate.core.event.SourceOrder(1, 2), "still-live"), live.checkpoint().tables());
+        var saved = shared.chains.checkpoint(shared.chain, live.checkpointRevision(), next, shared.capture).orElseThrow();
+        assertThat(saved.epoch()).isEqualTo(live.epoch());
+        assertThat(saved.checkpoint()).isEqualTo(next);
     }
 
     @Test void anAppendBeforeTheFlushIsIncludedInTheReplacementFloor() {
