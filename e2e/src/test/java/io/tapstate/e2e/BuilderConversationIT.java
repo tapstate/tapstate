@@ -220,6 +220,11 @@ class BuilderConversationIT {
         selection.put("clientTurnId", key());
         device.sourceRequest("POST", other + "/turns", selection, null, 412);
         assertThat(provider.calls()).isEqualTo(4);
+        var refinement = post(device, other + "/turns", submit(get(device, other), "Keep both line items."), 202);
+        var refined = author.sourceRequest("GET", attempt(other, refinement) + "/events", null, null, 200).body();
+        assertThat(refined).contains("data-proposal").doesNotContain("ambiguous-table");
+        assertThat(provider.requests().getLast()).contains("Use the selected customer table.", "workingWizard");
+        assertThat(provider.calls()).isEqualTo(5);
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
     }
 

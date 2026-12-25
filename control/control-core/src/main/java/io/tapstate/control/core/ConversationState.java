@@ -20,7 +20,11 @@ public final class ConversationState {
         public boolean retryable() { return "failed".equals(state) || "interrupted".equals(state); }
     }
     public record Proposal(String id, String turn, String attempt, long part, long baseRevision,
-                           Basis basis, Set<String> dependencies) {}
+                           Basis basis, Set<String> dependencies, List<Reference> selections) {
+        public Proposal {
+            selections = selections == null ? List.of() : List.copyOf(selections);
+        }
+    }
     public record Requirement(String id, String sourceTurnId, String attemptId) {}
     public record Path(String branch, String tip, long depth, List<Requirement> requirements,
                        Proposal proposal, String clarification, long historyFloor) {

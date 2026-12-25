@@ -70,6 +70,36 @@ class PipelineAssistantControllerTest {
                 Map.of("revision", 1L, "nodeIds", List.of("dst_orders"))).doesNotContainKeys("outputShape", "modelShape");
     }
 
+    @Test void durableDestinationEditPreservesAnAuthoredFallbackWithoutAuthorizingNewOnes() throws Exception {
+        var mapper = JsonMapper.builder().build();
+        var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var draft = AssistantWizardJson.object(fixture.get("draft"));
+        draft.put("pipelineId", "orders");
+        var wizard = AssistantWizardJson.object(draft.get("wizard"));
+        var customer = AssistantWizardJson.object(AssistantWizardJson.list(wizard.get("related")).getFirst());
+        var relation = AssistantWizardJson.object(customer.get("relation"));
+        relation.put("orOn", List.of(Map.of("id", "id")));
+        var base = PipelineDraftJson.read(mapper, draft, "orders", 1, "author");
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(base);
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiled);
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
+        var candidate = AssistantWizardJson.view(wizard);
+        candidate.put("destinationTable", "archived_orders");
+        var fields = List.of(Map.of("name", "id", "type", "int"), Map.of("name", "customer_id", "type", "int"),
+                Map.of("name", "order_id", "type", "int"));
+        var tables = List.of("orders", "customers", "order_items").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", fields)).toList();
+        Map<String,Object> context = Map.of("proposalEnabled", true,
+                "sources", List.of(Map.of("sourceId", "orders_mysql", "tables", tables)));
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .containsEntry("valid", true);
+        assertThat(AssistantModelEvidence.supports(base.wizard(), context)).isFalse();
+    }
+
     @Test void durableGenerationUsesTheBudgetedBoundaryAndNeverPersistsReasoning() {
         var beans = new DefaultListableBeanFactory();
         var assistant = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),

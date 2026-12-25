@@ -159,7 +159,7 @@ class ConversationContractTest {
     @Test void changesToRequirementsInvalidateTheSameRevisionAndCannotBleedIntoAnEditedParent() {
         var original = Path.empty().advance("t1", "main", null);
         var basis = new Basis("one", access.digest(original.requirements()));
-        var proposal = new Proposal("p", "t1", "1", 4, 1, basis, Set.of());
+        var proposal = new Proposal("p", "t1", "1", 4, 1, basis, Set.of(), List.of());
         var confirmed = original.result(proposal, false).decide("confirm", new Requirement("r", "t1", "1"), 2);
         var newBasis = new Basis("one", access.digest(confirmed.requirements()));
         assertThat(proposalStatus(proposal, newBasis, null)).isEqualTo("stale");
@@ -200,10 +200,11 @@ class ConversationContractTest {
             turns.add(new Turn(id, n, "k" + n, access.encode(q)));
             var ref = new Ref("c", id, "1");
             var run = new Run(new Basis("1",""), n == 3 ? "failed" : "completed", 2, Set.of(),
-                    "answer", null, 30);
+                    n == 4 ? "proposal" : "answer", null, 30);
             runs.put(ref, new Attempt(id, "1", 0, access.encode(run)));
             frames.put(ref, List.of(new Part(id, "1", 1, access.encode(Map.of("type","text-delta","delta","reply " + n))),
-                    new Part(id, "1", 2, access.encode(Map.of("type","finish")))));
+                    new Part(id, "1", 2, access.encode(n == 4
+                            ? Map.of("type","data-proposal","data","private payload") : Map.of("type","finish")))));
         }
         when(db.turns("c", 69, 64)).thenReturn(turns.subList(0,64));
         when(db.turns("c", 5, 64)).thenReturn(turns.subList(64,68));
@@ -215,6 +216,7 @@ class ConversationContractTest {
         assertThat(groups).hasSize(66);
         assertThat(groups.getFirst().getFirst()).containsEntry("content", "Question 1");
         assertThat(groups.get(1).getFirst()).containsEntry("content", "Question 4");
+        assertThat(groups.get(1).getLast()).containsExactlyInAnyOrderEntriesOf(Map.of("role","assistant","content","reply 4"));
         assertThat(groups.getLast().getLast()).containsEntry("content", "reply 68");
     }
 

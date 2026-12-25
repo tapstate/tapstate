@@ -26,6 +26,7 @@ final class ConversationWorker {
     private final ConversationTurns.Accepted accepted;
     private final String id;
     private Set<String> sources = Set.of();
+    private List<Reference> selections = List.of();
     private final StringBuilder pending = new StringBuilder();
     private final TextBoundary boundary = new TextBoundary();
 
@@ -108,6 +109,7 @@ final class ConversationWorker {
         Map<String,Object> clarification = Map.of();
         String request = question.replyToTurnId() != null ? question.replyToTurnId() : head.path().clarification();
         var scope = question.references();
+        if (scope.isEmpty() && request == null && !candidate.isEmpty()) scope = proposal.selections();
         if (request != null) {
             var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
             clarification = prior.context();
@@ -134,6 +136,7 @@ final class ConversationWorker {
         dependencies.addAll(input.dependencies());
         if (dependencies.size() > 64) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
         sources = Set.copyOf(dependencies);
+        selections = input.scope();
         if (!a.visible(sources)) throw missing();
         var groups = a.read(db -> history(db, input.question(), input.sequence()));
         a.write(db -> {
@@ -167,6 +170,12 @@ final class ConversationWorker {
         db.save(id, new Attempt(attempt.turn(), attempt.id(), ConversationTurns.deadline(), a.encode(updated)));
     }
 
+    private boolean eligible(Run run, Question question) {
+        return "completed".equals(run.state()) && !question.text().isBlank()
+                && sources.containsAll(run.dependencies())
+                && ("answer".equals(run.outcome()) || "proposal".equals(run.outcome()));
+    }
+
     List<List<Map<String,String>>> history(Read db, Question question, long sequence) {
         var groups = new ArrayList<List<Map<String,String>>>();
         String tip = question.parent();
@@ -182,8 +191,7 @@ final class ConversationWorker {
             for (var row : batch) {
                 if (row.turn().seq() < question.path().historyFloor()) break;
                 var run = runs.get(row.ref());
-                if (!"completed".equals(run.state()) || row.question().text().isBlank()
-                        || !sources.containsAll(run.dependencies()) || !"answer".equals(run.outcome())) continue;
+                if (!eligible(run, row.question())) continue;
                 if (!eligible.isEmpty() && fetched + run.bytes() > 1024 * 1024) break;
                 eligible.add(row.ref());
                 fetched += run.bytes();
@@ -193,15 +201,15 @@ final class ConversationWorker {
                 var q = row.question();
                 if (row.turn().seq() < question.path().historyFloor()) break pages;
                 var run = runs.get(row.ref());
-                if (!eligible.contains(row.ref()) && "completed".equals(run.state()) && !q.text().isBlank()
-                        && sources.containsAll(run.dependencies()) && "answer".equals(run.outcome())) break;
+                if (!eligible.contains(row.ref()) && eligible(run, q)) break;
                 tip = q.parent();
                 sequence = row.turn().seq();
                 if (!eligible.contains(row.ref())) continue;
                 var reply = new StringBuilder();
                 long next = 1;
                 for (var part : parts.getOrDefault(row.ref(), List.of())) {
-                    if (part.seq() != next++) throw changed();
+                    if (part.seq() != next++ || !part.turn().equals(row.ref().turn())
+                            || !part.attempt().equals(row.ref().attempt())) throw changed();
                     var frame = a.fields(part.data());
                     if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
                 }
@@ -278,7 +286,7 @@ final class ConversationWorker {
             if ("data-proposal".equals(type)) {
                 var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
                         ((Number)AssistantWizardJson.object(data.get("data")).get("baseRevision")).longValue(),
-                        run.basis(), sources);
+                        run.basis(), sources, selections);
                 data.put("proposalId", proposal.id());
                 head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
                 var named = head.nameIntent(intent(AssistantWizardJson.object(data.get("data"))));

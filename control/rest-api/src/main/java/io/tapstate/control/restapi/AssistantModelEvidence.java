@@ -24,9 +24,13 @@ final class AssistantModelEvidence {
     private AssistantModelEvidence() {}
 
     static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context) {
+        return supports(wizard, context, null);
+    }
+
+    static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context, PipelineDraft.Wizard saved) {
         Set<String> ambiguous = new HashSet<>();
         var inventory = inventory(context, ambiguous);
-        return inventory != null && validJoins(wizard, context, inventory, ambiguous);
+        return inventory != null && validJoins(wizard, context, inventory, ambiguous, saved);
     }
 
     private static Map<Name,Table> inventory(Map<String,Object> context, Set<String> ambiguous) {
@@ -51,7 +55,7 @@ final class AssistantModelEvidence {
     }
 
     private static boolean validJoins(PipelineDraft.Wizard wizard, Map<String,Object> context,
-                                      Map<Name,Table> inventory, Set<String> ambiguous) {
+                                      Map<Name,Table> inventory, Set<String> ambiguous, PipelineDraft.Wizard saved) {
         var root = wizard.root();
         if (root == null) return false;
         var table = inventory.get(new Name(root.sourceId(),root.table()));
@@ -68,8 +72,9 @@ final class AssistantModelEvidence {
             var relation = input.relation();
             var parent = nodes.get(input.parentId());
             var child = nodes.get(input.id());
-            if (parent == null || relation.on().isEmpty() || relation.orOn() != null && !relation.orOn().isEmpty())
-                return false;
+            if (parent == null || relation.on().isEmpty()) return false;
+            if (relation.orOn() != null && !relation.orOn().isEmpty()
+                    && !authoredFallback(saved, wizard, input)) return false;
             if (relation.shape().holdsRows()) {
                 if (!child.key(relation.key()) || !parent.key(relation.on().stream()
                         .map(PipelineDraft.FieldPair::parentField).toList())) return false;
@@ -83,6 +88,15 @@ final class AssistantModelEvidence {
             }
         }
         return true;
+    }
+
+    // Fallback order and both sides of its binding must already belong to the saved Wizard.
+    private static boolean authoredFallback(PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate,
+                                             PipelineDraft.Related input) {
+        if (saved == null || saved.root() == null || !saved.related().contains(input)) return false;
+        if (input.parentId().equals(candidate.root().id())) return saved.root().equals(candidate.root());
+        return candidate.related().stream().anyMatch(parent -> parent.id().equals(input.parentId())
+                && saved.related().contains(parent));
     }
 
     /** Evidence is optional. Never infer a field removal from a sample, a summary or a dynamic expression. */

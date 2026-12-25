@@ -251,12 +251,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             String operation = schema.containsKey(MongoAiConversationSchema.FIELD)
                     ? schema.get(MongoAiConversationSchema.FIELD, Document.class).getString("operationId")
                     : UUID.randomUUID().toString();
-            if (!schema.containsKey(MongoAiConversationSchema.FIELD)) {
-                activateOffline(settings, cluster, (current, id) -> {
-                    if (!current.equals(schema)) throw startIntentFenced();
-                    return MongoAiConversationSchema.begin(current, id, key, operation);
-                });
-            }
+            activateOffline(settings, cluster, (current, id) -> {
+                if (!current.equals(schema)) throw startIntentFenced();
+                // A retained operation must satisfy the same offline prerequisites as its first attempt.
+                return current.containsKey(MongoAiConversationSchema.FIELD)
+                        ? new Document(MongoAiConversationSchema.FIELD, current.get(MongoAiConversationSchema.FIELD))
+                        : MongoAiConversationSchema.begin(current, id, key, operation);
+            });
             MongoAiConversationSchema.prepare(connection, cluster, operation);
             return true;
         }

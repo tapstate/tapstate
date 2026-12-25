@@ -61,13 +61,7 @@ final class ConversationReview {
         var view = a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();
-            var q = a.question(db.turn(id, p.turn()).orElseThrow(ConversationState::missing));
-            var refs = q.references();
-            if (q.replyToTurnId() != null) {
-                refs = ConversationClarification.read(a, db, id, q.replyToTurnId(), visible,
-                        new java.util.HashSet<>()).scope(refs);
-            }
-            return new Reviewed(candidate(a, db, id, p), refs);
+            return new Reviewed(candidate(a, db, id, p), p.selections());
         });
         var context = a.assistant().authorizedContext(base, List.of(), Map.of(), view.wizard(), view.references());
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
