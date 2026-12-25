@@ -315,7 +315,7 @@
   ],
   "provenance": {
     "specPath": "connectors/doris-connector/src/main/resources/spec_doris.json",
-    "specContentHash": "fde58eb560d783e4",
+    "specContentHash": "6a9601a2169b5cb8",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {
