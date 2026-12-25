@@ -1,0 +1,71 @@
+name: Set up verified CI Java
+description: Install the pinned Linux Temurin archive without a release lookup.
+inputs:
+  java-version:
+    description: Exact Temurin build
+    required: true
+  warm-arm64:
+    description: Only populate the cache for the read-only ARM64 image job
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Select the release and checksum
+      id: jdk
+      shell: bash
+      env:
+        VERSION: ${{ inputs.java-version }}
+        ARCH: ${{ inputs.warm-arm64 == 'true' && 'ARM64' || runner.arch }}
+      run: |
+        set -euo pipefail
+        case "$VERSION/$ARCH" in
+          21.0.13+9.0.LTS/X64)
+            asset_arch=x64
+            digest=d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c ;;
+          21.0.13+9.0.LTS/ARM64)
+            asset_arch=aarch64
+            digest=e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578 ;;
+          *) echo "::error::No verified Linux Temurin archive for $VERSION/$ARCH"; exit 1 ;;
+        esac
+        file="OpenJDK21U-jdk_${asset_arch}_linux_hotspot_21.0.13_9.tar.gz"
+        {
+          echo "archive=$RUNNER_TEMP/$file"
+          echo "digest=$digest"
+          echo "key=temurin-linux-$asset_arch-$VERSION-$digest"
+        } >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v4
+      id: cache
+      with:
+        path: ${{ steps.jdk.outputs.archive }}
+        key: ${{ steps.jdk.outputs.key }}
+        lookup-only: ${{ inputs.warm-arm64 == 'true' }}
+    - name: Verify the cached or downloaded JDK before installation
+      if: inputs.warm-arm64 != 'true' || steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ARCHIVE: ${{ steps.jdk.outputs.archive }}
+        DIGEST: ${{ steps.jdk.outputs.digest }}
+      run: |
+        set -euo pipefail
+        if [[ -f "$ARCHIVE" ]] && ! printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -; then
+          echo "::warning::Cached JDK archive failed checksum verification; downloading a fresh copy"
+          rm -f "$ARCHIVE"
+        fi
+        if [[ ! -f "$ARCHIVE" ]]; then
+          echo "Downloading ${ARCHIVE##*/} from the pinned Temurin release"
+          curl -fsSL --retry 3 --proto '=https' -o "$ARCHIVE" \
+            "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/${ARCHIVE##*/}"
+        fi
+        printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -
+    - uses: actions/cache/save@v4
+      if: github.job == 'shard-plan' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: ${{ steps.jdk.outputs.archive }}
+        key: ${{ steps.jdk.outputs.key }}
+    - uses: actions/setup-java@v4
+      if: inputs.warm-arm64 != 'true'
+      with:
+        distribution: jdkfile
+        jdkFile: ${{ steps.jdk.outputs.archive }}
+        java-version: ${{ inputs.java-version }}
+        mvn-toolchain-vendor: temurin
