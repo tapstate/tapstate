@@ -1677,11 +1677,60 @@ class PipelineDirectPreparationIT {
                 assertThat(requested.directChannels().getFirst().sourceIdentity()).isNotEqualTo(old.directChannels().getFirst().sourceIdentity());
             }
             var before = f.cacheSnapshot(); var mapping = f.configDatabase.getCollection("operator_generations").find().first();
-            assertCode(() -> f.preparer(f.configuration,f.cache).prepare(f.scope,requested),IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
+            var expected = change.equals("srs") ? IoError.SRS_SOURCE_LOG_DISABLED : IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN;
+            assertCode(() -> f.preparer(f.configuration,f.cache).prepare(f.scope,requested),expected);
             assertThat(f.cacheSnapshot()).isEqualTo(before); assertThat(f.configDatabase.getCollection("operator_generations").find().first()).isEqualTo(mapping);
             assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().stateGeneration()).isOne();
         });
     }
+    @Test void enabledSharedRouteForTheSameSourcePassesRetainedPreparationWithoutChangingIt() {
+        withFixture(f -> {
+            f.enableSharedSource();
+            var preparer = f.preparer(f.configuration, f.cache);
+            var original = f.inputs();
+            var retained = preparer.prepare(f.scope, original);
+
+            f.configuration.artifacts().save(pipeline("input", true, ReadMode.CDC_ONLY, "latest", null));
+            var requested = f.inputs();
+            assertThat(requested.sourceHashes()).isEqualTo(original.sourceHashes());
+            assertThat(requested.selectedTables()).isEqualTo(original.selectedTables());
+            assertThat(original.directChannels()).hasSize(1);
+            assertThat(requested.directChannels()).isEmpty();
+            var before = f.cacheSnapshot();
+            var mapping = f.configDatabase.getCollection("operator_generations").find().first();
+
+            assertThat(preparer.prepare(f.scope, requested)).isEqualTo(retained);
+            assertThat(f.cacheSnapshot()).isEqualTo(before);
+            assertThat(f.configDatabase.getCollection("operator_generations").find().first()).isEqualTo(mapping);
+            assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().stateGeneration()).isOne();
+        });
+    }
+
+    @Test void enabledSharedRouteForADifferentSourceRefusesTheRetainedGenerationWithoutWrites() {
+        withFixture(f -> {
+            f.enableSharedSource();
+            var preparer = f.preparer(f.configuration, f.cache);
+            var original = f.inputs();
+            preparer.prepare(f.scope, original);
+
+            f.configuration.artifacts().create(source("other", "x", null));
+            f.configuration.artifacts().save(pipeline("other", true, ReadMode.CDC_ONLY, "latest", null));
+            f.enableSharedSource();
+            var requested = f.inputs();
+            assertThat(f.source().srsEnabled()).isTrue();
+            assertThat(original.selectedTables().get("input")).containsExactlyInAnyOrder("orders", "quiet");
+            assertThat(requested.selectedTables().get("other")).isEqualTo(original.selectedTables().get("input"));
+            assertThat(requested.directChannels()).isEmpty();
+            var before = f.cacheSnapshot();
+            var mapping = f.configDatabase.getCollection("operator_generations").find().first();
+
+            assertCode(() -> preparer.prepare(f.scope, requested), IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
+            assertThat(f.cacheSnapshot()).isEqualTo(before);
+            assertThat(f.configDatabase.getCollection("operator_generations").find().first()).isEqualTo(mapping);
+            assertThat(f.configuration.pipelineStates().read("flow").orElseThrow().stateGeneration()).isOne();
+        });
+    }
+
     @Test void sharedTableAdditionsRefuseThePreparedSelectionWithoutWrites() {
         withFixture(f -> {
             f.enableSharedSource();
