@@ -513,6 +513,22 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             this.writer = writer; this.subscription = subscription; this.health = health; this.owner = owner;
         }
         public CaptureHealth health() { return health; }
+        public boolean superseded() { return writer.superseded(); }
+
+        public boolean differsFrom(Map<String, SourceTable> expected) {
+            return writer.differsFrom(expected);
+        }
+
+        public SrsFreshFullPreparation replaceOnPublication(SrsFreshFullPreparation replacement) {
+            return new SrsFreshFullPreparation() {
+                @Override public SrsChainState originalChain() { return replacement.originalChain(); }
+                @Override public SrsFreshFullReceipt publish(long epoch, String position, Map<String, SourceTable> actual,
+                        java.time.Instant at) {
+                    return writer.replace(replacement, epoch, position, actual, at);
+                }
+            };
+        }
+
         public void finishCheckpointing() {
             operations.lock();
             try {

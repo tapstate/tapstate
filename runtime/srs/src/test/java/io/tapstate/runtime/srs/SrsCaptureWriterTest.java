@@ -182,6 +182,39 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aRefusedReplacementKeepsTheSameWriterAppendingAndCheckpointing() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            var changed = new HashMap<>(f.actual);
+            changed.put("orders", new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of()));
+            assertThat(writer.differsFrom(f.actual)).isFalse();
+            assertThat(writer.differsFrom(changed)).isTrue();
+            var refusal = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", "test"), null);
+            var lost = new SrsFreshFullPreparation() {
+                @Override public SrsChainState originalChain() { return writer.opened(); }
+                @Override public SrsFreshFullReceipt publish(long epoch, String position, Map<String, SourceTable> actual, Instant at) {
+                    throw refusal;
+                }
+            };
+            assertThatThrownBy(() -> writer.replace(lost, 3, "new-cut", changed, Instant.EPOCH)).isSameAs(refusal);
+            callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
+                    Optional.of(new SourcePosition("still-live")));
+            writer.flushCheckpoint();
+            assertThat(f.saved.getLast().position()).isEqualTo(new ChainPosition(new SourceOrder(2, 1), "still-live"));
+            assertThat(writer.superseded()).isFalse();
+            // A lost reply after an epoch change must fence the old writer instead.
+            f.opened = f.firstEpoch(3, f.chain, "capture", f.actual.keySet(), null);
+            f.saved.clear();
+            assertThatThrownBy(() -> writer.replace(lost, 3, "new-cut", changed, Instant.EPOCH)).isSameAs(refusal);
+            assertThat(writer.superseded()).isTrue();
+            assertThatThrownBy(() -> callback.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)),
+                    Optional.of(new SourcePosition("late")))).satisfies(error -> code(error, IoError.CACHE_BUSINESS_FENCED));
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
     @Test void actualModelsPrecedeEventsAndCheckpointIncludesQuietTablesAndActualPerTableSequences() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {

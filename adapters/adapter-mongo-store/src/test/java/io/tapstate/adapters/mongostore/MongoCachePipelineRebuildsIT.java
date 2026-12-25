@@ -199,20 +199,94 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    private static WorkloadClaimFence prepareOther(Fixture f) {
+        f.initialSharedSource("other");
+        var other = new PipelineIntentScope(f.business.clusterId(), f.business.bindingVersion(), f.business.cacheIncarnation(), "other", 1);
+        MongoPreparedPipelineHistoryFixture.seed(f.cacheClient, f.cache, other);
+        var fence = f.advance("other");
+        assertThat(f.configuration.capturePreparations().issueFirstCreate(new CapturePreparationRequest(other, fence, f.node, "input", f.sharedInputs(other))))
+                .isInstanceOf(CaptureCreationResult.AlreadyIssued.class);
+        return fence;
+    }
+
+    private static void attachOther(SharedFull shared, WorkloadClaimFence fence) {
+        shared.consumers.attach(new SrsConsumerContext(new SrsConsumerKey(shared.chain, "other", "input"), 1),
+                0, java.util.Set.of("orders", "quiet"), fence).orElseThrow();
+    }
+
+    @Test void anotherReaderCanWinTheRaceInsideTheEpochPublicationTransaction() {
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f, true);
+            var live = shared.chains.load(shared.chain).orElseThrow();
+            var peer = prepareOther(f);
+            var armed = new java.util.concurrent.atomic.AtomicBoolean();
+            var commits = new AtomicInteger();
+            var race = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    if (!event.getDatabaseName().equals(f.cache.getName()) || !event.getCommandName().equals("update")
+                            || !event.getCommand().getString("update").getValue().equals(SystemCollections.SRS_CHAINS.collectionName())
+                            || !armed.compareAndSet(true, false)) return;
+                    // A separate client commits after the eligibility read and before the root replacement.
+                    attachOther(shared, peer);
+                    commits.incrementAndGet();
+                }
+            };
+            try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CACHE.getReplicaSetUrl())).addCommandListener(race).build())) {
+                var store = new MongoSrsConsumerStore(observed, observed.getDatabase(f.cache.getName()), f.business);
+                var frozen = store.inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
+                armed.set(true);
+                assertCode(() -> frozen.publish(2, "new-cut", Map.of("orders", table("orders", true),
+                        "quiet", table("quiet", false)), AT), IoError.SRS_FULL_PREPARATION_UNPROVEN);
+                assertThat(commits).hasValue(1);
+                var after = shared.chains.load(shared.chain).orElseThrow();
+                assertThat(after.consumerCount()).isEqualTo(2);
+                assertThat(after.epoch()).isEqualTo(live.epoch());
+                assertThat(after.checkpoint()).isEqualTo(live.checkpoint());
+                assertThat(after.pendingFreshFull()).isNull();
+                assertThat(shared.consumers.progress(shared.run.context()).orElseThrow().snapshot()).isNull();
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"consumer", "replica"})
+    void aConcurrentDependencyKeepsTheLiveEpochAndItsOriginalModels(String dependency) {
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f, true);
+            var live = shared.chains.load(shared.chain).orElseThrow();
+            var frozen = shared.consumers.inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
+            assertThat(shared.chains.load(shared.chain)).contains(live);
+            if (dependency.equals("consumer")) {
+                attachOther(shared, prepareOther(f));
+                assertThat(shared.consumers.attached(shared.chain).consumers()).hasSize(2);
+            } else {
+                var replicas = new MongoSrsReplicaControlStore(f.cacheClient, f.cache, f.business, ACTIVE);
+                var id = new SrsReplicaId(f.business, "input", live.captureId(), "", "", "orders");
+                var reserved = replicas.reserveFirst(id, 1);
+                assertThat(replicas.load(id)).contains(reserved);
+            }
+            var current = shared.chains.load(shared.chain).orElseThrow();
+            var before = f.snapshot();
+            assertCode(() -> frozen.publish(2, "new-cut", Map.of("orders", table("orders", true),
+                    "quiet", table("quiet", false)), AT), IoError.SRS_FULL_PREPARATION_UNPROVEN);
+            assertCode(() -> shared.consumers.inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture,
+                    current), IoError.SRS_FULL_PREPARATION_UNPROVEN);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(shared.chains.load(shared.chain)).contains(current);
+            assertThat(current.epoch()).isOne();
+            assertThat(current.checkpoint()).isEqualTo(shared.checkpoint);
+        });
+    }
+
     @Test void aNewStoppedUnleasedConsumerInvalidatesTheFrozenPublicationAndStillCountsForInspection() {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f);
             var frozen = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
-            f.initialSharedSource("other");
-            var other = new PipelineIntentScope(f.business.clusterId(), f.business.bindingVersion(), f.business.cacheIncarnation(), "other", 1);
-            MongoPreparedPipelineHistoryFixture.seed(f.cacheClient, f.cache, other);
-            var fence = f.advance("other");
-            assertThat(f.configuration.capturePreparations().issueFirstCreate(new CapturePreparationRequest(other, fence, f.node, "input", f.sharedInputs(other))))
-                    .isInstanceOf(CaptureCreationResult.AlreadyIssued.class);
-            shared.consumers.attach(new SrsConsumerContext(new SrsConsumerKey(shared.chain, "other", "input"), 1),
-                    0, java.util.Set.of("orders", "quiet"), fence).orElseThrow();
+            var fence = prepareOther(f);
+            attachOther(shared, fence);
             var intent = f.configuration.intents().load("other").orElseThrow();
-            assertThat(f.configuration.intents().compareAndSet(other, intent.intentRevision(),
+            assertThat(f.configuration.intents().compareAndSet(intent.scope(), intent.intentRevision(),
                     new DesiredState("other", PipelineState.STOPPED, intent.desired().revision(), false))).isTrue();
             var claims = f.domain.workloadClaims(f.business);
             assertThat(claims.release(claims.read(fence.key()).orElseThrow().claim())).isTrue();
@@ -894,6 +968,10 @@ class MongoCachePipelineRebuildsIT {
     }
 
     private static SharedFull preparedSharedFull(Fixture f) {
+        return preparedSharedFull(f, false);
+    }
+
+    private static SharedFull preparedSharedFull(Fixture f, boolean keepLive) {
         var originalScope = f.configuration.intents().load("flow").orElseThrow().scope();
         var inputs = f.sharedInputs(originalScope);
         var claims = f.domain.workloadClaims(f.business);
@@ -945,7 +1023,7 @@ class MongoCachePipelineRebuildsIT {
         var running = WorkloadClaimFence.from(claims.advanceExecution(owned, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow());
         var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), target.stateGeneration());
         var current = consumers.attach(context, detached.revision(), oldModels.keySet(), running).orElseThrow();
-        assertThat(chains.openEpoch(chain, 1, capture)).hasValue(2);
+        if (!keepLive) assertThat(chains.openEpoch(chain, 1, capture)).hasValue(2);
         var full = f.configuration.rebuilds().completedFull(prepared.scope(), targetInputs, Map.of()).orElseThrow();
         return new SharedFull(chain, capture, full, SrsConsumerRun.of(target, current), checkpoint, chains, models, consumers);
     }

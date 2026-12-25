@@ -323,6 +323,16 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
     @Override public SrsFreshFullPreparation inspectFreshFull(CompletedPipelineFull full, SrsConsumerRun original,
             long expectedProgressRevision, WorkloadClaimFence node, WorkloadClaimFence capture) {
+        return inspectFull(full, original, expectedProgressRevision, node, capture, null);
+    }
+
+    @Override public SrsFreshFullPreparation inspectLiveFreshFull(CompletedPipelineFull full, SrsConsumerRun original,
+            long expectedProgressRevision, WorkloadClaimFence node, WorkloadClaimFence capture, SrsChainState live) {
+        return inspectFull(full, original, expectedProgressRevision, node, capture, Objects.requireNonNull(live));
+    }
+
+    private SrsFreshFullPreparation inspectFull(CompletedPipelineFull full, SrsConsumerRun original,
+            long expectedProgressRevision, WorkloadClaimFence node, WorkloadClaimFence capture, SrsChainState live) {
         Objects.requireNonNull(original, "original"); requireRevision(expectedProgressRevision);
         MongoPipelineStateRebuilds.originalFullInputs(full);
         if (!scope.equals(original.cacheScope()) || !original.scope().equals(full.targetScope())) throw fenced();
@@ -330,13 +340,32 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         var result = checkpointTransaction(original.scope().pipelineId(), session -> {
             proveFreshFull(session, full, original, node, capture, prepared);
             var held = view(session, original.miningChainId());
-            requireFreshFull(session, held, original, expectedProgressRevision, capture,
+            var target = live == null ? held : successor(session, held, live);
+            requireFreshFull(session, target, original, expectedProgressRevision, capture,
                     MongoPipelineStateRebuilds.originalFullInputs(full));
-            return new FreshFull(full, original, expectedProgressRevision, node, capture, prepared, held);
+            return new FreshFull(full, original, expectedProgressRevision, node, capture, prepared, held, target.state());
         });
         if (!prepared.equals(MongoPipelineStateRebuilds.originalFullCapture(full, original.sourceId(), original.miningChainId())))
             throw fullUnproven(original.miningChainId());
         return result;
+    }
+
+    // Project the next epoch for validation. No reader can observe an empty successor epoch.
+    private View successor(ClientSession session, View held, SrsChainState live) {
+        var state = held.state();
+        String chain = state.miningChainId();
+        MongoSrsChainStore.requireCaptureRunning(held.root());
+        if (!chain.equals(live.miningChainId()) || state.epoch() != live.epoch()
+                || state.consumerRevision() != live.consumerRevision() || state.epoch() >= Long.MAX_VALUE - 1
+                || state.resumeOverride() != null || state.checkpoint() == null
+                || !state.servingTables().equals(state.requestedTables())
+                || !state.servingTables().equals(live.servingTables())
+                || SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session,
+                        new Document("_id.cacheIncarnation", scope.cacheIncarnation())
+                                .append("_id.captureBinding", state.captureId())).limit(1).first() != null)
+            throw fullUnproven(chain);
+        var root = new Document(held.root()).append("epoch", state.epoch() + 1);
+        return new View(root, chains.state(session, root), held.members(), held.cursors(), held.membershipRows(), held.cursorRows());
     }
 
     private void proveFreshFull(ClientSession session, CompletedPipelineFull full, SrsConsumerRun original,
@@ -397,6 +426,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         private final WorkloadClaimFence node, capture;
         private final CapturePreparation prepared;
         private final View before;
+        private final SrsChainState target;
         private SrsFreshFullReceipt proposed;
         private Document proposedRoot;
         private String fixedPosition;
@@ -404,17 +434,17 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         private java.time.Instant fixedAt;
 
         FreshFull(CompletedPipelineFull full, SrsConsumerRun original, long progressRevision,
-                WorkloadClaimFence node, WorkloadClaimFence capture, CapturePreparation prepared, View before) {
+                WorkloadClaimFence node, WorkloadClaimFence capture, CapturePreparation prepared, View before, SrsChainState target) {
             this.full = full; this.original = original; this.progressRevision = progressRevision;
-            this.node = node; this.capture = capture; this.prepared = prepared; this.before = before;
+            this.node = node; this.capture = capture; this.prepared = prepared; this.before = before; this.target = target;
         }
 
-        @Override public SrsChainState originalChain() { return before.state(); }
+        @Override public SrsChainState originalChain() { return target; }
 
         @Override public synchronized SrsFreshFullReceipt publish(long snapshotEpoch, String sourcePosition,
                 Map<String, SourceTable> actualTables, java.time.Instant preparedAt) {
             String chain = original.miningChainId(); var actual = Map.copyOf(actualTables);
-            if (snapshotEpoch != before.state().epoch() || sourcePosition == null || sourcePosition.isBlank()
+            if (snapshotEpoch != target.epoch() || sourcePosition == null || sourcePosition.isBlank()
                     || !actual.keySet().equals(before.state().requestedTables())
                     || actual.entrySet().stream().anyMatch(entry -> !entry.getKey().equals(entry.getValue().name()))) throw fullUnproven(chain);
             var at = Objects.requireNonNull(preparedAt, "preparedAt").truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
@@ -426,6 +456,14 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 var held = view(session, chain);
                 if (proposed != null && held.root().equals(proposedRoot)) return retained(session, held, snapshotEpoch, sourcePosition, actual);
                 if (!held.root().equals(before.root())) throw fullUnproven(chain);
+                // Attaches and replica anchors also write the chain root. A competing commit
+                // forces a transaction retry against the original frozen view.
+                if (target.epoch() != before.state().epoch()) {
+                    var next = successor(session, held, before.state());
+                    if (!target.equals(next.state())) throw fullUnproven(chain);
+                    chains.replace(session, held.root(), next.root());
+                    held = next;
+                }
                 requireFreshFull(session, held, original, progressRevision, capture, MongoPipelineStateRebuilds.originalFullInputs(full));
                 var own = requireFullConsumer(held, original, capture);
                 var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);

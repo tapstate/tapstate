@@ -1614,6 +1614,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         Owner originalOwner = source.owner;
         if (originalOwner == null) return;
         bindOpener(originalOwner, session, source);
+        var live = originalOwner.physical;
+        if (live != null && live.live.get() && live.tail != null && session.snapshot
+                && source.expectedModels != null && before.servingTables().containsAll(source.selected.tables())
+                && live.tail.differsFrom(source.expectedModels)) {
+            prepareLiveReplacement(session, source, before, retained, node, artifacts, authored, live);
+            return;
+        }
         try {
             if (stores.sources().supportsAdmittedCaptureStartup()) {
                 var opened = stores.sources().withCaptureStartup(stores.scope(), () -> ensureTail(source.owner, true, startupTail, session.openingFailure::set));
@@ -1655,6 +1662,40 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                     node,
                                     source.owner.fence);
         }
+    }
+
+    private void prepareLiveReplacement(Session session, Source source, SrsChainState before,
+            SrsConsumerProgress retained, WorkloadClaimFence node, ArtifactStore artifacts,
+            PipelineResource authored, Physical live) {
+        var owner = source.owner;
+        requireSession(session);
+        owner.require();
+        if (hostClosing || owner.stopping || owner.retry.waiting() || owner.drainingReports()
+                || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
+                || !owner.sessions.equals(Set.of(session.original)) || before.consumerCount() != 1
+                || retained.snapshot() != null || before.resumeOverride() != null
+                || !before.servingTables().equals(source.expectedModels.keySet())
+                || owner.sourceDemand.keySet().stream().anyMatch(id -> !source.sourceId.equals(id))
+                || replicas != null && !replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty())
+            throw modelUnproven(source);
+        var full = stores.completedFull().find(session.original.scope(), session.inputs,
+                PipelineInputClosure.dependencyHashes(artifacts, authored, session.inputs))
+                .orElseThrow(() -> modelUnproven(source));
+        var replacement = source.srs.consumers().inspectLiveFreshFull(
+                full, source.consumer, retained.revision(), node, owner.fence, before);
+        source.freshFull = live.tail.replaceOnPublication(replacement);
+        source.replacing = live;
+    }
+
+    private void retireReplacedTail(Source source) {
+        var owner = source.owner;
+        var live = source.replacing;
+        if (live == null) return;
+        if (owner.physical != live || owner.stopping) throw refused();
+        source.replacing = null;
+        var failure = modelUnproven(source);
+        awaitMismatchClose(owner, () -> closeFailedTail(owner, live, failure), failure);
+        if (owner.physical != null || failure.getSuppressed().length != 0) throw failure;
     }
 
     private Map<String, Long> initialArrivals(
@@ -1795,7 +1836,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (source.shared && !session.snapshot) return;
         CaptureHandoff output = snapshotOutput(session, source, state, originalHandoffs, guard);
         if (source.shared) {
-            startSharedSnapshot(session, source, logged, notes, config, output, guard, comparison);
+            try {
+                startSharedSnapshot(session, source, logged, notes, config, output, guard, comparison);
+            } catch (RuntimeException | Error failure) {
+                // A committed publication may outlive its snapshot callback or lose the commit reply.
+                if (source.replacing != null && source.replacing.tail.superseded())
+                    cleanup(failure, () -> retireReplacedTail(source));
+                throw failure;
+            }
         } else {
             startPrivateSource(session, source, config, notes, output, direct, epoch);
             if (!session.bounded && source.artifact != null && source.previousArtifact != null
@@ -2072,6 +2120,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                             source.freshFull,
                             session.began,
                             receipt -> {
+                                retireReplacedTail(source);
                                 guard.run();
                                 startPreparedTail(source.owner, receipt.chain(), source.owner.configured, session.openingFailure::set, false);
                                 guard.run();
@@ -2225,6 +2274,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final Map<String,SourceTable> expectedModels;
         final Map<String,Long> estimates = new LinkedHashMap<>();
         Owner owner;CapturePreparation prepared;WorkloadClaimFence foreign;SrsStores srs;SrsConsumerRun consumer;SrsFreshFullPreparation freshFull; CaptureRun run; DirectChannelStore channels; DirectChannelProgress direct; CaptureStart start; long snapshotEpoch; Set<String> readTables=Set.of();
+        Physical replacing;
         ConfiguredCaptureRun tailOpening;
         CapturePort retainedPort;
         SrsConsumerStore.StartupPreparation startupPreparation;
