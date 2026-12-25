@@ -27,6 +27,221 @@ class ConversationContractTest {
     private final ConversationAccess access = new ConversationAccess(null, new Scope("local", "author", "orders-sync"),
             "author", null, mock(ConversationAssistant.class, CALLS_REAL_METHODS), new ConversationJson(json), Locale.ENGLISH, () -> {});
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"completed", "failed", "cancelled", "interrupted"})
+    void terminalSettlementRetainsAttemptDependenciesAndTheTerminalFrame(String state) {
+        var db = mock(Write.class);
+        var dependencies = java.util.stream.IntStream.range(0, 800)
+                .mapToObj(i -> "table-" + i + "-" + "x".repeat(240)).collect(java.util.stream.Collectors.toSet());
+        var path = Path.empty().advance("t", "main", null);
+        var head = Head.empty(null, "digest").progress(1, path,
+                new Generation("t", "1", "running"), dependencies, 90);
+        var h = new Header("c", "key", 2, 1, access.encode(head));
+        var run = new Run(new Basis("tag", "requirements"), "running", 4, dependencies, "answer", null, 120);
+        var attempt = new Attempt("t", "1", 100, access.encode(run));
+        when(db.attempt("c", "t", "1")).thenReturn(Optional.of(attempt));
+        when(db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "key", access.encode(
+                new Question("Question", "digest", null, "1", path, 2, null, List.of(), null, null)))));
+        Header terminalHeader;
+        Attempt terminalAttempt;
+        Part terminal;
+        long released;
+        if ("interrupted".equals(state)) {
+            var result = ConversationRecovery.interrupt(new ConversationJson(json), new Expired(h, attempt), 100);
+            terminalHeader = result.header();
+            terminalAttempt = result.attempt();
+            terminal = result.terminal();
+            released = result.releaseBytes();
+        } else {
+            terminalHeader = ConversationTurns.terminate(access, db, h, head, state,
+                    "failed".equals(state) ? ControlError.AI_PROVIDER_FAILED : null);
+            var saved = org.mockito.ArgumentCaptor.forClass(Attempt.class);
+            var frame = org.mockito.ArgumentCaptor.forClass(Part.class);
+            var delta = org.mockito.ArgumentCaptor.forClass(Long.class);
+            verify(db).save(eq("c"), saved.capture());
+            verify(db).append(eq("c"), frame.capture());
+            verify(db).reserve(eq("c"), eq(-1), delta.capture());
+            terminalAttempt = saved.getValue();
+            terminal = frame.getValue();
+            released = -delta.getValue();
+        }
+        long retained = run.bytes() + terminalAttempt.data().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                + terminal.data().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        assertThat(retained).isGreaterThan(190_000);
+        assertThat(released).isEqualTo(ConversationTurns.ALLOWANCE - retained).isNotNegative();
+        assertThat(access.head(terminalHeader).bytes()).isEqualTo(head.bytes() + retained);
+        assertThat(access.run(terminalAttempt).state()).isEqualTo(state);
+        assertThat(access.run(terminalAttempt).bytes()).isEqualTo(run.bytes());
+        assertThatThrownBy(() -> ConversationTurns.terminate(access, db, terminalHeader,
+                access.head(terminalHeader), state, null)).isInstanceOf(TapstateException.class);
+        if (!"interrupted".equals(state)) verify(db, times(1)).reserve(eq("c"), eq(-1), anyLong());
+    }
+
+    @Test void attemptBudgetRejectsOversizedDependenciesBeforeTheyCanBeRetained() {
+        var dependencies = java.util.stream.IntStream.range(0, 4224)
+                .mapToObj(i -> "table-" + i + "-" + "x".repeat(250)).collect(java.util.stream.Collectors.toSet());
+        var oversized = new Run(new Basis("tag", "requirements"), "running", 2, dependencies, "answer", null, 120);
+        assertThatThrownBy(() -> ConversationTurns.checkBudget(access, "c", "t", "1", oversized))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        ex -> assertThat(ex.code()).isEqualTo(ControlError.AI_PROVIDER_OUTPUT_LIMIT));
+        var nearLimit = new Run(oversized.basis(), "running", 2048, Set.of(), "answer", null,
+                ConversationTurns.ALLOWANCE - 100);
+        assertThatThrownBy(() -> ConversationTurns.checkBudget(access, "c", "t", "1", nearLimit))
+                .isInstanceOf(TapstateException.class);
+        ConversationTurns.checkBudget(access, "c", "t", "1", new Run(oversized.basis(), "accepted", 0,
+                Set.of(), null, null, 0));
+    }
+
+    @Test void localDecisionChargesItsAttemptAndBothFramesExactlyOnce() {
+        var fixture = new QuotaFixture();
+        var original = new Question("Design orders", "digest", null, "1", fixture.path, 2, null, List.of(), null, null);
+        when(fixture.db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "original", access.encode(original))));
+        var request = new ConversationTurns.Submit("confirm", 2, "main", "pipeline-assist", 1,
+                fixture.basis.tag(), null, null, null, null, null,
+                new ConversationTurns.Decision("confirm", "t", "1", null), List.of());
+        var result = new ConversationTurns(fixture.scoped).accept("c", request);
+        assertThat(result.dispatch()).isFalse();
+        long expected = fixture.turns.values().stream().mapToLong(t -> ConversationTurns.bytes(t.data())).sum()
+                + fixture.attempts.values().stream().filter(a -> !a.turn().equals("t"))
+                        .mapToLong(a -> ConversationTurns.bytes(a.data())).sum()
+                + fixture.parts.stream().mapToLong(p -> ConversationTurns.bytes(p.data())).sum();
+        assertThat(fixture.used).isEqualTo(expected);
+        assertThat(fixture.parts).hasSize(2);
+        assertThat(fixture.active).isZero();
+        assertThat(new ConversationTurns(fixture.scoped).accept("c", request).dispatch()).isFalse();
+        assertThat(fixture.used).isEqualTo(expected);
+    }
+
+    @Test void failedAndInterruptedRetriesRetainTheirMetadataAndChargeOnlyNewReceipts() {
+        for (String state : List.of("failed", "interrupted")) {
+            var fixture = new QuotaFixture();
+            var dependencies = java.util.stream.IntStream.range(0, 800).mapToObj(i -> "d" + i + "x".repeat(240))
+                    .collect(java.util.stream.Collectors.toSet());
+            fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                    fixture.path, new Generation("t", "1", state), dependencies, 0)));
+            fixture.attempts.put("t/1", new Attempt("t", "1", 0, access.encode(new Run(fixture.basis, state, 2,
+                    dependencies, null, null, 80))));
+            var question = new Question("Design", "digest", null, "1", fixture.path, 2, null, List.of(), null, null);
+            when(fixture.db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "first", access.encode(question))));
+            var turns = new ConversationTurns(fixture.scoped);
+            var action = new ConversationTurns.Action("retry", "1", 2);
+            var accepted = turns.action("c", "t", action, true);
+            long reserved = fixture.used;
+            assertThat(fixture.receipts).hasSize(1);
+            assertThat(reserved).isEqualTo(ConversationTurns.ALLOWANCE
+                    + ConversationTurns.bytes(fixture.receipts.get("retry")));
+            assertThat(turns.action("c", "t", action, true).dispatch()).isFalse();
+            assertThat(fixture.used).isEqualTo(reserved);
+            fixture.header = ConversationTurns.terminate(fixture.scoped, fixture.db, fixture.header,
+                    fixture.scoped.head(fixture.header), "failed", ControlError.AI_PROVIDER_FAILED);
+            long retained = fixture.used;
+            assertThat(retained).isGreaterThan(190_000);
+            assertThat(fixture.active).isZero();
+            fixture.limit = retained + ConversationTurns.ALLOWANCE - 1;
+            var retry = new ConversationTurns.Action("retry-2", accepted.result().attemptId(), fixture.header.version());
+            assertThatThrownBy(() -> turns.action("c", "t", retry, true)).isInstanceOf(TapstateException.class);
+            assertThat(fixture.used).isEqualTo(retained);
+            assertThat(fixture.scoped.head(fixture.header).generation().state()).isEqualTo("failed");
+            assertThat(fixture.attempts).hasSize(2);
+        }
+    }
+
+    @Test void oversizedWorkerMetadataFailsWithoutCallingTheProviderOrStrandingTheAttempt() throws Exception {
+        var fixture = new QuotaFixture();
+        var tables = java.util.stream.IntStream.range(0, 4000).mapToObj(i -> "table" + i + "x".repeat(245))
+                .collect(java.util.stream.Collectors.toSet());
+        var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", tables));
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
+        when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(dependencies);
+        var draft = mock(PipelineDraft.class);
+        when(draft.revision()).thenReturn(1L);
+        when(draft.publishedDraftRevision()).thenReturn(null);
+        when(fixture.drafts.find("orders-sync")).thenReturn(Optional.of(draft));
+        var question = new Question("Design", "digest", null, "1", fixture.path, 2, null, List.of(), null, null);
+        when(fixture.db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "first", access.encode(question))));
+        fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                fixture.path, new Generation("t", "1", "accepted"), Set.of(), 0)));
+        fixture.attempts.put("t/1", new Attempt("t", "1", ConversationTurns.deadline(), access.encode(
+                new Run(fixture.basis, "accepted", 0, Set.of(), null, null, 0))));
+        fixture.used = ConversationTurns.ALLOWANCE;
+        fixture.active = 1;
+        var ended = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            fixture.header = call.getArgument(0);
+            if (!fixture.scoped.head(fixture.header).generation().active()) ended.countDown();
+            return null;
+        }).when(fixture.db).update(any(), anyLong());
+        var generator = mock(ConversationAssistant.Generator.class);
+        new ConversationWorker(fixture.scoped, new ConversationTurns.Accepted("c", "t", "1", "accepted", 2)).launch(generator);
+        assertThat(ended.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        assertThat(fixture.scoped.head(fixture.header).generation().state()).isEqualTo("failed");
+        assertThat(fixture.active).isZero();
+        assertThat(fixture.scoped.run(fixture.attempts.get("t/1")).dependencies()).isEmpty();
+        assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "failed")
+                .containsEntry("code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
+        assertThat(fixture.used).isBetween(1L, 2000L);
+        verifyNoInteractions(generator);
+    }
+
+    private final class QuotaFixture {
+        final Write db = mock(Write.class);
+        final AiConversationStore store = mock(AiConversationStore.class);
+        final ConversationAssistant assistant = mock(ConversationAssistant.class, CALLS_REAL_METHODS);
+        final PipelineDraftService drafts = mock(PipelineDraftService.class);
+        final ConversationAccess scoped = new ConversationAccess(store, access.scope(), "author", drafts,
+                assistant, new ConversationJson(json), Locale.ENGLISH, () -> {});
+        final Path path = Path.empty().advance("t", "main", null);
+        final Basis basis;
+        Header header;
+        long used;
+        int active;
+        long limit = Long.MAX_VALUE;
+        final Map<String,Attempt> attempts = new java.util.HashMap<>();
+        final Map<String,Turn> turns = new java.util.HashMap<>();
+        final Map<String,String> receipts = new java.util.HashMap<>();
+        final java.util.ArrayList<Part> parts = new java.util.ArrayList<>();
+        QuotaFixture() {
+            var now = java.time.Instant.EPOCH;
+            when(db.draft()).thenReturn(new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD,
+                    "Orders", "", 1L, null, null, null, now, now, "author"));
+            when(db.epoch()).thenReturn("epoch");
+            when(assistant.dependenciesVisible(anySet())).thenReturn(true);
+            when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
+                java.util.function.Function<Read,?> read = call.getArgument(1);
+                return read.apply(db);
+            });
+            basis = scoped.basis(db, path);
+            header = new Header("c", "key", 2, 100, scoped.encode(Head.empty(null, "digest").progress(1, path,
+                    new Generation("t", "1", "completed"), Set.of(), 0)));
+            attempts.put("t/1", new Attempt("t", "1", 0, scoped.encode(new Run(basis, "completed", 2,
+                    Set.of(), "answer", null, 80))));
+            when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
+                java.util.function.Function<Write,?> write = call.getArgument(2);
+                return write.apply(db);
+            });
+            when(db.header("c")).thenAnswer(call -> Optional.of(header));
+            when(db.attempt(eq("c"), anyString(), anyString())).thenAnswer(call ->
+                    Optional.ofNullable(attempts.get(call.getArgument(1) + "/" + call.getArgument(2))));
+            when(db.receipt(eq("c"), anyString())).thenAnswer(call -> Optional.ofNullable(receipts.get(call.getArgument(1))));
+            when(db.submitted(eq("c"), anyString())).thenAnswer(call -> Optional.ofNullable(turns.get(call.getArgument(1))));
+            doAnswer(call -> { header = call.getArgument(0); return null; }).when(db).update(any(), anyLong());
+            doAnswer(call -> { Attempt a = call.getArgument(1); attempts.put(a.turn() + "/" + a.id(), a); return null; })
+                    .when(db).save(eq("c"), any(Attempt.class));
+            doAnswer(call -> { Turn t = call.getArgument(1); turns.put(t.clientKey(), t); return null; })
+                    .when(db).append(eq("c"), any(Turn.class));
+            doAnswer(call -> { parts.add(call.getArgument(1)); return null; }).when(db).append(eq("c"), any(Part.class));
+            doAnswer(call -> { receipts.put(call.getArgument(1), call.getArgument(2)); return null; })
+                    .when(db).record(eq("c"), anyString(), anyString());
+            doAnswer(call -> {
+                long delta = call.getArgument(2);
+                if (used + delta > limit) throw AiProviderService.error(ControlError.STORAGE_QUOTA_EXCEEDED);
+                used += delta;
+                active += (int) call.getArgument(1);
+                return null;
+            }).when(db).reserve(eq("c"), anyInt(), anyLong());
+        }
+    }
+
     @Test void concurrentDraftRevisionConflictsReplayOnlyMatchingScopedReceipts() {
         var db = mock(Read.class);
         var store = mock(AiConversationStore.class);

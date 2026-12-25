@@ -521,6 +521,9 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             }
             return result;
         }
+        if (preserveMandatory && countSelectedTables(selection.tables()) > MAX_AUTO_TABLES) {
+            throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+        }
         List<SourceSchemaInventory> discovered = discoverSchemas(sourceIds);
         long tableCount = discovered.stream().mapToLong(source -> source.schema().tables().size()).sum();
         long selectedTableCount = countSelectedTables(selection.tables());

@@ -149,6 +149,7 @@ class MongoConfigurationDraftStoreIT {
             assertThat(store.rebase("orders", 1, "old", replacement)).isEqualTo(PipelineDraftMutation.REPLACED);
             assertThat(store.delete("orders", 1)).isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
             assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.DELETED);
+            assertThat(revision(database)).isOne();
             assertThat(SystemCollections.CONFIG_PIPELINE_DRAFTS.on(database).find().first().keySet())
                     .containsExactlyInAnyOrder("_id", "formatVersion", "revision", "deleted", "updatedAt");
             assertThat(store.get("orders")).isEmpty();
@@ -824,29 +825,25 @@ class MongoConfigurationDraftStoreIT {
             var readBinding = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var first = new java.util.concurrent.atomic.AtomicBoolean(true);
-            var witness = new CommandListener() {
-                @Override public void commandStarted(CommandStartedEvent event) {
-                    if (event.getCommandName().equals("find") && event.getCommand().getString("find").getValue()
-                            .equals(SystemCollections.AI_PIPELINE_BINDINGS.collectionName()) && first.compareAndSet(true, false)) {
-                        readBinding.countDown();
-                        try { assertThat(release.await(15, TimeUnit.SECONDS)).isTrue(); }
-                        catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new AssertionError(failure); }
-                    }
-                }
-            };
-            try (var observed = MongoClients.create(MongoClientSettings.builder()
-                    .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(witness).build());
-                    var worker = Executors.newSingleThreadExecutor()) {
-                var target = observed.getDatabase(database.getName());
-                var ciphers = SourceConfigCipherProvider.fixed(cipher(database));
-                var drafts = new MongoConfigurationDraftStore(observed, target, ciphers, new MongoConfigurationArtifactStore(observed, target, ciphers));
-                var admin = new MongoFirstAdminStore(observed, target, new MongoStorageBindingStore(observed, target, ciphers));
-                var history = new MongoAiConversationStore(observed, target, ciphers, "cluster-a", admin, drafts);
-                var scope = new AiConversationStore.Scope("local", "owner", "orders");
-                var creation = worker.submit(() -> history.create(scope, () -> {}, tx -> {
-                    if (tx.draft() != null) tx.create(new AiConversationStore.Header("old", "key", 1, 1, "old-history"));
-                    return true;
-                }));
+            var history = domain.drafts().conversations().orElseThrow();
+            var scope = new AiConversationStore.Scope("local", "owner", "orders");
+            try (var worker = Executors.newSingleThreadExecutor()) {
+                var creation = worker.submit(() -> {
+                    MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                        if (command.equals("find") && collection.equals(SystemCollections.AI_PIPELINE_BINDINGS.collectionName())
+                                && first.compareAndSet(true, false)) {
+                            readBinding.countDown();
+                            try { assertThat(release.await(15, TimeUnit.SECONDS)).isTrue(); }
+                            catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new AssertionError(failure); }
+                        }
+                    });
+                    try {
+                        return history.create(scope, () -> {}, tx -> {
+                            if (tx.draft() != null) tx.create(new AiConversationStore.Header("old", "key", 1, 1, "old-history"));
+                            return true;
+                        });
+                    } finally { MongoCommandObservation.COLLECTIONS.remove(); }
+                });
                 try {
                     assertThat(readBinding.await(15, TimeUnit.SECONDS)).isTrue();
                     assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);

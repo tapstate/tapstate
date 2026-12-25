@@ -27,12 +27,14 @@ public final class ConversationRecovery {
         if (!active.active() || !old.turn().equals(active.turnId()) || !old.id().equals(active.attemptId())
                 || !run.state().equals(active.state()) || old.leaseUntil() <= 0 || old.leaseUntil() > now) throw changed();
         long end = run.through() + 1;
-        var next = head.progress(head.lastSeq(), head.path(), new Generation(old.turn(), old.id(), "interrupted"),
-                run.dependencies(), head.bytes() + run.bytes());
+        String terminal = json.writeValueAsString(Map.of("type", "finish", "state", "interrupted"));
         var result = new Run(run.basis(), "interrupted", end, run.dependencies(), null, null, run.bytes());
+        long retained = run.bytes() + ConversationTurns.bytes(terminal) + ConversationTurns.bytes(json.writeValueAsString(result));
+        var next = head.progress(head.lastSeq(), head.path(), new Generation(old.turn(), old.id(), "interrupted"),
+                run.dependencies(), head.bytes() + retained);
         return new Interruption(new Header(h.id(), h.createKey(), h.version() + 1, now, json.writeValueAsString(next)),
                 new Attempt(old.turn(), old.id(), 0, json.writeValueAsString(result)),
-                new Part(old.turn(), old.id(), end, json.writeValueAsString(Map.of("type", "finish", "state", "interrupted"))),
-                ConversationTurns.ALLOWANCE - run.bytes());
+                new Part(old.turn(), old.id(), end, terminal),
+                ConversationTurns.ALLOWANCE - retained);
     }
 }

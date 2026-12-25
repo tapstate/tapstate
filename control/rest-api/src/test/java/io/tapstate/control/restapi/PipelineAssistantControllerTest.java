@@ -146,6 +146,17 @@ class PipelineAssistantControllerTest {
                 wizard.output()), context, wizard)).isFalse();
     }
 
+    @Test void savedRootAndFortyAdditionalInputsExceedTheCombinedTableBudget() {
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        var assistant = controller(service);
+        var refs = java.util.stream.IntStream.range(0, 40)
+                .mapToObj(i -> new io.tapstate.control.core.ConversationState.Reference("src", "table_" + i)).toList();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                assistant.authorizedContext(draft(), List.of(), Map.of(), Map.of(), refs))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+    }
+
     @Test void durableGenerationUsesTheBudgetedBoundaryAndNeverPersistsReasoning() {
         var beans = new DefaultListableBeanFactory();
         var assistant = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),

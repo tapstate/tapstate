@@ -185,6 +185,7 @@ public final class ConversationWorker {
         db.append(id, new Part(attempt.turn(), attempt.id(), sequence, data));
         var updated = new Run(run.basis(), run.state(), sequence, run.dependencies(), run.outcome(), null,
                 run.bytes() + data.getBytes(StandardCharsets.UTF_8).length);
+        ConversationTurns.checkBudget(a, id, attempt.turn(), attempt.id(), updated);
         db.save(id, new Attempt(attempt.turn(), attempt.id(), ConversationTurns.deadline(), a.encode(updated)));
     }
 
@@ -323,6 +324,7 @@ public final class ConversationWorker {
                 throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
             db.append(id, new Part(current.turn(), current.id(), seq, encoded));
             var updated = new Run(run.basis(), "running", seq, sources, outcome, null, bytes);
+            ConversationTurns.checkBudget(a, id, current.turn(), current.id(), updated);
             db.save(id, new Attempt(current.turn(), current.id(), ConversationTurns.deadline(), a.encode(updated)));
             if (finish) ConversationTurns.terminate(a, db, h, head, "completed", null);
             return null;

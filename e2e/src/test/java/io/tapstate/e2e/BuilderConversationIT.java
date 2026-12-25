@@ -183,6 +183,16 @@ class BuilderConversationIT {
         assertThat(provider.requests().getLast()).contains("workingWizard");
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
 
+        provider.invalidJoinNext();
+        var invalidJoin = post(device, path + "/turns", submit(get(device, path), "Check the customer join."), 202);
+        String deniedJoin = attempt(path, invalidJoin);
+        assertThat(author.sourceRequest("GET", deniedJoin + "/events", null, null, 200).body())
+                .contains("needs-input", io.tapstate.control.core.ControlError.AI_INVALID_PROPOSAL.code())
+                .doesNotContain("data-proposal");
+        var stored = get(device, deniedJoin);
+        assertThat(stored.get("parts").toString()).contains("needs-input",
+                io.tapstate.control.core.ControlError.AI_INVALID_PROPOSAL.code()).doesNotContain("data-proposal");
+        assertThat(author.pipelineDraft(pipeline)).hasValue(original);
         fixture.addSecondCustomerSource();
         var additional = submit(get(device, path), "Check the other customer source before applying.");
         additional.put("references", List.of(Map.of("sourceId", "alternate", "table", "customers")));

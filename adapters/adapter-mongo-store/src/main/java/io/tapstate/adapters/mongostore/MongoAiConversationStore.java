@@ -87,8 +87,9 @@ final class MongoAiConversationStore implements AiConversationStore {
     private static TapstateException invalid() { return MongoAiConversationSchema.refused(); }
 
     void retire(ClientSession session, String pipeline) {
-        // Contend with the first binding insertion even when this snapshot has no binding yet.
-        ConfigurationVersion.advance(session, CONFIGURATION_VERSION.on(db), client);
+        // Order first binding insertion and deletion without invalidating published preflights.
+        ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client);
+        if (!keys.fenceWrite(new SourceConfigWriteScope(session), keys.current().activeKeyId())) throw invalid();
         var table = AI_PIPELINE_BINDINGS.on(db);
         var row = table.findOneAndDelete(session, id(hash(cluster, pipeline)));
         if (row != null) {

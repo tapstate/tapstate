@@ -98,7 +98,7 @@ public final class ConversationTurns {
                     input.editedTurnId() == null ? null : "previous." + head.path().tip(), replyTo);
             boolean local = message.isEmpty();
             String state = local ? "completed" : "accepted";
-            long size = access.encode(q).getBytes(StandardCharsets.UTF_8).length;
+            long size = bytes(access.encode(q));
             var combined = new java.util.LinkedHashSet<>(head.dependencies());
             var tables = new java.util.HashMap<String, Set<String>>();
             input.references().forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new java.util.HashSet<>()).add(ref.table()));
@@ -106,13 +106,17 @@ public final class ConversationTurns {
             Set<String> dependencies = Set.copyOf(combined);
             var run = new Run(access.basis(db, path), state, local ? 2 : 0, dependencies,
                     local ? "answer" : null, null, 0);
+            String decisionPart = local ? access.encode(Map.of("type", "data-decision",
+                    "data", Map.of("action", decision.type(), "sourceTurnId", decision.sourceTurnId()))) : null;
+            String finishPart = local ? access.encode(Map.of("type", "finish", "state", state)) : null;
+            if (local) size += bytes(access.encode(run)) + bytes(decisionPart) + bytes(finishPart);
+            else checkBudget(access, id, turn, "1", run);
             db.reserve(id, local ? 0 : 1, size + (local ? 0 : ALLOWANCE));
             db.append(id, new Turn(turn, seq, clientKey, access.encode(q)));
             db.save(id, new Attempt(turn, "1", local ? 0 : deadline(), access.encode(run)));
             if (local) {
-                db.append(id, new Part(turn, "1", 1, access.encode(Map.of("type", "data-decision",
-                        "data", Map.of("action", decision.type(), "sourceTurnId", decision.sourceTurnId())))));
-                db.append(id, new Part(turn, "1", 2, access.encode(Map.of("type", "finish", "state", state))));
+                db.append(id, new Part(turn, "1", 1, decisionPart));
+                db.append(id, new Part(turn, "1", 2, finishPart));
             }
             Head updated = head.progress(seq, path, new Generation(turn, "1", state), dependencies, head.bytes() + size);
             Header next = access.update(db, h, updated, true);
@@ -189,9 +193,10 @@ public final class ConversationTurns {
                 Question q = access.question(row);
                 attempt = Long.toString(Long.parseLong(attempt) + 1);
                 state = "accepted";
+                var admitted = new Run(old.basis(), state, 0, old.dependencies(), null, null, 0);
+                checkBudget(access, id, turn, attempt, admitted);
                 db.reserve(id, 1, ALLOWANCE);
-                db.save(id, new Attempt(turn, attempt, deadline(), access.encode(
-                        new Run(old.basis(), state, 0, old.dependencies(), null, null, 0))));
+                db.save(id, new Attempt(turn, attempt, deadline(), access.encode(admitted)));
                 db.select(id, new Turn(turn, row.seq(), row.clientKey(), access.encode(
                         new Question(q.text(), q.digest(), q.parent(), attempt, q.path(), q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()))));
                 h = access.update(db, h, head.progress(head.lastSeq(), q.path(), new Generation(turn, attempt, state),
@@ -204,9 +209,32 @@ public final class ConversationTurns {
             var result = new Accepted(id, turn, attempt, state, h.version());
             // An already terminal attempt is its own stable observation. Fresh stop keys must not
             // manufacture unbounded action records for a transition that never happened.
-            if (retry || gen.active()) db.record(id, key, access.encode(new Receipt(digest, result)));
+            if (retry || gen.active()) {
+                String receipt = access.encode(new Receipt(digest, result));
+                db.reserve(id, 0, bytes(receipt));
+                db.record(id, key, receipt);
+                var recorded = access.head(h);
+                db.update(new Header(h.id(), h.createKey(), h.version(), h.activity(), access.encode(
+                        recorded.progress(recorded.lastSeq(), recorded.path(), recorded.generation(),
+                                recorded.dependencies(), recorded.bytes() + bytes(receipt)))), h.version());
+            }
             return new Admission(result, retry);
         });
+    }
+
+    static long bytes(String encoded) { return encoded.getBytes(StandardCharsets.UTF_8).length; }
+
+    // The reservation covers all retained attempt material, including the possible stop receipt.
+    static void checkBudget(ConversationAccess a, String id, String turn, String attempt, Run run) {
+        // Bound every terminal state in one pass over the (potentially large) basis.
+        // "interrupted" is longest, and at most a failure code and a stop receipt are needed.
+        var upperRun = new Run(run.basis(), "interrupted", run.through() + 1, run.dependencies(),
+                run.outcome(), null, run.bytes());
+        var terminal = Map.of("type", "finish", "state", "interrupted",
+                "code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
+        var receipt = new Receipt("0".repeat(64), new Accepted(id, turn, attempt, "cancelled", Long.MAX_VALUE));
+        long upper = run.bytes() + bytes(a.encode(upperRun)) + bytes(a.encode(terminal)) + bytes(a.encode(receipt));
+        if (upper > ALLOWANCE) throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
     }
 
     static Header terminate(ConversationAccess a, Write db, Header h, Head head, String state, TapstateErrorCode code) {
@@ -218,11 +246,14 @@ public final class ConversationTurns {
         event.put("type", "finish");
         event.put("state", state);
         if (code != null) event.put("code", code.code());
-        db.append(h.id(), new Part(gen.turnId(), gen.attemptId(), end, a.encode(event)));
+        String terminal = a.encode(event);
+        db.append(h.id(), new Part(gen.turnId(), gen.attemptId(), end, terminal));
         var result = new Run(run.basis(), state, end, run.dependencies(),
                 "completed".equals(state) ? run.outcome() : null, null, run.bytes());
-        db.save(h.id(), new Attempt(gen.turnId(), gen.attemptId(), 0, a.encode(result)));
-        db.reserve(h.id(), -1, run.bytes() - ALLOWANCE);
+        String encoded = a.encode(result);
+        db.save(h.id(), new Attempt(gen.turnId(), gen.attemptId(), 0, encoded));
+        long retained = run.bytes() + bytes(terminal) + bytes(encoded);
+        db.reserve(h.id(), -1, retained - ALLOWANCE);
         var path = head.path();
         if ("completed".equals(state)) {
             var turn = db.turn(h.id(), gen.turnId()).orElseThrow(ConversationState::missing);
@@ -234,7 +265,7 @@ public final class ConversationTurns {
                             q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()))));
         }
         var next = head.progress(head.lastSeq(), path, new Generation(gen.turnId(), gen.attemptId(), state),
-                run.dependencies(), head.bytes() + run.bytes());
+                run.dependencies(), head.bytes() + retained);
         return a.update(db, h, next, true);
     }
 }

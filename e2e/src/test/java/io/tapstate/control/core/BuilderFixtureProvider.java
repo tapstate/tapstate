@@ -33,6 +33,8 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
 
     private final AtomicInteger failure = new AtomicInteger();
     private final AtomicBoolean invalidInput = new AtomicBoolean();
+    private final AtomicBoolean invalidJoin = new AtomicBoolean();
+    public void invalidJoinNext() { invalidJoin.set(true); }
 
     public void unknownTableNext() { invalidInput.set(true); }
     private final java.util.concurrent.atomic.AtomicReference<Gate> queued = new java.util.concurrent.atomic.AtomicReference<>();
@@ -98,6 +100,16 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
                         root.put("table", "not-in-the-discovered-schema");
                         candidate.put("root", root);
                     }
+                    if (invalidJoin.getAndSet(false)) {
+                        var relations = (List<?>) candidate.get("relations");
+                        var customer = new java.util.LinkedHashMap<String, Object>();
+                        ((Map<?, ?>)relations.getFirst()).forEach((key, value) -> customer.put((String) key, value));
+                        customer.put("primaryKey", List.of("future_field"));
+                        customer.put("conditions", List.of(Map.of("childKey", "future_field", "parentKey", "status")));
+                        var updated = new java.util.ArrayList<Object>(relations);
+                        updated.set(0, customer);
+                        candidate.put("relations", updated);
+                    }
                     String arguments = JsonWriter.write(Map.of("explanation", call == 0
                             ? "One document per order, with a customer object and an items array."
                             : "Keep only customer name and phone. Preserve every line item and the existing settings.",
@@ -126,6 +138,7 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
         window = 1_000_000;
         answer.set(null);
         invalidInput.set(false);
+        invalidJoin.set(false);
         calls.set(0);
         failure.set(0);
         requests.clear();
