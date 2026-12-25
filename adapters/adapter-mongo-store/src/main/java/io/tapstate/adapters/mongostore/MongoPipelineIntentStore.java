@@ -13,6 +13,9 @@ import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.LifecycleMachine;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ConnectorRunBindings;
@@ -1263,6 +1266,32 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     private ClearingStopWrite changeOutcome(PipelineIntentScope scope, long expected, DesiredState desired,
             MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart,
             RunAnalytics analytics) {
+        return changeOutcome(scope, expected, desired, permission, pending, explicitStart, analytics, null);
+    }
+
+    boolean commitRetainedResume(PipelineIntentScope scope, long expected, DesiredState desired,
+            PipelinePreparationInputs inputs, boolean explicitStart, RunAnalytics analytics,
+            Function<String, TapstateException> sourceConflict) {
+        requireValidDesired(scope, desired);
+        if (desired.targetState() != PipelineState.RUNNING || desired.purgeState()
+                || !desired.revision().equals(inputs.pipelineHash())) throw fenced();
+        return changeOutcome(scope, expected, desired, null, null, explicitStart, analytics,
+                new ResumeSources(inputs, sourceConflict)) == ClearingStopWrite.SAVED;
+    }
+
+    private record ResumeSources(PipelinePreparationInputs inputs, Function<String, TapstateException> conflict) {
+        void verify(io.tapstate.core.model.PipelineResource pipeline, Map<String, Resource> definitions) {
+            // Bind aliases to the physical Sources read by this attempt, including after a write conflict.
+            inputs.sourceArtifactHashes(pipeline).forEach((id, hash) -> {
+                if (!(definitions.get(id) instanceof SourceResource source)) throw fenced();
+                if (!hash.equals(CanonicalHash.of(source))) throw conflict.apply(id);
+            });
+        }
+    }
+
+    private ClearingStopWrite changeOutcome(PipelineIntentScope scope, long expected, DesiredState desired,
+            MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart,
+            RunAnalytics analytics, ResumeSources resume) {
         Objects.requireNonNull(scope, "scope");
         if (expected < 0 || expected >= Long.MAX_VALUE - 1) throw new IllegalArgumentException("invalid expected intent revision");
         return transaction(session -> {
@@ -1329,9 +1358,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 var pipeline = artifacts.getInTransaction(session, scope.pipelineId())
                         .filter(io.tapstate.core.model.PipelineResource.class::isInstance)
                         .map(io.tapstate.core.model.PipelineResource.class::cast).orElse(null);
+                if (resume != null && (pipeline == null || held == null || held.deleted()
+                        || held.desired().targetState() != PipelineState.PAUSED)) throw fenced();
                 if (pipeline != null) {
-                    var definitions = new java.util.HashMap<String, io.tapstate.core.model.Resource>();
+                    var definitions = new java.util.HashMap<String, Resource>();
                     for (String id : pipeline.sourceIds()) artifacts.getInTransaction(session, id).ifPresent(source -> definitions.put(id, source));
+                    if (resume != null) resume.verify(pipeline, definitions);
                     var fallback = new java.util.HashSet<String>();
                     if (held != null && held.desired() != null && held.desired().targetState() == PipelineState.PAUSED) {
                         if (pipeline.transforms() != null) for (var step : pipeline.transforms()) {

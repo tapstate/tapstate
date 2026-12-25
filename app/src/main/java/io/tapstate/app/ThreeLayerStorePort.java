@@ -885,13 +885,17 @@ final class ThreeLayerStorePort implements StorePort {
                     && previous.filter(value -> value.targetState() == PipelineState.PAUSED).isPresent()
                     && configuration.preparations().read(original.pipelineId())
                             .filter(value -> value.phase() == PipelinePreparation.Phase.COMPLETE && original.equals(value.scope())).isPresent();
+            boolean committed;
             if (retainedResume) {
-                verifyRetainedResume(original, desired);
-            } else if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
-                prepareForStart(original, revision, desired, captured);
+                committed = commitRetainedResume(original, revision, desired, explicitStart && !clearsFirst, analytics);
+            } else {
+                if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
+                    prepareForStart(original, revision, desired, captured);
+                }
+                var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
+                committed = commitIntent(intents, original, revision, desired, explicitStart && !clearsFirst, analytics);
             }
-            var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
-            if (!commitIntent(intents, original, revision, desired, explicitStart && !clearsFirst, analytics)) {
+            if (!committed) {
                 var fence = refused();
                 if (!desired.purgeState()) {
                     rethrowClearingConflictIfSameScope(desired.pipelineId(), desired.pipelineId(), original, fence);
@@ -899,7 +903,8 @@ final class ThreeLayerStorePort implements StorePort {
                 throw fence;
             }
         }
-        private void verifyRetainedResume(PipelineIntentScope scope, DesiredState desired) {
+        private boolean commitRetainedResume(PipelineIntentScope scope, long revision, DesiredState desired,
+                boolean explicitStart, PipelineIntentStore.RunAnalytics analytics) {
             // Editing a Source can expand the selection without changing the Pipeline revision.
             var snapshot = ReadOnlyArtifactSnapshot.captureForStart(artifacts(), scope.pipelineId());
             var pipeline = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
@@ -911,6 +916,9 @@ final class ThreeLayerStorePort implements StorePort {
             if (!desired.revision().equals(inputs.pipelineHash())) throw refused();
             bound.cache().verifyRetainedTableSelection(scope, inputs, io.tapstate.core.model.ReadMode.effective(pipeline),
                     false, ThreeLayerStorePort.this::active);
+            return configuration.commitRetainedResume(scope, revision, desired, inputs, explicitStart, analytics,
+                    ThreeLayerStorePort.this::active, id -> new TapstateException(
+                            io.tapstate.control.core.SourceError.VERSION_CONFLICT, Map.of("id", id), null));
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {

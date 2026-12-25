@@ -13,6 +13,7 @@ import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.RequiredNoteOwner;
@@ -1159,6 +1160,106 @@ class MongoPipelineIntentStoreIT {
                 io.tapstate.spi.store.PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), node);
         SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(new Document("_id", scope.pipelineId()),
                 new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "true,true"})
+    void retainedResumePreservesBindingAndAdmissionBehavior(boolean reassemble, boolean explicitStart) {
+        withConfiguration((domain, database, scope) -> {
+            completeCachePreparation(database, scope);
+            activateStartAdmissionInFixture(database);
+            var start = intent(PipelineState.RUNNING, false, false, null);
+            var analytics = new io.tapstate.spi.store.PipelineIntentStore.RunAnalytics(java.time.Instant.now(), false);
+            assertThat(domain.intents().compareAndSet(scope, 0, start, analytics)).isTrue();
+            var attempt = domain.intents().loadForActuation("flow").orElseThrow().runAttempt();
+            assertThat(attempt).isNotNull();
+            var paused = intent(PipelineState.PAUSED, false, false, null);
+            assertThat(domain.intents().compareAndSet(scope, 1, paused)).isTrue();
+            var inputs = io.tapstate.spi.store.PipelinePreparationInputs.of(scope,
+                    (io.tapstate.core.model.PipelineResource) pipeline(), Map.of(), Map.of());
+            var running = intent(PipelineState.RUNNING, false, reassemble, null);
+            assertThat(domain.commitRetainedResume(scope, 2, running, inputs, explicitStart,
+                    io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}, id -> {
+                        throw new AssertionError("Unexpected source conflict for " + id);
+                    })).isTrue();
+            var saved = domain.intents().loadForActuation("flow").orElseThrow();
+            assertThat(saved.intentRevision()).isEqualTo(3);
+            assertThat(saved.runAttempt()).isEqualTo(attempt);
+            assertThat(saved.scope()).isEqualTo(scope);
+            assertThat(saved.desired()).isEqualTo(running);
+            var bindings = domain.intents().connectorBindings().load(scope);
+            if (explicitStart) {
+                assertThat(saved.startAdmission()).isEqualTo(io.tapstate.spi.store.StartAdmission.WAITING);
+                assertThat(bindings.orElseThrow().handoff().phase()).isEqualTo(ConnectorRunBindings.Phase.REQUESTED);
+                assertThat(bindings.orElseThrow().handoff().intentRevision()).isEqualTo(3);
+            } else {
+                assertThat(saved.startAdmission()).isNull();
+                assertThat(bindings).isEmpty();
+            }
+        });
+    }
+
+    @Test
+    void retainedResumeRechecksAliasedSourcesOnTransactionRetry() {
+        withConfiguration((domain, database, scope) -> {
+            var source = new SourceResource("physical", null, "mysql", Map.of("host", "example.invalid"),
+                    io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("orders")), null, null);
+            var expanded = new SourceResource(source.id(), null, source.connector(), source.config(), source.mode(),
+                    List.of(io.tapstate.core.model.TableRef.literal("orders"), io.tapstate.core.model.TableRef.literal("customers")), null, null);
+            domain.artifacts().create(source);
+            var pipeline = (io.tapstate.core.model.PipelineResource) new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{id: physical, as: reader, srs: true}]
+                    """);
+            assertThat(domain.artifacts().replace("flow", HASH, pipeline)).isEqualTo(ArtifactMutation.REPLACED);
+            completeCachePreparation(database, scope);
+            var hash = CanonicalHash.of(pipeline);
+            var paused = new DesiredState("flow", PipelineState.PAUSED, hash);
+            assertThat(domain.intents().compareAndSet(scope, 0, paused)).isTrue();
+            var original = domain.intents().load("flow");
+            var before = revision(database);
+            var priorMapping = mapping(database);
+            var commands = new ArrayList<String>();
+            var edits = new ArrayList<ArtifactMutation>();
+            var running = new DesiredState("flow", PipelineState.RUNNING, hash);
+            var inputs = io.tapstate.spi.store.PipelinePreparationInputs.of(scope, pipeline, Map.of(source.id(), source),
+                    Map.of("reader", java.util.Set.of("orders")));
+            var conflicts = new ArrayList<String>();
+            var refusal = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            // Commit the edit on a separate session after the first snapshot read, before the revision CAS.
+            MongoCommandObservation.COLLECTIONS.set((name, collection) -> {
+                commands.add(name + ":" + collection);
+                if (edits.isEmpty() && name.equals("update") && collection.equals("configuration_version")) {
+                    edits.add(java.util.concurrent.CompletableFuture.supplyAsync(() ->
+                            domain.artifacts().replace(source.id(), CanonicalHash.of(source), expanded)).join());
+                }
+            });
+            try {
+                assertThatThrownBy(() -> domain.commitRetainedResume(scope, 1, running, inputs, false,
+                        io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}, id -> {
+                            conflicts.add(id);
+                            return refusal;
+                        })).isSameAs(refusal);
+                assertThat(conflicts).containsExactly(source.id());
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+            assertThat(edits).containsExactly(ArtifactMutation.REPLACED);
+            assertThat(commands).containsSubsequence("find:pipeline_intents", "update:configuration_version",
+                    "abortTransaction:", "find:pipeline_intents", "update:configuration_version", "find:sources",
+                    "abortTransaction:").doesNotContain("update:pipeline_intents", "commitTransaction:");
+            assertThat(domain.intents().load("flow")).isEqualTo(original);
+            assertThat(mapping(database)).isEqualTo(priorMapping);
+            assertThat(revision(database)).isEqualTo(before + 1);
+            var current = io.tapstate.spi.store.PipelinePreparationInputs.of(scope, pipeline, Map.of(source.id(), expanded),
+                    Map.of("reader", java.util.Set.of("orders", "customers")));
+            assertThat(domain.commitRetainedResume(scope, 1, running, current, false,
+                    io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}, id -> refusal)).isTrue();
+            assertThat(domain.intents().load("flow")).contains(new PipelineIntentSnapshot(scope, 2, running));
+            assertThat(domain.intents().connectorBindings().load(scope)).isEmpty();
+        });
     }
 
     @Test

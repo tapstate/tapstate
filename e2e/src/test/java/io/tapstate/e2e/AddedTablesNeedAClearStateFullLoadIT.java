@@ -3,7 +3,9 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.MongoFindGate;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.control.core.SourceError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -16,6 +18,7 @@ import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelineStateMapping;
 import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.RequiresDocker;
+import jakarta.servlet.Filter;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -25,6 +28,8 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -32,6 +37,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -261,6 +269,77 @@ class AddedTablesNeedAClearStateFullLoadIT {
             } finally {
                 db.runCommand(new Document("profile", 0).append("filter", "unset"));
             }
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    public static class ResumeRequests {
+        private static final Map<Integer, MongoFindGate> gates = new ConcurrentHashMap<>();
+
+        @Bean FilterRegistrationBean<Filter> gateResume() {
+            var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
+                var gate = gates.get(request.getLocalPort());
+                if (gate == null) chain.doFilter(request, response);
+                else gate.doFilter(request, response, chain);
+            });
+            registration.addUrlPatterns("/api/pipelines/" + PIPELINE + ":resume");
+            registration.setOrder(Integer.MIN_VALUE);
+            return registration;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void racingSourceEdit(boolean shared, @TempDir Path temporary) throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        FileEndpoints.replaceTable(source.resolve(CUSTOMERS + ".csv"), "id,priority\n1,new-customer\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (var storage = PreparedNativeStore.create();
+                var documents = new NativeSrsDocuments(storage);
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + ResumeRequests.class.getName()))) {
+            var control = startWithConfirmedChange(server, storage, documents, connector, source, target, shared);
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(control, PipelineState.PAUSED);
+            var original = intent(storage);
+            // The request has resolved its input tables when it reads the retained CACHE claim.
+            var gate = new MongoFindGate(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName(), BOUND);
+            int port = server.baseUrl().getPort();
+            ResumeRequests.gates.put(port, gate);
+            var result = CompletableFuture.supplyAsync(() -> control.sourceResponse("POST",
+                    "/api/pipelines/" + PIPELINE + ":resume", null, null, BOUND.plusSeconds(10)));
+            try {
+                assertThat(gate.awaitEntry(BOUND)).isTrue();
+                String before = control.contentHash(SOURCE);
+                String file = SOURCE + ".tap.yml";
+                control.apply(Map.of(file, resources(source, target, shared, ORDERS + ", " + CUSTOMERS).get(file)));
+                assertThat(control.contentHash(SOURCE)).isNotEqualTo(before);
+                assertThat(intent(storage)).isEqualTo(original);
+            } finally {
+                ResumeRequests.gates.remove(port, gate);
+                gate.release();
+            }
+            var response = result.get();
+            assertThat(gate.timedOut()).isFalse();
+            assertThat(response.statusCode()).as("concurrent edit: %s", response.body()).isEqualTo(412);
+            var conflict = ControlPlane.interpretRefusal(response.statusCode(), response.body(), "racing resume");
+            assertThat(conflict.code()).isEqualTo(SourceError.VERSION_CONFLICT.code());
+            assertThat(conflict.params()).containsEntry("id", SOURCE);
+            var details = (Map<?, ?>) JsonReader.parse(response.body());
+            assertThat(String.valueOf(details.get("message"))).contains(SOURCE, "changed");
+            assertThat(String.valueOf(details.get("solution"))).contains("Read the current Source", "retry");
+            assertThat(response.body()).doesNotContain(control.credential(), source.toString(), target.toString());
+            assertThat(control.state(PIPELINE)).contains(PipelineState.PAUSED);
+            assertThat(intent(storage)).isEqualTo(original);
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            var retry = postLifecycle(server, control, LifecycleVerb.RESUME);
+            assertThat(retry.statusCode()).as("retry: %s", retry.body()).isEqualTo(shared ? 409 : 500);
+            var refusal = (Map<?, ?>) JsonReader.parse(retry.body());
+            assertThat(refusal.get("code")).isEqualTo(shared ? IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED.code()
+                    : IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+            assertThat(intent(storage)).isEqualTo(original);
         }
     }
 
