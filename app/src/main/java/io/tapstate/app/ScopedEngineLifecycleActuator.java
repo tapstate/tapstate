@@ -405,6 +405,8 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             handleStartFailure(pipeline, failed, submissionAttempted);
             if (item != null && !submissionAttempted && failed instanceof TapstateException coded
                     && coded.code() != IoError.STORE_UNAVAILABLE && coded.code() != IoError.WORKLOAD_CLAIM_FENCED) {
+                // A superseded start must not publish a failure on the former intent's recovery item.
+                pass.requireCurrentIntent();
                 recovery.queue().result(pass.intent(), command, false, coded.code().code(), recovery.backoff());
             }
             throw failed;
@@ -620,6 +622,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                         var snapshot = prepared.artifactSnapshot().orElseThrow();
                         var models = prepared.sourceModels().orElseThrow();
                         var children = prepared.operatorPlan().orElseThrow().snapshotChildren();
+                        if (pass.recovery() != null)
+                            return capture.prepareRecoveryCaptureStart(id(), snapshot, models, children, () -> {
+                                pass.requireCurrentIntent();
+                                require();
+                            });
                         return children.isEmpty() ? capture.prepareCaptureStart(id(), snapshot, models)
                                 : capture.prepareCaptureStart(id(), snapshot, models, children);
                     });
