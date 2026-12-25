@@ -167,6 +167,9 @@ final class MongoSrsLogBounds {
             return ring != null && tails.putIfAbsent(ring, row) == null;
         }
 
+        /** Whether every ring has both of its documents. */
+        boolean complete() { return heads.size() == headRings.size() && tails.size() == tailRings.size(); }
+
         /** The bounds of every ring with both documents; a ring with only one is unreadable. */
         Map<String, SrsLogBounds> bounds() {
             var rings = new HashSet<>(heads.keySet());

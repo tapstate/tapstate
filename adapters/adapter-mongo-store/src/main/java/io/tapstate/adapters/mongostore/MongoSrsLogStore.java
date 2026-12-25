@@ -608,8 +608,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
             var row = found.get("row", Document.class);
             if (!List.of(row.get("_id")).equals(found.get("matches")) || !pairs.add(row)) return Optional.empty();
         }
-        var bounds = pairs.bounds();
-        return bounds.size() == rings.size() ? Optional.of(bounds) : Optional.empty();
+        // An incomplete pair leaves the ring to the strict per-ring read, as a missing document always did.
+        return pairs.complete() ? Optional.of(pairs.bounds()) : Optional.empty();
     }
 
     private long largestRetainedSequence(String ring) {
