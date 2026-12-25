@@ -78,7 +78,8 @@ final class E2eConnectorJar {
                     + "\"require_transport_credentials\":{\"type\":\"boolean\","
                     + "\"title\":\"Require transport credentials\"}}},"
                     + "\"node\":{\"type\":\"object\",\"properties\":{\"fail_cdc\":{"
-                    + "\"type\":\"boolean\",\"title\":\"Fail CDC\",\"x-component\":\"Switch\"}}}},"
+                    + "\"type\":\"boolean\",\"title\":\"Fail CDC\",\"x-component\":\"Switch\"},"
+                    + "\"read_witness\":{\"type\":\"string\",\"title\":\"Read witness directory\"}}}},"
                     + "\"dataTypes\":{\"string\":{\"to\":\"TapString\",\"byte\":65535}}}";
 
     /**

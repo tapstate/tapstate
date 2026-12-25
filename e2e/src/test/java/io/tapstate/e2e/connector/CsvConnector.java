@@ -460,7 +460,7 @@ public class CsvConnector implements TapConnector {
      */
     private void tail(TapConnectionContext context, List<String> tables, Object offset, StreamReadConsumer consumer) {
         // Count the stream invocation even when it never produces a nonempty batch.
-        noteWitness(context, "tail_witness", "open", String.join(",", tables), 0);
+        noteWitness(configuredDirectory(context, "tail_witness"), "open", String.join(",", tables), 0);
         Map<String, Long> delivered = new LinkedHashMap<>();
         var connection = context.getConnectionConfig();
         boolean resumeOffsets = connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(RESUME_OFFSETS)));
@@ -1273,19 +1273,18 @@ public class CsvConnector implements TapConnector {
      * this connector is untouched.
      */
     private static void noteRead(TapConnectionContext context, String phase, String table, long value) {
-        noteWitness(context, READ_WITNESS, phase, table, value);
+        Object node = context.getNodeConfig() == null ? null : context.getNodeConfig().getObject(READ_WITNESS);
+        // A pipeline node can keep its reads separate from the same connection's shared log.
+        Path directory = node == null || node.toString().isBlank()
+                ? configuredDirectory(context, READ_WITNESS) : Path.of(node.toString());
+        noteWitness(directory, phase, table, value);
     }
 
-    private static void noteWitness(TapConnectionContext context, String setting, String phase, String table, long value) {
-        Object configured = context.getConnectionConfig() == null
-                ? null
-                : context.getConnectionConfig().getObject(setting);
-        if (configured == null || String.valueOf(configured).isBlank()) {
-            return;
-        }
+    private static void noteWitness(Path directory, String phase, String table, long value) {
+        if (directory == null) return;
         long pid = ProcessHandle.current().pid();
         String ledgerType = phase.equals("offsets") ? "offsets" : "reads";
-        Path ledger = Path.of(String.valueOf(configured)).resolve(ledgerType + "-" + pid + ".tsv");
+        Path ledger = directory.resolve(ledgerType + "-" + pid + ".tsv");
         String line = pid + "\t" + phase + "\t" + table + "\t" + value + System.lineSeparator();
         try {
             Files.createDirectories(ledger.getParent());

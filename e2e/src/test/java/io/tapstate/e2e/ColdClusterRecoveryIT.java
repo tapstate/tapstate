@@ -97,18 +97,24 @@ class ColdClusterRecoveryIT {
                 var control = original.first();
                 control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
                 for (var source : List.of(pipeline, healthy)) {
-                    source.start(control, files, source.equals(pipeline) ? Map.of("hold", holds.toString()) : Map.of());
+                    // The source's shared log can accept offset 3 before the Direct reader even opens.
+                    Map<String, String> settings = source.equals(pipeline) ? Map.of("hold", holds.toString()) : Map.of();
+                    source.start(control, files, settings, source.directReads());
                     var cursor = new Document("_id.scope.pipelineId", source.id());
                     Await.until(source.id() + " to accept its initial position", WAIT,
-                            () -> witness(source.reads(), "offsets", original).contains("offsets\torders\t3"),
+                            () -> witness(source.directReads(), "offsets", original).contains("offsets\torders\t3"),
                             () -> control.failure(source.id()) + " " + channels.find(cursor).first());
                     files.cdc(source.sourceAddress(), "orders", CdcOp.INSERT, 1);
                     Await.until(source.id() + " to durably acknowledge its first row", WAIT,
                             () -> channels.countDocuments(new Document(cursor)
                                     .append("cursor.sinkAcked.sequence", new Document("$gt", 0L))) == 1,
-                            () -> String.valueOf(channels.find(cursor).first()));
+                            () -> "source row 4 = " + files.fetch(source.sourceAddress(), "orders", Map.of("id", 4L))
+                                    + ", Direct reads = " + witness(source.directReads(), "reads", original)
+                                    + ", target row 4 = " + files.fetch(source.targetAddress(), "orders", Map.of("id", 4L))
+                                    + ", channels = " + channels.find(cursor).into(new ArrayList<>()));
+                    assertThat(witness(source.directReads(), "reads", original)).contains("tail\torders\t1");
+                    assertThat(files.fetch(source.targetAddress(), "orders", Map.of("id", 4L))).isPresent();
                 }
-                assertThat(files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 4L))).isPresent();
                 oldExecution = control.executionGenerationOf(pipeline.id()).orElseThrow();
                 original.processCarrying(TwoMemberCluster.NODE_A).kill();
                 original.processCarrying(TwoMemberCluster.NODE_B).kill();
@@ -138,17 +144,19 @@ class ColdClusterRecoveryIT {
                     assertThat(reason).containsEntry("connector", E2eConnectorJar.CONNECTOR_ID);
                     assertThat(reason.get("detail")).asString().contains("saved offset 4", "orders", "explicitly run a full load");
                 });
-                assertThat(witness(pipeline.reads(), "reads", replacements)).containsExactly("expired-offset\torders\t4");
-                assertThat(witness(pipeline.reads(), "offsets", replacements)).isEmpty();
+                assertThat(witness(pipeline.directReads(), "reads", replacements)).containsExactly("expired-offset\torders\t4");
+                assertThat(witness(pipeline.directReads(), "offsets", replacements)).isEmpty();
                 files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
                 files.cdc(healthy.sourceAddress(), "orders", CdcOp.INSERT, 1);
                 Await.until("the healthy pipeline to recover and deliver a row produced after the rejection", WAIT,
                         () -> queue.countDocuments(new Document(scope(healthy.id())).append("state", "RECOVERED")) == 1
+                                && files.fetch(healthy.targetAddress(), "orders", Map.of("id", 5L)).isPresent()
                                 && files.fetch(healthy.targetAddress(), "orders", Map.of("id", 6L)).isPresent(),
                         () -> String.valueOf(queue.find(scope(healthy.id())).first()));
+                assertThat(witness(healthy.directReads(), "offsets", replacements)).containsExactly("offsets\torders\t4");
                 assertThat(queue.find(outcome).first()).isEqualTo(failure);
-                assertThat(witness(pipeline.reads(), "reads", replacements)).containsExactly("expired-offset\torders\t4");
-                assertThat(witness(pipeline.reads(), "offsets", replacements)).isEmpty();
+                assertThat(witness(pipeline.directReads(), "reads", replacements)).containsExactly("expired-offset\torders\t4");
+                assertThat(witness(pipeline.directReads(), "offsets", replacements)).isEmpty();
                 assertThat(replacements.first().executionGenerationOf(pipeline.id())).contains(oldExecution + 1);
                 assertThat(files.count(pipeline.targetAddress(), "orders")).isEqualTo(1);
             }
@@ -465,7 +473,13 @@ class ColdClusterRecoveryIT {
         EndpointAddress sourceAddress() { return EndpointAddress.uri(source.toString()); }
         EndpointAddress targetAddress() { return EndpointAddress.uri(target.toString()); }
 
+        Path directReads() { return reads.resolve("direct"); }
+
         void start(ControlPlane control, FileEndpoints files, Map<String, String> settings) {
+            start(control, files, settings, null);
+        }
+
+        private void start(ControlPlane control, FileEndpoints files, Map<String, String> settings, Path nodeReads) {
             var config = new LinkedHashMap<>(settings);
             config.put("resume_offsets", "true");
             config.put("read_witness", reads.toString());
@@ -477,7 +491,9 @@ class ColdClusterRecoveryIT {
             var pipeline = Workspaces.pipelineYaml(id, from, to, "orders", 2)
                     .replace("read_mode: snapshot_and_cdc", "read_mode: " + mode + ", start_from: latest");
             if ("cdc_only".equals(mode)) {
-                pipeline = pipeline.replace("source: " + from, "source: [{ id: " + from + ", srs: false }]");
+                String node = nodeReads == null ? "" : ", nodeConfig: "
+                        + io.tapstate.core.common.JsonWriter.write(Map.of("read_witness", nodeReads.toString()));
+                pipeline = pipeline.replace("source: " + from, "source: [{ id: " + from + ", srs: false" + node + " }]");
             }
             control.discoverSchema(from, E2eConnectorJar.CONNECTOR_ID, discovery);
             control.apply(Map.of("source.tap.yml", Workspaces.cdcSourceYaml(from, source, List.of("orders"), config),
