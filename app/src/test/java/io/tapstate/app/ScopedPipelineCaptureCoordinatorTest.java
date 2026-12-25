@@ -1039,6 +1039,78 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    enum RemoteOpening { PUBLISHED, REVOKED, REPLACED, REATTACHED, TIMEOUT, ORDINARY_START }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(RemoteOpening.class)
+    void onlyRecoveryWaitsForTheRemoteReaderToPublishItsCurrentModel(RemoteOpening outcome) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var issued = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
+            var preparation = issued.preparation();
+            when(f.configuration.issueForStartup(any(), anyString())).thenReturn(issued);
+            when(f.sources.supportsAdmittedCaptureStartup()).thenReturn(true);
+            when(f.sources.withCaptureStartup(eq(BUSINESS), any())).thenCallRealMethod();
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var context = f.streamingContext;
+            var ring = SrsRingbuffer.ringName(SHARED_CHAIN, "orders");
+            var rings = Map.of("orders", ring);
+            var previous = stores.models().publishedForNewSnapshot(SHARED_CHAIN, rings).orElseThrow().get("orders");
+            var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 3), "saved"),
+                    Map.of("orders", new SrsTableCheckpoint(previous.key(), 3)));
+            var chain = new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 2, Set.of("orders"), Set.of("orders"),
+                    1, checkpoint, Instant.EPOCH, 1, 1);
+            var cursor = new ConsumerOffset(context.key().consumerId(), Map.of("orders", 3L), null,
+                    List.of(), null, 0, Map.of(), ConsumerProgressKind.SRS);
+            var progress = new SrsConsumerProgress(context, 1, 1, cursor, null, null, Map.of("orders", 3L));
+            var next = new SrsModel(new SrsModelKey(SHARED_CHAIN, "orders", "cache", 2, 0), ring,
+                    new SourceTable("orders", List.of(), List.of(), List.of()), 0);
+            var sampled = new AtomicInteger();
+            var fence = WorkloadClaimFence.from(f.capture);
+            when(f.cache.load(preparation)).thenAnswer(call -> {
+                var claim = outcome == RemoteOpening.REPLACED && sampled.get() > 0
+                        ? new WorkloadClaimFence(fence.key(), fence.owner(), fence.claimGeneration() + 1,
+                                fence.executionGeneration(), fence.topologyRevision()) : fence;
+                return new CaptureCacheState(preparation, claim, Optional.of(chain));
+            });
+            when(stores.consumers().startupSnapshot(eq(context), eq(Map.of()), anyBoolean())).thenReturn(
+                    Optional.of(new SrsConsumerStore.StartupSnapshot(chain, progress, Optional.empty(), Map.of())));
+            when(stores.consumers().startupSnapshot(context, rings)).thenAnswer(call -> {
+                var model = sampled.incrementAndGet() == 1 || outcome == RemoteOpening.TIMEOUT ? previous : next;
+                var receipt = outcome == RemoteOpening.REATTACHED && sampled.get() > 1
+                        ? new SrsConsumerProgress(context, 2, 1, cursor, null, null, Map.of("orders", 3L)) : progress;
+                return Optional.of(new SrsConsumerStore.StartupSnapshot(chain, receipt,
+                        Optional.of(Map.of("orders", model)), Map.of()));
+            });
+            when(f.ownership.ttl()).thenReturn(Duration.ofMillis(outcome == RemoteOpening.TIMEOUT ? 250 : 3000));
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            var stale = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            var start = run.prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(), () -> {
+                if (outcome == RemoteOpening.REVOKED && sampled.get() > 0) throw stale;
+            });
+            switch (outcome) {
+                case PUBLISHED -> {
+                    start.run();
+                    var logged = run.captureBindings().logged().get("input");
+                    assertThat(logged.snapshotEpoch()).isEqualTo(2);
+                    assertThat(logged.recoveryAfter()).containsExactly(entry("orders", 3L));
+                    verify(f.authorization, atLeastOnce()).requireCapture(BUSINESS, fence);
+                }
+                case REVOKED -> assertThatThrownBy(start::run).isSameAs(stale);
+                case REPLACED, REATTACHED -> assertThatThrownBy(start::run).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+                case TIMEOUT -> assertThatThrownBy(start::run).isInstanceOf(RingNotOpenYet.class);
+                case ORDINARY_START -> {
+                    assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOf(RingNotOpenYet.class);
+                    assertThat(sampled).hasValue(1);
+                }
+            }
+            if (outcome != RemoteOpening.PUBLISHED) assertThat(run.isCapturing("flow")).isFalse();
+            verify(f.ownership).acquireInitial(any());
+            verify(stores.consumers(), never()).startReadingAfterAndGet(any(), anyLong(), anyLong(), anyMap(), any());
+        }
+    }
+
     enum OpeningOutcome { READY, REVOKED, TIMEOUT, REVOKED_AT_TIMEOUT, CLAIM_CHANGED }
 
     @ParameterizedTest
