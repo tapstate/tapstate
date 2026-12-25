@@ -57,8 +57,10 @@ record ConversationAccess(AiConversationStore store, Scope scope, String actor, 
         return result;
     }
     <T> T write(Function<Write,T> action) {
-        guard.run();
-        return store.write(scope, db -> {
+        return write(guard, action);
+    }
+    <T> T write(Runnable requireActive, Function<Write,T> action) {
+        return store.write(scope, requireActive, db -> {
             requireWizard(db);
             if (db.epoch() == null) throw missing();
             return action.apply(db);

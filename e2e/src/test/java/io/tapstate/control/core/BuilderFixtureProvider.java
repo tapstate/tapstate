@@ -25,6 +25,12 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
     private final OpenAiCompatibleClient delegate;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicInteger calls = new AtomicInteger();
+    private volatile long window = 1_000_000;
+    private final java.util.concurrent.atomic.AtomicReference<List<String>> answer = new java.util.concurrent.atomic.AtomicReference<>();
+
+    public void modelWindow(long value) { window = value; }
+    public void answerNext(String... deltas) { answer.set(List.of(deltas)); }
+
     private final AtomicInteger failure = new AtomicInteger();
     private final java.util.concurrent.atomic.AtomicReference<Gate> queued = new java.util.concurrent.atomic.AtomicReference<>();
     private volatile Gate last;
@@ -71,13 +77,25 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
                     reject(exchange, rejected);
                     return;
                 }
-                String arguments = JsonWriter.write(Map.of("explanation", call == 0
-                        ? "One document per order, with a customer object and an items array."
-                        : "Keep only customer name and phone. Preserve every line item and the existing settings.",
-                        "candidateWizard", candidates.apply(call)));
-                response = "data: " + JsonWriter.write(Map.of("choices", List.of(Map.of("delta", Map.of(
-                        "tool_calls", List.of(Map.of("index", 0, "function", Map.of("name", "propose_pipeline", "arguments", arguments)))),
-                        "finish_reason", "tool_calls")))) + "\n\ndata: [DONE]\n\n";
+                var deltas = answer.getAndSet(null);
+                if (deltas != null) {
+                    var stream = new StringBuilder();
+                    for (String delta : deltas) {
+                        stream.append("data: ").append(JsonWriter.write(Map.of("choices",
+                                List.of(Map.of("delta", Map.of("content", delta)))))).append("\n\n");
+                    }
+                    stream.append("data: ").append(JsonWriter.write(Map.of("choices",
+                            List.of(Map.of("delta", Map.of(), "finish_reason", "stop"))))).append("\n\ndata: [DONE]\n\n");
+                    response = stream.toString();
+                } else {
+                    String arguments = JsonWriter.write(Map.of("explanation", call == 0
+                            ? "One document per order, with a customer object and an items array."
+                            : "Keep only customer name and phone. Preserve every line item and the existing settings.",
+                            "candidateWizard", candidates.apply(call)));
+                    response = "data: " + JsonWriter.write(Map.of("choices", List.of(Map.of("delta", Map.of(
+                            "tool_calls", List.of(Map.of("index", 0, "function", Map.of("name", "propose_pipeline", "arguments", arguments)))),
+                            "finish_reason", "tool_calls")))) + "\n\ndata: [DONE]\n\n";
+                }
             }
             var bytes = response.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", Boolean.TRUE.equals(request.get("stream"))
@@ -87,7 +105,7 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
         });
         server.start();
         delegate = new OpenAiCompatibleClient(ignored -> URI.create(baseUrl()), Duration.ofSeconds(30), null, 0,
-                "medium", 12288, ignored -> new AssistantRequestBudget.Capacity(1000000, 8192, 2048, 524288));
+                "medium", 12288, ignored -> new AssistantRequestBudget.Capacity(window, 8192, 2048, 524288));
     }
     public String baseUrl() { return "http://127.0.0.1:" + server.getAddress().getPort() + "/v1"; }
     public int calls() { return calls.get(); }
@@ -95,6 +113,8 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
         if (queued.get() != null || last != null && last.released().getCount() != 0) {
             throw new IllegalStateException("release the held fixture request before reset");
         }
+        window = 1_000_000;
+        answer.set(null);
         calls.set(0);
         failure.set(0);
         requests.clear();

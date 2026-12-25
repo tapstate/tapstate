@@ -141,6 +141,12 @@ class BuilderIntegrationFixtureIT {
         try (var mongo = MongoClients.create(fixture.targetUri())) {
             var target = mongo.getDatabase(new ConnectionString(fixture.targetUri()).getDatabase()).getCollection("business_documents");
             assertThat(target.countDocuments()).isZero();
+            var rejected = control.start(id, List.of(), "0".repeat(64));
+            assertThat(rejected.status()).isEqualTo(412);
+            assertThat(rejected.body()).containsEntry("code", io.tapstate.control.core.PipelineError.VERSION_CONFLICT.code());
+            assertThat(target.countDocuments()).isZero();
+            assertThat(control.state(id).filter(io.tapstate.core.lifecycle.PipelineState.RUNNING::equals)).isEmpty();
+            assertThat(fixture.provider().calls()).isEqualTo(calls);
             var admission = control.start(id, List.of(), hash);
             assertThat(admission.status()).as("explicit start admission: %s", admission.body()).isEqualTo(200);
             assertThat(admission.body()).containsEntry("revision", hash).containsEntry("targetState", "RUNNING");

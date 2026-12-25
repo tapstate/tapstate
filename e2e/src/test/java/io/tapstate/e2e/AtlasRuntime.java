@@ -54,12 +54,14 @@ final class AtlasRuntime implements AutoCloseable {
     private final Map<String, Object> acceptedRunTimes = new ConcurrentHashMap<>();
     private volatile boolean rejectSuccessfulRuns;
     private volatile String userId = USER;
+    private volatile String organizationId = "atlas-data-org";
     private volatile String amplitudeApiKey;
     private final AtomicInteger activationRequests = new AtomicInteger();
 
     int activationRequests() { return activationRequests.get(); }
 
     void userId(String id) { this.userId = id; }
+    void organizationId(String id) { this.organizationId = id; }
     void amplitudeApiKey(String key) { this.amplitudeApiKey = key; }
 
     void rejectSuccessfulRuns(boolean reject) { rejectSuccessfulRuns = reject; }
@@ -301,7 +303,7 @@ final class AtlasRuntime implements AutoCloseable {
         Instant expires = Instant.now().plusSeconds(900);
         respond(exchange, 200, Map.of("opId", "atlas-exchange", "code", "ok", "msg", "ok", "data", Map.of(
                 "jwt", jwt(audience, jti, expires), "expiresAt", expires.toString(), "jti", jti,
-                "userEmail", "atlas-user@example.test", "orgId", "atlas-data-org", "clusterId", clusterId,
+                "userEmail", "atlas-user@example.test", "orgId", organizationId, "clusterId", clusterId,
                 "organizationName", "Atlas Test Organization", "clusterName", "Atlas Test Cluster",
                 "region", "test-region")));
     }
@@ -311,7 +313,7 @@ final class AtlasRuntime implements AutoCloseable {
         String payload = base64(JsonWriter.write(Map.of(
                 "iss", issuer, "sub", "atlas-user@example.test", "aud", List.of(audience),
                 "iat", Instant.now().getEpochSecond(), "exp", expires.getEpochSecond(), "jti", jti,
-                "user_id", userId, "org_id", "atlas-data-org", "cluster_id", clusterId,
+                "user_id", userId, "org_id", organizationId, "cluster_id", clusterId,
                 "scope", List.of("workload:read", "workload:write"))).getBytes(StandardCharsets.UTF_8));
         String unsigned = header + "." + payload;
         try {

@@ -97,19 +97,20 @@ final class MongoAiConversationStore implements AiConversationStore {
     }
 
     @Override public <T> T read(Scope scope, Function<Read, T> action) {
-        return inSession(scope, false, false, action::apply);
+        return inSession(scope, false, false, () -> {}, action::apply);
     }
-    @Override public <T> T create(Scope scope, Function<Write, T> action) {
-        return inSession(scope, true, true, action);
+    @Override public <T> T create(Scope scope, Runnable requireActive, Function<Write, T> action) {
+        return inSession(scope, true, true, requireActive, action);
     }
-    @Override public <T> T write(Scope scope, Function<Write, T> action) {
-        return inSession(scope, true, false, action);
+    @Override public <T> T write(Scope scope, Runnable requireActive, Function<Write, T> action) {
+        return inSession(scope, true, false, requireActive, action);
     }
 
-    private <T> T inSession(Scope scope, boolean write, boolean create, Function<Write, T> action) {
+    private <T> T inSession(Scope scope, boolean write, boolean create, Runnable requireActive, Function<Write, T> action) {
         return StoreIo.call(() -> {
             try (var session = client.startSession()) {
                 return session.withTransaction(() -> {
+                    requireActive.run();
                     var key = keys.current();
                     var schema = SCHEMA_MIGRATIONS.on(db).find(session, id("config")).first();
                     if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())) throw invalid();
@@ -129,8 +130,10 @@ final class MongoAiConversationStore implements AiConversationStore {
                             bindings.insertOne(session, row);
                         }
                     }
-                    return action.apply(new Snapshot(session, scope, draft, row == null ? null : row.getString(EPOCH),
+                    var result = action.apply(new Snapshot(session, scope, draft, row == null ? null : row.getString(EPOCH),
                             key.providerSecrets(), write));
+                    requireActive.run();
+                    return result;
                 }, OPTIONS);
             }
         });

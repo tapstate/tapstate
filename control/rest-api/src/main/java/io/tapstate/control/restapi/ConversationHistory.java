@@ -21,11 +21,15 @@ final class ConversationHistory {
 
     private boolean visible(Set<String> dependencies) {
         if (dependencies.isEmpty()) return true;
-        if (visibleSources == null) visibleSources = access.assistant().visibleSources();
         return visibleSources.containsAll(dependencies);
     }
 
     ConversationHistory(ConversationAccess access) { this.access = access; }
+
+    ConversationHistory(ConversationAccess access, Set<String> visibleSources) {
+        this.access = access;
+        this.visibleSources = visibleSources;
+    }
 
     record Create(String createKey, String title) {}
     record Position(long activity, String id) {}
@@ -43,7 +47,7 @@ final class ConversationHistory {
         Head initial = Head.empty(input.title(), digest);
         access.guard().run();
         String code = access.digest(key);
-        var result = access.store().create(access.scope(), db -> {
+        var result = access.store().create(access.scope(), access.guard(), db -> {
             requireWizard(db);
             var old = db.created(code).orElse(null);
             if (old != null) {
@@ -84,6 +88,7 @@ final class ConversationHistory {
 
     Object list(int limit, String cursor) {
         if (limit < 1 || limit > 50) throw invalid();
+        visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
             var from = cursor == null ? new Position(0, null) : access.cursor(db, "list", cursor, Position.class);
             var rows = db.list(from.activity(), from.id(), limit + 1);
@@ -106,6 +111,7 @@ final class ConversationHistory {
     }
 
     Object detail(String id) {
+        visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
             Header h = access.header(db, id);
             return view(db, h, access.head(h), null);
@@ -133,11 +139,11 @@ final class ConversationHistory {
         result.put("nextAction", nextAction(head, status));
         if (head.path().clarification() != null) result.put("clarificationTurnId", head.path().clarification());
         if (p != null) result.put("proposal", Map.of("id", p.id(), "baseRevision", p.baseRevision(), "status", status));
-        if (detail) result.put("requirements", requirements(db, h.id(), head.path()));
+        if (detail) result.put("requirements", requirements(db, h.id(), head.path(), new java.util.HashSet<>()));
         return result;
     }
 
-    List<Map<String,Object>> requirements(Read db, String id, Path path) {
+    List<Map<String,Object>> requirements(Read db, String id, Path path, Set<String> dependencies) {
         var result = new ArrayList<Map<String,Object>>();
         if (path.requirements().isEmpty()) return List.of();
         var sources = new LinkedHashMap<String,Turn>();
@@ -150,6 +156,7 @@ final class ConversationHistory {
             if (source == null) throw missing();
             var run = runs.get(new Ref(id, source.id(), ref.attemptId()));
             if (!visible(run.dependencies())) throw changed();
+            dependencies.addAll(run.dependencies());
             result.add(Map.of("id", ref.id(), "sourceTurnId", source.id(), "text", access.question(source).text()));
         }
         return List.copyOf(result);
@@ -157,6 +164,7 @@ final class ConversationHistory {
 
     Object messages(String id, String branch, String before, int limit) {
         if (limit < 1 || limit > 50) throw invalid();
+        visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
             var head = access.head(access.header(db, id));
             String selected = branch == null ? head.path().branch() : branch;
@@ -255,7 +263,7 @@ final class ConversationHistory {
     }
 
     Frames snapshot(String id, String turn, String attempt, String cursor, String after) {
-        visibleSources = null;
+        visibleSources = access.assistant().visibleSources();
         return access.read(db -> {
             access.header(db, id);
             String selected = attempt == null

@@ -120,7 +120,102 @@ class BuilderConversationIT {
             String other = COLLECTION + "/" + sibling.get("id");
             assertThat(get(device, other)).containsEntry("title","Second conversation");
             retryAndStop(fixture, device, other);
+            verifyWindowAndReplay(fixture, device);
+            verifyRejectionRace(fixture, device, http);
         }
+    }
+
+    private static void verifyRejectionRace(BuilderIntegrationFixture fixture, ControlPlane device, HttpClient http)
+            throws Exception {
+        var author = fixture.control();
+        var first = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String path = COLLECTION + "/" + first.get("id");
+        fixture.provider().reset();
+        var accepted = post(author, path + "/turns", submit(first, "Restore the full customer."), 202);
+        String attempt = attempt(path, accepted);
+        device.sourceRequest("GET", attempt + "/events", null, null, 200);
+        var head = get(author, path);
+        var event = ((List<?>)get(device, attempt).get("parts")).stream().map(BuilderConversationIT::object)
+                .filter(p -> "data-proposal".equals(p.get("type"))).findFirst().orElseThrow();
+        var body = BuilderFixtureWizard.candidate(get(author, ROOT + "/draft"),
+                object(object(event.get("data")).get("candidateWizard")));
+        var proof = review(author, path, head, body);
+        String reject = path + "/proposals/" + object(head.get("proposal")).get("id") + ":reject";
+        String rejectKey = key(), applyKey = key();
+        var request = Map.of("expectedVersion", head.get("version"), "actionKey", rejectKey);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var barrier = new java.util.concurrent.CyclicBarrier(2);
+            var saving = pool.submit(() -> {
+                barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                return save(http, fixture, proof, body, applyKey).statusCode();
+            });
+            var rejecting = pool.submit(() -> {
+                barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                return device.sourceResponse("POST", reject, request, null).statusCode();
+            });
+            boolean applied = saving.get() == 200;
+            assertThat(saving.get()).isEqualTo(applied ? 200 : 412);
+            assertThat(rejecting.get()).isEqualTo(applied ? 412 : 204);
+            String disposition = applied ? "applied" : "rejected";
+            assertThat(object(get(device, path).get("proposal"))).containsEntry("status", disposition);
+            assertThat(get(author, path + "/actions/" + (applied ? applyKey : rejectKey))).containsEntry("status", disposition);
+            assertThat(get(author, ROOT + "/draft")).containsEntry("revision", applied ? 4L : 3L);
+            assertThat(fixture.provider().calls()).isOne();
+        }
+    }
+
+    private static void verifyWindowAndReplay(BuilderIntegrationFixture fixture, ControlPlane device) {
+        var author = fixture.control();
+        var provider = fixture.provider();
+        var head = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String path = COLLECTION + "/" + head.get("id");
+        int baseline = provider.calls();
+        var first = answer(fixture, path, "Always retain the item quantity.");
+        var decision = submit(get(device, path), null);
+        decision.put("decision", Map.of("type", "confirm", "sourceTurnId", first.get("turnId"),
+                "attemptId", first.get("attemptId")));
+        post(device, path + "/turns", decision, 200);
+        assertThat(provider.calls()).isEqualTo(baseline + 1);
+        answer(fixture, path, "oldest-eligible-group " + "x".repeat(12000));
+        answer(fixture, path, "middle-eligible-group " + "y".repeat(12000));
+        answer(fixture, path, "newest-eligible-group " + "z".repeat(12000));
+        String wide = provider.requests().getLast();
+        assertThat(wide).contains("oldest-eligible-group", "middle-eligible-group", "newest-eligible-group");
+        provider.modelWindow(wide.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 8192 + 2048 - 6000);
+        answer(fixture, path, "Use the smaller window.");
+        String narrow = provider.requests().getLast();
+        assertThat(narrow).contains("Always retain the item quantity.", "newest-eligible-group", "middle-eligible-group")
+                .doesNotContain("oldest-eligible-group");
+        provider.modelWindow(1_000_000);
+        answer(fixture, path, "Use the larger window.");
+        assertThat(provider.requests().getLast()).contains("Always retain the item quantity.", "oldest-eligible-group",
+                "middle-eligible-group", "newest-eligible-group", "Use the smaller window.");
+        assertThat(provider.calls()).isEqualTo(baseline + 6);
+        var transcript = get(device, path + "/messages");
+        assertThat((List<?>)transcript.get("items")).hasSize(7);
+        assertThat(get(author, path + "/messages")).isEqualTo(transcript);
+        provider.modelWindow(10241);
+        var refused = post(device, path + "/turns", submit(get(device, path), "Over budget."), 202);
+        var stream = author.sourceRequest("GET", attempt(path, refused) + "/events", null, null, 200);
+        assertThat(stream.body()).contains("failed", io.tapstate.control.core.ControlError.AI_CONTEXT_TOO_LARGE.code());
+        assertThat(provider.calls()).isEqualTo(baseline + 6);
+        provider.modelWindow(1_000_000);
+        provider.answerNext("a ".repeat(700) + "pass", "word=private-output-canary");
+        var unsafe = post(device, path + "/turns", submit(get(device, path), "Check the output."), 202);
+        var hidden = author.sourceRequest("GET", attempt(path, unsafe) + "/events", null, null, 200);
+        assertThat(hidden.body()).contains("failed").doesNotContain("private-output-canary");
+        assertThat(get(device, attempt(path, unsafe)).toString()).doesNotContain("private-output-canary");
+        assertThat(get(author, path + "/messages").toString()).doesNotContain("private-output-canary");
+        assertThat(provider.calls()).isEqualTo(baseline + 7);
+    }
+
+    private static Map<String,Object> answer(BuilderIntegrationFixture fixture, String path, String text) {
+        var author = fixture.control();
+        fixture.provider().answerNext("Acknowledged.");
+        var accepted = post(author, path + "/turns", submit(get(author, path), text), 202);
+        var events = author.sourceRequest("GET", attempt(path, accepted) + "/events", null, null, 200);
+        assertThat(events.body()).contains("Acknowledged.", "completed");
+        return accepted;
     }
 
     private static void retryAndStop(BuilderIntegrationFixture fixture, ControlPlane device, String path) throws Exception {
@@ -172,6 +267,17 @@ class BuilderConversationIT {
         assertThat(get(device, path + "/messages?branch=" + previous)).isEqualTo(page);
         assertThat(get(author, path)).isEqualTo(head);
         assertThat(get(author, ROOT + "/draft")).containsEntry("revision",3L);
+        var pending = object(head.get("proposal"));
+        assertThat(pending).containsEntry("status","pending");
+        var publishing = post(author, ROOT + "/draft:publish", Map.of("revision",3), 200);
+        assertThat(publishing).containsEntry("published", true);
+        var after = get(device, path);
+        assertThat(after).containsEntry("version",head.get("version")).containsEntry("draftRevision",3L);
+        assertThat(object(after.get("proposal"))).containsEntry("status","stale");
+        device.sourceRequest("POST", path + "/proposals/" + pending.get("id") + ":review",
+                Map.of("draft",get(author, ROOT + "/draft"),"draftETag",head.get("draftETag"),
+                        "expectedVersion",head.get("version")), null, 412);
+        assertThat(provider.calls()).isEqualTo(before + 3);
     }
 
     private static String tag(Map<String,Object> head) { return "\"" + head.get("version") + "\""; }

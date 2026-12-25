@@ -44,7 +44,7 @@ final class ConversationWorker {
     private Map<String,Object> outcomeEvent;
 
     private record Inputs(Question question, long sequence, Basis basis, List<Map<String,Object>> requirements,
-                          Map<String,Object> candidate, Map<String,Object> clarification) {}
+                          Map<String,Object> candidate, Map<String,Object> clarification, Set<String> dependencies) {}
 
     ConversationWorker(ConversationAccess access, ConversationTurns.Accepted accepted) {
         this.a = access;
@@ -91,16 +91,18 @@ final class ConversationWorker {
         return attempt;
     }
 
-    private Inputs inputs(Read db) {
+    private Inputs inputs(Read db, Set<String> visible) {
         var head = a.head(a.header(db, id));
         var run = a.run(owned(db, head));
         if (!"accepted".equals(run.state()) || !run.basis().equals(a.basis(db, head.path()))) throw changed();
         var question = a.question(db.turn(id, accepted.turnId()).orElseThrow(ConversationState::missing));
-        var requirements = new ConversationHistory(a).requirements(db, id, head.path());
+        var dependencies = new java.util.HashSet<String>();
+        var requirements = new ConversationHistory(a, visible).requirements(db, id, head.path(), dependencies);
         Map<String,Object> candidate = Map.of();
         var proposal = head.path().proposal();
         if ("pending".equals(a.status(db, id, head))) {
-            if (!a.visible(proposal.dependencies())) throw changed();
+            if (!visible.containsAll(proposal.dependencies())) throw changed();
+            dependencies.addAll(proposal.dependencies());
             candidate = ConversationReview.candidate(a, db, id, proposal);
         }
         Map<String,Object> clarification = Map.of();
@@ -108,17 +110,23 @@ final class ConversationWorker {
         if (request != null) {
             var earlier = db.turn(id, request).orElseThrow(ConversationState::missing);
             var original = a.question(earlier);
-            if (!a.visible(a.run(db, id, earlier.id(), original.selected()).dependencies())) throw changed();
+            var referenced = a.run(db, id, earlier.id(), original.selected()).dependencies();
+            if (!visible.containsAll(referenced)) throw changed();
+            dependencies.addAll(referenced);
             clarification = Map.of("turnId", earlier.id(), "text", original.text());
         }
-        return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification);
+        return new Inputs(question, head.lastSeq(), run.basis(), requirements, candidate, clarification, Set.copyOf(dependencies));
     }
 
     private void execute(AiProviderController.Route route) {
-        Inputs input = a.read(this::inputs);
+        var visible = a.assistant().visibleSources();
+        Inputs input = a.read(db -> inputs(db, visible));
         PipelineDraft draft = a.current(input.basis().tag());
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.question().references());
-        sources = a.assistant().dependencies(context);
+        var dependencies = new java.util.HashSet<>(a.assistant().dependencies(context));
+        dependencies.addAll(input.dependencies());
+        if (dependencies.size() > 64) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+        sources = Set.copyOf(dependencies);
         if (!a.visible(sources)) throw missing();
         var groups = a.read(db -> history(db, input.question(), input.sequence()));
         a.write(db -> {
@@ -138,6 +146,7 @@ final class ConversationWorker {
             emit(Map.of("type", "finish"));
             return;
         }
+        requireActive();
         a.assistant().generateTurn(draft, route, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
     }
 
@@ -228,9 +237,13 @@ final class ConversationWorker {
         }
     }
 
-    private void writePart(Map<String,Object> event) {
+    private void requireActive() {
+        a.guard().run();
         if (!a.visible(sources)) throw missing();
-        a.write(db -> {
+    }
+
+    private void writePart(Map<String,Object> event) {
+        a.write(this::requireActive, db -> {
             var h = a.header(db, id);
             var head = a.head(h);
             var current = owned(db, head);

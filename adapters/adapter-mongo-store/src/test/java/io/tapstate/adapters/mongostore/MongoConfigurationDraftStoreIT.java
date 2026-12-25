@@ -816,11 +816,20 @@ class MongoConfigurationDraftStoreIT {
             var a = new io.tapstate.spi.store.AiConversationStore.Scope("local", "a", "orders");
             var b = new io.tapstate.spi.store.AiConversationStore.Scope("local", "b", "orders");
             var head = new io.tapstate.spi.store.AiConversationStore.Header("chat", "key", 1, 1, "private-title");
-            var epoch = store.create(a, tx -> {
+            var epoch = store.create(a, () -> {}, tx -> {
                 tx.create(head);
                 tx.append("chat", new io.tapstate.spi.store.AiConversationStore.Turn("t", 1, "k", "private-question"));
                 return tx.epoch();
             });
+            var checks = new java.util.concurrent.atomic.AtomicInteger();
+            assertThatThrownBy(() -> store.write(a, () -> {
+                if (checks.incrementAndGet() == 2) throw new IllegalStateException("authority withdrawn before commit");
+            }, tx -> {
+                tx.record("chat", "withdrawn", "must roll back");
+                return null;
+            })).hasMessageContaining("authority withdrawn");
+            boolean absent = store.read(a, tx -> tx.receipt("chat", "withdrawn").isEmpty());
+            assertThat(absent).isTrue();
             boolean hidden = store.read(b, tx -> tx.header("chat").isEmpty() && tx.turn("chat", "t").isEmpty());
             assertThat(hidden).isTrue();
             assertThat(SystemCollections.AI_TURNS.on(database).find().first().toJson()).doesNotContain("private-question");
@@ -830,7 +839,7 @@ class MongoConfigurationDraftStoreIT {
                 assertThat(text).isEqualTo("private-question");
             }
             var next = draft("orders", 2, PipelineDraft.Mode.WIZARD, null, null, null);
-            assertThatThrownBy(() -> store.write(a, tx -> {
+            assertThatThrownBy(() -> store.write(a, () -> {}, tx -> {
                 assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
                 tx.record("chat", "apply", "saved");
                 throw new IllegalStateException("abort after both writes");
@@ -840,7 +849,7 @@ class MongoConfigurationDraftStoreIT {
             assertThat(rolledBack).isTrue();
             assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);
             assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
-            String replacement = store.create(a, tx -> {
+            String replacement = store.create(a, () -> {}, tx -> {
                 assertThat(tx.header("chat")).isEmpty();
                 return tx.epoch();
             });
@@ -861,7 +870,7 @@ class MongoConfigurationDraftStoreIT {
             assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
             var store = domain.drafts().conversations().orElseThrow();
             var actor = new AiConversationStore.Scope("local", "a", "orders");
-            store.create(actor, tx -> {
+            store.create(actor, () -> {}, tx -> {
                 tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "active"));
                 tx.reserve("chat", 1, 8192);
                 tx.save("chat", new AiConversationStore.Attempt("turn", "1", 90, "running"));
@@ -878,7 +887,7 @@ class MongoConfigurationDraftStoreIT {
                         new AiConversationStore.Part("turn", "1", 66, "finish"), 4096);
             })).isTrue();
             assertThat(store.maintain(91, ignored -> { throw new AssertionError(); })).isFalse();
-            store.write(actor, tx -> {
+            store.write(actor, () -> {}, tx -> {
                 assertThat(tx.parts("chat", "turn", "1", 65, 66, 1).getFirst().data()).isEqualTo("finish");
                 tx.delete(tx.header("chat").orElseThrow());
                 return true;
@@ -907,7 +916,7 @@ class MongoConfigurationDraftStoreIT {
             var scope = new AiConversationStore.Scope("local","owner","orders");
             var refs = new java.util.ArrayList<AiConversationStore.Ref>();
             for (int n = 1; n <= 20; n++) refs.add(new AiConversationStore.Ref("c", "t" + n, "1"));
-            domain.drafts().conversations().orElseThrow().create(scope, tx -> {
+            domain.drafts().conversations().orElseThrow().create(scope, () -> {}, tx -> {
                 tx.create(new AiConversationStore.Header("c", "create", 1, 1, "private-title"));
                 long seq = 0;
                 for (var ref : refs) {

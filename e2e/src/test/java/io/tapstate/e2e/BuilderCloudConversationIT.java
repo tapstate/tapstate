@@ -1,0 +1,193 @@
+package io.tapstate.e2e;
+
+import io.tapstate.core.common.JsonWriter;
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
+import io.tapstate.testsupport.RequiresDocker;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+
+import static io.tapstate.e2e.PipelineBuilderAssistantProviderSettingsIT.object;
+import static io.tapstate.e2e.PipelineBuilderAssistantProviderSettingsIT.seedDraft;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Independent Cloud sessions and organizations share a real configuration store across restart. */
+@RequiresDocker
+@RequiresCloudReleaseInputs
+class BuilderCloudConversationIT {
+    private static final String TEST_KEY = "sk-e2e-provider-key-sentinel";
+
+    @Test
+    void cloudConversationsRemainPrivateAcrossDevicesUsersPipelinesAndRestart() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<java.util.List<Map<String, String>>>();
+        io.tapstate.control.core.AiProviderClient provider = new io.tapstate.control.core.AiProviderClient() {
+            public void check(io.tapstate.control.core.AiProviderSettings settings) { }
+            public java.util.Optional<Map<String, Object>> propose(io.tapstate.control.core.AiProviderSettings settings,
+                    java.util.List<Map<String, String>> messages, Map<String, Object> context,
+                    java.util.function.Consumer<String> text) {
+                calls.incrementAndGet();
+                requests.add(java.util.List.copyOf(messages));
+                text.accept("Private completed answer.");
+                return java.util.Optional.empty();
+            }
+            public java.util.Optional<Map<String, Object>> proposeBudgeted(
+                    io.tapstate.control.core.AiProviderSettings settings,
+                    java.util.List<java.util.List<Map<String, String>>> history, String latestInput,
+                    Map<String, Object> context, io.tapstate.control.core.AiProviderClient.Output output) {
+                var messages = new java.util.ArrayList<Map<String, String>>();
+                history.forEach(messages::addAll);
+                messages.add(Map.of("role", "user", "content", latestInput));
+                return propose(settings, messages, context, output);
+            }
+        };
+        try (var storage = PreparedNativeStore.createCloud(); var runtime = new AtlasRuntime(storage)) {
+            String firstPath;
+            String siblingPath;
+            String attemptPath;
+            String authorCookie;
+            Map<String, Object> originalDraft;
+            Map<String, Object> firstMessages;
+            Map<String, Object> siblingMessages;
+            try (var server = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(), provider);
+                    var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
+                            new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null,
+                                    java.time.Duration.ofSeconds(5)), storage.clusterId());
+                    var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(
+                            configuration.bindings().load().orElseThrow().cache(), java.time.Duration.ofSeconds(5),
+                            "cloud-conversation-models")) {
+                var author = runtime.control(server, true);
+                var device = cloudDevice(runtime, server);
+                assertThat(device.credential()).isNotEqualTo(author.credential());
+                authorCookie = author.credential();
+                seedDraft(configuration.artifacts(), cache.schemas(
+                        configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {}), author);
+                originalDraft = conversationGet(author, "/api/pipelines/blank_auto/draft");
+                var otherDraft = new LinkedHashMap<String, Object>(originalDraft);
+                otherDraft.put("pipelineId", "other_private_pipeline");
+                otherDraft.remove("revision");
+                author.createPipelineDraft("other_private_pipeline", otherDraft);
+                author.sourceRequest("PUT", "/api/ai-provider-settings", Map.of("providerId", "openai-compatible",
+                        "model", "e2e-model", "apiKey", TEST_KEY), null, 204);
+                String collection = "/api/pipelines/blank_auto/ai/conversations";
+                var create = Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
+                        "title", "Private first conversation");
+                var first = conversationPost(author, collection, create, 201);
+                assertThat(conversationPost(device, collection, create, 201)).isEqualTo(first);
+                var sibling = conversationPost(device, collection, Map.of(
+                        "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
+                        "title", "Private second conversation"), 201);
+                firstPath = collection + "/" + first.get("id");
+                siblingPath = collection + "/" + sibling.get("id");
+                var accepted = conversationPost(author, firstPath + "/turns",
+                        conversationInput(first, "First private question."), 202);
+                attemptPath = firstPath + "/turns/" + accepted.get("turnId") + "/attempts/" + accepted.get("attemptId");
+                String replay = device.sourceRequest("GET", attemptPath + "/events", null, null, 200).body();
+                assertThat(replay).contains("Private completed answer.", "finish");
+                assertThat(conversationGet(author, attemptPath)).containsEntry("state", "completed");
+                var siblingAccepted = conversationPost(device, siblingPath + "/turns",
+                        conversationInput(sibling, "Second independent question."), 202);
+                String siblingAttempt = siblingPath + "/turns/" + siblingAccepted.get("turnId")
+                        + "/attempts/" + siblingAccepted.get("attemptId");
+                author.sourceRequest("GET", siblingAttempt + "/events", null, null, 200);
+                var firstHead = conversationGet(author, firstPath);
+                device.sourceRequest("PATCH", firstPath, Map.of("title", "Manually named private discussion"),
+                        "\"" + firstHead.get("version") + "\"", 200);
+                firstMessages = conversationGet(device, firstPath + "/messages");
+                siblingMessages = conversationGet(author, siblingPath + "/messages");
+                assertThat(JsonWriter.write(firstMessages)).contains("First private question.")
+                        .doesNotContain("Second independent question.");
+                assertThat(JsonWriter.write(siblingMessages)).contains("Second independent question.")
+                        .doesNotContain("First private question.");
+                var head = conversationGet(author, firstPath);
+                assertThat(conversationGet(device, firstPath)).isEqualTo(head);
+                String cursor = (String) conversationGet(author, collection + "?limit=1").get("nextCursor");
+                assertThat(cursor).isNotBlank();
+                var secondPage = conversationGet(device, collection + "?limit=1&cursor=" + cursor);
+                assertThat((java.util.List<?>) secondPage.get("items")).hasSize(1);
+                runtime.userId("other-cloud-author");
+                var stranger = cloudDevice(runtime, server);
+                assertThat((java.util.List<?>) conversationGet(stranger, collection).get("items")).isEmpty();
+                assertConversationDenied(stranger, firstPath, attemptPath, accepted);
+                stranger.sourceRequest("GET", collection + "?cursor=" + cursor, null, null, 400);
+                author.sourceRequest("GET", firstPath.replace("blank_auto", "other_private_pipeline"), null, null, 404);
+                author.sourceRequest("GET", "/api/pipelines/other_private_pipeline/ai/conversations?cursor=" + cursor,
+                        null, null, 400);
+                runtime.userId(AtlasRuntime.USER);
+                runtime.organizationId("other-cloud-organization");
+                var otherOrganization = cloudDevice(runtime, server);
+                assertThat((java.util.List<?>) conversationGet(otherOrganization, collection).get("items")).isEmpty();
+                assertConversationDenied(otherOrganization, firstPath, attemptPath, accepted);
+                runtime.organizationId("atlas-data-org");
+                assertThat(conversationGet(author, firstPath)).isEqualTo(head);
+                assertThat(conversationGet(author, "/api/pipelines/blank_auto/draft")).isEqualTo(originalDraft);
+                assertThat(calls).hasValue(2);
+            }
+            try (var restarted = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(), provider)) {
+                var restored = new ControlPlane(restarted.baseUrl());
+                restored.useCloudSessionCookie(authorCookie);
+                var device = cloudDevice(runtime, restarted);
+                assertThat(conversationGet(restored, firstPath)).containsEntry("title", "Manually named private discussion");
+                assertThat(conversationGet(device, firstPath + "/messages")).isEqualTo(firstMessages);
+                assertThat(conversationGet(device, siblingPath + "/messages")).isEqualTo(siblingMessages);
+                assertThat(device.sourceRequest("GET", attemptPath + "/events", null, null, 200).body())
+                        .contains("Private completed answer.");
+                for (String path : java.util.List.of(firstPath, siblingPath)) {
+                    var continued = conversationPost(device, path + "/turns", conversationInput(
+                            conversationGet(device, path), "Continue this private discussion."), 202);
+                    device.sourceRequest("GET", path + "/turns/" + continued.get("turnId")
+                            + "/attempts/" + continued.get("attemptId") + "/events", null, null, 200);
+                }
+                assertThat(JsonWriter.write(requests.get(2))).contains("First private question.")
+                        .doesNotContain("Second independent question.");
+                assertThat(JsonWriter.write(requests.get(3))).contains("Second independent question.")
+                        .doesNotContain("First private question.");
+                siblingMessages = conversationGet(device, siblingPath + "/messages");
+                var head = conversationGet(device, firstPath);
+                device.sourceRequest("DELETE", firstPath, null, "\"" + head.get("version") + "\"", 204);
+                restored.sourceRequest("GET", firstPath, null, null, 404);
+                restored.sourceRequest("GET", attemptPath + "/events", null, null, 404);
+                assertThat(conversationGet(restored, siblingPath + "/messages")).isEqualTo(siblingMessages);
+                assertThat(conversationGet(restored, "/api/pipelines/blank_auto/draft")).isEqualTo(originalDraft);
+                assertThat(calls).hasValue(4);
+            }
+        }
+    }
+
+    private static ControlPlane cloudDevice(AtlasRuntime runtime, ServerHandle server) {
+        var device = new ControlPlane(server.baseUrl());
+        device.exchangeCloudCode(runtime.issueExchangeCode(server));
+        return device;
+    }
+
+    private static void assertConversationDenied(ControlPlane caller, String path, String attempt,
+            Map<String, Object> accepted) {
+        for (String target : java.util.List.of(path, path + "/messages", attempt, attempt + "/events",
+                path + "/actions/foreign-action")) {
+            assertThat(caller.sourceRequest("GET", target, null, null, 404).body())
+                    .doesNotContain("Private", "First private question.", "Second independent question.");
+        }
+        var action = Map.of("actionKey", UUID.randomUUID().toString(), "expectedVersion", 1,
+                "expectedAttempt", accepted.get("attemptId"));
+        for (String operation : java.util.List.of(":retry", ":stop")) {
+            caller.sourceRequest("POST", path + "/turns/" + accepted.get("turnId") + operation, action, null, 404);
+        }
+        caller.sourceRequest("PATCH", path, Map.of("title", "Forbidden rename"), "\"1\"", 404);
+        caller.sourceRequest("DELETE", path, null, "\"1\"", 404);
+    }
+
+    private static Map<String, Object> conversationInput(Map<String, Object> head, String text) {
+        return Map.of("clientTurnId", UUID.randomUUID().toString(), "expectedVersion", head.get("version"),
+                "branchId", head.get("branchId"), "revision", head.get("draftRevision"),
+                "draftETag", head.get("draftETag"), "capability", "pipeline-assist", "text", text);
+    }
+
+    private static Map<String, Object> conversationGet(ControlPlane api, String path) {
+        return object(api.sourceRequest("GET", path, null, null, 200).body());
+    }
+
+    private static Map<String, Object> conversationPost(ControlPlane api, String path, Map<String, ?> body, int status) {
+        return object(api.sourceRequest("POST", path, body, null, status).body());
+    }
+}

@@ -60,6 +60,8 @@ public interface AiConversationStore {
     boolean maintain(long now, Function<Expired, Interruption> interrupt);
 
     <T> T read(Scope scope, Function<Read, T> action);
-    <T> T write(Scope scope, Function<Write, T> action);
-    <T> T create(Scope scope, Function<Write, T> action);
+    /** Recheck the captured principal and dependencies before each transaction attempt and before commit.
+     * This separate read-only guard never dispatches a model or initiates a business mutation. */
+    <T> T write(Scope scope, Runnable requireActive, Function<Write, T> action);
+    <T> T create(Scope scope, Runnable requireActive, Function<Write, T> action);
 }

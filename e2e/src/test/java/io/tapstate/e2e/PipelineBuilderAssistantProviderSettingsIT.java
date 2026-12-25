@@ -308,7 +308,7 @@ class PipelineBuilderAssistantProviderSettingsIT {
         assertThat(closed).hasValue(1);
     }
 
-    private static Map<String, Object> seedDraft(io.tapstate.spi.store.ArtifactStore artifacts, io.tapstate.spi.store.SchemaStore schemas, ControlPlane control) {
+    static Map<String, Object> seedDraft(io.tapstate.spi.store.ArtifactStore artifacts, io.tapstate.spi.store.SchemaStore schemas, ControlPlane control) {
         artifacts.save(new io.tapstate.core.model.SourceResource("orders_src", null, "mysql",
                 Map.of(), io.tapstate.core.model.SourceMode.CDC, null, null, null));
         artifacts.save(new io.tapstate.core.model.SourceResource("destination", null, "mongodb",
@@ -354,7 +354,7 @@ class PipelineBuilderAssistantProviderSettingsIT {
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
-    private static Map<String, Object> object(String body) {
+    static Map<String, Object> object(String body) {
         Object value = JsonReader.parse(body);
         assertThat(value).isInstanceOf(Map.class);
         Map<String, Object> result = new LinkedHashMap<>();

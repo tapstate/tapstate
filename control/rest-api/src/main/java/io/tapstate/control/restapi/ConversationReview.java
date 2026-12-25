@@ -30,12 +30,12 @@ final class ConversationReview {
         return AssistantWizardJson.object(AssistantWizardJson.object(event.get("data")).get("candidateWizard"));
     }
 
-    private Head pending(Read db, Header header, long expected, String proposal, boolean forSave) {
+    private Head pending(Read db, Header header, long expected, String proposal, boolean forSave, java.util.Set<String> visible) {
         version(header, expected);
         Head head = a.head(header);
         idle(head);
         Proposal p = head.path().proposal();
-        if (p == null || !p.id().equals(proposal) || !a.visible(p.dependencies())) throw missing();
+        if (p == null || !p.id().equals(proposal) || !visible.containsAll(p.dependencies())) throw missing();
         String status = a.status(db, header.id(), head);
         if (forSave ? !"pending".equals(status) || head.path().clarification() != null
                 : !"pending".equals(status) && !"stale".equals(status)) throw changed();
@@ -46,8 +46,9 @@ final class ConversationReview {
         if (input.draft() == null) throw invalid();
         PipelineDraft base = a.current(input.draftETag());
         validate(id, proposal, input, base);
+        var visible = a.assistant().visibleSources();
         return a.read(db -> {
-            var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true);
+            var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             if (!DraftEntityTag.format(db.draft()).equals(input.draftETag())) throw changed();
             var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
                     a.basis(db, head.path()), a.digest(input.draft()), System.currentTimeMillis() + 300_000);
@@ -56,8 +57,9 @@ final class ConversationReview {
     }
 
     private void validate(String id, String proposal, Review input, PipelineDraft base) {
+        var visible = a.assistant().visibleSources();
         var view = a.read(db -> {
-            var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true);
+            var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();
             var q = a.question(db.turn(id, p.turn()).orElseThrow(ConversationState::missing));
             return new Reviewed(candidate(a, db, id, p), q.references());
@@ -93,6 +95,7 @@ final class ConversationReview {
     void reject(String id, String proposal, Reject input) {
         String action = key(input.actionKey());
         String digest = a.digest(List.of("reject", proposal, input));
+        var visible = a.assistant().visibleSources();
         a.write(db -> {
             Header h = a.header(db, id);
             var prior = db.receipt(id, action);
@@ -100,7 +103,7 @@ final class ConversationReview {
                 if (!digest.equals(a.fields(prior.get()).get("digest"))) throw conflict();
                 return null;
             }
-            Head head = pending(db, h, input.expectedVersion(), proposal, false);
+            Head head = pending(db, h, input.expectedVersion(), proposal, false, visible);
             dispose(db, h, head, "rejected");
             db.record(id, action, a.encode(new Receipt(digest, "rejected", db.draft().revision(),
                     DraftEntityTag.format(db.draft()))));
@@ -140,13 +143,14 @@ final class ConversationReview {
         PipelineDraft current = a.current(tag);
         if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();
         validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
+        var visible = a.assistant().visibleSources();
         return a.write(db -> {
             Header h = a.header(db, id);
             var previous = db.receipt(id, action);
             if (previous.isPresent()) {
                 return replay(previous.get(), digest);
             }
-            Head head = pending(db, h, proof.version(), proof.proposal(), true);
+            Head head = pending(db, h, proof.version(), proof.proposal(), true, visible);
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
                     || !proof.basis().equals(a.basis(db, head.path()))) throw changed();
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);
