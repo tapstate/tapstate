@@ -1,5 +1,6 @@
 package io.tapstate.e2e;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
@@ -76,11 +77,9 @@ final class E2eConnectorJar {
                     + "\"sslKeyPassword\":{\"type\":\"string\",\"title\":\"TLS private key password\","
                     + "\"x-component\":\"Password\"},"
                     + "\"require_transport_credentials\":{\"type\":\"boolean\","
-                    + "\"title\":\"Require transport credentials\"},"
-                    + "\"read_witness\":{\"type\":\"string\",\"title\":\"Read witness directory\"}}},"
+                    + "\"title\":\"Require transport credentials\"}}},"
                     + "\"node\":{\"type\":\"object\",\"properties\":{\"fail_cdc\":{"
-                    + "\"type\":\"boolean\",\"title\":\"Fail CDC\",\"x-component\":\"Switch\"},"
-                    + "\"read_witness\":{\"type\":\"string\",\"title\":\"Read witness directory\"}}}},"
+                    + "\"type\":\"boolean\",\"title\":\"Fail CDC\",\"x-component\":\"Switch\"}}}},"
                     + "\"dataTypes\":{\"string\":{\"to\":\"TapString\",\"byte\":65535}}}";
 
     /**
@@ -96,6 +95,25 @@ final class E2eConnectorJar {
     /** Writes the connector jar into {@code directory} and returns it, named so the id finds it. */
     static Path buildInto(Path directory) {
         return buildInto(directory, CONNECTOR_ID);
+    }
+
+    /** Use a dedicated entry class while keeping the standard CSV jar isolated and unchanged. */
+    static byte[] forColdRecovery(Path directory) throws IOException {
+        var manifest = manifest(PDK_API_VERSION, "1.0");
+        manifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, buildInto(directory).toUri().toString());
+        var bytes = new ByteArrayOutputStream();
+        var entry = ColdRecoveryCsvConnector.class.getName().replace('.', '/') + ".class";
+        try (var out = new JarOutputStream(bytes, manifest);
+             var compiled = E2eConnectorJar.class.getClassLoader().getResourceAsStream(entry)) {
+            if (compiled == null) throw new IOException("Missing compiled connector " + entry);
+            out.putNextEntry(new JarEntry(entry));
+            compiled.transferTo(out);
+            out.closeEntry();
+            out.putNextEntry(new JarEntry(SPEC_ENTRY));
+            out.write(SPEC_TEMPLATE.formatted(CONNECTOR_ID).getBytes(StandardCharsets.UTF_8));
+            out.closeEntry();
+        }
+        return bytes.toByteArray();
     }
 
     /**

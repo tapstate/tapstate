@@ -315,7 +315,8 @@ public class CsvConnector implements TapConnector {
                 .supportTimestampToStreamOffset((context, startTime) -> {
                     Path holds = configuredDirectory(context, HOLD);
                     if (holds != null) {
-                        waitWhileHeld(holds.resolve("offset"), holds.resolve("held-offset-" + ProcessHandle.current().pid()));
+                        waitWhileHeld(holds.resolve("offset"), holds.resolve(
+                                witnessPrefix(holds) + "held-offset-" + ProcessHandle.current().pid()));
                     }
                     return highWaterMarks(context, tableNames(context));
                 })
@@ -460,7 +461,7 @@ public class CsvConnector implements TapConnector {
      */
     private void tail(TapConnectionContext context, List<String> tables, Object offset, StreamReadConsumer consumer) {
         // Count the stream invocation even when it never produces a nonempty batch.
-        noteWitness(configuredDirectory(context, "tail_witness"), "open", String.join(",", tables), 0);
+        noteWitness(context, "tail_witness", "open", String.join(",", tables), 0);
         Map<String, Long> delivered = new LinkedHashMap<>();
         var connection = context.getConnectionConfig();
         boolean resumeOffsets = connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(RESUME_OFFSETS)));
@@ -516,7 +517,7 @@ public class CsvConnector implements TapConnector {
         consumer.streamReadEnded();
     }
 
-    private static void rejectExpiredOffset(TapConnectionContext context, String table, long offset) {
+    private void rejectExpiredOffset(TapConnectionContext context, String table, long offset) {
         Path holds = configuredDirectory(context, HOLD);
         if (holds == null) return;
         Path retentionFloor = holds.resolve("retained-from-" + table);
@@ -1272,19 +1273,21 @@ public class CsvConnector implements TapConnector {
      * A connection that named no witness directory notes nothing, so every other specification driving
      * this connector is untouched.
      */
-    private static void noteRead(TapConnectionContext context, String phase, String table, long value) {
-        Object node = context.getNodeConfig() == null ? null : context.getNodeConfig().getObject(READ_WITNESS);
-        // A pipeline node can keep its reads separate from the same connection's shared log.
-        Path directory = node == null || node.toString().isBlank()
-                ? configuredDirectory(context, READ_WITNESS) : Path.of(node.toString());
-        noteWitness(directory, phase, table, value);
+    private void noteRead(TapConnectionContext context, String phase, String table, long value) {
+        noteWitness(context, READ_WITNESS, phase, table, value);
     }
 
-    private static void noteWitness(Path directory, String phase, String table, long value) {
-        if (directory == null) return;
+    private void noteWitness(TapConnectionContext context, String setting, String phase, String table, long value) {
+        Object configured = context.getConnectionConfig() == null
+                ? null
+                : context.getConnectionConfig().getObject(setting);
+        if (configured == null || String.valueOf(configured).isBlank()) {
+            return;
+        }
         long pid = ProcessHandle.current().pid();
         String ledgerType = phase.equals("offsets") ? "offsets" : "reads";
-        Path ledger = directory.resolve(ledgerType + "-" + pid + ".tsv");
+        Path directory = Path.of(String.valueOf(configured));
+        Path ledger = directory.resolve(witnessPrefix(directory) + ledgerType + "-" + pid + ".tsv");
         String line = pid + "\t" + phase + "\t" + table + "\t" + value + System.lineSeparator();
         try {
             Files.createDirectories(ledger.getParent());
@@ -1294,6 +1297,11 @@ public class CsvConnector implements TapConnector {
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
+    }
+
+    /** Specialized fixtures may separate readers sharing the same process and directory. */
+    protected String witnessPrefix(Path directory) {
+        return "";
     }
 
     private static Path directory(TapConnectionContext context) {
