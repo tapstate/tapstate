@@ -190,15 +190,22 @@ class PipelineDirectPreparationIT {
                             assertThat(reopened.getRingbuffer(SrsRingbuffer.ringName(replacement.chainId(),"orders")).tailSequence()).isEqualTo(-1);
                             assertThat(sharedRecoveryCacheRows(f.cacheDatabase)).isEqualTo(before);
                             var bounds=f.cacheDatabase.getCollection("srs_log_bounds");
+                            // The ring's head holds largestSequence and its tail the retired prefix.
                             var boundsKey=new Document("_id","srs-log-bounds:"+oldRing);var originalBounds=bounds.find(boundsKey).first();
+                            var tailKey=new Document("_id","srs-log-tail:"+oldRing);var originalTail=bounds.find(tailKey).first();
+                            assertThat(originalTail).isNotNull();
                             try {
                                 bounds.replaceOne(boundsKey,new Document(originalBounds).append("largestSequence",1L));
                                 assertThatThrownBy(() -> stores.log().ringInitializationBounds(oldRing)).isInstanceOf(TapstateException.class);
-                                bounds.deleteOne(boundsKey);
+                                bounds.deleteOne(boundsKey);bounds.deleteOne(tailKey);
                                 assertThatThrownBy(() -> stores.log().ringInitializationBounds(oldRing)).isInstanceOf(TapstateException.class);
+                                bounds.insertOne(originalTail);
                                 bounds.insertOne(new Document(originalBounds).append("largestSequence",2));
                                 assertThatThrownBy(() -> stores.log().ringInitializationBounds(oldRing)).isInstanceOf(TapstateException.class);
-                            } finally {bounds.replaceOne(boundsKey,originalBounds,new com.mongodb.client.model.ReplaceOptions().upsert(true));}
+                            } finally {
+                                var upsert=new com.mongodb.client.model.ReplaceOptions().upsert(true);
+                                bounds.replaceOne(boundsKey,originalBounds,upsert);bounds.replaceOne(tailKey,originalTail,upsert);
+                            }
                             var roots=f.cacheDatabase.getCollection("srs_chains");var rootKey=new Document("_id",chain);var originalRoot=roots.find(rootKey).first();
                             try {
                                 roots.updateOne(rootKey,new Document("$set",new Document("recoveryControl.controlHash","0".repeat(64))));
