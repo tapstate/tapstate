@@ -218,6 +218,91 @@
       "visibleWhen": null
     },
     {
+      "name": "logParserPrimaryBackups",
+      "type": "boolean",
+      "label": {
+        "en_US": "Read primary backups"
+      },
+      "required": false,
+      "default": "false",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "logParserBackupReplicaUrl",
+      "type": "string",
+      "label": {
+        "en_US": "Backup replica JDBC URL"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "logParserArchiveDirectory",
+      "type": "string",
+      "label": {
+        "en_US": "Log archive search directory"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "logParserBackupDirectory",
+      "type": "string",
+      "label": {
+        "en_US": "Log backup directory"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "logParserReadMode",
+      "type": "string",
+      "label": {
+        "en_US": "Log read mode"
+      },
+      "required": false,
+      "default": "ONLINE_FIRST",
+      "secret": false,
+      "options": [
+        {
+          "value": "ONLINE_FIRST",
+          "label": {
+            "en_US": "Online first"
+          }
+        },
+        {
+          "value": "BACKUP_FIRST",
+          "label": {
+            "en_US": "Backup first"
+          }
+        },
+        {
+          "value": "ONLINE_ONLY",
+          "label": {
+            "en_US": "Online only"
+          }
+        },
+        {
+          "value": "BACKUP_ONLY",
+          "label": {
+            "en_US": "Backup only"
+          }
+        }
+      ],
+      "visibleWhen": null
+    },
+    {
       "name": "extParams",
       "type": "string",
       "label": {
@@ -453,7 +538,7 @@
   ],
   "provenance": {
     "specPath": "connectors/mssql-connector/src/main/resources/mssql-spec.json",
-    "specContentHash": "26dd6ebb9dc1d013",
+    "specContentHash": "731c3ed137f25764",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {
