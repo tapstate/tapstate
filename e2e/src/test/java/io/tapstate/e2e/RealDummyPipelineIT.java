@@ -248,8 +248,8 @@ class RealDummyPipelineIT {
                 assertThat(stamps).allSatisfy(stamp -> assertThat(stamp).isPositive()).isSorted().doesNotHaveDuplicates();
                 assertThat(written).extracting(row -> List.of(row[5], row[6]))
                         .containsExactlyInAnyOrderElementsOf(cdc.stream().map(row -> List.of(row[5], row[6])).toList());
-                assertThat(written).allSatisfy(row -> assertThat(rows(witness, "ACK"))
-                        .anySatisfy(ack -> assertThat(ack[5]).isEqualTo(row[7])));
+                assertThat(confirmedInputCohort(witness, writeStart))
+                        .as("every fixed input write call acknowledged its full insert batch").isTrue();
                 return new InputRun(left, right, cdc.stream().map(row -> row[5]).toList(),
                         stamps.getFirst(), randomValues);
             } finally {
@@ -290,14 +290,23 @@ class RealDummyPipelineIT {
         return rows(witness, "CDC").stream().filter(row -> row[7].equals(channel)).limit(3).toList();
     }
 
-    private static boolean confirmedInputCohort(Path witness, int writeStart) {
+    static boolean confirmedInputCohort(Path witness, int writeStart) {
         var first = fixedInputCohort(witness);
         if (first.size() < 3) return false;
-        var writes = inputCohortWrites(witness, first, writeStart);
+        // A callback is recorded after every WRITE row for its call. Read ACKs first so a
+        // concurrent callback cannot be compared with a snapshot that missed part of its batch.
         var acknowledgements = rows(witness, "ACK");
+        var writes = rows(witness, "WRITE").stream().skip(writeStart).toList();
         return first.stream().allMatch(event -> writes.stream().anyMatch(write ->
-                write[5].equals(event[5]) && write[6].equals(event[6])
-                        && acknowledgements.stream().anyMatch(ack -> ack[5].equals(write[7]))));
+                "I".equals(write[3]) && write[5].equals(event[5]) && write[6].equals(event[6])
+                        && confirmsInsertBatch(write[7], writes, acknowledgements)));
+    }
+
+    private static boolean confirmsInsertBatch(String call, List<String[]> writes, List<String[]> acknowledgements) {
+        var acks = acknowledgements.stream().filter(ack -> call.equals(ack[5])).toList();
+        if (acks.size() != 1) return false;
+        long submittedInserts = writes.stream().filter(write -> call.equals(write[7]) && "I".equals(write[3])).count();
+        return Long.parseLong(acks.getFirst()[1]) == submittedInserts;
     }
 
     private static List<String[]> inputCohortWrites(Path witness, List<String[]> events, int writeStart) {
