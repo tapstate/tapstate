@@ -23,7 +23,6 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelineRunAttempt.Terminal;
-import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -40,7 +39,6 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.slf4j.Logger;
@@ -124,23 +122,6 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
                         () -> terminalParameters(intent, checkpoint, store, failure, false)),
                 checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> terminalParameters(intent, checkpoint, store, null, true)));
-    }
-
-    @Override public Consumer<PipelineConvergencePass> onAdvance(PipelineIntentSnapshot intent, WorkloadClaim original,
-            Consumer<PipelineConvergencePass> publication) {
-        var attempt = intent.runAttempt();
-        if (outcomes == null || attempt == null || !attempt.tracksStartup()) return publication;
-        return new Consumer<>() {
-            private WorkloadClaimFence previous;
-
-            @Override public void accept(PipelineConvergencePass pass) {
-                var next = pass.claim();
-                var before = previous == null ? WorkloadClaimFence.from(original) : previous;
-                cache.advancePipelineAdmission(intent.scope(), before, next, attempt);
-                previous = next;
-                publication.accept(pass);
-            }
-        };
     }
 
     @Override public void requested(PipelineIntentSnapshot intent) {
@@ -281,13 +262,15 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 || event.stage() == PipelineRunStage.INITIAL_LOAD_COMPLETED;
         // A live Jet completion proves the job ran but gives no RUNNING transition time.
         // Timestamp that observation for analytics before queuing it; keep the progress milestone time unknown.
-        Instant activationObservedAt = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
+        Instant observed = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
                 ? Objects.requireNonNullElseGet(event.at(), Instant::now) : null;
-        Object key = eventKey(event, activationObservedAt);
+        Object key = eventKey(event, observed);
         if (key instanceof RunningKey running) {
             if (running.equals(reportedRunning.get(running.scope().pipelineId()))) return;
-            cache.observePipelineRunning(running.scope(), running.claim(), event.intent().runAttempt(), activationObservedAt);
+            observed = Objects.requireNonNullElse(cache.observePipelineRunning(
+                    running.scope(), running.claim(), event.intent().runAttempt(), observed), observed);
         }
+        Instant activationObservedAt = observed;
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
                         engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false, activationObservedAt));

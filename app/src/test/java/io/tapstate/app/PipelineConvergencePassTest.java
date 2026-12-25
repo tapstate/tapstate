@@ -187,32 +187,21 @@ class PipelineConvergencePassTest {
     }
 
     @Test void onlyVerifiedStartFenceChangesCarryTheTrackedAdmission() {
-        var cache = org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
         var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(T0, null);
         var tracked = new PipelineIntentSnapshot(SCOPE, 4, INTENT.desired(), attempt);
         var original = new io.tapstate.spi.store.WorkloadClaim(KEY, OWNER, 2, 0, 7, T0);
-        var member = org.mockito.Mockito.mock(com.hazelcast.core.HazelcastInstance.class);
-        org.mockito.Mockito.when(member.getUserContext()).thenReturn(new java.util.concurrent.ConcurrentHashMap<>());
         var publications = new ArrayList<WorkloadClaimFence>();
-        try (var progress = new NativePipelineRunProgressPublisher(cache, null, null, () -> {}, member, null)
-                .withOutcomes(new PipelineOutcomeReceipts(org.mockito.Mockito.mock(), java.time.Clock.systemUTC()))) {
-            var observer = progress.onAdvance(tracked, original, pass -> publications.add(pass.claim()));
-            var pass = new PipelineConvergencePass(tracked, original, cache, () -> {}, observer);
-            var foreign = new WorkloadClaimFence(KEY, new WorkloadOwner("node", "other"), 2, 1, 8);
-            var invalid = new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, foreign), 8L, foreign);
-            assertThatThrownBy(() -> pass.advancedSubmission(invalid)).isInstanceOf(IllegalStateException.class);
-            org.mockito.Mockito.verifyNoInteractions(cache);
-            var aligned = new WorkloadClaimFence(KEY, OWNER, 2, 0, 8);
-            pass.rebasedForStart(aligned);
-            var submitted = new WorkloadClaimFence(KEY, OWNER, 2, 1, 9);
-            pass.advancedSubmission(new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, submitted),
-                    9L, submitted));
-            var ordered = org.mockito.Mockito.inOrder(cache);
-            ordered.verify(cache).advancePipelineAdmission(SCOPE, ORIGINAL, aligned, attempt);
-            ordered.verify(cache).advancePipelineAdmission(SCOPE, aligned, submitted, attempt);
-            ordered.verifyNoMoreInteractions();
-            assertThat(publications).containsExactly(aligned, submitted);
-        }
+        var pass = new PipelineConvergencePass(tracked, original, views, () -> {}, p -> publications.add(p.claim()));
+        var foreign = new WorkloadClaimFence(KEY, new WorkloadOwner("node", "other"), 2, 1, 8);
+        var invalid = new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, foreign), 8L, foreign);
+        assertThatThrownBy(() -> pass.advancedSubmission(invalid)).isInstanceOf(IllegalStateException.class);
+        assertThat(publications).isEmpty();
+        var aligned = new WorkloadClaimFence(KEY, OWNER, 2, 0, 8);
+        pass.rebasedForStart(aligned);
+        var submitted = new WorkloadClaimFence(KEY, OWNER, 2, 1, 9);
+        pass.advancedSubmission(new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, submitted),
+                9L, submitted));
+        assertThat(publications).containsExactly(aligned, submitted);
     }
 
     @Test void aSubmissionCannotChangePhysicalScopeOwnerTenureOrMoveTopologyBackwards() {

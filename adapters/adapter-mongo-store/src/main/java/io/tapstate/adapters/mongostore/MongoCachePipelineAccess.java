@@ -229,10 +229,10 @@ final class MongoCachePipelineAccess {
     private record PreparedRows(Document state, Document claim) {}
 
     /** Read all three admission checks at one transaction snapshot. Its caller still performs the original write CAS. */
-    private <T> T withPreparedRows(java.util.function.BiFunction<ClientSession, PreparedRows, T> action) {
+    private <T> T withPreparedRows(boolean recoverStartup, java.util.function.BiFunction<ClientSession, PreparedRows, T> action) {
         return transaction(TRANSACTION, false, session -> {
             var key = new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
-            var facts = MongoBindingReadFacts.supported(client) ? MongoPipelineProofFacts.readAuthority(session, database, scope, key) : null;
+            var facts = MongoBindingReadFacts.supported(client) ? MongoPipelineProofFacts.readAuthority(session, database, scope, key, recoverStartup) : null;
             if (facts != null) {
                 validateAuthority(facts);
                 return action.apply(session, new PreparedRows(facts.checkpoint(), facts.claim()));
@@ -240,17 +240,22 @@ final class MongoCachePipelineAccess {
             new MongoCacheBusinessIdentity(database, new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(),
                     scope.cacheIncarnation())).requireAdmissionState(session);
             var state = stateRow(session);
+            if (recoverStartup) MongoCachePipelineRunProgressStore.recoverStartup(session, database, scope, state);
             return action.apply(session, new PreparedRows(state, requirePreparedClaim(session, true)));
         });
     }
 
     <T> T checkpointWithPreparedState(java.util.function.BiFunction<ClientSession, Document, T> action) {
+        return checkpointWithPreparedState(false, action);
+    }
+
+    <T> T checkpointWithPreparedState(boolean recoverStartup, java.util.function.BiFunction<ClientSession, Document, T> action) {
         return MongoCachePipelineStateStore.writeTransaction(client, scope.pipelineId(),
-                () -> withPreparedRows((session, rows) -> action.apply(session, rows.state())));
+                () -> withPreparedRows(recoverStartup, (session, rows) -> action.apply(session, rows.state())));
     }
 
     <T> T stateTransaction(boolean mutation, Function<ClientSession, T> action) {
-        java.util.function.Supplier<T> change = () -> withPreparedRows((session, rows) -> {
+        java.util.function.Supplier<T> change = () -> withPreparedRows(false, (session, rows) -> {
             if (mutation) {
                 proveClaim(session, true);
                 updateState(session, rows.state(), new Document(), false);
@@ -405,7 +410,7 @@ final class MongoCachePipelineAccess {
 
     /** Returns the full prepared claim only to this retained startup snapshot. */
     <T> T retainedStartRead(java.util.function.BiFunction<ClientSession, Document, T> action) {
-        T result = withPreparedRows((session, rows) -> action.apply(session, rows.claim()));
+        T result = withPreparedRows(false, (session, rows) -> action.apply(session, rows.claim()));
         requireActive.run();
         return result;
     }
@@ -477,7 +482,7 @@ final class MongoCachePipelineAccess {
                 return action.apply(session);
             }
             Document current = batch
-                    ? preparedState(session, MongoPipelineProofFacts.readAuthority(session, database, scope, original.key()))
+                    ? preparedState(session, MongoPipelineProofFacts.readAuthority(session, database, scope, original.key(), false))
                     : state(session, true);
             if (!database.getName().equals(target.getName())) {
                 var inventory = MongoOperatorInventory.require(session, database, scope);

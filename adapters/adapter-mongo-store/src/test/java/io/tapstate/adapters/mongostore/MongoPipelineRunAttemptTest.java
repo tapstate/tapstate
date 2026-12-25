@@ -112,18 +112,20 @@ class MongoPipelineRunAttemptTest {
         var submitted = new WorkloadClaimFence(original.key(), original.owner(), 1, 1, 4);
         var attempt = PipelineRunAttempt.started(AT, null);
         var retry = PipelineRunAttempt.started(AT.plusSeconds(1), attempt);
-        observations.advanceAdmission(scope, original, aligned, attempt);
         assertThat(observations.evidence(scope, aligned, attempt).local()).isFalse();
         observations.observe(scope, original, attempt, null);
-        observations.advanceAdmission(scope, original, aligned, retry);
         assertThat(observations.evidence(scope, aligned, retry).local()).isFalse();
-        observations.advanceAdmission(scope, original, aligned, attempt);
-        observations.advanceAdmission(scope, aligned, submitted, attempt);
-        assertThat(observations.evidence(scope, original, attempt).local()).isFalse();
+        assertThat(observations.evidence(scope, aligned, attempt).local()).isTrue();
         assertThat(observations.evidence(scope, submitted, attempt)).isEqualTo(new MongoPipelineRunAttempt.Evidence(true, null));
+        for (var other : List.of(
+                new WorkloadClaimFence(original.key(), new WorkloadOwner("node", "new-boot"), 1, 1, 4),
+                new WorkloadClaimFence(original.key(), original.owner(), 2, 1, 4),
+                new WorkloadClaimFence(original.key(), original.owner(), 1, 2, 4),
+                new WorkloadClaimFence(original.key(), original.owner(), 1, 1, 2))) {
+            assertThat(observations.evidence(scope, other, attempt).local()).isFalse();
+        }
         observations.observe(scope, submitted, attempt, AT);
         var later = new WorkloadClaimFence(original.key(), original.owner(), 1, 2, 4);
-        observations.advanceAdmission(scope, submitted, later, attempt);
         assertThat(observations.evidence(scope, submitted, attempt).at()).isEqualTo(AT);
         assertThat(observations.evidence(scope, later, attempt).local()).isFalse();
     }

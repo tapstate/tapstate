@@ -6,12 +6,10 @@ import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
-import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
 import java.time.Instant;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Stage boundaries carry their original command. An observer must validate the fence when publishing. */
@@ -51,11 +49,6 @@ interface PipelineRunProgressEvents {
 
     default void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
         observeTransitions(intent.scope(), store);
-    }
-
-    default Consumer<PipelineConvergencePass> onAdvance(PipelineIntentSnapshot intent, WorkloadClaim original,
-            Consumer<PipelineConvergencePass> publication) {
-        return publication;
     }
 
     default void requested(PipelineIntentSnapshot intent) {}

@@ -1199,15 +1199,9 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     private final MongoPipelineRunAttempt.Observations observedStarts = new MongoPipelineRunAttempt.Observations();
 
     /** Preserve the first engine observation while its fenced progress projection is queued. */
-    public void observePipelineRunning(PipelineIntentScope scope, WorkloadClaimFence fence,
+    public java.time.Instant observePipelineRunning(PipelineIntentScope scope, WorkloadClaimFence fence,
             PipelineRunAttempt attempt, java.time.Instant at) {
-        observedStarts.observe(scope, fence, attempt, at);
-    }
-
-    /** Only called after a live convergence pass has validated and adopted its next start fence. */
-    public void advancePipelineAdmission(PipelineIntentScope scope, WorkloadClaimFence before,
-            WorkloadClaimFence after, PipelineRunAttempt attempt) {
-        observedStarts.advanceAdmission(scope, before, after, attempt);
+        return observedStarts.observe(scope, fence, attempt, at);
     }
 
     public void retainPipelineObservations(Set<String> activePipelines) {
@@ -1524,7 +1518,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public MongoCachePipelineRunProgressStore pipelineRunProgress(PipelineIntentScope scope,
             WorkloadClaimFence claim, Runnable requireActive) {
-        return new MongoCachePipelineRunProgressStore(pipelineAccess(scope, claim, requireActive), claim, observedStarts);
+        return new MongoCachePipelineRunProgressStore(pipelineAccess(scope, claim, requireActive), claim);
     }
 
     /** Prepares the optional display resource without placing schema work on the Start path. */

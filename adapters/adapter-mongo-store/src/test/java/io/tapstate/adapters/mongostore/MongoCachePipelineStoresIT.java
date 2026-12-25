@@ -542,8 +542,12 @@ class MongoCachePipelineStoresIT {
             var bind = MongoCachePipelineRunProgressStore.Execution.BIND;
             var bound = MongoCachePipelineRunProgressStore.Execution.REQUIRE_BOUND;
             assertThat(progress.update(4, seed, bind, x -> x)).isTrue();
-            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT)).isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
-            assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(1))).isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
+            verifyProjectionOnly(f, progress, seed, attempt);
+            var stage = io.tapstate.core.lifecycle.PipelineRunStage.ENGINE_RUNNING;
+            // An ordinary projection update and a cold reader must preserve the first confirmation.
+            assertThat(progress.update(4, seed, bound, x -> x.reach(
+                    io.tapstate.core.lifecycle.PipelineRunStage.CDC_READY, AT.plusSeconds(1)))).isTrue();
+            f.domain().retainPipelineObservations(Set.of());
             var failure = new ObservationFailure("test.failed", Map.of());
             var result = state.fail("orders", 1, AT.plusSeconds(2), failure);
             assertThat(result).isInstanceOf(CasOutcome.Applied.class);
@@ -556,7 +560,6 @@ class MongoCachePipelineStoresIT {
             assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(3)))
                     .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, null));
             var after = claimRows.find(filter).first();
-            var stage = io.tapstate.core.lifecycle.PipelineRunStage.ENGINE_RUNNING;
             assertThat(progress.confirmStartup(4, seed, bound, x -> x.reach(stage, AT), attempt, AT.plusSeconds(3)))
                     .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, null));
             org.assertj.core.api.SoftAssertions.assertSoftly(soft -> {
@@ -566,6 +569,15 @@ class MongoCachePipelineStoresIT {
             });
             assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE))
                     .contains(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure.code(), "running", AT));
+
+            // A distinct display projection can still record a late milestone after failure.
+            var late = io.tapstate.core.lifecycle.PipelineRunProgress.empty("late");
+            assertThat(progress.update(5, late, bind, x -> x)).isTrue();
+            assertThat(progress.confirmStartup(5, late, bound, x -> x.reach(stage, AT), attempt, AT.plusSeconds(3)))
+                    .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, null));
+            assertThat(progress.latest().orElseThrow().progress().milestones())
+                    .contains(new io.tapstate.core.lifecycle.PipelineRunProgress.Milestone(stage, AT));
+            verifyTerminalSnapshots(f.domain(), state, committed, expected);
 
             var retry = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(4), attempt);
             // An old observation must not be inherited by a later attempt.
@@ -590,6 +602,27 @@ class MongoCachePipelineStoresIT {
         withFixture(f -> verifyUnconfirmedStartAcrossTransfer(f.domain(), f.domain().workloadClaims(BUSINESS), f.fence()));
     }
 
+    private static void verifyProjectionOnly(Fixture f, MongoCachePipelineRunProgressStore progress,
+            io.tapstate.core.lifecycle.PipelineRunProgress seed, io.tapstate.spi.store.PipelineRunAttempt attempt) {
+        var bound = MongoCachePipelineRunProgressStore.Execution.REQUIRE_BOUND;
+        var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(f.database());
+        var key = new Document("_id", "orders");
+        var admitted = checkpoints.find(key).first();
+        assertThat(admitted).isNotNull();
+        var progressRows = SystemCollections.CACHE_PIPELINE_RUN_PROGRESS.on(f.database());
+        var initial = progressRows.find().first();
+        assertThat(initial).isNotNull();
+        progress.confirmStartup(4, seed, bound, x -> x, attempt, AT);
+        assertThat(progressRows.find().first()).as("no progress change means no analytics-only write").isEqualTo(initial);
+        var stage = io.tapstate.core.lifecycle.PipelineRunStage.ENGINE_RUNNING;
+        assertThat(progress.confirmStartup(4, seed, bound, x -> x.reach(stage, AT), attempt, AT))
+                .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
+        assertThat(progress.confirmStartup(4, seed, bound, x -> x, attempt, AT.plusSeconds(1)))
+                .isEqualTo(new MongoCachePipelineRunProgressStore.Update(true, AT));
+        assertThat(checkpoints.find(key).first()).as("startup reporting leaves the scheduling checkpoint untouched")
+                .isEqualTo(admitted);
+    }
+
     private static void verifyTerminalSnapshots(MongoCacheDomain domain, StateStore state, CheckpointDoc committed,
             MongoCacheDomain.PipelineTerminalAnalytics expected) {
         var view = (io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) state;
@@ -612,11 +645,23 @@ class MongoCachePipelineStoresIT {
         var advanced = WorkloadClaimFence.from(claims.advanceExecution(claims.read(KEY).orElseThrow().claim(),
                 1, Set.of("node-a")).orElseThrow());
         assertThat(advanced.executionGeneration()).isEqualTo(fence.executionGeneration() + 1);
-        domain.advancePipelineAdmission(SCOPE, fence, advanced, local);
         var submitted = domain.pipelineStates(SCOPE, advanced, ACTIVE, local);
         assertThat(submitted.fail("orders", 1, AT.plusSeconds(11), failure)).isInstanceOf(CasOutcome.Applied.class);
         assertThat(domain.pipelineTerminalAnalytics(SCOPE, submitted.read("orders").orElseThrow(), ACTIVE))
                 .contains(new MongoCacheDomain.PipelineTerminalAnalytics(local, failure.code(), "starting", null));
+
+        // The engine observation arrives after fail() starts, before the transaction records its terminal evidence.
+        var retry = io.tapstate.spi.store.PipelineRunAttempt.started(AT.plusSeconds(12), local);
+        var writer = domain.pipelineStates(SCOPE, advanced, ACTIVE, retry);
+        assertThat(writer.compareAndSwap("orders", 2, "RUNNING", AT.plusSeconds(12))).isInstanceOf(CasOutcome.Applied.class);
+        var observed = AT.plusSeconds(13);
+        var signal = new java.util.concurrent.atomic.AtomicBoolean();
+        var failing = domain.pipelineStates(SCOPE, advanced, () -> {
+            if (signal.compareAndSet(false, true)) domain.observePipelineRunning(SCOPE, advanced, retry, observed);
+        }, retry);
+        assertThat(failing.fail("orders", 3, AT.plusSeconds(14), failure)).isInstanceOf(CasOutcome.Applied.class);
+        assertThat(domain.pipelineTerminalAnalytics(SCOPE, writer.read("orders").orElseThrow(), ACTIVE))
+                .contains(new MongoCacheDomain.PipelineTerminalAnalytics(retry, failure.code(), "running", observed));
     }
 
     private static void verifyUnconfirmedStartAcrossTransfer(MongoCacheDomain domain,

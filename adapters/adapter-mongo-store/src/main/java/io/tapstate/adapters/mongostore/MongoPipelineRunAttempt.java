@@ -25,32 +25,32 @@ final class MongoPipelineRunAttempt {
 
     /** Domain-local bridge from a synchronous engine signal to the original fenced checkpoint transaction. */
     static final class Observations {
-        private record Fact(PipelineIntentScope scope, WorkloadClaimFence fence, UUID id, Instant at) {
+        private record Fact(PipelineIntentScope scope, WorkloadClaimFence fence, UUID id, Evidence evidence) {
             boolean matches(PipelineIntentScope pipeline, WorkloadClaimFence claim, PipelineRunAttempt attempt) {
-                return id.equals(attempt.attemptId()) && scope.equals(pipeline) && fence.equals(claim);
+                if (!id.equals(attempt.attemptId()) || !scope.equals(pipeline)) return false;
+                // Only a pending admission can span topology alignment and one submission. The
+                // terminal transaction still proves the exact live claim before using this hint.
+                if (evidence.at() != null) return fence.equals(claim);
+                long advance = claim.executionGeneration() - fence.executionGeneration();
+                return fence.key().equals(claim.key()) && fence.owner().equals(claim.owner())
+                        && fence.claimGeneration() == claim.claimGeneration() && advance >= 0 && advance <= 1
+                        && fence.topologyRevision() <= claim.topologyRevision();
             }
         }
-        // The scheduler serializes passes per pipeline. A busy neighbor cannot evict an outstanding fact.
+
         private final java.util.concurrent.ConcurrentMap<String, Fact> pending = new java.util.concurrent.ConcurrentHashMap<>();
 
-        // A RUNNING checkpoint is admission, not engine confirmation. Only its original live owner
-        // can distinguish "not observed yet" from a successor that lost an in-flight observation.
-        void observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
-            pending.compute(scope.pipelineId(), (id, prior) ->
-                    prior != null && prior.at() != null && prior.matches(scope, fence, attempt)
-                            ? prior : new Fact(scope, fence, attempt.attemptId(), at));
-        }
-
-        // Only an unobserved admission may follow its own pass to the verified next fence.
-        void advanceAdmission(PipelineIntentScope scope, WorkloadClaimFence before, WorkloadClaimFence after,
-                PipelineRunAttempt attempt) {
-            pending.replace(scope.pipelineId(), new Fact(scope, before, attempt.attemptId(), null),
-                    new Fact(scope, after, attempt.attemptId(), null));
+        Instant observe(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt, Instant at) {
+            return pending.compute(scope.pipelineId(), (id, prior) -> {
+                boolean same = prior != null && prior.matches(scope, fence, attempt);
+                if (same && prior.evidence().at() != null) return prior;
+                return new Fact(scope, fence, attempt.attemptId(), new Evidence(at == null || same, at));
+            }).evidence().at();
         }
 
         Evidence evidence(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
             var fact = pending.get(scope.pipelineId());
-            return fact != null && fact.matches(scope, fence, attempt) ? new Evidence(true, fact.at()) : Evidence.NONE;
+            return fact != null && fact.matches(scope, fence, attempt) ? fact.evidence() : Evidence.NONE;
         }
 
         void committed(PipelineIntentScope scope, WorkloadClaimFence fence, PipelineRunAttempt attempt) {
@@ -162,7 +162,7 @@ final class MongoPipelineRunAttempt {
     // Only the scoped progress writer may set this fact. It belongs to an attempt, not a pipeline lifetime.
     static final String START_PROOF = "analyticsEngineRunning";
     static Instant confirmedAt(Document state, PipelineRunAttempt attempt) {
-        if (attempt == null || !(state.get(START_PROOF) instanceof Document proof)
+        if (attempt == null || state == null || !(state.get(START_PROOF) instanceof Document proof)
                 || !attempt.attemptId().toString().equals(proof.get(ATTEMPT_ID))
                 || !(proof.get("observedMillis") instanceof Long millis)) return null;
         return Instant.ofEpochMilli(millis);
@@ -170,6 +170,7 @@ final class MongoPipelineRunAttempt {
 
     record Evidence(boolean local, Instant at) {
         static final Evidence NONE = new Evidence(false, null);
+        boolean needsProgress() { return !local || at == null; }
     }
 
     static void writeTerminalProof(Document terminal, Document current, PipelineRunAttempt attempt, boolean completed,

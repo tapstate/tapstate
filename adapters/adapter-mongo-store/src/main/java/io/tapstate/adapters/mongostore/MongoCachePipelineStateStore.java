@@ -322,7 +322,8 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
         boolean completed = StateJson.of(PipelineState.COMPLETED).equals(nextStateJson);
         record Transition(CasOutcome outcome, boolean admitted, TerminalSnapshot terminal) {}
-        var result = access.checkpointWithPreparedState((session, current) -> {
+        var observed = failed || completed ? terminalObservation() : null;
+        var result = access.checkpointWithPreparedState(observed != null && observed.needsProgress(), (session, current) -> {
             access.proveClaim(session, true);
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) {
@@ -334,7 +335,7 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             recordResume(pipelineId, current, epoch, values, resume);
             recordFailure(current, values, epoch, failure);
             var previous = MongoStateStore.leaseRecovery(current);
-            recordTerminal(current, values, epoch, touchTime, failed, completed);
+            recordTerminal(current, values, epoch, touchTime, completed, observed);
             if (previous != null && !failed) values.append(LEASE_RECOVERY, null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);
@@ -376,11 +377,18 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         }
     }
 
-    private void recordTerminal(Document current, Document values, long epoch, Instant touchTime, boolean failed, boolean completed) {
-        if ((failed || completed) && runAttempt != null && !runAttempt.stoppedAfterFailure()) {
+    private MongoPipelineRunAttempt.Evidence terminalObservation() {
+        return runAttempt == null || runAttempt.stoppedAfterFailure() ? null
+                : observedStarts.evidence(access.scope, access.originalClaim(), runAttempt);
+    }
+
+    private void recordTerminal(Document current, Document values, long epoch, Instant touchTime, boolean completed,
+            MongoPipelineRunAttempt.Evidence observed) {
+        if (observed != null) {
             var terminal = MongoPipelineRunAttempt.terminal(runAttempt, epoch + 1, access.originalClaim());
-            var observed = observedStarts.evidence(access.scope, access.originalClaim(), runAttempt);
-            MongoPipelineRunAttempt.writeTerminalProof(terminal, current, runAttempt, completed, touchTime, observed);
+            // A signal may arrive while the terminal writer waits for the checkpoint lock.
+            var latest = observed.at() == null ? observedStarts.evidence(access.scope, access.originalClaim(), runAttempt) : observed;
+            MongoPipelineRunAttempt.writeTerminalProof(terminal, current, runAttempt, completed, touchTime, latest);
             values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, terminal);
         } else if (current.get(MongoPipelineRunAttempt.TERMINAL_FIELD) != null) {
             values.append(MongoPipelineRunAttempt.TERMINAL_FIELD, null);
