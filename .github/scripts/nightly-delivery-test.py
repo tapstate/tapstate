@@ -343,6 +343,26 @@ class TransportTest(DeliveryFixture):
                             notifier.send_group('o/r', group, sha, webhook)
                         request.assert_called_once()
 
+    def test_malformed_saved_rejection_cannot_authorize_retry(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        marker = f"nightly-control/delivery/{group['key']}"
+        digest = group['text_sha256']
+        for fields in ({}, {'code': 0}, {'code': True}, {'code': '11232'}):
+            with self.subTest(fields=fields):
+                records = {
+                    marker: ({'run_id': group['results']['basic']['run_id'], 'text_sha256': digest}, sha),
+                    marker + '-rejected': ({'text_sha256': digest, **fields}, sha),
+                }
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))) as publish, \
+                        patch.object(notifier, 'urlopen', return_value=io.StringIO('{"code":0}')) as request:
+                    with self.assertRaisesRegex(ValueError, 'rejection does not match'):
+                        notifier.send_group('o/r', group, sha, 'https://example.test/webhook')
+                publish.assert_not_called()
+                request.assert_not_called()
+
     def test_short_fixed_length_reply_cannot_authorize_acceptance_or_retry(self):
         group = self.planned()[0]
         sha = self.context['tested_sha']

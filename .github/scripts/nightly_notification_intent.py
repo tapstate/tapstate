@@ -334,11 +334,12 @@ def send_group(repo, message, sha, webhook):
             raise ValueError('Basic group delivery is unresolved; confirm the recipient inbox before retry')
         receipt, rejection_source = rejected
         if (not isinstance(receipt, dict) or rejection_source != sha
-                or receipt.get('text_sha256') != digest):
+                or receipt.get('text_sha256') != digest
+                or type(receipt.get('code')) is not int or receipt['code'] == 0):
             raise ValueError('Basic report rejection does not match its reservation')
     else:
         raise GroupWebhookFailure('The scheduled Basic group webhook rejected three verified delivery attempts',
-                                  kind='GroupWebhookAttemptsExhausted', code=receipt.get('code'))
+                                  kind='GroupWebhookAttemptsExhausted', code=receipt['code'])
 
     if not webhook:
         raise ValueError('The scheduled Basic group webhook is not configured')
