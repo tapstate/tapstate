@@ -116,6 +116,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/download-maven-inputs
+            .github/actions/setup-ci-java
             .github/scripts
       - uses: ./.github/actions/download-maven-inputs
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
@@ -126,10 +127,9 @@ jobs:
           release-seed: connector-m2
       - name: Connector JDK compatible with its pinned Lombok
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
-        uses: actions/setup-java@v4
+        uses: ./.github/actions/setup-ci-java
         with:
-          distribution: temurin
-          java-version: "17"
+          java-version: '17.0.21.1+2'
       - name: Pin the connector Maven toolchain
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         env:

@@ -242,6 +242,33 @@ else:
 
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
+def check_shared_java_and_budget(maven, publisher, connectors):
+    def job(text, name):
+        return re.search(rf'(?ms)^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)', text)[1]
+
+    prepare = job(publisher, 'prepare')
+    releases = job(publisher, 'connector-releases')
+    jars = job(connectors, 'connector-jars')
+    for block, action, version in (
+        (maven, './.connector-maven-tools/.github/actions/setup-ci-java', '21.0.13+9.0.LTS'),
+        (prepare, './.github/actions/setup-ci-java', '21.0.13+9.0.LTS'),
+        (releases, './.github/actions/setup-ci-java', '17.0.21.1+2'),
+        (jars, './.github/actions/setup-ci-java', '17.0.21.1+2'),
+    ):
+        assert re.search(rf'uses: {re.escape(action)}\n(?:        if: .*\n)?'
+                         rf"        with:\n          java-version: '{re.escape(version)}'", block)
+        assert 'actions/setup-java@' not in block
+    assert "ref: ${{ github.workflow_sha }}" in maven and "/.github/actions/setup-ci-java/action.yml" in maven
+    assert "ref: ${{ github.workflow_sha }}" in jars and "            .github/actions/setup-ci-java\n" in jars
+    assert "timeout-minutes: 30" in jars
+    # Direct dispatch of the publisher and dispatch of a different Nightly workflow both keep 30.
+    assert re.search(
+        r"timeout-minutes: >-\n\s+\$\{\{ github.event_name == 'workflow_dispatch' &&\n"
+        r"\s+github.workflow_ref == format\('\{0\}/.github/workflows/nightly-maven-prewarm.yml@\{1\}', "
+        r"github.repository, github.ref\) &&\n\s+90 \|\| 30 \}\}",
+        releases,
+    )
+
 def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "options: [resume, clean]" in prewarm and "default: resume" in prewarm
     assert "github.event.repository.default_branch" in prewarm
@@ -370,6 +397,7 @@ def check(text):
     assert '-Dit.test=' not in text  # No second selector list can drift from source inventory.
 check(workflow)
 check_shared_maven(maven, prewarm, nightly, reactor)
+check_shared_java_and_budget(maven, publisher, workflow)
 for guarded in ("github.run_attempt != 1", "github.run_attempt == 1", "cache-mode: read"):
     try:
         check_shared_maven(maven.replace(guarded, "if: always()"), prewarm, nightly, reactor)
