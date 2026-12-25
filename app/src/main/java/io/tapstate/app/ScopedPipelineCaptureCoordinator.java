@@ -1618,10 +1618,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 session.original.scope(), session.inputs, PipelineInputClosure.dependencyHashes(artifacts, authored, session.inputs));
         var live = originalOwner.physical;
         if (live != null && live.live.get() && live.tail != null && session.snapshot
-                && source.expectedModels != null && before.servingTables().containsAll(source.selected.tables())
-                && live.tail.differsFrom(source.expectedModels)) {
-            prepareLiveReplacement(session, source, before, retained, node, live, completed);
-            return;
+                && source.expectedModels != null && before.servingTables().containsAll(source.selected.tables())) {
+            // Recovery can finish the writer before it detaches the physical tail.
+            requireAvailableTail(session, source, live);
+            if (live.tail.differsFrom(source.expectedModels)) {
+                prepareLiveReplacement(session, source, before, retained, node, live, completed);
+                return;
+            }
         }
         try {
             if (stores.sources().supportsAdmittedCaptureStartup()) {
@@ -1671,12 +1674,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         source.replacing = live;
     }
 
-    private void requireLiveOwner(Session session, Source source, Physical live) {
+    private Owner requireAvailableTail(Session session, Source source, Physical live) {
         var owner = source.owner;
         requireSession(session);
         if (owner != live.owner || owner.stopping || owner.ended.get() || owner.physical != live
                 || !live.live.get() || owner.retry.waiting() || owner.drainingReports())
             throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
+        return owner;
+    }
+
+    private void requireLiveOwner(Session session, Source source, Physical live) {
+        var owner = requireAvailableTail(session, source, live);
         owner.require();
         if (hostClosing || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
                 || !owner.sessions.equals(Set.of(session.original))

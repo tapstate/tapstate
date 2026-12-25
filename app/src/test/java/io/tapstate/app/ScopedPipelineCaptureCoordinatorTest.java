@@ -12,6 +12,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.scheduler.ConvergeStatus;
+import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.runtime.scheduler.ObservationPublisher;
 import io.tapstate.runtime.scheduler.PipelineConverger;
 import io.tapstate.runtime.scheduler.RebuildAdmission;
 import io.tapstate.runtime.srs.*;
@@ -2333,10 +2335,27 @@ class ScopedPipelineCaptureCoordinatorTest {
                 throw new AssertionError("no rows before retirement");
             }).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
-            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).satisfies(error -> {
-                assertThat(PipelineFailures.of("flow", error).code()).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
-                assertThat(error).isSameAs(timeout);
-            });
+            var desired = new InMemoryDesiredStore();
+            var state = new InMemoryStateStore();
+            var observations = new InMemoryObservationStore();
+            var actuator = mock(LifecycleActuator.class, CALLS_REAL_METHODS);
+            var startupFailure = new AtomicReference<RuntimeException>();
+            doAnswer(call -> {
+                try {
+                    restart.startCapture("flow", f.snapshot(), f.models());
+                    return null;
+                } catch (RuntimeException failure) {
+                    startupFailure.set(failure);
+                    throw failure;
+                }
+            }).when(actuator).start("flow");
+            var converger = new PipelineConverger(desired, state, actuator, Clock.systemUTC());
+            desired.save(new DesiredState("flow", PipelineState.RUNNING, "rev-1"));
+            new ConvergenceDriver(converger, desired, new ObservationPublisher(state, observations)).reconcile();
+            var published = observations.read("flow").orElseThrow();
+            assertThat(published.state()).isEqualTo(PipelineState.FAILED);
+            assertThat(published.failure().code()).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+            assertThat(startupFailure.get()).isSameAs(timeout);
             verify(held.tail(), atLeastOnce()).close();
         }
     }
@@ -2367,8 +2386,13 @@ class ScopedPipelineCaptureCoordinatorTest {
             held.run().stopCapture("flow", false);
             var full = prepareLiveChange(f, held, "input");
             var retry = interruptStream(ownerOf(f, held));
+            doAnswer(call -> {
+                if (retry.waiting()) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+                return true;
+            }).when(held.tail()).differsFrom(anyMap());
             var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
             assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+            verify(held.tail(), never()).differsFrom(anyMap());
             verify(held.tail(), never()).replaceOnPublication(any());
             verify(held.tail(), never()).close();
             retry.recovered();
