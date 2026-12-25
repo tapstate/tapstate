@@ -603,6 +603,16 @@ class SrsCaptureWriterTest {
     }
 
     @Test void aReplacementKeepsTheSampledPositionReplayableUntilRefusal() {
+        verifyRecoverableRefusal(IoError.SRS_FULL_PREPARATION_UNPROVEN);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = IoError.class, names = {"SRS_FULL_PREPARATION_CAPACITY", "SRS_MODEL_CAPACITY"})
+    void aCapacityRefusalKeepsTheCurrentWriterAndItsReleases(IoError capacity) {
+        verifyRecoverableRefusal(capacity);
+    }
+
+    private static void verifyRecoverableRefusal(IoError code) {
         var f = new Fixture();
         f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
         var callback = new AtomicReference<CaptureListener>();
@@ -614,7 +624,8 @@ class SrsCaptureWriterTest {
                 live.set(writer);
                 return f.port(writer, callback, true);
             }, () -> {});
-            var refusal = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", f.chain), null);
+            var refusal = new TapstateException(code, code == IoError.SRS_FULL_PREPARATION_UNPROVEN
+                    ? Map.of("chain", f.chain) : Map.of("chain", f.chain, "bytes", 1024), null);
             var attempt = tail.replaceOnPublication(failedPublication(live.get(), refusal));
             // The snapshot samples its seam before the old tail checkpoints the next change.
             replayable.add("after-seam");
@@ -632,6 +643,13 @@ class SrsCaptureWriterTest {
             assertThat(replayable).isEmpty();
             assertThatThrownBy(() -> attempt.publish(3, "late", changed, Instant.EPOCH))
                     .satisfies(error -> code(error, IoError.SRS_FULL_PREPARATION_UNPROVEN)).isNotSameAs(refusal);
+            replayable.add("still-live");
+            callback.get().onBatch(List.of(Envelope.insert(2, "orders", Map.of("id", 2), null)),
+                    Optional.of(new SourcePosition("still-live")));
+            live.get().flushCheckpoint();
+            assertThat(f.saved.getLast().position().token()).isEqualTo("still-live");
+            tail.acknowledgements().handOverQuietly();
+            assertThat(replayable).isEmpty();
             assertThat(tail.health().consecutiveAcknowledgeFailures()).isZero();
         }
     }

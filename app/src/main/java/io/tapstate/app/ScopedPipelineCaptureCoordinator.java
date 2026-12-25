@@ -1674,11 +1674,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void requireLiveOwner(Session session, Source source, Physical live) {
         var owner = source.owner;
         requireSession(session);
-        if (owner.stopping || owner.physical != live || !live.live.get())
-            throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+        if (owner != live.owner || owner.stopping || owner.ended.get() || owner.physical != live
+                || !live.live.get() || owner.retry.waiting() || owner.drainingReports())
+            throw new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
         owner.require();
-        if (hostClosing || owner.retry.waiting() || owner.drainingReports()
-                || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
+        if (hostClosing || owner.handoff != null || source.handoff != null || live.failureFact().isPresent()
                 || !owner.sessions.equals(Set.of(session.original))
                 || owner.sourceDemand.keySet().stream().anyMatch(id -> !source.sourceId.equals(id))
                 || replicas != null && !replicas.enabledTables(source.sourceId, owner.prepared.captureId()).isEmpty())

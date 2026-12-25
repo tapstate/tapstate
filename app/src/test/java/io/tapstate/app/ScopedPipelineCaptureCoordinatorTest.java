@@ -2342,6 +2342,45 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @Test void maintenanceOnTheSecondLiveSourcePreventsPausingItsAcknowledgements() throws Exception {
+        secondOwnerChangesDuringRetirement("maintenance");
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"lost", "retry"})
+    void anUnavailableSecondOwnerLeavesTheNextReplacementForRetry(String transition) throws Exception {
+        secondOwnerChangesDuringRetirement(transition);
+    }
+
+    private static CaptureReadRetry interruptStream(Object owner) {
+        var retry = (CaptureReadRetry) org.springframework.test.util.ReflectionTestUtils.getField(owner, "retry");
+        retry.interrupted(new io.tapstate.core.common.FailureFact(new TapstateException(ConnectorError.CAPTURE_FAILED,
+                Map.of("connector", "fixture", "detail", "retryable interruption"), null)));
+        return retry;
+    }
+
+    @Test void aRecoveringStreamDefersTheClearedReaderBeforeInspection() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var full = prepareLiveChange(f, held, "input");
+            var retry = interruptStream(ownerOf(f, held));
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+            verify(held.tail(), never()).replaceOnPublication(any());
+            verify(held.tail(), never()).close();
+            retry.recovered();
+            var boundary = new TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN, Map.of("chain", held.chain()), null);
+            doThrow(boundary).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isSameAs(boundary);
+            verify(held.tail()).replaceOnPublication(full);
+            verify(held.tail()).cancelReplacement(full);
+        }
+    }
+
+    private static void secondOwnerChangesDuringRetirement(String transition) throws Exception {
         try (var f = new Fixture(List.of("changed", "input"), 8, ReadMode.SNAPSHOT_AND_CDC);
                 var calls = Executors.newSingleThreadExecutor()) {
             var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils.getField(f.coordinator, "maintenance");
@@ -2369,6 +2408,16 @@ class ScopedPipelineCaptureCoordinatorTest {
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             doAnswer(call -> {
+                if (transition.equals("lost")) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "lost", owner);
+                    entered.countDown();
+                    return null;
+                }
+                if (transition.equals("retry")) {
+                    interruptStream(owner);
+                    entered.countDown();
+                    return null;
+                }
                 synchronized (f.coordinator) {
                     org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleOwnerOperation", owner,
                             (Runnable) () -> {
