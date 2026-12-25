@@ -917,7 +917,7 @@ jobs:
           shellcheck -s sh deploy/quickstart/quickstart.sh
           shellcheck deploy/quickstart/quickstart-smoke.sh install/_event-sink.sh
           shellcheck deploy/quickstart/quickstart-smoke-test.sh deploy/quickstart/local-op-test.sh
-          shellcheck deploy/docker/image-smoke.sh deploy/docker/image-smoke-test.sh deploy/docker/image-smoke-fixture-test.sh
+          shellcheck deploy/docker/image-smoke.sh deploy/docker/image-smoke-test.sh deploy/docker/image-smoke-fixture-test.sh deploy/docker/image-health-smoke.sh
           shellcheck deploy/docker/dockerfile-smoke.sh
           shellcheck deploy/docker/dockerfile-smoke-test.sh
           shellcheck scripts/prepare-web-assets.sh
