@@ -583,7 +583,8 @@ class TransportTest(DeliveryFixture):
     def test_reconciliation_preserves_http_status_without_exposing_transport_details(self):
         group = self.planned()[0]
         sha = self.context['tested_sha']
-        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01', '2026-11-30', '2026-11-29']
+        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01', '2026-11-30', '2026-11-29',
+                 '2026-11-28', '2026-11-27']
         messages = [dict(group, batch_id=slot, key=f"{group['key']}-{slot}") for slot in slots]
         records = {
             notifier.batch.START_REF: ({'first_slot': slots[-1]}, sha),
@@ -605,6 +606,13 @@ class TransportTest(DeliveryFixture):
                             {'Authorization': secret}, io.BytesIO(secret.encode()))
                   for status in (403, 503)]
         errors[-1].close = Mock(side_effect=OSError(secret))
+        depth = sys.getrecursionlimit() + 10
+        nested = b'{"code":0,"message":' + b'[' * depth + b'"fixture-secret"' + b']' * depth + b'}'
+        self.assertLess(len(nested), notifier.MAX_WEBHOOK_REPLY_BYTES)
+        nested_ok = self.wire_reply(200, nested)
+        nested_error = self.wire_reply(429, nested)
+        refusal = HTTPError('https://example.test/webhook', 429, secret, nested_error.headers, nested_error)
+        responses = [*errors, nested_ok, refusal, io.StringIO('{"code":0}')]
         now = datetime.fromisoformat('2026-12-04T08:00:00+08:00')
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / 'job-summary.md'
@@ -615,7 +623,7 @@ class TransportTest(DeliveryFixture):
                                  records.setdefault(key, (value, source))), \
                     patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
                     patch.object(notifier, 'exhausted_group_message', side_effect=messages), \
-                    patch.object(notifier, 'urlopen', side_effect=[*errors, io.StringIO('{"code":0}')]) as send, \
+                    patch.object(notifier, 'urlopen', side_effect=responses) as send, \
                     redirect_stdout(output):
                 with self.assertRaisesRegex(ValueError, 'attention for ' + ', '.join(slots[:-1]) + '$'):
                     notifier.reconcile_group('o/r', {'repository': {}}, 'https://example.test/unused-webhook',
@@ -625,11 +633,17 @@ class TransportTest(DeliveryFixture):
                     self.assertRegex(diagnostic, rf'{slot}`?: ValueError')
                 for slot, status in zip(slots[3:], (403, 503)):
                     self.assertRegex(diagnostic, rf'{slot}`?: HTTPError \(HTTP {status}\)')
+                for slot, status in zip(slots[5:7], (200, 429)):
+                    self.assertRegex(diagnostic, rf'{slot}`?: RecursionError \(HTTP {status}\)')
                 self.assertNotIn(secret, diagnostic)
                 self.assertNotIn('Authorization', diagnostic)
                 self.assertNotIn('unused-webhook', diagnostic)
             errors[-1].close.assert_called_once_with()
-            self.assertEqual(3, send.call_count)
+            self.assertEqual(len(responses), send.call_count)
+            for message in messages[5:7]:
+                marker = f"nightly-control/delivery/{message['key']}"
+                self.assertNotIn(marker + '-accepted', records)
+                self.assertNotIn(marker + '-rejected', records)
             self.assertIn(f'{notifier.BASIC_WEBHOOK_RECEIPTS}/{slots[-1]}', records)
 
     def test_reconciliation_preserves_rate_limit_status_and_retry_authority(self):

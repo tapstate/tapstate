@@ -264,7 +264,7 @@ def read_webhook_code(response, status):
                                   kind='IncompleteReply', status=status)
     try:
         acknowledgement = json.loads(raw)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise GroupWebhookFailure('The scheduled Basic group webhook response is not valid JSON',
                                   kind=type(error).__name__, status=status) from error
     code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
