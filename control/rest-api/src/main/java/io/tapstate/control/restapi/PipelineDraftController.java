@@ -130,8 +130,10 @@ class PipelineDraftController {
         var a = conversations.access(id, request);
         long revision = DraftEntityTag.parsePrecondition(id, ifMatch).revision();
         PipelineDraft replacement = parse(body, id, revision + 1, a.actor());
-        return response(a.audit(io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,
-                () -> new ConversationReview(a).apply(ifMatch, review, action, body, replacement)));
+        var result = a.audit(io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,
+                () -> new ConversationReview(a).apply(ifMatch, review, action, body, replacement));
+        return result.saved() != null ? response(result.saved())
+                : ConditionalHttpHeaders.ok((String)result.receipt().get("draftETag"), result.receipt());
     }
 
     ResponseEntity<Map<String, Object>> replace(String id, String ifMatch, Map<String, Object> body) {

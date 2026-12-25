@@ -39,6 +39,16 @@ class BuilderConversationIT {
             var sibling = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
                     "title", "Second conversation"), 201);
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
+            for (String mixed : List.of("Use {\"name\":\"private-sample\"}", "[{\"id\":42}]")) {
+                var unsafe = submit(first, mixed);
+                for (var explicit : List.of(false, true)) {
+                    if (explicit) unsafe.put("inputFormat", "text");
+                    else unsafe.remove("inputFormat");
+                    author.sourceRequest("POST", path + "/turns", unsafe, null, 400);
+                }
+            }
+            assertThat(get(device, path)).containsEntry("version", first.get("version"));
+            assertThat(fixture.provider().requests()).noneMatch(r -> r.contains("private-sample"));
             var input = submit(first, "Build an order document with customer and line items.");
             fixture.provider().reset();
             fixture.provider().holdNext();
@@ -98,6 +108,9 @@ class BuilderConversationIT {
             assertThat(get(author, ROOT + "/draft")).containsEntry("revision", 2L);
             author.sourceRequest("PUT", ROOT + "/draft", mutation, (String)receipt.get("draftETag"), 200);
             assertThat(get(device, path + "/actions/" + action)).isEqualTo(receipt);
+            var replay = save(http, fixture, reviewed, mutation, action);
+            assertThat(replay.statusCode()).isEqualTo(200);
+            assertThat(object(JsonReader.parse(replay.body()))).containsAllEntriesOf(receipt);
             assertThat(get(device, ROOT + "/draft")).containsEntry("revision",3L);
             assertThat(fixture.provider().calls()).isEqualTo(2);
             var delete = get(author, path);
@@ -134,6 +147,13 @@ class BuilderConversationIT {
             assertThat(cancelled.get("state")).isEqualTo("cancelled");
             assertThat(post(device, turn + ":stop", stop, 200)).isEqualTo(cancelled);
             assertThat(get(device, attempt(path, retried))).containsEntry("state","cancelled");
+            for (int i = 0; i < 3; i++) {
+                String another = key();
+                var observe = Map.of("actionKey", another, "expectedVersion", cancelled.get("version"),
+                        "expectedAttempt", retried.get("attemptId"));
+                assertThat(post(device, turn + ":stop", observe, 200)).isEqualTo(cancelled);
+                device.sourceRequest("GET", path + "/actions/" + another, null, null, 404);
+            }
         } finally {
             provider.release();
         }

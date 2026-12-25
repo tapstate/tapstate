@@ -105,6 +105,54 @@ class ConversationContractTest {
         assertThat(confirmed.decide("withdraw", new Requirement("r","t1","1"), 5).requirements()).isEmpty();
     }
 
+    @Test void credentialsSplitAtAnyFlushNeverCrossThePersistenceBoundary() {
+        for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
+                "Bearer private", "-----BEGIN PRIVATE KEY-----")) {
+            for (int i = 1; i < value.length(); i++) {
+                var boundary = new ConversationWorker.TextBoundary();
+                int split = i;
+                assertThatThrownBy(() -> {
+                    boundary.check(value.substring(0, split));
+                    boundary.check(value.substring(split));
+                }).isInstanceOf(TapstateException.class);
+            }
+        }
+        var safe = new ConversationWorker.TextBoundary();
+        safe.check("Select the customer ");
+        safe.check("name and phone.");
+    }
+
+    @Test void historyWalksPastTheFirstPageWithoutIncludingFailedOrLocalTurns() {
+        var db = org.mockito.Mockito.mock(Read.class);
+        var worker = new ConversationWorker(access, new ConversationTurns.Accepted("c", "next", "1", "accepted", 1));
+        var turns = new java.util.ArrayList<Turn>();
+        var runs = new java.util.HashMap<Ref, Attempt>();
+        var frames = new java.util.HashMap<Ref, List<Part>>();
+        for (int n = 68; n >= 1; n--) {
+            String id = "t" + n;
+            var q = new Question(n == 2 ? "" : "Question " + n, "digest", n == 1 ? null : "t" + (n - 1),
+                    "1", Path.empty(), n, null, List.of(), null, null);
+            turns.add(new Turn(id, n, "k" + n, access.encode(q)));
+            var ref = new Ref("c", id, "1");
+            var run = new Run(new Basis("1",""), n == 3 ? "failed" : "completed", 2, Set.of(),
+                    "answer", null, 30);
+            runs.put(ref, new Attempt(id, "1", 0, access.encode(run)));
+            frames.put(ref, List.of(new Part(id, "1", 1, access.encode(Map.of("type","text-delta","delta","reply " + n))),
+                    new Part(id, "1", 2, access.encode(Map.of("type","finish")))));
+        }
+        org.mockito.Mockito.when(db.turns("c", 69, 64)).thenReturn(turns.subList(0,64));
+        org.mockito.Mockito.when(db.turns("c", 5, 64)).thenReturn(turns.subList(64,68));
+        org.mockito.Mockito.when(db.attempts(org.mockito.ArgumentMatchers.anyList())).thenReturn(runs);
+        org.mockito.Mockito.when(db.initialParts(org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.anyInt())).thenReturn(frames);
+        var current = new Question("next", "digest", "t68", "1", Path.empty(), 69, null, List.of(), null, null);
+        var groups = worker.history(db, current, 69);
+        assertThat(groups).hasSize(66);
+        assertThat(groups.getFirst().getFirst()).containsEntry("content", "Question 1");
+        assertThat(groups.get(1).getFirst()).containsEntry("content", "Question 4");
+        assertThat(groups.getLast().getLast()).containsEntry("content", "reply 68");
+    }
+
     @Test void submissionRejectsExcessOrUnboundedReferencesAndOldClientsNeedNone() {
         String raw = "{\"text\":\"Model\",\"clientTurnId\":\"key\",\"revision\":1,\"expectedVersion\":1}";
         assertThat(json.readValue(raw, ConversationTurns.Submit.class).references()).isEmpty();

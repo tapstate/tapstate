@@ -45,6 +45,17 @@ final class ConversationReview {
     Map<String,String> review(String id, String proposal, Review input) {
         if (input.draft() == null) throw invalid();
         PipelineDraft base = a.current(input.draftETag());
+        validate(id, proposal, input, base);
+        return a.read(db -> {
+            var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true);
+            if (!DraftEntityTag.format(db.draft()).equals(input.draftETag())) throw changed();
+            var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
+                    a.basis(db, head.path()), a.digest(input.draft()), System.currentTimeMillis() + 300_000);
+            return Map.of("reviewToken", db.seal("apply", a.encode(proof)), "draftETag", input.draftETag());
+        });
+    }
+
+    private void validate(String id, String proposal, Review input, PipelineDraft base) {
         var view = a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true);
             var p = head.path().proposal();
@@ -55,13 +66,6 @@ final class ConversationReview {
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();
         checkMutation(base, AssistantWizardJson.object(result.get("candidateWizard")), input.draft());
-        return a.read(db -> {
-            var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true);
-            if (!DraftEntityTag.format(db.draft()).equals(input.draftETag())) throw changed();
-            var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
-                    a.basis(db, head.path()), a.digest(input.draft()), System.currentTimeMillis() + 300_000);
-            return Map.of("reviewToken", a.cursor(db, "apply", proof), "draftETag", input.draftETag());
-        });
     }
 
     void checkMutation(PipelineDraft base, Map<String,Object> view, Map<String,Object> body) {
@@ -113,24 +117,34 @@ final class ConversationReview {
         });
     }
 
-    PipelineDraft apply(String tag, String token, String action, Map<String,Object> body, PipelineDraft replacement) {
+    ApplyResult apply(String tag, String token, String action, Map<String,Object> body, PipelineDraft replacement) {
         key(action);
         String digest = a.digest(List.of("apply", tag, token, body));
-        var proof = a.read(db -> a.cursor(db, "apply", token, Proof.class));
+        // Only a new mutation consumes a time-limited review. An exact retry can still read
+        // its scoped receipt after the review expires or a sibling updates the draft.
+        if (token.length() > 4096) throw invalid();
+        var proof = a.read(db -> {
+            try { return a.json().readValue(db.unseal("apply", token), Proof.class); }
+            catch (io.tapstate.core.common.TapstateException | tools.jackson.core.JacksonException | IllegalArgumentException ex) {
+                throw new io.tapstate.core.common.TapstateException(io.tapstate.control.core.ControlError.MALFORMED_REQUEST,
+                        Map.of("reason", "invalid review token"), ex);
+            }
+        });
         String id = proof.conversation();
         var prior = a.read(db -> {
             a.header(db, id);
             return db.receipt(id, action);
         });
         if (prior.isPresent()) return replay(prior.get(), digest);
+        if (proof.expires() <= System.currentTimeMillis()) throw changed();
         PipelineDraft current = a.current(tag);
         if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();
-        var outcome = a.write(db -> {
+        validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
+        return a.write(db -> {
             Header h = a.header(db, id);
             var previous = db.receipt(id, action);
             if (previous.isPresent()) {
-                checkReceipt(previous.get(), digest);
-                return new ApplyResult(null, previous.get());
+                return replay(previous.get(), digest);
             }
             Head head = pending(db, h, proof.version(), proof.proposal(), true);
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
@@ -140,18 +154,18 @@ final class ConversationReview {
             db.record(id, action, a.encode(new Receipt(digest, "applied", saved.revision(), DraftEntityTag.format(saved))));
             return new ApplyResult(saved, null);
         });
-        return outcome.saved() == null ? replay(outcome.receipt(), digest) : outcome.saved();
     }
 
-    private record ApplyResult(PipelineDraft saved, String receipt) {}
+    record ApplyResult(PipelineDraft saved, Map<String,Object> receipt) {}
 
     private void checkReceipt(String receipt, String digest) {
         if (!digest.equals(a.fields(receipt).get("digest"))) throw conflict();
     }
 
-    private PipelineDraft replay(String receipt, String digest) {
+    private ApplyResult replay(String receipt, String digest) {
         checkReceipt(receipt, digest);
-        // Never return a newer revision as the action's result. The action resource retains its original receipt.
-        return a.current((String) a.fields(receipt).get("draftETag"));
+        var fields = a.fields(receipt);
+        fields.remove("digest");
+        return new ApplyResult(null, fields);
     }
 }

@@ -27,6 +27,19 @@ final class ConversationWorker {
     private final String id;
     private Set<String> sources = Set.of();
     private final StringBuilder pending = new StringBuilder();
+    private final TextBoundary boundary = new TextBoundary();
+
+    /** Check the entire bounded text emitted so far, including previous flush boundaries. */
+    static final class TextBoundary {
+        private final StringBuilder visible = new StringBuilder();
+
+        void check(String delta) {
+            if (delta.length() > ConversationTurns.ALLOWANCE - visible.length())
+                throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+            visible.append(delta);
+            if (sensitive(visible.toString())) throw invalid();
+        }
+    }
     private long lastFlush;
     private Map<String,Object> outcomeEvent;
 
@@ -128,34 +141,51 @@ final class ConversationWorker {
         a.assistant().generateTurn(draft, route, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
     }
 
-    private List<List<Map<String,String>>> history(Read db, Question question, long sequence) {
+    List<List<Map<String,String>>> history(Read db, Question question, long sequence) {
         var groups = new ArrayList<List<Map<String,String>>>();
-        var batch = ConversationHistory.branch(a, db, id, question.parent(), sequence, 64);
-        var runs = a.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
-        var eligible = new ArrayList<Ref>();
-        long budget = 512 * 1024;
-        for (var row : batch) {
-            var q = row.question();
-            if (row.turn().seq() < question.path().historyFloor()) break;
-            var run = runs.get(row.ref());
-            if (!"completed".equals(run.state()) || q.text().isBlank() || !sources.containsAll(run.dependencies())
-                    || !"answer".equals(run.outcome()) || run.through() > 256) continue;
-            budget -= run.bytes() + q.text().length();
-            if (budget < 0) break;
-            eligible.add(row.ref());
-        }
-        var parts = db.initialParts(eligible, 256);
-        for (var row : batch) {
-            if (!eligible.contains(row.ref())) continue;
-            var q = row.question();
-            var reply = new StringBuilder();
-            for (var part : parts.getOrDefault(row.ref(), List.of())) {
-                var f = a.fields(part.data());
-                if ("text-delta".equals(f.get("type"))) reply.append(f.get("delta"));
+        String tip = question.parent();
+        // This is the largest wire envelope, not a count of messages. Only charge a lower
+        // bound here. The provider serializes the final payload with its actual protocol.
+        int remaining = 512 * 1024;
+        pages: while (tip != null) {
+            var batch = ConversationHistory.branch(a, db, id, tip, sequence, 64);
+            if (batch.isEmpty()) throw changed();
+            var runs = a.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
+            var eligible = new ArrayList<Ref>();
+            long fetched = 0;
+            for (var row : batch) {
+                if (row.turn().seq() < question.path().historyFloor()) break;
+                var run = runs.get(row.ref());
+                if (!"completed".equals(run.state()) || row.question().text().isBlank()
+                        || !sources.containsAll(run.dependencies()) || !"answer".equals(run.outcome())) continue;
+                if (!eligible.isEmpty() && fetched + run.bytes() > 1024 * 1024) break;
+                eligible.add(row.ref());
+                fetched += run.bytes();
             }
-            if (reply.isEmpty() || sensitive(reply.toString()) || sensitive(q.text())) continue;
-            groups.add(List.of(Map.of("role", "user", "content", q.text()),
-                    Map.of("role", "assistant", "content", reply.toString())));
+            var parts = db.initialParts(eligible, 2049);
+            for (var row : batch) {
+                var q = row.question();
+                if (row.turn().seq() < question.path().historyFloor()) break pages;
+                var run = runs.get(row.ref());
+                if (!eligible.contains(row.ref()) && "completed".equals(run.state()) && !q.text().isBlank()
+                        && sources.containsAll(run.dependencies()) && "answer".equals(run.outcome())) break;
+                tip = q.parent();
+                sequence = row.turn().seq();
+                if (!eligible.contains(row.ref())) continue;
+                var reply = new StringBuilder();
+                long next = 1;
+                for (var part : parts.getOrDefault(row.ref(), List.of())) {
+                    if (part.seq() != next++) throw changed();
+                    var frame = a.fields(part.data());
+                    if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
+                }
+                if (next != run.through() + 1) throw changed();
+                if (reply.isEmpty() || sensitive(reply.toString()) || sensitive(q.text())) continue;
+                remaining -= q.text().length() + reply.length() + 16;
+                if (remaining < 0) break pages;
+                groups.add(List.of(Map.of("role", "user", "content", q.text()),
+                        Map.of("role", "assistant", "content", reply.toString())));
+            }
         }
         Collections.reverse(groups);
         return groups;
@@ -169,13 +199,14 @@ final class ConversationWorker {
         }
         if (!pending.isEmpty()) {
             String text = pending.toString();
-            if (sensitive(text)) throw invalid();
+            boundary.check(text);
             writePart(Map.of("type","text-delta","delta",text));
             pending.setLength(0);
             lastFlush = System.nanoTime();
         }
         if ("data-proposal".equals(type) || "data-status".equals(type)) {
             if (outcomeEvent != null) throw invalid();
+            if (sensitive(a.encode(event))) throw invalid();
             outcomeEvent = event;
         } else if (!"text-delta".equals(type)) {
             writePart(event);

@@ -154,6 +154,9 @@ class BuilderIntegrationFixtureIT {
             assertThat(order.getList("items", org.bson.Document.class)).hasSize(2);
             assertThat(fixture.provider().calls()).isEqualTo(calls);
             control.stop(id, false);
+            Await.until("stop the verified run before closing storage", Duration.ofSeconds(40),
+                    () -> control.state(id).filter(io.tapstate.core.lifecycle.PipelineState.STOPPED::equals).isPresent(),
+                    () -> "state=" + control.state(id));
         }
     }
 

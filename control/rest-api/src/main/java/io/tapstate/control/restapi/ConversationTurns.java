@@ -46,9 +46,10 @@ final class ConversationTurns {
             return "";
         }
         if (value == null || value.isBlank() || value.length() > 24_000) throw invalid();
-        if ("json".equals(input.inputFormat()) || value.stripLeading().startsWith("{"))
+        if (input.inputFormat() != null && !Set.of("text", "json").contains(input.inputFormat())) throw invalid();
+        if ("json".equals(input.inputFormat()) || value.indexOf('{') >= 0 || value.stripLeading().startsWith("["))
             return AssistantStructureInput.normalize(value);
-        if (input.inputFormat() != null && !"text".equals(input.inputFormat()) || sensitive(value)) throw invalid();
+        if (sensitive(value)) throw invalid();
         return value;
     }
 
@@ -184,7 +185,9 @@ final class ConversationTurns {
                 h = terminate(access, db, h, head, state, null);
             }
             var result = new Accepted(id, turn, attempt, state, h.version());
-            db.record(id, key, access.encode(new Receipt(digest, result)));
+            // An already terminal attempt is its own stable observation. Fresh stop keys must not
+            // manufacture unbounded action records for a transition that never happened.
+            if (retry || gen.active()) db.record(id, key, access.encode(new Receipt(digest, result)));
             return new Admission(result, retry);
         });
     }
