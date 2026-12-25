@@ -28,6 +28,10 @@ FEISHU_RATE_LIMIT_CODES = {11232, 99991400}
 MAX_WEBHOOK_REPLY_BYTES = 32 * 1024
 
 
+def bounded_rejection_code(code):
+    return type(code) is int and code != 0 and -99999999 <= code <= 99999999
+
+
 class GroupWebhookFailure(ValueError):
     """Keep only bounded webhook response evidence for the operator diagnostic."""
 
@@ -36,7 +40,7 @@ class GroupWebhookFailure(ValueError):
         hints = []
         if type(status) is int and 100 <= status <= 599:
             hints.append(f'HTTP {status}')
-        if type(code) is int and code != 0 and -99999999 <= code <= 99999999:
+        if bounded_rejection_code(code):
             hints.append(f'Feishu code {code}')
         self.diagnostic = f"{kind} ({', '.join(hints)})" if hints else kind
 
@@ -143,7 +147,7 @@ def reserved_group_message(message, saved, *, repo=None):
     if card is not None:
         try:
             replay = with_group_card(message, card)
-        except (KeyError, IndexError, TypeError) as error:
+        except (KeyError, IndexError, TypeError, RecursionError) as error:
             raise ValueError('Basic report reservation has an invalid card') from error
     elif 'card' in message:
         if repo is None:
@@ -162,15 +166,23 @@ def reserved_group_message(message, saved, *, repo=None):
 
 def exhausted_group_message(repo, slot, destinations, *, readback_run=None, expected_sha=None):
     saved = batch.record(repo, f'{batch.EXHAUSTED}/{slot}')
-    if saved is None or 'basic_report_run' not in saved[0]:
+    if saved is None:
         return None
     exhausted, sha = saved
+    if not isinstance(exhausted, dict):
+        raise ValueError('Basic report exhaustion record is not an object')
+    if 'basic_report_run' not in exhausted:
+        return None
     run_id = exhausted['basic_report_run']
+    unexecuted = exhausted.get('unexecuted')
+    aggregates = exhausted.get('aggregates')
+    if type(run_id) is not int or run_id < 1 or not isinstance(unexecuted, list) or not isinstance(aggregates, dict):
+        raise ValueError('Basic report exhaustion record has invalid fields')
     if readback_run is not None and (run_id != readback_run or expected_sha not in (None, sha)):
         return None
-    generation = exhausted['last_generation']
-    if (generation != batch.MAX_BATCH_GENERATIONS or 'basic' not in exhausted['unexecuted']
-            or 'basic' in exhausted['aggregates']):
+    generation = exhausted.get('last_generation')
+    if (type(generation) is not int or generation != batch.MAX_BATCH_GENERATIONS
+            or 'basic' not in unexecuted or 'basic' in aggregates):
         raise ValueError('Basic failure report requires verified exhaustion without Basic test entry')
     plan = batch.record(repo, batch.plan_name(slot, generation))
     if plan is None or plan[1] != sha or plan[0]['scope'] not in ('both', 'basic'):
@@ -291,7 +303,7 @@ def post_group(request):
         return read_webhook_code(response, status), status
     finally:
         # Cleanup must not replace the bounded response evidence.
-        with suppress(OSError):
+        with suppress(OSError, HTTPException, ValueError):
             response.close()
 
 
@@ -335,7 +347,7 @@ def send_group(repo, message, sha, webhook):
         receipt, rejection_source = rejected
         if (not isinstance(receipt, dict) or rejection_source != sha
                 or receipt.get('text_sha256') != digest
-                or type(receipt.get('code')) is not int or receipt['code'] == 0):
+                or not bounded_rejection_code(receipt.get('code'))):
             raise ValueError('Basic report rejection does not match its reservation')
     else:
         raise GroupWebhookFailure('The scheduled Basic group webhook rejected three verified delivery attempts',
@@ -360,6 +372,9 @@ def send_group(repo, message, sha, webhook):
         return canonical
     code, http_status = post_group(request)
     if code != 0:
+        if not bounded_rejection_code(code):
+            raise GroupWebhookFailure('The scheduled Basic group webhook returned an out-of-range code',
+                                      kind='AmbiguousReply', status=http_status)
         batch.publish(repo, key + '-rejected', {'text_sha256': digest, 'code': code}, sha)
         raise GroupWebhookFailure(f'Feishu rejected the scheduled Basic group webhook: {code}',
                                   kind='GroupWebhookRejected', status=http_status, code=code)
@@ -529,6 +544,8 @@ def main():
     for message in messages:
         try:
             send_group(repo, message, source, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'))
+        except GroupWebhookFailure as error:
+            raise SystemExit(f'Basic group delivery failed: {error.diagnostic}') from None
         finally:
             reserved = reserved_group_message(message, group_reservation(repo, message), repo=repo)
             if reserved is not None:
