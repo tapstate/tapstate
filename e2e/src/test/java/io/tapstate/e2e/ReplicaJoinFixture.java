@@ -80,8 +80,8 @@ final class ReplicaJoinFixture implements AutoCloseable {
         try (var setup = InProcessServer.startPrepared(storage, List.of(trust))) {
             control = new ControlPlane(setup.baseUrl());
             storage.loginAndAwaitBusiness(control);
-            control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
-            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
+            control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
             control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql), "join_output.tap.yml", destination()));
             control.discoverSchema("shop_db", "mysql", mysql);
             capture = (String) control.srsDetails("shop_db", "").get("capture");
@@ -144,8 +144,8 @@ final class ReplicaJoinFixture implements AutoCloseable {
         server = old;
         control = new ControlPlane(old.baseUrl());
         storage.loginAndAwaitBusiness(control);
-        control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
-        control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+        control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
+        control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
         control.apply(workspace(sql, ""));
         control.discoverSchema("shop_db", "mysql", mysql);
         capture = (String) control.srsDetails("shop_db", "").get("capture");
@@ -921,8 +921,8 @@ final class ReplicaJoinFixture implements AutoCloseable {
         execute(mysql, "CREATE TABLE customers (id INT PRIMARY KEY, code VARCHAR(16), hub INT, name VARCHAR(64))");
         copyFacts(reader.getDatabase(source).getCollection("orders"));
         launch();
-        control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-        if (relationalTarget != null) control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+        control.registerConnector("mongodb", ConnectorJars.signedJoinBytes("mongodb"));
+        if (relationalTarget != null) control.registerConnector("mysql", ConnectorJars.signedJoinBytes("mysql"));
         sql = query;
         var definitions = new LinkedHashMap<>(workspace(sql, output));
         var sourceUri = SharedMongo.replicaSetUrl(source);

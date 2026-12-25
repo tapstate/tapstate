@@ -732,6 +732,44 @@ class BatchRecoveryTest(unittest.TestCase):
         started = {'name': 'Confirm test entry from fresh reports', 'conclusion': 'success'}
         self.assertEqual(({'basic'}, set()), batch_control.lane_entry_evidence([dict(job, steps=[step, started])]))
 
+    def test_uncertain_basic_connector_entry_blocks_a_second_dispatch(self):
+        records = {batch_control.plan_name(self.slot, 1): ({'health_run': 2, 'scope': 'both'}, self.sha),
+                   batch_control.owner_name(self.slot, 1): ({'run': 10}, self.sha)}
+        source = {'name': 'source', 'status': 'completed', 'conclusion': 'success'}
+        legacy_step = {'name': 'Run this exact connector witness shard', 'conclusion': 'skipped'}
+        basic_step = {'name': 'Run this exact connector witness shard (other lanes)', 'conclusion': 'failure'}
+        shard = {'name': 'basic / real-connectors / connector-witnesses (shard-1)',
+                 'status': 'completed', 'conclusion': 'failure'}
+
+        def read(_, path):
+            if path == 'actions/runs/10/attempts/1':
+                return self.run_payload('both')
+            if path == 'actions/runs/2/attempts/1':
+                return {'created_at': self.due.isoformat()}
+            return {'total_count': 0, 'workflow_runs': []}
+
+        for outcome in ('failure', 'timed_out'):
+            with self.subTest(outcome=outcome), \
+                    patch.object(batch_control, 'record', side_effect=lambda _, name: records.get(name)), \
+                    patch.object(batch_control, 'publish', side_effect=lambda _, name, value, sha: (value, sha)), \
+                    patch.object(batch_control, 'jobs', return_value=[
+                        source, dict(shard, conclusion=outcome, steps=[legacy_step, dict(basic_step, conclusion=outcome)])]), \
+                    patch.object(chain, 'api', side_effect=read), \
+                    patch.object(chain, 'write_api', return_value={'workflow_run_id': 11}) as dispatch:
+                with self.assertRaisesRegex(ValueError, 'Unverified Nightly test entry for run 10: basic'):
+                    batch_control.reconcile_slot('o/r', self.repo, self.due, 2)
+                dispatch.assert_not_called()
+
+        for step in (legacy_step, basic_step):
+            self.assertEqual((set(), {'basic'}), batch_control.lane_entry_evidence([
+                dict(shard, steps=[dict(step, conclusion='failure')])]))
+        not_started = {'name': 'Confirm test entry did not start', 'conclusion': 'success'}
+        self.assertEqual((set(), set()), batch_control.lane_entry_evidence([
+            dict(shard, steps=[legacy_step, basic_step, not_started])]))
+        started = {'name': 'Confirm test entry from fresh reports', 'conclusion': 'success'}
+        self.assertEqual(({'basic'}, set()), batch_control.lane_entry_evidence([
+            dict(shard, steps=[legacy_step, basic_step, started])]))
+
     def test_native_and_image_smoke_count_as_feature_execution(self):
         for name, step in (
                 ('cli-native / cli-native (ubuntu-latest, linux, x64)',

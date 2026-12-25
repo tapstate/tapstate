@@ -29,6 +29,54 @@ LEDGER = Path('e2e/target/witness-ledger.txt')
 TIERS = ('IN_PROCESS', 'REAL_PROCESS')
 LEDGERS = Path('e2e/target/witness-ledgers')
 MARKER = 'tapstate.published-case='
+SIGNED_JOIN_MARKER = 'tapstate.signed-join-sha256='
+JOIN_CLASS = 'io.tapstate.e2e.AStoppedPipelineLetsGoOfItsJoinStateIT'
+# These witnesses stop at publication or exercise the original unsigned path.
+NO_SIGNED_TARGET = {
+    'stoppingLetsGoOfEveryNamespaceTheJoinKeptAndTheNextRunStillRebuilds',
+    'aColdMemberRecomputesExistingOrdersAfterADimensionUpdate',
+    'aJoinRefusesFractionalMySqlOffsetsAtPublication',
+}
+# The Mongo-only cases use MySQL as a JDBC reference, without a MySQL connector registration.
+MONGO_ONLY_JOIN = {
+    'aSignedJoinPreservesTypedBinaryAcrossCurrentRowUpdates',
+    'aSignedJoinConfirmsProjectedTimestampsBeforeAck',
+    'aSignedJoinPreservesBinaryPayloadsAndTheirSubtypes',
+    'theMissingFactIsRetractedBeforeTheOriginalConsumerCanAcknowledge',
+    'aSignedJoinKeepsNestedObjectIdsDistinctFromTheirText',
+    'oneFactSettlesMoreThanOneCandidatePageBeforeAck',
+    'aCountedJoinRestoresTypesAbsentFromTheLookup',
+    'mongoSourceAndTargetMatchSqlAcrossAColdProcess',
+    'aCountedJoinIgnoresUnprojectedBinarySamples',
+    'aCountedJoinKeepsDistinctArrayShapes',
+    'appendBlocksEveryJoinTargetBeforeTheFirstWrite',
+    'aSignedJoinConfirmsNonFiniteDoubles',
+    'aSavedKeyRetractsOnlyTheMissingFactsResults',
+    'anEarlierKeyOnlyDeleteCannotRetractTheReplacement',
+}
+PAIRED_JOIN = {
+    'signedReplicaSnapshotSettlesEveryOccurrenceBeforePublishingEitherInput',
+    'interruptedReplicaSnapshotReconcilesAnAbsentFactBeforeAck',
+    'interruptedSnapshotReplacesAReinsertedFactBeforeAck',
+    'twoUpsertTargetsShareOneConfirmedChange',
+    'anExplicitProjectedKeyOnTheOnlyDestinationIsAppliedAfterJoinProjection',
+    'aLostDeletionReceiptKeepsExactlyOneOfTwoEqualSqlRows',
+    'overlappingBranchesMatchSqlAfterTheLastCustomerLeaves',
+    'oneSelectedReplicaKeyCanRetainOnlyTheLastOfSeveralSourceRows',
+    'oneExplicitRebuildReplacesLegacyFirstMatchAndResumesAtTheNewPosition',
+    'aCompositeMatchExcludesNullAndRecomputesAcrossIntegerWidths',
+    'aManualKeyCollisionDuringLoadPreservesTheFirstBatch',
+    'aManualKeyCollisionDuringChangePreservesBothResults',
+    'highFanoutResumesWithinTheRemainingGenerationBudget',
+    'anotherJoinCannotClaimTheSamePhysicalRows',
+    'aRebuildingJoinCannotBorrowTheFasterReadersPosition',
+    'aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision',
+    'aSignedJoinConfirmsLocalDateTimesUsingTheDestinationOffset',
+    'aSignedJoinRejectsLossyTimestampsBeforeWriting',
+    'caseInsensitiveTargetKeepsDistinctSqlCounts',
+    'aDeletedDimensionRetractsAnInterruptedKeyBeforeCleanupFinishes',
+    'aDelayedDeleteAndInterruptedMoveAgreeWithUninterruptedDelivery',
+}
 SRS_RELEASE_MONGO_MARKER = 'tapstate.srs-release-mongodb-sha256='
 SRS_UPGRADE_CLASS = 'io.tapstate.e2e.SrsPublishedCaptureUpgradeIT'
 SRS_SWITCH_CLASS = 'io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT'
@@ -56,6 +104,18 @@ def external_atlas_input(source):
     return ATLAS_INPUT.search(text) is not None
 
 
+def check_join_methods(source):
+    # This fixture uses @Test and @ParameterizedTest with a separate provider annotation.
+    annotation = r'(?m)^\s*@(?:[\w.]+\.)?(?:Test|ParameterizedTest)\b'
+    methods = re.findall(annotation + r'\s*(?:@[\w.]+[^\n]*\n\s*)*(?:public\s+)?void\s+(\w+)\s*\(', source)
+    shards.require(len(methods) == len(re.findall(annotation, source)), 'Unrecognized Join test declaration')
+    groups = (NO_SIGNED_TARGET, MONGO_ONLY_JOIN, PAIRED_JOIN)
+    assigned = Counter(method for group in groups for method in group)
+    declared = Counter(methods)
+    invalid = sorted(name for name in assigned.keys() | declared.keys() if assigned[name] != 1 or declared[name] != 1)
+    shards.require(not invalid, 'Join receipt classification must match each test once: ' + ', '.join(invalid))
+
+
 def inventory(root):
     patterns = SELECTOR.split(',')
     result = []
@@ -67,6 +127,8 @@ def inventory(root):
         source = root / 'e2e/src/test/java' / (test['class'].replace('.', '/') + '.java')
         if not named and not GATE_CALL.search(source.read_text()):
             continue
+        if test['class'] == JOIN_CLASS:
+            check_join_methods(source.read_text())
         if test['class'].endswith('.PublishedExamplesIT'):
             examples = sorted((root / 'e2e/examples').rglob('*.e2e.yml'))
             shards.require(examples, 'no published example specifications discovered')
@@ -121,7 +183,7 @@ def strict_reports(root, selected, nightly, lock):
     identities = Counter()
     expected_latencies = int(any(test['class'] == SRS_SWITCH_CLASS for test in selected['tests']))
     observed_latencies = 0
-    locked_mongo = None
+    locked = None
     for report in (root / 'e2e/target/failsafe-reports').glob('TEST-*.xml'):
         suite = ET.parse(report).getroot()
         name = suite.get('name', '').split('$', 1)[0]
@@ -139,12 +201,19 @@ def strict_reports(root, selected, nightly, lock):
             method = case.attrib['name'].split('(', 1)[0]
             latency = name == SRS_SWITCH_CLASS and method == SRS_LATENCY_METHOD
             observed_latencies += int(latency)
-            expected = []
-            if name == SRS_UPGRADE_CLASS or latency:
-                if locked_mongo is None:
-                    entries, _ = connector_inputs.stage.read_lock(lock)
-                    locked_mongo = next(entry['sha256'] for entry in entries if entry['id'] == 'mongodb')
-                expected = [locked_mongo]
+            srs = name == SRS_UPGRADE_CLASS or latency
+            if name == JOIN_CLASS:
+                shards.require(method in NO_SIGNED_TARGET | MONGO_ONLY_JOIN | PAIRED_JOIN,
+                               'Unknown Join receipt method: ' + method)
+            join = name == JOIN_CLASS and method not in NO_SIGNED_TARGET
+            if (srs or join) and locked is None:
+                entries, _ = connector_inputs.stage.read_lock(lock)
+                locked = {entry['id']: entry['sha256'] for entry in entries}
+            ids = ['mongodb'] if method in MONGO_ONLY_JOIN else ['mongodb', 'mysql']
+            expected_inputs = [key + ':' + locked[key] for key in ids] if join else []
+            shards.require(sorted(receipt_values(case, SIGNED_JOIN_MARKER)) == expected_inputs,
+                           'Signed Join connector identity differs: ' + name + '#' + case.attrib['name'])
+            expected = [locked['mongodb']] if srs else []
             shards.require(receipt_values(case, SRS_RELEASE_MONGO_MARKER) == expected,
                            'SRS release MongoDB connector identity differs: ' + name + '#' + method)
     for test in selected['tests']:
@@ -199,8 +268,8 @@ def feature_balance(root, plan):
                              seed=lambda test: 'example' in test)
     for worker, (tests, total) in zip(plan['shards'], groups):
         worker.update(tests=tests, estimated_seconds=round(total, 3), required_exec=shards.execs(tests))
-    # Includes preparation and report steps. Kept separate from the selection and deadline.
-    plan['job_budget'] = dict(target_seconds=45 * 60, limit_seconds=60 * 60,
+    # Estimate the whole job, including preparation and reports. The workflow sets the enforced cap.
+    plan['job_budget'] = dict(limit_seconds=120 * 60,
                               estimated_overhead_seconds=210, new_witness_seconds=180)
 
 
