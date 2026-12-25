@@ -203,16 +203,9 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if (local.operations.size() == maxOperations) reapSupersededHandoffs(local);
                 if (local.operations.size() == maxOperations) {
                     handoff=compactPredecessor(local,request);if(handoff==null)return Result.capacity();
+                    local.operations.remove(handoff.key(),handoff.displaced());
                 }
-                operation = new Reservation(local, request);
-                if (handoff != null) {
-                    operation.previous = handoff.receipt();
-                    operation.blocked = handoff.blocked();
-                }
-                synchronized (local.operations) {
-                    if (handoff != null) local.operations.remove(handoff.key(), handoff.displaced());
-                    local.operations.put(key, operation);
-                }
+                operation = new Reservation(local, request);operation.previous=handoff==null?null:handoff.receipt();operation.blocked=handoff==null?Set.of():handoff.blocked();local.operations.put(key, operation);
                 operation.preparing = true;
                 // The coordinator read the exact task revision. The retained input read below still verifies the method.
                 int frames = manualCount ? 1 : manualRows ? 2 : retainedFrames(request);
@@ -325,10 +318,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             } finally {
                 try {
                     if(handoff!=null&&(operation==null||!operation.accepted&&!operation.unknown&&!operation.claimUncertain)){
-                        synchronized (local.operations) {
-                            if(operation!=null)local.operations.remove(new Operation(request.task(),request.taskGeneration(),request.mode(),request.command()),operation);
-                            local.operations.put(handoff.key(),handoff.displaced());
-                        }
+                        if(operation!=null)local.operations.remove(new Operation(request.task(),request.taskGeneration(),request.mode(),request.command()),operation);
+                        local.operations.put(handoff.key(),handoff.displaced());
                     }
                 } finally {local.lock.unlock();unpin(local);}
             }
@@ -372,14 +363,9 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     Optional<Pending> pending(Request request,ValidationOwner expected,boolean stop){
         requireActive();final Pipeline local;
         synchronized(pipelines){local=pipelines.get(request.pipeline());if(local==null)return Optional.empty();local.references++;}
-        boolean locked = local.lock.tryLock();
+        if(!local.lock.tryLock()){unpin(local);throw unauthorized(local.pipeline);}
         try{
-            var key = new Operation(request.task(), request.taskGeneration(), request.mode(), request.command());
-            if (!locked) {
-                if (local.hasReplaced(key, request)) return Optional.empty();
-                throw unauthorized(local.pipeline);
-            }
-            var original=local.operations.get(key);
+            var original=local.operations.get(new Operation(request.task(),request.taskGeneration(),request.mode(),request.command()));
             if(original==null){
                 for(var candidate:local.operations.values()){
                     var previous=candidate.previous;
@@ -398,10 +384,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             }
             original.requireOwner();if(stop&&!original.cancelIfUnused()||!stop&&original.isActivated())return Optional.empty();
             return Optional.of(new Pending(original.cancelled.get(),original.cancelled.get()&&original.bound.fullyReleased()));
-        } finally {
-            if (locked) local.lock.unlock();
-            unpin(local);
-        }
+        }finally{local.lock.unlock();unpin(local);}
     }
     Reservation take(ValidationReportAdmission.Start start) {
         requireActive(); var local = pipeline(start.task().pipelineId());
@@ -947,23 +930,6 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         volatile Owner owner;
         int references;
         Pipeline(String pipeline) { this.pipeline = pipeline; }
-
-        // A successor can hold the control lock while advancing. Check for an absent original
-        // without waiting for control I/O, but never observe a receipt halfway through a handoff.
-        boolean hasReplaced(Operation key, Request request) {
-            synchronized (operations) {
-                if (operations.containsKey(key)) return false;
-                boolean successor = false;
-                for (var candidate : operations.values()) {
-                    var previous = candidate.previous;
-                    if (previous != null && previous.request().equals(request)) return false;
-                    var next = candidate.request;
-                    if (candidate.activated && next.startSequence() > request.startSequence() && next.task().equals(key.task())
-                            && next.taskGeneration().equals(key.generation()) && next.mode().equals(key.mode())) successor = true;
-                }
-                return successor;
-            }
-        }
     }
     private final class Owner {
         final Pipeline pipeline; final AtomicBoolean retired = new AtomicBoolean(); final ValidationOwnerLease lease; final long created = handoffClock.getAsLong();
