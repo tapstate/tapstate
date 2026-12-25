@@ -28,6 +28,7 @@ import java.util.function.Consumer;
 /** Observes bounded correctness runs while delegating to the unchanged release artifact. */
 @TapConnectorClass("observed-dummy-spec.json")
 public final class ObservedDummyConnector implements TapConnector {
+    private final ThreadLocal<String> readerIdentity = new ThreadLocal<>();
     private final TapConnector delegate;
     private final Path witness;
     private final boolean countsOnly;
@@ -139,10 +140,24 @@ public final class ObservedDummyConnector implements TapConnector {
         return new TreeMap<>(row).toString();
     }
 
+    private String readerMarker(String line) {
+        if (line.startsWith("TAIL_START\t")) {
+            String reader = UUID.randomUUID().toString();
+            readerIdentity.set(reader);
+            return line + "\t" + reader;
+        }
+        if (line.startsWith("TAIL_END\t")) {
+            String reader = readerIdentity.get();
+            readerIdentity.remove();
+            return line + "\t" + reader;
+        }
+        return line;
+    }
+
     private synchronized void append(String line) {
         // The capture thread can be interrupted on stop. Observe its exit without consuming the interrupt.
         try (var out = new FileOutputStream(witness.toFile(), true)) {
-            out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            out.write((readerMarker(line) + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
