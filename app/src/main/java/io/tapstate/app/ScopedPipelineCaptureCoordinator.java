@@ -1563,18 +1563,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         .anyMatch(model -> model.key().captureEpoch() != chain.epoch()))
             throw awaiting(source);
         if (source.owner == null && session.snapshot && source.expectedModels != null
-                && progress.snapshot() == null && progress.ringDoneThrough().isEmpty() && chain.pendingFreshFull() == null)
-            requireRemoteModels(session, source, published.orElseThrow());
+                && progress.snapshot() == null && progress.ringDoneThrough().isEmpty())
+            requireRemoteModels(session, source, chain, published.orElseThrow());
     }
 
-    private void requireRemoteModels(Session session, Source source, Map<String, SrsModel> published) {
+    private void requireRemoteModels(Session session, Source source, SrsChainState chain, Map<String, SrsModel> published) {
         // Only the capture owner can replace a log. Keep the cursor empty for a later owner-side retry.
         var config = captureConfig(session, source);
         Runnable guard = () -> requireSession(session);
         var notes = captureNotes(session, source, config, guard);
         var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, guard);
         for (var table : source.selected.tables()) {
-            var model = published.get(table);
+            // A pending full pins the original cut even if the current head has advanced.
+            var model = chain.pendingFreshFull() == null ? published.get(table) : pendingModel(source, chain, table);
             if (model == null) throw awaiting(source);
             var expected = source.expectedModels.get(table);
             if (expected == null || !comparison.acceptsObservation(model.table(), expected)) throw modelUnproven(source);
@@ -1748,15 +1749,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return arrivals;
     }
 
+    private static SrsModel pendingModel(Source source, SrsChainState chain, String table) {
+        var key = chain.pendingFreshFull().models().get(table);
+        if (key == null) throw refused();
+        var fixed = source.srs.models().require(key);
+        if (!fixed.key().equals(key) || !fixed.ringName().equals(source.selected.ringName(table))) throw refused();
+        return fixed;
+    }
+
     private long initialReadAfter(
             Session session, Source source, SrsChainState chain, String table, StartFrom start) {
-        if (chain.pendingFreshFull() != null) {
-            var key = chain.pendingFreshFull().models().get(table);
-            if (key == null) throw refused();
-            var fixed = source.srs.models().require(key);
-            if (!fixed.ringName().equals(source.selected.ringName(table))) throw refused();
-            return fixed.ddlSequence() - 1;
-        }
+        if (chain.pendingFreshFull() != null) return pendingModel(source, chain, table).ddlSequence() - 1;
         return runtime.initialReadAfter(
                 stores.scope(),
                 source.prepared.chainId(),

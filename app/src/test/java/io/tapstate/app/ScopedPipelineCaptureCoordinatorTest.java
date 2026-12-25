@@ -254,19 +254,47 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void aRemotePeerKeepsItsEpochAndTheIncompatibleReaderKeepsAnEmptyCursor(boolean admitted) {
-        remoteRestart(admitted, "fixture", true);
+        remoteRestart(admitted, "fixture", true, false);
     }
 
     @ParameterizedTest @ValueSource(strings = {"fixture", "mongodb"})
     void aRemoteReaderCanUseCompatiblePublishedModels(String connector) {
-        remoteRestart(false, connector, false);
+        remoteRestart(false, connector, false, false);
     }
 
     @Test void admittedRemoteSnapshotKeepsTheVerifiedSamplePolicy() {
-        remoteRestart(true, "mongodb", false);
+        remoteRestart(true, "mongodb", false, false);
     }
 
-    private static void remoteRestart(boolean admitted, String connector, boolean incompatible) {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aRemoteReaderChecksThePendingBaselineBeforeSavingItsFloor(boolean admitted) {
+        remoteRestart(admitted, "fixture", true, true);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aCompatibleRemoteReaderUsesThePendingModelFloor(boolean admitted) {
+        remoteRestart(admitted, "fixture", false, true);
+    }
+
+    private static SrsChainState remotePendingFull(SrsStores stores, SourceTable discovered) {
+        var ring = SrsRingbuffer.ringName(SHARED_CHAIN, "orders");
+        var original = new SrsModelKey(SHARED_CHAIN, "orders", "cache", 1, 0);
+        var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 13), "last"),
+                Map.of("orders", new SrsTableCheckpoint(original, 13)));
+        var key = new SrsModelKey(SHARED_CHAIN, "orders", "cache", 2, 0);
+        var origin = new SrsFreshFullOrigin("clear", SCOPE, "earlier-full", "a".repeat(64), "input");
+        var pending = new SrsFreshFull(origin, 2, Map.of("orders", key));
+        when(stores.models().require(key)).thenReturn(new SrsModel(key, ring,
+                new SourceTable("orders", List.of(), List.of(), List.of()), 14));
+        // The currently published head alone would accept the rediscovered column.
+        var head = new SrsModelKey(SHARED_CHAIN, "orders", "cache", 3, 0);
+        when(stores.models().publishedForNewSnapshot(anyString(), anyMap()))
+                .thenReturn(Optional.of(Map.of("orders", new SrsModel(head, ring, discovered, 14))));
+        return new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 3, Set.of("orders"), Set.of("orders"),
+                1, checkpoint, Instant.EPOCH, 2, 2, new SourceResumeOverride("cut", 1, Instant.EPOCH), pending);
+    }
+
+    private static void remoteRestart(boolean admitted, String connector, boolean incompatible, boolean pending) {
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), connector)) {
             var fields = incompatible || connector.equals("mongodb") ? List.of(new SourceField("note", "string"))
                     : List.<SourceField>of();
@@ -279,11 +307,11 @@ class ScopedPipelineCaptureCoordinatorTest {
                     List.of(), null, 0, Map.of(), ConsumerProgressKind.SRS);
             var empty = new SrsConsumerProgress(context, 1, 0, cursor, null);
             f.streamingProgress.set(empty);
-            var live = new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 1, Set.of("orders"), Set.of("orders"),
+            var live = pending ? remotePendingFull(stores, table) : new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 1, Set.of("orders"), Set.of("orders"),
                     0, null, null, 2, 2);
             when(stores.chains().load(SHARED_CHAIN)).thenReturn(Optional.of(live));
             doReturn(-1L).when(f.runtime).initialReadAfter(any(), anyString(), anyString(), any(), anyString(), any());
-            var floors = Map.of("orders", -1L);
+            var floors = Map.of("orders", pending ? 13L : -1L);
             when(consumers.startReadingAfter(context, 1, 0, floors, PIPELINE)).thenAnswer(call -> {
                 f.streamingProgress.set(new SrsConsumerProgress(context, 1, 1, cursor, null, null, floors));
                 return true;
@@ -318,7 +346,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 assertThat(f.opened).hasValue(0);
             } else {
                 run.startCapture("flow", f.snapshot(), f.models());
-                assertThat(run.captureBindings().logged().get("input").snapshotEpoch()).isOne();
+                assertThat(run.captureBindings().logged().get("input").snapshotEpoch()).isEqualTo(pending ? 2 : 1);
                 assertThat(f.streamingProgress.get().ringDoneThrough()).isEqualTo(floors);
             }
             verify(stores.chains(), never()).openEpoch(anyString(), anyLong(), any());
