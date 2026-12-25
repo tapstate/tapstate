@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -80,7 +81,7 @@ public final class ObservedDummyConnector implements TapConnector {
                 stream.streamRead(context, tables, offset, size, new StreamReadConsumer() {
                     @Override
                     public void accept(List<TapEvent> events, Object next) {
-                        if (fixedLeft && !awaitFixedInputConsumer()) return;
+                        if (fixedLeft && !awaitFixedInputRelease(fixedInputRelease(witness))) return;
                         events.forEach(event -> observe("CDC", "", channel, event));
                         downstream.accept(events, next);
                     }
@@ -127,17 +128,23 @@ public final class ObservedDummyConnector implements TapConnector {
         return witness.resolveSibling(witness.getFileName() + ".fixed-input-release");
     }
 
-    private boolean awaitFixedInputConsumer() {
-        Path release = fixedInputRelease(witness);
-        while (!Files.exists(release)) {
-            try {
-                Thread.sleep(10);
-            } catch (InterruptedException stopped) {
-                Thread.currentThread().interrupt();
-                return false;
+    public static boolean awaitFixedInputRelease(Path release) {
+        if (Files.exists(release)) return true;
+        try (var watcher = release.getFileSystem().newWatchService()) {
+            release.getParent().register(watcher, StandardWatchEventKinds.ENTRY_CREATE);
+            // Check again after registration so a concurrent release cannot be missed.
+            while (!Files.exists(release)) {
+                var change = watcher.take();
+                change.pollEvents();
+                if (!change.reset()) throw new IOException("The Dummy witness directory is no longer watched");
             }
+            return true;
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
         }
-        return true;
     }
 
     private void observe(String phase, String table, String call, TapEvent event) {
