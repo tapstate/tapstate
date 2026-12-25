@@ -390,6 +390,50 @@ class ScopedEngineLifecycleActuatorTest {
 
     @Test void aReplacedIntentCannotSubmitTheAllocatedSuccessorAfterJoiningAnOpeningReader() {
         var queue = mock(ClusterRecoveryStore.class);
+        var actor = recoveryWaitingForReader(queue, true);
+
+        assertThatThrownBy(() -> actor.startRecovery("p")).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        verify(ownership).beginExecution(eq(SCOPE), any());
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void aReplacedIntentDuringReaderWaitCannotPublishAFailedCheckpoint() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var actor = recoveryWaitingForReader(queue, true);
+        var state = mock(StateStore.class);
+        var checkpoint = new CheckpointDoc("p", io.tapstate.core.lifecycle.StateJson.of(PipelineState.RUNNING), 1, Instant.EPOCH);
+        when(state.read("p")).thenReturn(Optional.of(checkpoint));
+        var converger = new io.tapstate.runtime.scheduler.PipelineConverger(mock(DesiredStore.class), state,
+                actor, Clock.systemUTC());
+        var recovery = mock(RebuildAdmission.class);
+        when(recovery.durable()).thenReturn(true);
+        when(recovery.orphan("p", checkpoint)).thenReturn(RebuildAdmission.Orphan.REBUILD);
+
+        var result = converger.convergeScoped(pass.intent(), state, actor, recovery, ignored -> {}, () -> true);
+        assertThat(result.status()).isEqualTo(io.tapstate.runtime.scheduler.ConvergeStatus.SUPERSEDED);
+        verify(state, never()).compareAndSwap(anyString(), anyLong(), any(), any());
+        verify(queue, never()).result(any(), any(), anyBoolean(), any(), any());
+        verify(ownership).beginExecution(eq(SCOPE), any());
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void aReaderTimeoutOnTheCurrentIntentStillReportsTheBlockedCaptureOnce() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var actor = recoveryWaitingForReader(queue, false);
+        assertThatThrownBy(() -> actor.startRecovery("p")).isInstanceOfSatisfying(TapstateException.class,
+                failure -> {
+                    assertThat(failure.code()).isEqualTo(LifecycleError.START_BLOCKED);
+                    assertThat(failure.args()).containsEntry("check", "recovery")
+                            .containsEntry("subject", "capture-preparation");
+                });
+        verify(queue).result(pass.intent(), claim(2), false, LifecycleError.START_BLOCKED.code(),
+                new ClusterProperties().getWorkloadClaimTtl());
+        verify(ownership).beginExecution(eq(SCOPE), any());
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    private ScopedEngineLifecycleActuator recoveryWaitingForReader(ClusterRecoveryStore queue, boolean replaced) {
         var capacity = mock(ClusterCapacityStore.class);
         var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
         var original = pass.claim();
@@ -400,15 +444,11 @@ class ScopedEngineLifecycleActuatorTest {
         when(dags.prepareStart(pass, "cache")).thenReturn(withDemand(preparation, demand));
         when(queue.ready(pass.intent(), original, List.of("node"), Optional.of(demand))).thenReturn(true);
         doAnswer(call -> (Runnable) () -> {
-            pass.verifyIntentWith(() -> false);
+            if (replaced) pass.verifyIntentWith(() -> false);
             call.getArgument(4, Runnable.class).run();
+            throw new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-capture"));
         }).when(fixedCapture).prepareRecoveryCaptureStart(eq("p"), any(), any(), anyList(), any());
-        var actor = actuatorWithRecovery(pass, queue, capacity, ignored -> true);
-
-        assertThatThrownBy(() -> actor.startRecovery("p")).isInstanceOfSatisfying(TapstateException.class,
-                failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
-        verify(ownership).beginExecution(eq(SCOPE), any());
-        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+        return actuatorWithRecovery(pass, queue, capacity, ignored -> true);
     }
 
     private void verifyRecoveryWaitsForTheOriginalSources(ScopedEngineLifecycleActuator actor,

@@ -1039,43 +1039,42 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    enum OpeningOutcome { READY, REVOKED, TIMEOUT, REVOKED_AT_TIMEOUT, CLAIM_CHANGED }
+
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void recoveryJoinsTheSavedSourceOpeningOnlyWhileAuthorized(boolean revoked) throws Exception {
+    @org.junit.jupiter.params.provider.EnumSource(OpeningOutcome.class)
+    void recoveryJoinsTheSavedSourceOpeningOnlyWhileAuthorized(OpeningOutcome outcome) throws Exception {
+        boolean revoked = outcome == OpeningOutcome.REVOKED || outcome == OpeningOutcome.REVOKED_AT_TIMEOUT;
+        boolean timeout = outcome == OpeningOutcome.TIMEOUT || outcome == OpeningOutcome.REVOKED_AT_TIMEOUT;
         try (var f = new Fixture(ReadMode.CDC_ONLY); var calls = Executors.newFixedThreadPool(2)) {
             var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
                     .getField(f.coordinator, "maintenance");
             maintenance.shutdownNow();
             assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
             var held = ownedShared(f, false, run -> {}, () -> {});
-            var artifact = f.connectors.resolve("fixture");
-            when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
-            when(f.configuration.issueForSource(eq(BUSINESS), eq(f.source.id()), anyString(), anyString(), any()))
-                    .thenReturn(new CaptureCreationResult.AlreadyIssued(held.preparation()));
-            when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
-            when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
             var opening = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var attaching = new CountDownLatch(1);
             var active = new AtomicBoolean(true);
             var revalidated = new AtomicBoolean();
             var stale = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
-            doAnswer(call -> {
-                opening.countDown();
-                assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
-                return held.tail();
-            }).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
-            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "admitSourceLog",
-                    f.source, SourceCaptureResolution.of(f.source));
+            holdSourceOpening(f, f.source, held, opening, release);
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
             try {
                 assertThat(opening.await(3, TimeUnit.SECONDS)).as("saved Source opened its reader").isTrue();
                 var cached = f.cache.load(held.preparation());
                 when(f.cache.load(held.preparation())).thenAnswer(call -> {
                     attaching.countDown();
+                    if (outcome == OpeningOutcome.CLAIM_CHANGED && revalidated.get()) {
+                        var old = cached.claim();
+                        var changed = new WorkloadClaimFence(old.key(), old.owner(), old.claimGeneration() + 1,
+                                old.executionGeneration(), old.topologyRevision());
+                        return new CaptureCacheState(held.preparation(), changed, cached.chain());
+                    }
                     return cached;
                 });
                 var owner = ownerOf(f, held);
+                if (timeout) when(f.ownership.ttl()).thenReturn(Duration.ofMillis(500));
                 var start = held.run().prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(), () -> {
                     // Force a second maintenance tick between opening and attachment.
                     org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
@@ -1090,9 +1089,19 @@ class ScopedPipelineCaptureCoordinatorTest {
                 assertThat(calls.submit(() -> held.run().isCapturing("flow")).get(3, TimeUnit.SECONDS)).isTrue();
                 assertThat(binding.isDone()).isFalse();
                 if (revoked) active.set(false);
-                release.countDown();
+                if (!timeout) release.countDown();
                 if (revoked) {
                     assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCause(stale);
+                    assertThat(held.run().isCapturing("flow")).isFalse();
+                } else if (outcome == OpeningOutcome.CLAIM_CHANGED) {
+                    assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).cause()
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+                    assertThat(revalidated).isTrue();
+                    assertThat(held.run().isCapturing("flow")).isFalse();
+                } else if (timeout) {
+                    assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCauseInstanceOf(RingNotOpenYet.class);
+                    assertThat(revalidated).isTrue();
                     assertThat(held.run().isCapturing("flow")).isFalse();
                 } else {
                     binding.get(3, TimeUnit.SECONDS);
@@ -1100,6 +1109,10 @@ class ScopedPipelineCaptureCoordinatorTest {
                     assertThat(held.run().captureBindings().original()).isEqualTo(ORIGINAL);
                     assertThat(held.run().captureBindings().logged().get("input").captureId())
                             .isEqualTo(held.preparation().captureId());
+                }
+                if (timeout) {
+                    release.countDown();
+                    awaitOwnerOperations(f);
                 }
                 synchronized (f.coordinator) {
                     org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
@@ -1109,6 +1122,83 @@ class ScopedPipelineCaptureCoordinatorTest {
                 awaitOwnerOperations(f);
                 verify(f.ownership).acquireInitial(any());
                 verify(held.tail(), never()).close();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    private static void holdSourceOpening(Fixture f, SourceResource definition, OwnedShared held,
+            CountDownLatch opening, CountDownLatch release) {
+        var artifact = f.connectors.resolve("fixture");
+        when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+        when(f.configuration.issueForSource(eq(BUSINESS), eq(definition.id()), anyString(), anyString(), any()))
+                .thenReturn(new CaptureCreationResult.AlreadyIssued(held.preparation()));
+        when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+        when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+        doAnswer(call -> {
+            opening.countDown();
+            assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+            return held.tail();
+        }).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "admitSourceLog",
+                definition, SourceCaptureResolution.of(definition));
+    }
+
+    @Test void recoveryKeepsTheFirstReaderFreeWhileWaitingForAnotherSource() throws Exception {
+        try (var f = new Fixture(ReadMode.CDC_ONLY); var calls = Executors.newSingleThreadExecutor()) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var first = ownedShared(f);
+            retainForPeer(f, first, PipelineState.RUNNING);
+            first.run().stopCapture("flow", false);
+            var owner = ownerOf(f, first);
+            assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "opener")).isNotNull();
+
+            var other = new SourceResource("other", null, "fixture", f.source.config(), SourceMode.CDC,
+                    f.source.tables(), new Srs("other", null, null, null, true), null);
+            f.memory.artifacts().create(other);
+            f.definitions.add(other);
+            f.memory.artifacts().save(new PipelineResource("flow", null,
+                    List.of(SourceRef.spec("input", true), SourceRef.spec("other", true)), null, null, null,
+                    new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null));
+            var second = prepareMismatchedTail(f, "other",
+                    SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "other", Map.of()));
+            var opening = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var attaching = new CountDownLatch(1);
+            holdSourceOpening(f, other, second, opening, release);
+            synchronized (f.coordinator) {
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", ownerOf(f, second));
+            }
+            try {
+                assertThat(opening.await(3, TimeUnit.SECONDS)).isTrue();
+                var cached = f.cache.load(second.preparation());
+                when(f.cache.load(second.preparation())).thenAnswer(call -> {
+                    attaching.countDown();
+                    return cached;
+                });
+                var fenced = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+                var start = second.run().prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(),
+                        () -> { throw fenced; });
+                var binding = calls.submit(start);
+                assertThat(attaching.await(3, TimeUnit.SECONDS)).isTrue();
+                synchronized (f.coordinator) {
+                    assertThat(binding.isDone()).isFalse();
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                            .as("the first reader is reserved for this startup").isNull();
+                }
+                release.countDown();
+                assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCause(fenced);
+                synchronized (f.coordinator) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead")).isNotNull();
+                }
+                awaitOwnerOperations(f);
+                verify(first.tail(), never()).close();
             } finally {
                 release.countDown();
             }

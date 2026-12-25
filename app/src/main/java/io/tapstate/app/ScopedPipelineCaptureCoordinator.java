@@ -2103,11 +2103,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || owner.ended.get() || owner.drainingReports()) return prepared;
         var attempt = owner.operationAttempt;
         long deadline = System.nanoTime() + execution.ownership().ttl().toNanos();
-        owner.openingWaiters++;
+        // Waiting for one reader releases the monitor for every reader already retained by this start.
+        var reserved = new HashSet<Owner>();
+        reserved.add(owner);
+        for (var source : session.sources.values()) {
+            if (source.shared && source.owner != null) reserved.add(source.owner);
+        }
+        for (var reader : reserved) reader.openingWaiters++;
         try {
             while (owner.operationAttempt == attempt) {
                 long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) throw new RingNotOpenYet(new CaptureId(original.captureId()));
+                if (remaining <= 0) break;
                 TimeUnit.NANOSECONDS.timedWait(this, remaining);
             }
             requireCurrent.run();
@@ -2123,7 +2129,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             Thread.currentThread().interrupt();
             throw refused();
         } finally {
-            owner.openingWaiters--;
+            for (var reader : reserved) reader.openingWaiters--;
         }
     }
 
