@@ -30,7 +30,7 @@ class MongoSrsLogStoreDiagnosticsIT {
     @Test
     void damagedBoundsRetainTheCompleteDiagnosticContract() {
         withStoreCollection((store, collection) -> {
-            collection.insertOne(new Document("_id", MongoSrsLogStore.boundsId(RING))
+            collection.insertOne(new Document("_id", MongoSrsLogBounds.headId(RING))
                     .append("largestSequence", "invalid"));
             assertUnreadable(() -> store.bounds(RING), "bounds");
         });

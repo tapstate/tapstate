@@ -55,7 +55,7 @@ class MongoCachePipelineRebuildsIT {
             var shared = preparedSharedFull(f);
             var floors = new java.util.TreeMap<String, Long>();
             for (String table : java.util.Set.of("orders", "quiet")) floors.put(table,
-                    SystemCollections.SRS_LOG_BOUNDS.on(f.cache).find(new Document("_id", MongoSrsLogStore.boundsId(shared.ring(table))))
+                    SystemCollections.SRS_LOG_BOUNDS.on(f.cache).find(MongoSrsLogBounds.headKey(shared.ring(table)))
                             .first().getLong("largestSequence"));
             var inspection = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
             assertThat(inspection.originalChain().servingTables()).isEmpty();
@@ -185,7 +185,8 @@ class MongoCachePipelineRebuildsIT {
             switch (damage) {
                 case "model" -> SystemCollections.SRS_MODELS.on(f.cache).deleteOne(new Document("_id", MongoSrsModelStore.key(old)));
                 case "context" -> SystemCollections.SRS_MODEL_CONTEXTS.on(f.cache).deleteOne(new Document("_id", MongoSrsModelContexts.contextId(old)));
-                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.cache).deleteOne(new Document("_id", MongoSrsLogStore.boundsId(shared.ring("quiet"))));
+                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.cache).deleteMany(
+                        new Document("_id", new Document("$in", MongoSrsLogBounds.ids(List.of(shared.ring("quiet"))))));
                 case "partial-new-epoch" -> shared.models.publish(new SrsModel(new SrsModelKey(shared.chain, "orders", f.business.cacheIncarnation(), 2, 0),
                         shared.ring("orders"), table("orders", false), 1), shared.capture);
                 case "capture-identity" -> f.claims().updateOne(new Document("_id", MongoWorkloadClaimStore.id(shared.capture.key())),

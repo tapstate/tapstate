@@ -55,8 +55,9 @@ final class MongoSrsAppendFences {
         SystemCollections.SRS_LOG_BOUNDS.on(database).updateMany(session, filter, new Document("$unset", new Document(FIELD, "")));
     }
 
+    /** Only heads carry the fence: tails have a distinct prefix, so installing or revoking it never writes what trim writes. */
     private static Document ringPrefix(String chain) {
-        return new Document("_id", Pattern.compile("^" + Pattern.quote(MongoSrsLogStore.boundsId("srs." + chain + "."))));
+        return new Document("_id", Pattern.compile("^" + Pattern.quote(MongoSrsLogBounds.headId("srs." + chain + "."))));
     }
 
     static boolean validStamp(Object value) {

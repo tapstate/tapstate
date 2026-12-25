@@ -647,13 +647,15 @@ class IndependentCdcRecoveryIT {
                     var key = high.get("_id", Document.class);
                     String ring = key.getString("ring"); long through = number(key, "seq");
                     var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database);
-                    var original = bounds.find(new Document("_id", "srs-log-bounds:" + ring)).first();
-                    assertThat(original).isNotNull();
-                    assertThat(number(original, "largestSequence")).isGreaterThanOrEqualTo(through);
-                    assertThat(number(original, "trimmedThrough")).isLessThan(through);
+                    var head = bounds.find(new Document("_id", "srs-log-bounds:" + ring)).first();
+                    var tail = bounds.find(new Document("_id", "srs-log-tail:" + ring)).first();
+                    assertThat(head).isNotNull();
+                    assertThat(tail).isNotNull();
+                    assertThat(number(head, "largestSequence")).isGreaterThanOrEqualTo(through);
+                    assertThat(number(tail, "trimmedThrough")).isLessThan(through);
                     try (var session = reader.startSession()) {
                         session.withTransaction(() -> {
-                            assertThat(bounds.updateOne(session, new Document("_id", original.get("_id")),
+                            assertThat(bounds.updateOne(session, new Document("_id", tail.get("_id")),
                                     new Document("$set", new Document("trimmedThrough", through))).getModifiedCount()).isEqualTo(1);
                             assertThat(log.deleteMany(session, new Document("_id.ring", ring)
                                     .append("_id.seq", new Document("$lte", through))).getDeletedCount()).isPositive();

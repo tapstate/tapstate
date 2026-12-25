@@ -225,7 +225,7 @@ final class RelationalNestWindow {
         var reads = new HashMap<String, Long>();
         var confirmations = new HashMap<String, Long>();
         for (var row : SRS_LOG_BOUNDS.on(cache).find().projection(new Document("largestSequence", 1))) {
-            if (!(row.get("_id") instanceof String id)) continue;
+            if (!(row.get("_id") instanceof String id) || !id.startsWith("srs-log-bounds:")) continue;
             String table = id.substring(id.lastIndexOf('.') + 1);
             if (tables.contains(table)) heads.put(table, seq(row, "largestSequence"));
         }

@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -212,9 +213,14 @@ class SrsReaderWindowCostIT {
         Cost verify(long first, boolean cold) {
             var profile = cache.getCollection("system.profile").find(new Document("ts", new Document("$gte", since)))
                     .into(new ArrayList<>());
+            // A ring's bounds are a head and a tail document, read by id alone or together.
+            var ids = Set.of("srs-log-bounds:" + ring, "srs-log-tail:" + ring);
             var bounds = profile.stream().filter(row -> BOUNDS.equals(command(row).getString("find")))
-                    .filter(row -> ("srs-log-bounds:" + ring).equals(filterId(row))).toList();
-            assertThat(bounds).allSatisfy(row -> assertThat(examined(row)).isLessThanOrEqualTo(1));
+                    .filter(row -> ids.contains(filterId(row)) || filterId(row) instanceof Document filter
+                            && filter.get("$in") instanceof List<?> selected && Set.copyOf(selected).equals(ids)).toList();
+            // A point read of the head or the tail examines one document; only the paired $in read may examine two.
+            assertThat(bounds).allSatisfy(row -> assertThat(examined(row))
+                    .isLessThanOrEqualTo(filterId(row) instanceof Document ? 2 : 1));
             var standalone = bounds.stream().filter(row -> transaction(row) == null).count();
             var allRanges = profile.stream().filter(row -> EVENTS.equals(command(row).getString("find")))
                     .filter(row -> filterId(row) instanceof Document filter

@@ -266,7 +266,8 @@ class MongoSrsModelStoreIT {
                 assertThat(updateOrder.getFirst()).isEqualTo("update:workload_claims");
                 assertThat(updateOrder.get(1)).isEqualTo("update:srs_chains");
                 assertThat(pointwise.get("srs_chains:" + new Document("_id", CHAIN).toJson())).isOne();
-                assertThat(pointwise.get("srs_log_bounds:" + new Document("_id", MongoSrsLogStore.boundsId(RING)).toJson())).isOne();
+                assertThat(pointwise.get("srs_log_bounds:" + MongoSrsLogBounds.headKey(RING).toJson())).isOne();
+                assertThat(pointwise.get("srs_log_bounds:" + MongoSrsLogBounds.tailKey(RING).toJson())).isOne();
                 long held = TimeUnit.NANOSECONDS.toMillis(committedAt.get() - claimAt.get());
                 System.out.printf("RETENTION_FACTS consumers=6 contexts=10 closed=9 pinned=6 deleted=%d delay_ms=%d commands=%d elapsed_ms=%d claim_hold_ms=%d ledger=%s%n",
                         deleted, delayMillis, commands.size(), elapsed, held, commands);
@@ -342,7 +343,7 @@ class MongoSrsModelStoreIT {
                     assertThat(SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).updateOne(new Document("_id", id),
                             new Document("$set", new Document("publishedVersion", -1L))).getMatchedCount()).isOne();
                 }
-                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("trimmedThrough", "invalid")));
+                case "bounds" -> SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.tailKey(RING), new Document("$set", new Document("trimmedThrough", "invalid")));
                 case "owner" -> SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("ownerNodeId", "other")));
                 case "expiry" -> SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("leaseUntil", new java.util.Date(0))));
                 case "retired" -> SystemCollections.CACHE_IDENTITY.on(f.database()).updateOne(new Document(), new Document("$set", new Document("businessPhase", "RETIRED")));
@@ -640,7 +641,7 @@ class MongoSrsModelStoreIT {
         withBusiness(f -> {
             f.models().publish(model(0, table("id", null)), f.fence());
             modelLog(f).storeAll(RING, 1, List.of(event(0, 7, f.fence()), event(0, 7, f.fence())));
-            var boundary = SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().first();
+            var boundary = SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().into(new ArrayList<>());
             var paused = new CountDownLatch(1); var proceed = new CountDownLatch(1); var once = new AtomicBoolean();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent event) {
@@ -663,7 +664,7 @@ class MongoSrsModelStoreIT {
                 assertThatThrownBy(() -> result.get(15, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class)
                         .satisfies(error -> businessFenced(error.getCause()));
                 assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isEqualTo(2);
-                assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().first()).isEqualTo(boundary);
+                assertThat(SystemCollections.SRS_LOG_BOUNDS.on(f.database()).find().into(new ArrayList<>())).isEqualTo(boundary);
             }
         });
     }
@@ -1574,7 +1575,10 @@ class MongoSrsModelStoreIT {
             var rings = java.util.Set.of(RING, customerRing);
             assertThat(log.publishedBounds(CHAIN, rings)).hasValue(Map.of(RING, log.bounds(RING), customerRing, log.bounds(customerRing)));
             assertThat(log.publishedBounds(CHAIN, java.util.Set.of(RING, customerRing.toUpperCase(java.util.Locale.ROOT)))).isEmpty();
-            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(new Document("_id", MongoSrsLogStore.boundsId(customerRing)));
+            var tail = SystemCollections.SRS_LOG_BOUNDS.on(f.database()).findOneAndDelete(MongoSrsLogBounds.tailKey(customerRing));
+            assertThat(log.publishedBounds(CHAIN, rings)).isEmpty();
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).insertOne(tail);
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).deleteOne(MongoSrsLogBounds.headKey(customerRing));
             assertThat(log.publishedBounds(CHAIN, rings)).isEmpty();
         });
     }
@@ -1665,7 +1669,7 @@ class MongoSrsModelStoreIT {
     void corruptBoundsAndLostBusinessContextNeverYieldSnapshotCandidates() {
         withBusiness(f -> {
             f.models().publish(model(0, table("id", null)), f.fence());
-            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(new Document(), new Document("$set", new Document("largestSequence", 0)));
+            SystemCollections.SRS_LOG_BOUNDS.on(f.database()).updateOne(MongoSrsLogBounds.headKey(RING), new Document("$set", new Document("largestSequence", 0)));
             assertThatThrownBy(() -> f.models().publishedForNewSnapshot(CHAIN, Map.of("orders", RING))).satisfies(MongoSrsModelStoreIT::unreadable);
             SystemCollections.CACHE_IDENTITY.on(f.database()).updateOne(new Document(), new Document("$set", new Document("cacheIncarnation", "new-incarnation")));
             assertThatThrownBy(() -> f.models().publishedForNewSnapshot(CHAIN, Map.of("orders", RING))).satisfies(MongoSrsModelStoreIT::businessFenced);
