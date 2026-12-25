@@ -156,7 +156,7 @@ class ColdClusterRecoveryIT {
     }
 
     static void assertTakeover(Path directory, Path release) throws Exception {
-        byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        byte[] connector = E2eConnectorJar.forColdRecovery(directory);
         Path source = Files.createDirectories(directory.resolve("source"));
         Path target = Files.createDirectories(directory.resolve("target"));
         Path stoppedTarget = Files.createDirectories(directory.resolve("stopped-target"));
@@ -169,6 +169,12 @@ class ColdClusterRecoveryIT {
         var snapshot = InitialRead.create(directory, reads, "pending_snapshot", "snapshot_and_cdc");
         var cdcOnly = InitialRead.create(directory, reads, "pending_cdc", "cdc_only");
         var stoppedBeforeScan = InitialRead.create(directory, reads, "stopped_before_scan", "cdc_only");
+        // A saved Source can start its own shared log even when the Pipeline reads directly.
+        // Keep those callbacks blocked too, but separate their markers and Direct read ledgers.
+        Files.writeString(holds.resolve("witness-pipeline"), snapshot.id());
+        Files.writeString(cdcHolds.resolve("witness-pipeline"), cdcOnly.id());
+        for (var direct : List.of(cdcOnly, stoppedBeforeScan))
+            Files.writeString(direct.reads().resolve("witness-pipeline"), direct.id());
         var input = EndpointAddress.uri(source.toString());
         var output = EndpointAddress.uri(target.toString());
 
@@ -242,9 +248,12 @@ class ColdClusterRecoveryIT {
                             () -> "profile = " + profile.find().first());
                 }
                 snapshot.start(control, files, Map.of("hold", holds.toString()));
-                Await.until("the combined source to ask for its initial position", WAIT,
+                Await.until("the snapshot pipeline to ask for its initial position", WAIT,
                         () -> held(holds, "held-offset-", originals), () -> "state = " + control.state(snapshot.id()));
-                assertThat(chainFor(cache, snapshot.id())).containsEntry("checkpoint", null);
+                var snapshotExecution = control.executionGenerationOf(snapshot.id()).orElseThrow();
+                var membership = new Document("pipelineId", snapshot.id()).append("sourceId", snapshot.sourceId())
+                        .append("commandFence.executionGeneration", snapshotExecution).append("detached", false);
+                assertThat(chainFor(cache, membership)).containsEntry("checkpoint", null);
                 assertThat(control.membersCarryingPartOf(snapshot.id())).isEmpty();
                 Files.delete(snapshotOffsetHold);
                 cdcOnly.start(control, files, Map.of("hold", cdcHolds.toString()));
@@ -274,7 +283,8 @@ class ColdClusterRecoveryIT {
                                 () -> "state = " + control.state(pipeline) + ", failure = " + control.failure(pipeline));
                     }
                 }
-                assertThat(chainFor(cache, snapshot.id()).get("checkpoint", Document.class))
+                assertThat(initialReads.get(snapshot)).isEqualTo(snapshotExecution);
+                assertThat(chainFor(cache, membership).get("checkpoint", Document.class))
                         .containsEntry("sequence", SourceOrder.SNAPSHOT_SEQ);
                 assertThat(held(holds, "held-read-orders-", originals)).isTrue();
                 assertThat(held(cdcHolds, "held-offset-", originals)).isTrue();
@@ -408,9 +418,9 @@ class ColdClusterRecoveryIT {
                 .anyMatch(node -> Files.exists(directory.resolve(prefix + cluster.processCarrying(node).pid())));
     }
 
-    private static Document chainFor(MongoDatabase cache, String pipeline) {
-        var consumer = SystemCollections.SRS_CONSUMERS.on(cache).find(new Document("pipelineId", pipeline)).first();
-        assertThat(consumer).as("capture consumer for %s", pipeline).isNotNull();
+    private static Document chainFor(MongoDatabase cache, Document membership) {
+        var consumer = SystemCollections.SRS_CONSUMERS.on(cache).find(membership).first();
+        assertThat(consumer).as("capture consumer for %s", membership).isNotNull();
         return SystemCollections.SRS_CHAINS.on(cache)
                 .find(new Document("_id", consumer.get("_id", Document.class).getString("chain"))).first();
     }
@@ -462,6 +472,7 @@ class ColdClusterRecoveryIT {
                     Files.createDirectory(directory.resolve(id + "-target")), Files.createDirectory(reads.resolve(id)));
         }
 
+        String sourceId() { return id + "_src"; }
         EndpointAddress sourceAddress() { return EndpointAddress.uri(source.toString()); }
         EndpointAddress targetAddress() { return EndpointAddress.uri(target.toString()); }
 
@@ -472,7 +483,7 @@ class ColdClusterRecoveryIT {
             var discovery = new LinkedHashMap<String, Object>(config);
             discovery.put("uri", source.toString());
             files.seed(sourceAddress(), "orders", SeedRows.generated(3));
-            String from = id + "_src";
+            String from = sourceId();
             String to = id + "_tgt";
             var pipeline = Workspaces.pipelineYaml(id, from, to, "orders", 2)
                     .replace("read_mode: snapshot_and_cdc", "read_mode: " + mode + ", start_from: latest");
