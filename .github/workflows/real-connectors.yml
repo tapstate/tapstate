@@ -469,14 +469,43 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source-sha }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.connector-jars.outputs.artifact-prefix }}connector-input-identity
-          path: ${{ runner.temp }}/connector-input-identity
+      - name: Require a published connector plan
+        if: >-
+          needs.connector-plan.result != 'success' ||
+          (inputs.artifact-lane != '' && needs.connector-plan.outputs.artifact-prefix == '')
+        env:
+          PLAN_RESULT: ${{ needs.connector-plan.result }}
+        run: |
+          echo "::error::Connector shard plan unavailable (connector-plan: $PLAN_RESULT)."
+          exit 1
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
           path: ${{ runner.temp }}
+      - name: Report blocked connector witnesses
+        if: >-
+          needs.connector-jars.result != 'success' ||
+          (inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '')
+        env:
+          JARS_RESULT: ${{ needs.connector-jars.result }}
+        run: |
+          reason="Connector input identity unavailable (connector-jars: $JARS_RESULT)."
+          echo "::error::$reason"
+          {
+            printf '## Blocked connector witnesses\n%s\n' "$reason"
+            jq -er --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
+              if .source_sha != $source or (.nightly_lane // "") != $lane or .connector_input_mode != $mode
+              then error("Connector shard plan does not match the tested source, lane and input mode")
+              else .expected[] |
+                "- Not covered: " + .module + "/" + ([.class, .example, .method] | map(select(. != null)) | join("#"))
+              end
+            ' "$RUNNER_TEMP/connector-shards.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.connector-jars.outputs.artifact-prefix }}connector-input-identity
+          path: ${{ runner.temp }}/connector-input-identity
       - name: Inventory the run's connector artifacts
         id: connector-inventory
         if: inputs.artifact-lane != ''
