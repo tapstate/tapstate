@@ -606,9 +606,17 @@ class TransportTest(DeliveryFixture):
                             {'Authorization': secret}, io.BytesIO(secret.encode()))
                   for status in (403, 503)]
         errors[-1].close = Mock(side_effect=OSError(secret))
-        depth = sys.getrecursionlimit() + 10
-        nested = b'{"code":0,"message":' + b'[' * depth + b'"fixture-secret"' + b']' * depth + b'}'
+        nested = b'{"code":0,"message":' + b'[' * 1000 + b'"fixture-secret"' + b']' * 1000 + b'}'
         self.assertLess(len(nested), notifier.MAX_WEBHOOK_REPLY_BYTES)
+
+        def decode_reply(raw):
+            # JSON decoder nesting limits differ between Python runtimes.
+            if raw == nested:
+                raise RecursionError('JSON nesting limit reached')
+            return json.loads(raw)
+
+        decoder = Mock(wraps=json)
+        decoder.loads.side_effect = decode_reply
         nested_ok = self.wire_reply(200, nested)
         nested_error = self.wire_reply(429, nested)
         refusal = HTTPError('https://example.test/webhook', 429, secret, nested_error.headers, nested_error)
@@ -617,7 +625,8 @@ class TransportTest(DeliveryFixture):
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / 'job-summary.md'
             output = io.StringIO()
-            with patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+            with patch.object(notifier, 'json', decoder), \
+                    patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
                     patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
                     patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
                                  records.setdefault(key, (value, source))), \
