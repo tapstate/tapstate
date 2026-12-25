@@ -28,7 +28,7 @@ class BuilderConversationIT {
     }
 
     @Test void lostResponsesAndConcurrentChangesDoNotReplayProvidersOrWrites() throws Exception {
-        try (var fixture = new BuilderIntegrationFixture(); var http = HttpClient.newHttpClient()) {
+        try (var fixture = new BuilderIntegrationFixture(true); var http = HttpClient.newHttpClient()) {
             var author = fixture.control();
             var device = new ControlPlane(fixture.server().baseUrl());
             device.login("e2e", "e2e-password");
@@ -36,6 +36,9 @@ class BuilderConversationIT {
             var first = post(author, COLLECTION, create, 201);
             String path = COLLECTION + "/" + first.get("id");
             assertThat(post(device, COLLECTION, create, 201).get("id")).isEqualTo(first.get("id"));
+            var measurements = fixture.server().builderMeasurements();
+            measurements.verifyRead(device.sourceRequest("GET", COLLECTION, null, null, 200),
+                    "pipeline_bindings", "conversations");
             var sibling = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
                     "title", "Second conversation"), 201);
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
@@ -138,7 +141,42 @@ class BuilderConversationIT {
             retryAndStop(fixture, device, other);
             verifyWindowAndReplay(fixture, device);
             verifyRejectionRace(fixture, device, http);
+            verifyContestedDeletionAndPageBudget(fixture, device);
         }
+    }
+
+    private static void verifyContestedDeletionAndPageBudget(BuilderIntegrationFixture fixture, ControlPlane device)
+            throws Exception {
+        var author = fixture.control();
+        var provider = fixture.provider();
+        int before = provider.calls();
+        for (int index = 0; index < 21; index++) {
+            post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        }
+        var page = device.sourceRequest("GET", COLLECTION + "?limit=20", null, null, 200);
+        assertThat((List<?>)object(JsonReader.parse(page.body())).get("items")).hasSize(20);
+        fixture.server().builderMeasurements().verifyRead(page, "pipeline_bindings", "conversations");
+        var head = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String path = COLLECTION + "/" + head.get("id");
+        provider.holdNext();
+        try {
+            var submitted = post(author, path + "/turns", submit(head, "Prepare the order model."), 202);
+            assertThat(provider.awaitEntered(Duration.ofSeconds(12))).isTrue();
+            var actual = get(device, path);
+            device.sourceRequest("DELETE", path, null, tag(head), 412);
+            var removed = device.sourceRequest("DELETE", path, null, tag(actual), 204);
+            var measurements = fixture.server().builderMeasurements();
+            assertThat(measurements.commands(removed)).containsEntry("ai_conversations.find", 1L)
+                    .containsEntry("ai_parts.insert", 1L).containsEntry("ai_attempts.update", 1L);
+            var replay = author.sourceRequest("DELETE", path, null, tag(actual), 204);
+            assertThat(measurements.commands(replay)).containsEntry("ai_conversations.find", 1L)
+                    .doesNotContainKeys("ai_conversations.update", "ai_parts.insert", "ai_attempts.update");
+            author.sourceRequest("GET", attempt(path, submitted), null, null, 404);
+        } finally {
+            provider.release();
+        }
+        assertThat(provider.calls()).isEqualTo(before + 1);
+        author.sourceRequest("GET", path, null, null, 404);
     }
 
     private static void verifyRejectionRace(BuilderIntegrationFixture fixture, ControlPlane device, HttpClient http)
@@ -180,7 +218,7 @@ class BuilderConversationIT {
         }
     }
 
-    private static void verifyWindowAndReplay(BuilderIntegrationFixture fixture, ControlPlane device) {
+    private static void verifyWindowAndReplay(BuilderIntegrationFixture fixture, ControlPlane device) throws Exception {
         var author = fixture.control();
         var provider = fixture.provider();
         var head = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
@@ -210,6 +248,11 @@ class BuilderConversationIT {
         var transcript = get(device, path + "/messages");
         assertThat((List<?>)transcript.get("items")).hasSize(7);
         assertThat(get(author, path + "/messages")).isEqualTo(transcript);
+        for (int limit : List.of(1, 20)) {
+            fixture.server().builderMeasurements().verifyRead(
+                    device.sourceRequest("GET", path + "/messages?limit=" + limit, null, null, 200),
+                    "pipeline_bindings", "conversations", "turns", "attempts", "parts");
+        }
         provider.modelWindow(10241);
         var refused = post(device, path + "/turns", submit(get(device, path), "Over budget."), 202);
         var stream = author.sourceRequest("GET", attempt(path, refused) + "/events", null, null, 200);

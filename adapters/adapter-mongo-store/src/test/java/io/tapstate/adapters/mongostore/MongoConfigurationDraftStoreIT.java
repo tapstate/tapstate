@@ -317,6 +317,11 @@ class MongoConfigurationDraftStoreIT {
 
     private static void withObservedFault(MongoDatabase database, String command, int times, Document fault,
             BiConsumer<MongoConfigurationDraftStore, List<BsonDocument>> scenario) {
+        withObservedFault(database, command, times, fault, false, scenario);
+    }
+
+    private static void withObservedFault(MongoDatabase database, String command, int times, Document fault,
+            boolean conversations, BiConsumer<MongoConfigurationDraftStore, List<BsonDocument>> scenario) {
         var ciphers = SourceConfigCipherProvider.fixed(cipher(database));
         List<BsonDocument> commands = new CopyOnWriteArrayList<>();
         var witness = new CommandListener() {
@@ -330,6 +335,10 @@ class MongoConfigurationDraftStoreIT {
                 .addCommandListener(witness).build())) {
             var target = observed.getDatabase(database.getName());
             var store = new MongoConfigurationDraftStore(observed, target, ciphers, new MongoConfigurationArtifactStore(observed, target, ciphers));
+            if (conversations) {
+                var users = new MongoFirstAdminStore(observed, target, new MongoStorageBindingStore(observed, target, ciphers));
+                store.attach(new MongoAiConversationStore(observed, target, ciphers, "cluster-a", users, store));
+            }
             var admin = observed.getDatabase("admin");
             admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", times))
                     .append("data", fault.append("failCommands", List.of(command)).append("appName", appName)));
@@ -906,6 +915,36 @@ class MongoConfigurationDraftStoreIT {
             assertThat(SystemCollections.AI_CONVERSATIONS.on(database).countDocuments()).isOne();
             store.maintain(now + 91_000_000L, ignored -> { throw new AssertionError(); });
             assertThat(SystemCollections.AI_CONVERSATIONS.on(database).countDocuments()).isZero();
+        });
+    }
+
+    @Test
+    void lostCommitAcknowledgementRetriesTheSameTransactionWithoutAdmittingAnotherQuestion() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var scope = new AiConversationStore.Scope("local", "owner", "orders");
+            domain.drafts().conversations().orElseThrow().create(scope, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("c", "create", 1, 1, "private-title"));
+                return true;
+            });
+            withObservedFault(database, "commitTransaction", 1, ambiguousCommitFault(true), true, (drafts, commands) -> {
+                var history = drafts.conversations().orElseThrow();
+                var admissions = new java.util.concurrent.atomic.AtomicInteger();
+                history.write(scope, () -> {}, tx -> {
+                    admissions.incrementAndGet();
+                    tx.append("c", new AiConversationStore.Turn("t", 1, "key", "question"));
+                    tx.save("c", new AiConversationStore.Attempt("t", "1", 100, "queued"));
+                    return true;
+                });
+                assertThat(admissions).hasValue(1);
+                var commits = commands.stream().filter(c -> c.containsKey("commitTransaction")).toList();
+                assertThat(commits).hasSize(2);
+                assertThat(commits.getLast().get("txnNumber")).isEqualTo(commits.getFirst().get("txnNumber"));
+                assertThat(commits.getLast().get("lsid")).isEqualTo(commits.getFirst().get("lsid"));
+                var turns = history.read(scope, tx -> tx.turns("c", 2, 20));
+                assertThat(turns).containsExactly(new AiConversationStore.Turn("t", 1, "key", "question"));
+                assertThat(SystemCollections.AI_ATTEMPTS.on(database).countDocuments()).isOne();
+            });
         });
     }
 

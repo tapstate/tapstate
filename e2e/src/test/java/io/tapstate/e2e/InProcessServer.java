@@ -65,6 +65,10 @@ final class InProcessServer implements ServerHandle {
         this.ownsStagingDirectory = ownsStagingDirectory;
     }
 
+    BuilderCommandMeasurements builderMeasurements() {
+        return context.getBean(BuilderCommandMeasurements.class);
+    }
+
     private Object nativeBusiness() throws ReflectiveOperationException {
         Class<?> rootType = Class.forName("io.tapstate.app.StorageRoot");
         var root = context.getBean(rootType);

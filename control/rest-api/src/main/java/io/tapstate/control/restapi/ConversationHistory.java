@@ -72,14 +72,13 @@ final class ConversationHistory {
 
     void delete(String id, long expected) {
         access.write(db -> {
-            if (db.deleted(id)) return null;
-            Header h = access.header(db, id);
+            Header h = db.deletionTarget(id).orElseThrow(ConversationState::missing);
+            if (h.data() == null) return null;
             version(h, expected);
             Head state = access.head(h);
             var active = state.generation();
             if (active.active()) {
-                ConversationTurns.terminate(access, db, h, state, "cancelled", null);
-                h = access.header(db, id);
+                h = ConversationTurns.terminate(access, db, h, state, "cancelled", null);
             }
             db.delete(h);
             return null;

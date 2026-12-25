@@ -50,7 +50,7 @@ class BuilderCloudConversationIT {
             Map<String, Object> originalDraft;
             Map<String, Object> firstMessages;
             Map<String, Object> siblingMessages;
-            try (var server = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(), provider);
+            try (var server = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(BuilderCommandMeasurements.SOURCE), provider);
                     var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
                             new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null,
                                     java.time.Duration.ofSeconds(5)), storage.clusterId());
@@ -106,6 +106,9 @@ class BuilderCloudConversationIT {
                 assertThat(cursor).isNotBlank();
                 var secondPage = conversationGet(device, collection + "?limit=1&cursor=" + cursor);
                 assertThat((java.util.List<?>) secondPage.get("items")).hasSize(1);
+                runtime.builderMeasurements(server).verifyRead(
+                        device.sourceRequest("GET", firstPath + "/messages", null, null, 200),
+                        "pipeline_bindings", "conversations", "turns", "attempts", "parts");
                 runtime.userId("other-cloud-author");
                 var stranger = cloudDevice(runtime, server);
                 assertThat((java.util.List<?>) conversationGet(stranger, collection).get("items")).isEmpty();

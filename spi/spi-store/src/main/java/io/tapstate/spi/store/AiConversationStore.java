@@ -28,7 +28,8 @@ public interface AiConversationStore {
         List<Header> list(long beforeActivity, String beforeId, int limit);
         Optional<Header> header(String id);
         Optional<Header> created(String key);
-        boolean deleted(String id);
+        /** Same scope as header, including tombstones with no private payload for idempotent deletion. */
+        Optional<Header> deletionTarget(String id);
         Optional<Turn> submitted(String conversation, String key);
         Optional<Turn> turn(String conversation, String id);
         List<Turn> turns(String conversation, long before, int limit);

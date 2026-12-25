@@ -308,12 +308,14 @@ final class MongoAiConversationStore implements AiConversationStore {
         @Override public Optional<Header> header(String id) {
             return one(AI_CONVERSATIONS, filter().append(ID, id).append(DELETED, false)).map(this::head);
         }
-        @Override public boolean deleted(String id) {
-            return one(AI_CONVERSATIONS, filter().append(ID, id).append(DELETED, true)).isPresent();
+        private Header includingTombstone(Document d) {
+            return d.getBoolean(DELETED) ? new Header(d.getString(ID), d.getString(CREATE_KEY), 0, 0, null) : head(d);
+        }
+        @Override public Optional<Header> deletionTarget(String id) {
+            return one(AI_CONVERSATIONS, filter().append(ID, id)).map(this::includingTombstone);
         }
         @Override public Optional<Header> created(String key) {
-            return one(AI_CONVERSATIONS, filter().append(CREATE_KEY, key)).map(d ->
-                    d.getBoolean(DELETED) ? new Header(d.getString(ID), key, 0, 0, null) : head(d));
+            return one(AI_CONVERSATIONS, filter().append(CREATE_KEY, key)).map(this::includingTombstone);
         }
         @Override public void create(Header h) {
             table(AI_CONVERSATIONS).insertOne(session, headRow(h).append(ID, h.id()));

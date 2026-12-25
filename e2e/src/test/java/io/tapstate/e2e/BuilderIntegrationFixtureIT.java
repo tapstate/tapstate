@@ -21,7 +21,7 @@ class BuilderIntegrationFixtureIT {
     }
 
     @Test void realSourceModelReviewKeepsPreviewSeparateFromExplicitBusinessActions() throws Exception {
-        try (var fixture = new BuilderIntegrationFixture()) {
+        try (var fixture = new BuilderIntegrationFixture(true)) {
             assertReadOnlyModelDesign(fixture);
             explicitBusinessActions(fixture);
         }

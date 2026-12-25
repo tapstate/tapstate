@@ -212,6 +212,10 @@ final class AtlasRuntime implements AutoCloseable {
         return requireInProcess(server).stopPublishingObservationsAndAwaitWorkers();
     }
 
+    BuilderCommandMeasurements builderMeasurements(ServerHandle server) {
+        return requireInProcess(server).builderMeasurements();
+    }
+
     private InProcessServer requireInProcess(ServerHandle server) {
         var local = inProcessServers.get(server);
         if (local == null) throw new IllegalArgumentException("an owned in-process server is required");

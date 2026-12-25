@@ -30,6 +30,10 @@ final class BuilderIntegrationFixture implements AutoCloseable {
     private Map<String, Object> installation;
 
     BuilderIntegrationFixture() throws Exception {
+        this(false);
+    }
+
+    BuilderIntegrationFixture(boolean measure) throws Exception {
         try {
             mysql = new MySQLContainer<>(DockerImageName.parse("mysql:8.0"))
                     .withDatabaseName("builder_fixture").withUsername("builder").withPassword(MYSQL_PASSWORD);
@@ -44,8 +48,10 @@ final class BuilderIntegrationFixture implements AutoCloseable {
                             java.time.Duration.ofSeconds(5)), storage.clusterId());
             targetUri = SharedMongo.replicaSetUrl("builder_target_" + UUID.randomUUID().toString().replace("-", ""));
             provider = new BuilderFixtureProvider(call -> candidateView(call > 0));
-            server = InProcessServer.startPrepared(storage, List.of("--server.address=127.0.0.1",
-                    "--tapstate.browser-auth.allow-insecure-loopback=true"), provider);
+            var arguments = new java.util.ArrayList<>(List.of("--server.address=127.0.0.1",
+                    "--tapstate.browser-auth.allow-insecure-loopback=true"));
+            if (measure) arguments.add(BuilderCommandMeasurements.SOURCE);
+            server = InProcessServer.startPrepared(storage, arguments, provider);
             control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             try (var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
@@ -92,7 +98,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
     }
 
     ControlPlane control() { return control; }
-    ServerHandle server() { return server; }
+    InProcessServer server() { return server; }
     BuilderFixtureProvider provider() { return provider; }
     Map<String, Object> original() { return original; }
     String targetUri() { return targetUri; }
