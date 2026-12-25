@@ -218,7 +218,9 @@ class SrsReaderWindowCostIT {
             var bounds = profile.stream().filter(row -> BOUNDS.equals(command(row).getString("find")))
                     .filter(row -> ids.contains(filterId(row)) || filterId(row) instanceof Document filter
                             && filter.get("$in") instanceof List<?> selected && Set.copyOf(selected).equals(ids)).toList();
-            assertThat(bounds).allSatisfy(row -> assertThat(examined(row)).isLessThanOrEqualTo(2));
+            // A point read of the head or the tail examines one document; only the paired $in read may examine two.
+            assertThat(bounds).allSatisfy(row -> assertThat(examined(row))
+                    .isLessThanOrEqualTo(filterId(row) instanceof Document ? 2 : 1));
             var standalone = bounds.stream().filter(row -> transaction(row) == null).count();
             var allRanges = profile.stream().filter(row -> EVENTS.equals(command(row).getString("find")))
                     .filter(row -> filterId(row) instanceof Document filter
