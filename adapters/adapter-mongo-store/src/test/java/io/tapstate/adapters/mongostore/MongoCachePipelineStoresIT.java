@@ -12,6 +12,7 @@ import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandFailedEvent;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -548,14 +549,7 @@ class MongoCachePipelineStoresIT {
             assertThat(result).isInstanceOf(CasOutcome.Applied.class);
             var committed = ((CasOutcome.Applied) result).next();
             var expected = new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure.code(), "running", AT);
-            var view = (io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) state;
-            assertThat(view.terminalFor(committed)).isEqualTo(expected);
-            var replay = f.domain().pipelineStates(SCOPE);
-            var restored = ((StateStore.MetricReader) replay).readForMetrics("orders").orElseThrow().state();
-            assertThat(restored).isEqualTo(committed).isNotSameAs(committed);
-            assertThat(view.terminalFor(restored)).isNull();
-            assertThat(((io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) replay).terminalFor(restored)).isEqualTo(expected);
-            assertThat(f.domain().pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE)).contains(expected);
+            verifyTerminalSnapshots(f.domain(), state, committed, expected);
             var claimRows = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database());
             var filter = new Document("_id", MongoWorkloadClaimStore.id(KEY));
             var before = claimRows.find(filter).first();
@@ -594,6 +588,18 @@ class MongoCachePipelineStoresIT {
         });
         withFixture(f -> verifyAdmissionAcrossSubmission(f.domain(), f.domain().workloadClaims(BUSINESS), f.fence()));
         withFixture(f -> verifyUnconfirmedStartAcrossTransfer(f.domain(), f.domain().workloadClaims(BUSINESS), f.fence()));
+    }
+
+    private static void verifyTerminalSnapshots(MongoCacheDomain domain, StateStore state, CheckpointDoc committed,
+            MongoCacheDomain.PipelineTerminalAnalytics expected) {
+        var view = (io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) state;
+        assertThat(view.terminalFor(committed)).isEqualTo(expected);
+        var replay = domain.pipelineStates(SCOPE);
+        var restored = ((StateStore.MetricReader) replay).readForMetrics("orders").orElseThrow().state();
+        assertThat(restored).isEqualTo(committed).isNotSameAs(committed);
+        assertThat(view.terminalFor(restored)).isNull();
+        assertThat(((io.tapstate.spi.store.PipelineRunAttempt.TerminalSource) replay).terminalFor(restored)).isEqualTo(expected);
+        assertThat(domain.pipelineTerminalAnalytics(SCOPE, state.read("orders").orElseThrow(), ACTIVE)).contains(expected);
     }
 
     private static void verifyAdmissionAcrossSubmission(MongoCacheDomain domain,

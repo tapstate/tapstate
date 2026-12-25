@@ -27,6 +27,7 @@ import java.util.TreeSet;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.Optional;
@@ -132,10 +133,10 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
     private final PipelineRunAttempt runAttempt;
     private final MongoPipelineRunAttempt.Observations observedStarts;
     private record TerminalSnapshot(CheckpointDoc checkpoint, Supplier<PipelineRunAttempt.Terminal> read) {}
-    private volatile TerminalSnapshot observedTerminal;
+    private final AtomicReference<TerminalSnapshot> observedTerminal = new AtomicReference<>();
 
     @Override public PipelineRunAttempt.Terminal terminalFor(CheckpointDoc checkpoint) {
-        var captured = observedTerminal;
+        var captured = observedTerminal.get();
         // Only the exact object returned by this operation can consume its snapshot.
         return captured != null && captured.checkpoint() == checkpoint ? captured.read().get() : null;
     }
@@ -202,9 +203,9 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             var reading = MongoResumeWindow.checkpoint(access, row);
             var checkpoint = reading.state();
             String state = checkpoint.stateJson();
-            observedTerminal = StateJson.of(PipelineState.FAILED).equals(state) || StateJson.of(PipelineState.COMPLETED).equals(state)
+            observedTerminal.set(StateJson.of(PipelineState.FAILED).equals(state) || StateJson.of(PipelineState.COMPLETED).equals(state)
                     ? new TerminalSnapshot(checkpoint, () -> MongoCachePipelineAccess.terminalAnalytics(row, claim, checkpoint))
-                    : null;
+                    : null);
             return reading;
         }));
     }
@@ -341,11 +342,14 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
                     Instant.ofEpochMilli(touchTime.toEpochMilli()), failed ? previous : null));
             return new Transition(applied, admitted, values.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class));
         });
-        observedTerminal = result.terminal() != null && result.outcome() instanceof CasOutcome.Applied applied
-                ? new TerminalSnapshot(applied.next(),
-                        () -> MongoPipelineRunAttempt.terminalEvidence(runAttempt, failure == null ? null : failure.code(), result.terminal()))
-                : null;
+        observedTerminal.set(committedTerminal(result.outcome(), result.terminal(), failure));
         return trackTransition(result.outcome(), result.admitted(), failed || completed);
+    }
+
+    private TerminalSnapshot committedTerminal(CasOutcome outcome, Document terminal, ObservationFailure failure) {
+        if (terminal == null || !(outcome instanceof CasOutcome.Applied applied)) return null;
+        String errorCode = failure == null ? null : failure.code();
+        return new TerminalSnapshot(applied.next(), () -> MongoPipelineRunAttempt.terminalEvidence(runAttempt, errorCode, terminal));
     }
 
     private void recordFailure(Document current, Document values, long epoch, ObservationFailure failure) {

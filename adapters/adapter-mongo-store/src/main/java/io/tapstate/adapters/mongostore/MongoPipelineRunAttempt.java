@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
 
 final class MongoPipelineRunAttempt {
     private static final String ATTEMPT_ID = "attemptId";
+    private static final String INTENT_REVISION = "intentRevision";
     static final String FIELD = "runAnalytics";
     static final String TERMINAL_FIELD = "terminalRunAnalytics";
     private static final Pattern CATEGORY = Pattern.compile("[a-z0-9_-]{1,32}");
@@ -89,14 +90,14 @@ final class MongoPipelineRunAttempt {
 
     static Document mapping(PipelineRunAttempt attempt, long generation, long revision) {
         return new Document(FIELD, document(attempt)).append("stateGeneration", generation)
-                .append("intentRevision", revision);
+                .append(INTENT_REVISION, revision);
     }
 
     static Document mappingFor(Document mapping, PipelineIntentSnapshot intent) {
         if (mapping == null || intent == null || intent.deleted()
                 || !(mapping.get(FIELD) instanceof Document analytics)
                 || !Long.valueOf(intent.scope().stateGeneration()).equals(analytics.get("stateGeneration"))
-                || !Long.valueOf(intent.intentRevision()).equals(analytics.get("intentRevision"))) return null;
+                || !Long.valueOf(intent.intentRevision()).equals(analytics.get(INTENT_REVISION))) return null;
         return analytics;
     }
 
@@ -136,7 +137,7 @@ final class MongoPipelineRunAttempt {
     private static boolean published(Object handoff, long revision) {
         return handoff == null || handoff instanceof Document row
                 && ConnectorRunBindings.Phase.PUBLISHED.name().equals(row.get("phase"))
-                && Long.valueOf(revision).equals(row.get("intentRevision"));
+                && Long.valueOf(revision).equals(row.get(INTENT_REVISION));
     }
 
     /** Optional telemetry must never make the operational record unreadable. */

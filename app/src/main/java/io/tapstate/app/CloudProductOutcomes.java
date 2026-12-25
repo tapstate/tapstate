@@ -13,6 +13,7 @@ import io.tapstate.core.common.ProductErrorModule;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -157,8 +158,8 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     static PipelineRunAttempt.Dimensions plannedTaskDimensions(PipelineResource pipeline,
-            Collection<io.tapstate.core.model.SourceResource> selected) {
-        return PipelineRunAttempt.Dimensions.sources(selected.stream().map(source -> source.connector()), pipelineType(pipeline));
+            Collection<SourceResource> selected) {
+        return PipelineRunAttempt.Dimensions.sources(selected.stream().map(SourceResource::connector), pipelineType(pipeline));
     }
 
     static Map<String, Object> taskFailureDimensions(String code) {
