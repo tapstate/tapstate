@@ -97,7 +97,8 @@ public class Bootstrap {
     static SpringApplication serviceApplication(String opImage) {
         SpringApplication app = new SpringApplication(Bootstrap.class);
         if ("true".equals(opImage)) {
-            app.addListeners(new ImageHealthPort(Path.of("/run/tapstate"), Path.of("/proc/self/stat")));
+            String stateDirectory = System.getenv().getOrDefault("TAPSTATE_RUNTIME_STATE_DIR", "/run/tapstate");
+            app.addListeners(new ImageHealthPort(Path.of(stateDirectory), Path.of("/proc/self/stat")));
         }
         return app;
     }

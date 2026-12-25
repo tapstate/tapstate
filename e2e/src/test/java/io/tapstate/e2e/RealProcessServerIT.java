@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.jar.JarFile;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -42,13 +43,27 @@ class RealProcessServerIT {
 
     @Test
     void imageHealthFollowsTheMainListenerAcrossAPortChange() throws Exception {
-        var smoke = new ProcessBuilder("bash", "../deploy/docker/image-health-smoke.sh",
-                "--jar", RealProcessServer.bootJar().toString()).inheritIO().start();
-        if (!smoke.waitFor(30, TimeUnit.MINUTES)) {
-            smoke.destroyForcibly();
-            throw new AssertionError("OP image liveness before and after restart timed out");
+        String owner = "junit-" + ProcessHandle.current().pid() + "-" + UUID.randomUUID();
+        var smokeBuilder = new ProcessBuilder("bash", "../deploy/docker/image-health-smoke.sh",
+                "--jar", RealProcessServer.bootJar().toString()).inheritIO();
+        smokeBuilder.environment().put("TAPSTATE_HEALTH_SMOKE_OWNER", owner);
+        var smoke = smokeBuilder.start();
+        try {
+            if (!smoke.waitFor(30, TimeUnit.MINUTES)) {
+                smoke.destroy();
+                if (!smoke.waitFor(30, TimeUnit.SECONDS)) smoke.destroyForcibly();
+                throw new AssertionError("OP image liveness before and after restart timed out");
+            }
+            assertThat(smoke.exitValue()).as("OP image liveness before and after restart").isZero();
+        } catch (InterruptedException interrupted) {
+            smoke.destroy();
+            if (!smoke.waitFor(30, TimeUnit.SECONDS)) smoke.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        } finally {
+            new ProcessBuilder("bash", "../deploy/docker/image-health-smoke.sh", "--cleanup-owner", owner)
+                    .inheritIO().start().waitFor(30, TimeUnit.SECONDS);
         }
-        assertThat(smoke.exitValue()).as("OP image liveness before and after restart").isZero();
     }
 
     @Test

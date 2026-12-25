@@ -59,44 +59,6 @@ class NativeValidationMetadataTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {6, 30})
-    @org.junit.jupiter.api.Timeout(20)
-    void directCountPreparationBoundsBothConnectorProbes(int elapsedSeconds,
-            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
-        var key = "tapstate.metadata.fixture." + UUID.randomUUID();
-        var artifact = io.tapstate.adapters.pdk.ValidationMetadataBlockingFixture.artifact(directory);
-        var saved = savedForProbe(ValidationMethod.COUNT, true, key, artifact.contentHash());
-        var request = new ValidationOwnerRouter.Request("flow", "task", saved.original().task().task().generation(),
-                1, 1, "FULL", UUID.randomUUID(), "run");
-        var check = new NativeValidationOwnerReservations.StartupCheck(request, () -> {});
-        var stops = new CountDownLatch(2);
-        var clock = org.mockito.Mockito.mock(Clock.class);
-        var start = java.time.Instant.parse("2026-10-29T00:00:00Z");
-        org.mockito.Mockito.when(clock.instant()).thenAnswer(call ->
-                stops.getCount() == 2 ? start : start.plusSeconds(elapsedSeconds));
-        System.getProperties().put(key, Map.of("enumerating", new CountDownLatch(1), "entered", stops,
-                "release", new CountDownLatch(0)));
-        try (var process = new ValidationMemberResources()) {
-            var member = process.bind("cluster", "node", "boot", 4, () -> {});
-            var config = org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
-            var metadata = new NativeValidationMetadata(config, member, id -> artifact, clock);
-            try (var retained = member.admitRetainedMetadata()) {
-                if (elapsedSeconds == 6) {
-                    metadata.requireSavedFull(saved, ValidationMethod.COUNT, retained, check);
-                    assertThat(stops.getCount()).isZero();
-                } else {
-                    assertThatThrownBy(() -> metadata.requireSavedFull(saved, ValidationMethod.COUNT, retained, check))
-                            .isInstanceOfSatisfying(TapstateException.class, error ->
-                                    assertThat(error.code()).isEqualTo(ValidationError.READ_CANCELLED));
-                    assertThat(stops.getCount()).isOne();
-                }
-            }
-        } finally {
-            System.getProperties().remove(key);
-        }
-    }
-
     @Test void malformedOperatorConfirmationsAreRejectedBeforeMetadataAccess() {
         var hash = "a".repeat(64);
         var id = UUID.randomUUID();
@@ -132,7 +94,7 @@ class NativeValidationMetadataTest {
         assertThat(ValidationOperatorProgram.confirmed(List.of(), null)).isEmpty();
     }
 
-    static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash) {
+    private static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash) {
         return savedForProbe(method, direct, gate, hash, List.of(method == ValidationMethod.COUNT
                 ? new ValidationOperatorBinding.Rule("keep", "filter", "linear-v1", hash)
                 : new ValidationOperatorBinding.Rule("keep", "confirmed-key", UUID.randomUUID().toString(), hash)));

@@ -26,7 +26,6 @@ import static io.tapstate.app.ValidationOwnerRouter.*;
 final class NativeValidationOwnerReservations implements ValidationOwnerRouter.Local, AutoCloseable {
     private static final System.Logger LOG = System.getLogger(NativeValidationOwnerReservations.class.getName());
     private static final String CONTEXT = "tapstate.validation-owner-reservations";
-    private static final String PIPELINE = "pipeline";
     private static final int MAX_PIPELINES = 64, MAX_OPERATIONS = 128;
     private static final long HANDOFF_NANOS = Duration.ofSeconds(30).toNanos();
     private static final ValidationLocalBudget.Amount CONTROL_ENVELOPE=new ValidationLocalBudget.Amount(64L*1024,1,0,0);
@@ -183,214 +182,139 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private final class ReserveAttempt {
         private final Request request;
         private final ManualStart start;
-        private final boolean manualRows;
-        private final boolean manualCount;
-        private Owner borrowed;
-        private long borrowedGeneration;
         private Pipeline local;private Reservation operation;private Handoff handoff;
         private ReserveAttempt(Request request, ManualStart start){
             this.request=request;this.start=start;
-            manualCount = start == ManualStart.COUNT && request.mode().equals("FULL");
-            manualRows = start == ManualStart.DIRECT_FULL;
         }
         private Result prepare(){
-            boolean prepared = false;
             try {
-                var result = prepareLocked();
-                prepared = true;
-                return result;
-            } catch (TapstateException refusal) {
-                if (operation == null) throw refusal;
-                if (refusal.code() == ValidationError.VALUE_LIMIT_EXCEEDED) logRefusal(refusal);
-                operation.reason = refusal.code().code();
-                if (operation.claimUncertain) { operation.unknown = true; return new Result(Outcome.UNKNOWN, null, operation.reason); }
-                return new Result(refusal.code() == ValidationError.VALUE_LIMIT_EXCEEDED ? Outcome.CAPACITY : Outcome.REJECTED, null, operation.reason);
-            } finally {
-                if (!prepared && operation != null) operation.cancelled.set(true);
-            }
-        }
-
-        private void logRefusal(TapstateException refusal) {
-            var state = resources.snapshot();
-            var raw = refusal.args().get("limit");
-            var limit=raw instanceof String text&&text.matches("[A-Za-z0-9.-]{1,128}")?text:"unspecified";
-            LOG.log(System.Logger.Level.WARNING,io.tapstate.core.common.JsonWriter.write(Map.ofEntries(
-                    Map.entry("event","validation-owner-admission-refused"),Map.entry("code",refusal.code().code()),Map.entry("limit",limit),
-                    Map.entry(PIPELINE,request.pipeline()),Map.entry("task",request.task()),Map.entry("command",request.command().toString()),
-                    Map.entry("metadataFrames",state.metadataFrames()),Map.entry("reservedBytes",state.processReserved().bytes()),
-                    Map.entry("reservedWorkers",state.processReserved().workers()),Map.entry("reservedConnections",state.processReserved().connections()),
-                    Map.entry("reservedReads",state.processReserved().reads()),Map.entry("processors",state.processors()),Map.entry("processorCapacity",state.processorCapacity()))));
-        }
-
-        private Result prepareLocked() {
-            var replacementGeneration = discardStaleLifetime(local, manualCount);
-            reap(local);
-            for (var previous : local.operations.values()) {
-                if (sameBlock(previous.request, request) && previous.blocked.contains(request.command()))
-                    return new Result(Outcome.REJECTED, null, ValidationError.EXECUTION_CANCELLED.code());
-            }
-            var key = new Operation(request.task(), request.taskGeneration(), request.mode(), request.command());
-            operation = local.operations.get(key);
-            if (operation != null) {
-                if (!operation.request.equals(request)) return new Result(Outcome.REJECTED, null, ValidationError.INVALID_CONTRACT.code());
-                return operation.reply();
-            }
-            if (local.operations.size() == maxOperations) reapSupersededHandoffs(local);
-            if (local.operations.size() == maxOperations) {
-                handoff = compactPredecessor(local, request);
-                if (handoff == null) return Result.capacity();
-            }
-            register(key);
-            return admit(replacementGeneration);
-        }
-
-        private Result admit(UUID replacementGeneration) {
-            admitMetadata();
-            var task = task(request);
-            Runnable checkActive = NativeValidationOwnerReservations.this::requireActive;
-            // Manual counts defer opening the task store until the final revision check.
-            var definitions = manualCount ? null : configuration.validationTasks(checkActive);
-            boolean loaded = manualCount || manualRows
-                    ? loadBoundDeclarations(task, checkActive) : loadDeclarations(task, definitions);
-            if (!loaded) return operation.reject();
-            var saved = operation.declarations.original().task();
-            if (!eligible(saved)) return operation.reject();
-            reserveEnvelope(saved);
-            var selectedOwner = claimOwner(saved, replacementGeneration);
-            if (selectedOwner == null) return operation.redirect();
-            if (!attachOwner(selectedOwner)) return operation.reject();
-            reconcileHistory(saved, selectedOwner.owner());
-            return bind(task, manualCount ? configuration.validationTasks(checkActive) : definitions, selectedOwner.owner());
-        }
-
-        private void register(Operation key) {
-            operation = new Reservation(local, request);
-            if (handoff != null) {
-                operation.previous = handoff.receipt();
-                operation.blocked = handoff.blocked();
-            }
-            synchronized (local.operations) {
-                if (handoff != null) local.operations.remove(handoff.key(), handoff.displaced());
-                local.operations.put(key, operation);
-            }
-            operation.preparing = true;
-        }
-
-        private void admitMetadata() {
-            // The coordinator read the exact task revision. The retained input read below still verifies the method.
-            int frames;
-            if (manualCount) frames = 1;
-            else if (manualRows) frames = 2;
-            else frames = retainedFrames(request);
-            if (frames == 2 && local.owner != null && !local.owner.retired.get() && local.owner.lease.authorized()) {
-                var current = local.owner;
-                if (current.quotaMetadata != null && current.quotaGeneration == current.countingGeneration) {
-                    operation.quotaMetadata = current.quotaMetadata.retainIfAlive();
-                    if (operation.quotaMetadata != null) {
-                        borrowed = current;
-                        borrowedGeneration = current.countingGeneration;
-                        frames = 1;
+                boolean manualCount = start == ManualStart.COUNT && request.mode().equals("FULL");
+                boolean manualRows = start == ManualStart.DIRECT_FULL;
+                var replacementGeneration = discardStaleLifetime(local, manualCount);
+                reap(local);
+                for(var previous:local.operations.values())if(sameBlock(previous.request,request)&&previous.blocked.contains(request.command()))
+                    return new Result(Outcome.REJECTED,null,ValidationError.EXECUTION_CANCELLED.code());
+                var key = new Operation(request.task(), request.taskGeneration(), request.mode(), request.command());
+                operation = local.operations.get(key);
+                if (operation != null) {
+                    if (!operation.request.equals(request)) return new Result(Outcome.REJECTED, null, ValidationError.INVALID_CONTRACT.code());
+                    return operation.reply();
+                }
+                if (local.operations.size() == maxOperations) reapSupersededHandoffs(local);
+                if (local.operations.size() == maxOperations) {
+                    handoff=compactPredecessor(local,request);if(handoff==null)return Result.capacity();
+                }
+                operation = new Reservation(local, request);
+                if (handoff != null) {
+                    operation.previous = handoff.receipt();
+                    operation.blocked = handoff.blocked();
+                }
+                synchronized (local.operations) {
+                    if (handoff != null) local.operations.remove(handoff.key(), handoff.displaced());
+                    local.operations.put(key, operation);
+                }
+                operation.preparing = true;
+                // The coordinator read the exact task revision. The retained input read below still verifies the method.
+                int frames = manualCount ? 1 : manualRows ? 2 : retainedFrames(request);
+                Owner borrowed=null;long borrowedGeneration=0;
+                if(frames==2&&local.owner!=null&&!local.owner.retired.get()&&local.owner.lease.authorized()){
+                    var current=local.owner;
+                    if(current.quotaMetadata!=null&&current.quotaGeneration==current.countingGeneration){
+                        operation.quotaMetadata=current.quotaMetadata.retainIfAlive();
+                        if(operation.quotaMetadata!=null){borrowed=current;borrowedGeneration=current.countingGeneration;frames=1;}
                     }
                 }
+                var metadata = resources.admitRetainedMetadataAfterControls(frames,
+                        Math.max(1, HANDOFF_NANOS - (handoffClock.getAsLong() - operation.created)),
+                        NativeValidationOwnerReservations.this::requireActive, operation.cancelled::get, !manualRows);
+                operation.metadata = metadata.getFirst();
+                if(metadata.size()==2)operation.quotaMetadata=metadata.getLast();
+                var task = task(request);
+                Runnable active = NativeValidationOwnerReservations.this::requireActive;
+                var definitions = manualCount ? null : configuration.validationTasks(active);
+                if (manualCount || manualRows) {
+                    var inputs = configuration.boundValidationInputs(task, request.configurationRevision(), active);
+                    if (inputs.isEmpty()) return operation.reject();
+                    var boundInputs = inputs.orElseThrow();
+                    operation.declarations = ValidationSavedDeclarations.inspect(boundInputs.inputs(), boundInputs.defaultSourceId());
+                } else {
+                    var inputs = definitions.inputs(task, request.configurationRevision());
+                    if (inputs.isEmpty()) return operation.reject();
+                    operation.declarations = ValidationSavedDeclarations.inspect(inputs.orElseThrow(),
+                            configuration.bindings().load().orElseThrow(() -> unauthorized(request.pipeline())).defaultSourceId());
+                }
+                var saved = operation.declarations.original().task();
+                if(request.mode().equals("FULL")&&saved.comparison().hasOperatorBindings()&&!configuration.operatorValidationWritesEnabled())
+                    throw new TapstateException(ValidationError.FULL_WRITE_DISABLED,Map.of("pipeline",request.pipeline()),null);
+                operation.spec = new ValidationRunSpec(saved.comparison(), ValidationMode.valueOf(request.mode()),
+                        request.mode().equals("FULL") ? saved.settings().full().method() : ValidationMethod.FULL_COLUMN);
+                if(needsQuota(operation.spec)!=(operation.quotaMetadata!=null))return operation.reject();
+                if (manualRows && (operation.spec.mode() != ValidationMode.FULL
+                        || operation.spec.method() != ValidationMethod.FULL_COLUMN || operation.spec.task().hasOperatorBindings()))
+                    return operation.reject();
+                var selected = saved.mode(operation.spec.mode());
+                if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return operation.reject();
+                if (selected.nextStartSequence() != request.startSequence()) return operation.reject();
+                operation.startup = startup.inspect(operation.declarations, operation.spec, operation.metadata, new StartupCheck(request, () -> {
+                    requireActive();
+                    if (operation.cancelled.get()) throw new NativeValidationCancellation(node.get().owner().nodeId());
+                }));
+                operation.dataEnvelope=envelope(saved,operation.spec);
+                operation.unbound = resources.reserve(operation.startup.controlOnly()?CONTROL_ENVELOPE:operation.dataEnvelope, operation.startup.controlOnly()?0:1);
+                operation.claimUncertain = true;
+                if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))
+                    throw unauthorized(local.pipeline);
+                boolean operatorFull = start == ManualStart.OPERATOR_FULL && operation.spec.mode() == ValidationMode.FULL
+                        && operation.spec.method() == ValidationMethod.FULL_COLUMN && saved.comparison().hasOperatorBindings();
+                // A shared owner claim does not grant direct-row startup, control or report semantics.
+                operation.directFull = manualRows;
+                operation.manualOperator = operatorFull;
+                var selectedOwner = ensureOwner(local, manualCount, manualRows || operatorFull ? start : ManualStart.NONE);
+                operation.claimUncertain = false;
+                if (selectedOwner == null) return operation.redirect();
+                var owner = selectedOwner.owner();
+                operation.owner = owner; owner.lease.require();
+                if (manualCount && owner.countAccess == null) owner.countAccess = local.access.forManualCount(owner.lease.owner());
+                operation.access = manualCount ? owner.countAccess : local.access;
+                if(borrowed!=null&&(borrowed!=owner||borrowedGeneration!=owner.countingGeneration))return operation.reject();
+                if(operation.quotaMetadata!=null){owner.quotaMetadata=operation.quotaMetadata;owner.quotaGeneration=owner.countingGeneration;}
+                if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
+                    throw invalid("owner.obsoletePermissions");
+                if ((!manualCount || needsQuota(operation.spec))
+                        && !(manualRows && local.access.settledManualHistory(node.get(), saved, operation.spec))
+                        && !(operatorFull && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
+                    NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
+                            known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
+                }
+                var current = (manualCount ? configuration.validationTasks(active) : definitions).read(request.pipeline(), request.task()).orElse(null);
+                if (current == null || !current.task().equals(task) || current.revision() != request.configurationRevision() || current.closed()
+                        || current.mode(operation.spec.mode()).nextStartSequence() != request.startSequence()) return operation.reject();
+                if (current.mode(operation.spec.mode()).permission() != null && current.mode(operation.spec.mode()).permission().phase() != ValidationTaskStore.Phase.CLOSED)
+                    return operation.busy();
+                if (operation.cancelled.get()) return operation.reject();
+                var identity = new ValidationRunIdentity(owner.lease.owner(), request.task(), request.run(), operation.spec.mode(), operation.spec.fingerprint(),
+                        operation.spec.task().mappingRevision(), operation.spec.task().comparisonRulesVersion());
+                operation.bound = operation.unbound.bind(identity, owner.lease::require);
+                operation.requireReserved(); return operation.reply();
+            } catch (TapstateException refusal) {
+                if (operation == null) throw refusal;
+                if(refusal.code()==ValidationError.VALUE_LIMIT_EXCEEDED){
+                    var state=resources.snapshot();var raw=refusal.args().get("limit");
+                    var limit=raw instanceof String text&&text.matches("[A-Za-z0-9.-]{1,128}")?text:"unspecified";
+                    LOG.log(System.Logger.Level.WARNING,io.tapstate.core.common.JsonWriter.write(Map.ofEntries(
+                            Map.entry("event","validation-owner-admission-refused"),Map.entry("code",refusal.code().code()),Map.entry("limit",limit),
+                            Map.entry("pipeline",request.pipeline()),Map.entry("task",request.task()),Map.entry("command",request.command().toString()),
+                            Map.entry("metadataFrames",state.metadataFrames()),Map.entry("reservedBytes",state.processReserved().bytes()),
+                            Map.entry("reservedWorkers",state.processReserved().workers()),Map.entry("reservedConnections",state.processReserved().connections()),
+                            Map.entry("reservedReads",state.processReserved().reads()),Map.entry("processors",state.processors()),Map.entry("processorCapacity",state.processorCapacity()))));
+                }
+                operation.reason = refusal.code().code(); operation.cancelled.set(true);
+                if (operation.claimUncertain) { operation.unknown = true; return new Result(Outcome.UNKNOWN, null, operation.reason); }
+                return new Result(refusal.code() == ValidationError.VALUE_LIMIT_EXCEEDED ? Outcome.CAPACITY : Outcome.REJECTED, null, operation.reason);
+            } catch (RuntimeException | Error defect) {
+                if (operation != null) operation.cancelled.set(true); throw defect;
             }
-            var metadata = resources.admitRetainedMetadataAfterControls(frames,
-                    Math.max(1, HANDOFF_NANOS - (handoffClock.getAsLong() - operation.created)),
-                    NativeValidationOwnerReservations.this::requireActive, operation.cancelled::get, !manualRows);
-            operation.metadata = metadata.getFirst();
-            if (metadata.size() == 2) operation.quotaMetadata = metadata.getLast();
         }
-
-        private boolean loadBoundDeclarations(ValidationReportAdmission.Task task, Runnable checkActive) {
-            var inputs = configuration.boundValidationInputs(task, request.configurationRevision(), checkActive);
-            if (inputs.isEmpty()) return false;
-            var boundInputs = inputs.orElseThrow();
-            operation.declarations = ValidationSavedDeclarations.inspect(boundInputs.inputs(), boundInputs.defaultSourceId());
-            return true;
-        }
-
-        private boolean loadDeclarations(ValidationReportAdmission.Task task, ValidationTaskStore definitions) {
-            var inputs = definitions.inputs(task, request.configurationRevision());
-            if (inputs.isEmpty()) return false;
-            operation.declarations = ValidationSavedDeclarations.inspect(inputs.orElseThrow(),
-                    configuration.bindings().load().orElseThrow(() -> unauthorized(request.pipeline())).defaultSourceId());
-            return true;
-        }
-
-        private boolean eligible(ValidationTaskStore.Snapshot saved) {
-            if(request.mode().equals("FULL")&&saved.comparison().hasOperatorBindings()&&!configuration.operatorValidationWritesEnabled())
-                throw new TapstateException(ValidationError.FULL_WRITE_DISABLED,Map.of(PIPELINE,request.pipeline()),null);
-            operation.spec = new ValidationRunSpec(saved.comparison(), ValidationMode.valueOf(request.mode()),
-                    request.mode().equals("FULL") ? saved.settings().full().method() : ValidationMethod.FULL_COLUMN);
-            if (needsQuota(operation.spec) != (operation.quotaMetadata != null)) return false;
-            if (manualRows && (operation.spec.mode() != ValidationMode.FULL
-                    || operation.spec.method() != ValidationMethod.FULL_COLUMN || operation.spec.task().hasOperatorBindings()))
-                return false;
-            var selected = saved.mode(operation.spec.mode());
-            if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return false;
-            return selected.nextStartSequence() == request.startSequence();
-        }
-
-        private void reserveEnvelope(ValidationTaskStore.Snapshot saved) {
-            operation.startup = startup.inspect(operation.declarations, operation.spec, operation.metadata, new StartupCheck(request, () -> {
-                requireActive();
-                if (operation.cancelled.get()) throw new NativeValidationCancellation(node.get().owner().nodeId());
-            }));
-            operation.dataEnvelope = envelope(saved, operation.spec);
-            boolean controlOnly = operation.startup.controlOnly();
-            operation.unbound = resources.reserve(controlOnly ? CONTROL_ENVELOPE : operation.dataEnvelope, controlOnly ? 0 : 1);
-        }
-
-        private SelectedOwner claimOwner(ValidationTaskStore.Snapshot saved, UUID replacementGeneration) {
-            operation.claimUncertain = true;
-            if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))
-                throw unauthorized(local.pipeline);
-            boolean operatorFull = start == ManualStart.OPERATOR_FULL && operation.spec.mode() == ValidationMode.FULL
-                    && operation.spec.method() == ValidationMethod.FULL_COLUMN && saved.comparison().hasOperatorBindings();
-            // A shared owner claim does not grant direct-row startup, control or report semantics.
-            operation.directFull = manualRows;
-            operation.manualOperator = operatorFull;
-            var selectedOwner = ensureOwner(local, manualCount, manualRows || operatorFull ? start : ManualStart.NONE);
-            operation.claimUncertain = false;
-            return selectedOwner;
-        }
-
-        private boolean attachOwner(SelectedOwner selectedOwner) {
-            var owner = selectedOwner.owner();
-            operation.owner = owner; owner.lease.require();
-            if (manualCount && owner.countAccess == null) owner.countAccess = local.access.forManualCount(owner.lease.owner());
-            operation.access = manualCount ? owner.countAccess : local.access;
-            if (borrowed != null && (borrowed != owner || borrowedGeneration != owner.countingGeneration)) return false;
-            if (operation.quotaMetadata != null) {
-                owner.quotaMetadata = operation.quotaMetadata;
-                owner.quotaGeneration = owner.countingGeneration;
-            }
-            if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
-                throw invalid("owner.obsoletePermissions");
-            return true;
-        }
-
-        private void reconcileHistory(ValidationTaskStore.Snapshot saved, Owner owner) {
-            if ((!manualCount || needsQuota(operation.spec))
-                    && !(manualRows && local.access.settledManualHistory(node.get(), saved, operation.spec))
-                    && !(operation.manualOperator && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
-                NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
-                        known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
-            }
-        }
-
-        private Result bind(ValidationReportAdmission.Task task, ValidationTaskStore definitions, Owner owner) {
-            var current = definitions.read(request.pipeline(), request.task()).orElse(null);
-            if (current == null || !current.task().equals(task) || current.revision() != request.configurationRevision() || current.closed()
-                    || current.mode(operation.spec.mode()).nextStartSequence() != request.startSequence()) return operation.reject();
-            if (current.mode(operation.spec.mode()).permission() != null && current.mode(operation.spec.mode()).permission().phase() != ValidationTaskStore.Phase.CLOSED)
-                return operation.busy();
-            if (operation.cancelled.get()) return operation.reject();
-            var identity = new ValidationRunIdentity(owner.lease.owner(), request.task(), request.run(), operation.spec.mode(), operation.spec.fingerprint(),
-                    operation.spec.task().mappingRevision(), operation.spec.task().comparisonRulesVersion());
-            operation.bound = operation.unbound.bind(identity, owner.lease::require);
-            operation.requireReserved(); return operation.reply();
-        }
-
         private void cleanup(){
             try {
                 if (operation != null) {
@@ -455,37 +379,30 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if (local.hasReplaced(key, request)) return Optional.empty();
                 throw unauthorized(local.pipeline);
             }
-            var original = local.operations.get(key);
-            if (original == null) return previousReceipt(local, request, expected);
-            return pendingOriginal(original, request, expected, stop);
+            var original=local.operations.get(key);
+            if(original==null){
+                for(var candidate:local.operations.values()){
+                    var previous=candidate.previous;
+                    if(previous!=null&&previous.request().equals(request)&&previous.start().run().owner().equals(expected))return Optional.of(previous.status());
+                }
+                return Optional.empty();
+            }
+            if(original==null||!original.request.equals(request)||original.bound==null||original.owner==null
+                    ||!original.bound.budget().identity().owner().equals(expected))return Optional.empty();
+            // This is an immutable local receipt, not authority to resume or control a retired run.
+            if(original.completed&&original.terminal!=null)return Optional.of(new Pending(original.terminal==ValidationRunState.STOPPED,
+                    original.bound.fullyReleased(),original.terminal,original.terminalAdmitted,original.reason,original.stopReason));
+            synchronized(original){
+                if(!original.preparing&&!original.unknown&&!original.claimUncertain&&!original.activated&&original.cancelled.get()
+                        &&original.metadata==null&&original.bound.fullyReleased())return Optional.of(new Pending(true,true));
+            }
+            original.requireOwner();if(stop&&!original.cancelIfUnused()||!stop&&original.isActivated())return Optional.empty();
+            return Optional.of(new Pending(original.cancelled.get(),original.cancelled.get()&&original.bound.fullyReleased()));
         } finally {
             if (locked) local.lock.unlock();
             unpin(local);
         }
     }
-
-    private Optional<Pending> previousReceipt(Pipeline local, Request request, ValidationOwner expected) {
-        for (var candidate : local.operations.values()) {
-            var previous = candidate.previous;
-            if (previous != null && previous.request().equals(request) && previous.start().run().owner().equals(expected))
-                return Optional.of(previous.status());
-        }
-        return Optional.empty();
-    }
-
-    private Optional<Pending> pendingOriginal(Reservation original, Request request, ValidationOwner expected, boolean stop) {
-        if (!original.request.equals(request) || original.bound == null || original.owner == null
-                || !original.bound.budget().identity().owner().equals(expected)) return Optional.empty();
-        // This is an immutable local receipt, not authority to resume or control a retired run.
-        if (original.completed && original.terminal != null)
-            return Optional.of(new Pending(original.terminal == ValidationRunState.STOPPED, original.bound.fullyReleased(),
-                    original.terminal, original.terminalAdmitted, original.reason, original.stopReason));
-        if (original.cancelledAndDrained()) return Optional.of(new Pending(true, true));
-        original.requireOwner();
-        if (stop ? !original.cancelIfUnused() : original.isActivated()) return Optional.empty();
-        return Optional.of(new Pending(original.cancelled.get(), original.cancelled.get() && original.bound.fullyReleased()));
-    }
-
     Reservation take(ValidationReportAdmission.Start start) {
         requireActive(); var local = pipeline(start.task().pipelineId());
         if (!local.lock.tryLock()) { unpin(local); throw unauthorized(local.pipeline); }
@@ -924,10 +841,6 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             requireActive(); if (owner == null || owner.retired.get()) throw invalid("owner.reservationClosed");
             owner.lease.require();
         }
-        private synchronized boolean cancelledAndDrained() {
-            return !preparing && !unknown && !claimUncertain && !activated
-                    && cancelled.get() && metadata == null && bound.fullyReleased();
-        }
         synchronized boolean isActivated(){return activated;}
         synchronized boolean cancelIfUnused(){
             requireOwner();if(activated)return false;cancelled.set(true);disposeUnused();return true;
@@ -1091,5 +1004,5 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         if (failures.get() instanceof RuntimeException failed) throw failed;
     }
     private static TapstateException invalid(String field) { return new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", field), null); }
-    private static TapstateException unauthorized(String pipeline) { return new TapstateException(ValidationError.OWNER_NOT_AUTHORIZED, Map.of(PIPELINE, pipeline), null); }
+    private static TapstateException unauthorized(String pipeline) { return new TapstateException(ValidationError.OWNER_NOT_AUTHORIZED, Map.of("pipeline", pipeline), null); }
 }

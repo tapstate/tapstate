@@ -4,6 +4,8 @@ set -euo pipefail
 work=$(mktemp -d "${TMPDIR:-/tmp}/health.XXXXXXXX")
 server=
 built=
+owner=${TAPSTATE_HEALTH_SMOKE_OWNER:-$$}
+state_dir=${TAPSTATE_RUNTIME_STATE_DIR:-/run/tapstate}
 cleanup() {
     local status=$?
     if [[ -n "$server" ]]; then docker rm -f "$server" >/dev/null 2>&1 || true; fi
@@ -12,16 +14,26 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+if [[ "${1:-}" == --cleanup-owner ]]; then
+    owner=${2:?missing health smoke owner}
+    while IFS= read -r container; do
+        [[ -z "$container" ]] || docker rm -f "$container" >/dev/null 2>&1 || true
+    done < <(docker ps -aq --filter "label=io.tapstate.health-smoke.owner=$owner")
+    while IFS= read -r image_id; do
+        [[ -z "$image_id" ]] || docker image rm -f "$image_id" >/dev/null 2>&1 || true
+    done < <(docker images -q --filter "label=io.tapstate.health-smoke.owner=$owner" | sort -u)
+    exit 0
+fi
 image=$1
 if [[ "$1" == --jar ]]; then
     mkdir -p "$work/app/target"
     cp "$2" "$work/app/target/app-smoke-boot.jar"
     image="tapstate:health-$(basename "$work" | tr '[:upper:]' '[:lower:]')"
-    docker build -q -t "$image" -f "$(dirname "$0")/Dockerfile" "$work"
+    docker build -q --label "io.tapstate.health-smoke.owner=$owner" -t "$image" -f "$(dirname "$0")/Dockerfile" "$work"
     built=$image
 fi
 
-labels=(--label "io.tapstate.health-smoke.owner=$$")
+labels=(--label "io.tapstate.health-smoke.owner=$owner")
 if [[ -n "${TAPSTATE_ISSUE_LOOP_OWNER:-}" ]]; then
     labels+=(--label "io.tapstate.issue-loop.owner=$TAPSTATE_ISSUE_LOOP_OWNER")
 fi
@@ -47,7 +59,7 @@ assert_healthy() {
     exit 1
 }
 assert_healthy 9090
-previous=$(docker exec "$server" cat /run/tapstate/health)
+previous=$(docker exec "$server" cat "$state_dir/health")
 echo 'server.port=9091' > "$work/application.properties"
 docker cp "$work/application.properties" "$server:/var/lib/tapstate/application.properties"
 docker restart "$server" >/dev/null
@@ -55,11 +67,11 @@ assert_healthy 9091
 
 # Even a reachable port must fail if the record belongs to the previous process.
 probe=$(docker inspect -f '{{index .Config.Healthcheck.Test 1}}' "$server")
-docker exec "$server" mv /run/tapstate/health /run/tapstate/current
-printf '%s 9091\n' "${previous% *}" | docker exec -i "$server" sh -c 'cat > /run/tapstate/health'
+docker exec "$server" mv "$state_dir/health" "$state_dir/current"
+printf '%s 9091\n' "${previous% *}" | docker exec -i "$server" sh -c 'cat > "${TAPSTATE_RUNTIME_STATE_DIR:-/run/tapstate}/health"'
 if docker exec "$server" sh -c "$probe"; then
     echo "Accepted a stale process record" >&2
     exit 1
 fi
-docker exec "$server" mv /run/tapstate/current /run/tapstate/health
+docker exec "$server" mv "$state_dir/current" "$state_dir/health"
 docker exec "$server" sh -c "$probe"

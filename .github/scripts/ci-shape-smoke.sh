@@ -64,6 +64,10 @@ def check(workflows, contexts, inputs):
         assert len(pins) == expected, f'{role} needs a version for every JDK archive'
         versions.update(pins)
     assert len(versions) == 1, 'all CI jobs must use the same Java version'
+    java_action = inputs['.github/actions/setup-ci-java/action.yml']
+    version = next(iter(versions))
+    assert f'{version}/X64)' in java_action and f'{version}/ARM64)' in java_action, \
+        'the pinned Java version must be supported by the verified archive action'
     maven_setup = 'run: bash .github/scripts/setup-ci-maven.sh'
     first_maven_steps = {
         'snapshot-lock': 'name: Resolve and seal this run',
@@ -283,7 +287,8 @@ workflows = {p.name: p.read_text() for p in root.glob('*.yml')}
 repository = root.parents[1]
 inputs = {name: (repository / name).read_text()
           for name in ('pom.xml', 'app/pom.xml', 'deploy/docker/image-smoke.sh',
-                       'app/src/test/java/io/tapstate/app/CloudClusterContextCarriesTheCurrentEgressAddressIT.java')}
+                       'app/src/test/java/io/tapstate/app/CloudClusterContextCarriesTheCurrentEgressAddressIT.java',
+                       '.github/actions/setup-ci-java/action.yml')}
 # Snapshot of the protected branch's context names; the live list can be supplied as argv[1].
 contexts = Path(sys.argv[2]).read_text().splitlines() if sys.argv[2] else [
     'build', 'no-cjk', 'no-agent-footprint', 'sonarqube', 'e2e-admission',
@@ -410,6 +415,18 @@ except AssertionError:
     mutations += 1
 else:
     raise AssertionError('renaming the Cloud context integration test escaped CI-shape validation')
+for original, replacement in [
+    ('21.0.13+9.0.LTS/X64)', '21.0.12+8.0.LTS/X64)'),
+    ('21.0.13+9.0.LTS/ARM64)', '21.0.12+8.0.LTS/ARM64)'),
+]:
+    mutated_action = {**inputs, '.github/actions/setup-ci-java/action.yml':
+                      inputs['.github/actions/setup-ci-java/action.yml'].replace(original, replacement, 1)}
+    try:
+        check(workflows, contexts, mutated_action)
+    except AssertionError:
+        mutations += 1
+        continue
+    raise AssertionError(f'unsupported Java archive mapping escaped: {replacement}')
 for original, replacement in [
     ('&& github.ref_type == \'branch\'', ''),
     ('  workflow_call:', '  unused_call:'),
