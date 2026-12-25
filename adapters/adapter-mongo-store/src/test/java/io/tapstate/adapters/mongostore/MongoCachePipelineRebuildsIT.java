@@ -214,9 +214,15 @@ class MongoCachePipelineRebuildsIT {
                 0, java.util.Set.of("orders", "quiet"), fence).orElseThrow();
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void theLiveWriterCanAdvanceWhileTheExclusiveReaderSamplesItsSnapshot(boolean flush) {
+    @Test void anAppendBeforeTheFlushIsIncludedInTheReplacementFloor() {
+        verifyLiveProgress(false);
+    }
+
+    @Test void anExclusiveReplacementRetainsTheLatestLiveCheckpoint() {
+        verifyLiveProgress(true);
+    }
+
+    private void verifyLiveProgress(boolean flush) {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f, true);
             var live = shared.chains.load(shared.chain).orElseThrow();
@@ -276,15 +282,21 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"consumer", "replica"})
-    void aConcurrentDependencyKeepsTheLiveEpochAndItsOriginalModels(String dependency) {
+    @Test void aNewReaderKeepsTheLiveEpochAndItsOriginalModels() {
+        verifyLiveDependency(true);
+    }
+
+    @Test void aReplicaReservationKeepsTheLiveEpochAndItsOriginalModels() {
+        verifyLiveDependency(false);
+    }
+
+    private void verifyLiveDependency(boolean reader) {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f, true);
             var live = shared.chains.load(shared.chain).orElseThrow();
             var frozen = shared.consumers.inspectLiveFreshFull(shared.full, shared.run, 0, f.node, shared.capture, live);
             assertThat(shared.chains.load(shared.chain)).contains(live);
-            if (dependency.equals("consumer")) {
+            if (reader) {
                 attachOther(shared, prepareOther(f));
                 assertThat(shared.consumers.attached(shared.chain).consumers()).hasSize(2);
             } else {

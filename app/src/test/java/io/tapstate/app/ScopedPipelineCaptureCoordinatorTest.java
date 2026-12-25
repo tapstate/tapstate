@@ -2256,6 +2256,39 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    @SuppressWarnings("unchecked")
+    void onlyASupersededTailClosesWhenReplacementStartupFails(boolean committed) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            var owner = ownerOf(f, held);
+            var demand = (Map<String, ScopedPipelineCaptureCoordinator.SourceLogDemand>)
+                    org.springframework.test.util.ReflectionTestUtils.getField(owner, "sourceDemand");
+            demand.put(f.source.id(), new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 7));
+            held.run().stopCapture("flow", false);
+            verify(held.tail(), never()).close();
+
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var changed = new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of());
+            f.memory.schemas().save(new DiscoveredSourceModel("input", f.source.connector(), 1, new SourceModel(List.of(changed))));
+            var live = stores.chains().load(held.chain()).orElseThrow();
+            var full = mock(SrsFreshFullPreparation.class);
+            when(full.originalChain()).thenReturn(new SrsChainState(held.chain(), live.captureId(), "1h", 2,
+                    live.requestedTables(), live.servingTables(), 0, null, null, 1, 1));
+            var completed = mock(CompletedPipelineFull.class);
+            when(f.completedFull.find(eq(SCOPE), any(), anyMap())).thenReturn(Optional.of(completed));
+            when(stores.consumers().inspectLiveFreshFull(eq(completed), any(), anyLong(), any(), any(), eq(live))).thenReturn(full);
+            when(held.tail().differsFrom(anyMap())).thenReturn(true);
+            when(held.tail().replaceOnPublication(full)).thenReturn(full);
+            when(held.tail().superseded()).thenReturn(committed);
+            var failed = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "publication failed"), null);
+            doThrow(failed).when(f.runtime).beginSnapshot(any(), any(), eq(2L), any(), any(), any(), eq(full), any(), any());
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models())).isSameAs(failed);
+            verify(held.tail(), times(committed ? 1 : 0)).close();
+        }
+    }
+
     @Test void aReplacementFreshFullCallbackKeepsItsCanonicalIdentityInThePublishedCaptureBinding() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = prepareMismatchedTail(f, "input", SHARED_CHAIN);

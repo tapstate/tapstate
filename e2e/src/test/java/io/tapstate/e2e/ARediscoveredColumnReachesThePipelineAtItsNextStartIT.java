@@ -60,6 +60,9 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
     @TempDir
     private Path targetDirectory;
 
+    @TempDir
+    private Path peerDirectory;
+
     private Path connectorJar;
     private String previousConnectorsDir;
 
@@ -146,7 +149,7 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
     }
 
     @Test
-    void rediscoveryKeepsTheLogOfARunningPeer(@TempDir Path peerDirectory) throws IOException {
+    void rediscoveryKeepsTheLogOfARunningPeer() throws IOException {
         writeOrders("id,amount\n1,12\n");
         try (PreparedNativeStore storage = PreparedNativeStore.create();
                 ServerHandle server = InProcessServer.startPrepared(storage);
