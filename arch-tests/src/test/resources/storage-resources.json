@@ -1714,6 +1714,10 @@
       "atomicDomain": "LOCAL_FILES",
       "fencing": "Owner lock, immutable scope/generation, atomic replacement and fsync; file/Mongo handoff is not one transaction."
     },
+    "op-health-port": {
+      "atomicDomain": "LOCAL_FILES",
+      "fencing": "The OP server publishes its bound port by atomic rename. The image probe checks the publishing PID and Linux process start time on every read."
+    },
     "file-cache": {
       "atomicDomain": "LOCAL_FILES",
       "fencing": "Original attempt ownership, content-hash validation and publication; no server execution rights."
@@ -5116,6 +5120,32 @@
       "growth": "Content-hash artifacts bounded by retained registrations and the existing local cache lifecycle.",
       "evidence": [
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/RegistryConnectorProvisionerTest.java"
+      ]
+    },
+    {
+      "id": "temporary.op-health-port",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "/run/tapstate/health",
+        "/run/tapstate/health.new"
+      ],
+      "responsibility": "Point the OP image liveness check at the current main HTTP listener.",
+      "writers": [
+        "io.tapstate.app.ImageHealthPort"
+      ],
+      "readers": [
+        "deploy/docker/Dockerfile"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "op-health-port",
+      "growth": "One fixed-size process and port record and one staging file per container, replaced on startup.",
+      "evidence": [
+        "deploy/docker/image-smoke.sh",
+        "e2e/src/test/java/io/tapstate/e2e/RealProcessServerIT.java"
       ]
     },
     {
