@@ -248,6 +248,13 @@ public interface SrsConsumerStore {
         throw new UnsupportedOperationException("read batch verification is not supported");
     }
 
+    /** Prepare a successor without changing the live epoch. Commit it only with the new snapshot pin. */
+    default SrsFreshFullPreparation inspectLiveFreshFull(CompletedPipelineFull full, SrsConsumerRun original,
+            long expectedProgressRevision, WorkloadClaimFence node, WorkloadClaimFence capture, SrsChainState live) {
+        throw new io.tapstate.core.common.TapstateException(IoError.SRS_FULL_PREPARATION_UNPROVEN,
+                Map.of("chain", original.miningChainId()), null);
+    }
+
     /** Freezes the original current view and one store-issued completed CONFIG full. */
     default SrsFreshFullPreparation inspectFreshFull(CompletedPipelineFull full, SrsConsumerRun original, long expectedProgressRevision,
             WorkloadClaimFence originalNode, WorkloadClaimFence originalCapture) {
