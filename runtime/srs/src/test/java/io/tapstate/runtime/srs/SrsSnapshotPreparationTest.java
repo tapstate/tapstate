@@ -25,7 +25,16 @@ class SrsSnapshotPreparationTest {
     private static CaptureConfig config() { return new CaptureConfig("connector",Map.of(),List.of("orders","quiet")); }
 
     @Test void wideSelectionPinsOnlyComparedModelsAndRefusesEvenALastTableMismatch() {
+        wideSelection(false);
+    }
+
+    @Test void aSwappedWideSelectionCannotPinAnotherTablesKey() {
+        wideSelection(true);
+    }
+
+    private void wideSelection(boolean swap) {
         var fixture = new ProjectedFixture();
+        fixture.swap = swap;
         var rings = new TreeMap<String, String>();
         var actual = new TreeMap<String, SourceTable>();
         var positions = new TreeMap<String, Long>();
@@ -42,7 +51,14 @@ class SrsSnapshotPreparationTest {
         SrsStoreViews views = (scope, guard) -> new SrsStores(fixture, fixture, fixture, fixture);
         try (var owner = new SrsSnapshotPreparation(views, RUN, rings, 7, () -> {})) {
             owner.beginRead();
+            if (swap) {
+                assertThatThrownBy(() -> owner.prepare(owner.request(), new SourcePosition("sample"), actual))
+                        .satisfies(SrsSnapshotPreparationTest::unavailable);
+                assertThat(fixture.pinCalls).isZero();
+                return;
+            }
             owner.prepare(owner.request(), new SourcePosition("sample"), actual);
+            assertThat(fixture.warmed).containsExactlyElementsOf(actual.keySet());
             assertThat(owner.accepted().models()).hasSize(9)
                     .containsEntry("table8", model("table8", 2).key());
         }
@@ -56,11 +72,21 @@ class SrsSnapshotPreparationTest {
         assertThat(fixture.exactReads).isZero();
     }
 
-    private static final class ProjectedFixture extends Fixture implements SrsPublishedModels.Selection {
+    private static final class ProjectedFixture extends Fixture implements SrsPublishedModels.Selection, SrsPublishedModels.Provider {
+        boolean swap;
+        final List<String> warmed = new ArrayList<>();
+        @Override public SrsPublishedModels openPublishedModels() {
+            return new SrsPublishedModels() {
+                public void remember(SrsModel model) { warmed.add(model.key().table()); }
+                public Optional<SrsModel> find(SrsModelKey key) { return Optional.empty(); }
+                public void close() {}
+            };
+        }
         @Override public <T> Optional<Map<String, T>> snapshotSelection(String chain, Map<String, String> rings,
                 java.util.function.Function<SrsModel, T> project) {
             var result = new HashMap<String, T>();
             for (String table : new TreeSet<>(rings.keySet())) result.put(table, project.apply(model(table, 2)));
+            if (swap) result.put("table8", result.put("table7", result.get("table8")));
             return Optional.of(result);
         }
         @Override public <T> Map<SrsModelKey, T> baselineSelection(Set<SrsModelKey> keys,

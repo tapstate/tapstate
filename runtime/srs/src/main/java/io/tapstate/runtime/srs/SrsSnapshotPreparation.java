@@ -165,6 +165,7 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
             selected = reader.snapshotSelection(run.miningChainId(), missing, model -> {
                 String table = model.key().table();
                 validateModel(table, model, capturedTables.get(table), comparison);
+                if (copies != null) copies.remember(model);
                 return model.key();
             }).orElseThrow(this::unavailable);
         }
@@ -173,7 +174,9 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
         for (String table : owed) {
             requireOpen();
             if (selected.containsKey(table)) {
-                references.put(table, selected.get(table));
+                var projected = selected.get(table);
+                if (projected == null || !table.equals(projected.table())) throw unavailable();
+                references.put(table, projected);
                 continue;
             }
             var key = references.get(table);

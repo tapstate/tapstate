@@ -1056,6 +1056,23 @@ class SrsCaptureWriterTest {
         assertThat(f.published).isEmpty(); assertThat(f.saved).isEmpty(); writer.close();
     }
 
+    @Test void aCachedModelWithAnotherRingCannotAuthorizeCapture() {
+        var f = new Fixture();
+        f.copies = new SrsPublishedModels() {
+            @Override public void remember(SrsModel model) {}
+            @Override public Optional<SrsModel> find(SrsModelKey key) {
+                return Optional.of(new SrsModel(key, "other-ring", f.actual.get(key.table()), 0));
+            }
+            @Override public void close() {}
+        };
+        try (var writer = f.writer()) {
+            writer.prepare(f.actual);
+            assertThatThrownBy(() -> writer.prepare(f.actual))
+                    .satisfies(error -> code(error, IoError.SRS_MODEL_UNAVAILABLE));
+            assertThat(f.modelReads).isZero();
+        }
+    }
+
     @Test void aMissReloadsOnlyTheEvictedTableAndStopFencesALateResult() throws Exception {
         var f = new Fixture();
         var local = new ConcurrentHashMap<SrsModelKey, SrsModel>();

@@ -114,12 +114,20 @@ final class MongoSrsModelCache implements SrsPublishedModels {
         }
     }
 
-    private static void dispose(Path directory, PersistentCacheManager manager) {
-        try {
-            if (manager != null) {
+    static void dispose(Path directory, PersistentCacheManager manager) {
+        if (manager != null) {
+            try {
                 manager.close();
-                manager.destroy();
+            } catch (RuntimeException failure) {
+                LOG.log(System.Logger.Level.DEBUG, "Could not retire the disposable model cache", failure);
             }
+            try {
+                manager.destroy();
+            } catch (Exception failure) {
+                LOG.log(System.Logger.Level.DEBUG, "Could not retire the disposable model cache", failure);
+            }
+        }
+        try {
             Files.deleteIfExists(directory.resolve(".clean"));
             Files.deleteIfExists(directory);
         } catch (Exception failure) {
@@ -150,15 +158,17 @@ final class MongoSrsModelCache implements SrsPublishedModels {
             if (current != null && get(current) == model) return;
             if (bindings >= MAX_BINDINGS && current == null) return;
             var row = MongoSrsModelStore.document(model);
-            var encoded = new RawBsonDocument(row, CODEC).getByteBuffer();
-            int size = encoded.remaining();
-            if (size > DISK_ONLY) return;
             String hash = row.getString("contentHash");
-            String prior = hashes.putIfAbsent(model.key(), hash);
-            if (prior != null && !prior.equals(hash)) throw new IllegalStateException("immutable model changed");
+            if (current != null && !current.equals(hash)) throw new IllegalStateException("immutable model changed");
+            int size = new RawBsonDocument(row, CODEC).getByteBuffer().remaining();
+            if (size > DISK_ONLY) return;
             var tier = size <= SMALL ? small : large;
             Slot slot = owners.computeIfAbsent(hash, ignored -> new Slot(size <= LARGE ? tier : wide));
-            if (prior == null) { slot.users++; bindings++; }
+            if (current == null) {
+                hashes.put(model.key(), hash);
+                slot.users++;
+                bindings++;
+            }
             slot.cache.put(hash, new Body(hash, model));
         }
 

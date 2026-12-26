@@ -66,11 +66,19 @@ final class PdkRuntimeModels implements AutoCloseable {
         }
 
         static void dispose(Path path, PersistentCacheManager manager) {
-            try {
-                if (manager != null) {
+            if (manager != null) {
+                try {
                     manager.close();
-                    manager.destroy();
+                } catch (RuntimeException failure) {
+                    unavailable(failure);
                 }
+                try {
+                    manager.destroy();
+                } catch (Exception failure) {
+                    unavailable(failure);
+                }
+            }
+            try {
                 Files.deleteIfExists(path.resolve(".clean"));
                 Files.deleteIfExists(path);
             } catch (Exception failure) {

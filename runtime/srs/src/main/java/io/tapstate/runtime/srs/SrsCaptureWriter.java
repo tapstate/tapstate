@@ -269,13 +269,14 @@ public final class SrsCaptureWriter implements AutoCloseable {
         requireActive();
         var key = held.model();
         var saved = copies == null ? null : copies.find(key).orElse(null);
-        if (saved == null) {
+        boolean missing = saved == null;
+        if (missing) {
             saved = models.require(key);
             requireActive();
-            if (!key.equals(saved.key()) || !SrsRingbuffer.ringName(chainId, table).equals(saved.ringName()))
-                throw unavailable(table);
-            if (copies != null) copies.remember(saved);
         }
+        if (!key.equals(saved.key()) || !SrsRingbuffer.ringName(chainId, table).equals(saved.ringName()))
+            throw unavailable(table);
+        if (missing && copies != null) copies.remember(saved);
         requireActive();
         return saved;
     }

@@ -6101,7 +6101,7 @@
       "layer": "TEMPORARY",
       "database": "LOCAL",
       "physicalNames": [
-        "java.io.tmpdir/tapstate-pdk-models-*/"
+        "${java.io.tmpdir}/tapstate-pdk-models-*/"
       ],
       "responsibility": "Private source observations, row decoding schemas and writer-specific logical and physical target descriptors. Only the original connector discovery and execution-scoped plan or verified original target receipt may refill a miss. Never a checkpoint or receipt proof.",
       "writers": [
@@ -6128,7 +6128,7 @@
       "layer": "TEMPORARY",
       "database": "LOCAL",
       "physicalNames": [
-        "java.io.tmpdir/tapstate-srs-models-*/"
+        "${java.io.tmpdir}/tapstate-srs-models-*/"
       ],
       "responsibility": "Disposable copies of immutable models owned by active captures and readers. Cold reads use the exact original MongoDB model. Never a checkpoint or history proof.",
       "writers": [

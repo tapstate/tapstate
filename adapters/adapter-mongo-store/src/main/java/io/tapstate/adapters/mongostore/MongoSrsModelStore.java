@@ -1095,20 +1095,28 @@ public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedMode
         return row.append("contentHash", CanonicalHash.ofText(row.toJson()));
     }
     SrsModel decode(Document row) {
-        if (!(row.get("_id") instanceof Document id)) throw unreadable();
-        var key = readKey(id);
+        var key = checkedKey(row);
         requireScope(key);
         var cached = row.get("contentHash") instanceof String hash ? MongoSrsModelCache.lookup(hash) : null;
-        var model = decodeBody(row, cached);
+        var model = decodeBody(row, cached, key);
         if (cached == null) MongoSrsModelCache.refill(row.getString("contentHash"), model);
         return model;
     }
 
+    private static SrsModelKey checkedKey(Document row) {
+        if (!row.keySet().equals(Set.of("_id", "formatVersion", "cacheIncarnation", "ringName", "ddlSequence", "schema", "contentHash"))
+                || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("ddlSequence") instanceof Long)
+                || !(row.get("_id") instanceof Document id)) throw unreadable();
+        return readKey(id);
+    }
+
     static SrsModel decodeBody(Document row, SrsModel cached) {
+        return decodeBody(row, cached, checkedKey(row));
+    }
+
+    private static SrsModel decodeBody(Document row, SrsModel cached, SrsModelKey key) {
         try {
-            if (!row.keySet().equals(Set.of("_id", "formatVersion", "cacheIncarnation", "ringName", "ddlSequence", "schema", "contentHash"))
-                    || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("ddlSequence") instanceof Long sequence)) throw unreadable();
-            SrsModelKey key = readKey(row.get("_id", Document.class));
+            long sequence = row.getLong("ddlSequence");
             Document table = row.get("schema", Document.class);
             var model = cached == null
                     ? new SrsModel(key, row.getString("ringName"), MongoSchemaStore.toTable(table, "srs-model"), sequence)

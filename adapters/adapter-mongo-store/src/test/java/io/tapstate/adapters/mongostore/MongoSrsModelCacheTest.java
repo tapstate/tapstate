@@ -52,6 +52,35 @@ class MongoSrsModelCacheTest {
         });
     }
 
+    @Test void aFailingManagerCannotSkipRetirementOfAnEmptyDirectory(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        var path = java.nio.file.Files.createDirectory(root.resolve("owned"));
+        var manager = mock(org.ehcache.PersistentCacheManager.class);
+        org.mockito.Mockito.doThrow(new IllegalStateException("close failed")).when(manager).close();
+        org.mockito.Mockito.doThrow(new IllegalStateException("destroy failed")).when(manager).destroy();
+        MongoSrsModelCache.dispose(path, manager);
+        assertThat(path).doesNotExist();
+        org.mockito.Mockito.verify(manager).destroy();
+    }
+
+    @Test void aMalformedForeignRowIsUnreadableBeforeCheckingItsScope() {
+        var row = MongoSrsModelStore.document(model(1, 1, 0, "int"));
+        row.put("_id", MongoSrsModelStore.key(new SrsModelKey("chain", "orders1", "foreign", 1, 0)));
+        assertThatThrownBy(() -> store.decode(row)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
+        row.remove("formatVersion");
+        assertUnreadable(row);
+    }
+
+    @Test void aConflictOutsideTheDiskTierAlsoInvalidatesThePriorBinding() {
+        var original = model(1, 1, 0, "int");
+        try (var copies = store.openPublishedModels()) {
+            copies.remember(original);
+            copies.remember(model(1, 1, 0, "x".repeat(8_388_608)));
+            assertThat(copies.find(original.key())).isEmpty();
+        }
+    }
+
     @Test void conflictingImmutableCopiesDisableOnlyTheOffendingSession() {
         var original = model(1, 1, 0, "int");
         try (var first = new MongoSrsModelCache(); var other = new MongoSrsModelCache()) {
