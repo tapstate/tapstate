@@ -498,7 +498,7 @@ public final class SnapshotPhase {
             synchronized (this) {
                 if (disposed) return;
                 if (closing != null) throw new SnapshotSession.PendingClose(CaptureError.STILL_ENDING,
-                        Map.of("captureId", miningChainId), null, closing);
+                        Map.of("captureId", Objects.requireNonNullElse(miningChainId, "snapshot-only")), null, closing);
                 attempt = new CompletableFuture<>();
                 closing = attempt;
                 closed = true;
