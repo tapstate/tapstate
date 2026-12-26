@@ -212,35 +212,34 @@ def prepare_oracle_protoc(pom, repository):
     target.mkdir(parents=True, exist_ok=True)
     marker = target / '_remote.repositories'
     origins = marker.read_text().splitlines() if marker.exists() else []
-    used_central = False
+    verified_inputs = []
     with tempfile.TemporaryDirectory(dir=target) as temporary:
         staging = Path(temporary)
         for name, expected in ORACLE_PROTOC_FILES.items():
             file = target / name
             source = file
+            input_source = 'local reuse'
             fallback_context = ''
             if not file.exists():
                 source = staging / name
                 fallback_context = download_oracle_protoc(relative / name, source)
-                if fallback_context:
-                    used_central = True
+                input_source = 'Maven Central fallback' if fallback_context else 'Central mirror'
             if fingerprint(source) != expected:
                 origin = f' from Maven Central fallback{fallback_context}' if fallback_context else ''
                 raise ProtocPreparationError(f'{ORACLE_PROTOC}: SHA-256 mismatch for {name}{origin}')
+            verified_inputs.append(f'{name} ({input_source})')
         for name in ORACLE_PROTOC_FILES:
             source = staging / name
             if source.exists():
                 source.replace(target / name)
+            # Maven resolves the staged files under the configured repository ID.
             entry = f'{name}>central='
             if entry not in origins:
                 origins.append(entry)
         staged_marker = staging / marker.name
         staged_marker.write_text('\n'.join(origins) + '\n')
         staged_marker.replace(marker)
-    if used_central:
-        print(f'Prepared {ORACLE_PROTOC} using the SHA-256 verified Maven Central fallback.')
-    else:
-        print(f'Prepared {ORACLE_PROTOC} with SHA-256 verified inputs.')
+    print(f'Prepared {ORACLE_PROTOC} with SHA-256 verified inputs: {", ".join(verified_inputs)}.')
 
 
 if __name__ == '__main__':

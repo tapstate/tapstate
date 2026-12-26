@@ -143,7 +143,8 @@ def check_executable_fallback(source, root):
                 with redirect_stdout(io.StringIO()) as stdout:
                     releases.prepare_oracle_protoc(source, target)
                 assert stdout.getvalue() == (
-                    f'Prepared {coordinate} using the SHA-256 verified Maven Central fallback.\n'
+                    f'Prepared {coordinate} with SHA-256 verified inputs: '
+                    f'{compiler_pom} (Central mirror), {executable} (Maven Central fallback).\n'
                 )
                 assert (target / paths / executable).read_bytes() == payloads[executable]
                 assert (target / paths / compiler_pom).read_bytes() == payloads[compiler_pom]
@@ -152,7 +153,10 @@ def check_executable_fallback(source, root):
                 assert {file.name for file in releases.releases(target, 'central')} == {compiler_pom}
                 with redirect_stdout(io.StringIO()) as stdout:
                     releases.prepare_oracle_protoc(source, target)
-                assert stdout.getvalue() == f'Prepared {coordinate} with SHA-256 verified inputs.\n'
+                assert stdout.getvalue() == (
+                    f'Prepared {coordinate} with SHA-256 verified inputs: '
+                    f'{compiler_pom} (local reuse), {executable} (local reuse).\n'
+                )
             else:
                 try:
                     releases.prepare_oracle_protoc(source, target)
@@ -201,7 +205,12 @@ with tempfile.TemporaryDirectory() as temporary:
 
         target = root / 'verified'
         with patch.object(releases.subprocess, 'run', side_effect=run_transfer) as transfer:
-            releases.prepare_oracle_protoc(source, target)
+            with redirect_stdout(io.StringIO()) as stdout:
+                releases.prepare_oracle_protoc(source, target)
+            assert stdout.getvalue() == (
+                f'Prepared {coordinate} with SHA-256 verified inputs: '
+                f'{compiler_pom} (Central mirror), {executable} (Central mirror).\n'
+            )
             releases.prepare_oracle_protoc(source, target)
             assert transfer.call_count == 2
         origins = (target / paths / '_remote.repositories').read_text().splitlines()
