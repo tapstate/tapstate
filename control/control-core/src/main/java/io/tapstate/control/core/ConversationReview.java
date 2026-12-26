@@ -14,7 +14,7 @@ public final class ConversationReview {
     private record Reviewed(Map<String,Object> wizard, List<Reference> references) {}
     public record Reject(long expectedVersion, String actionKey) {}
     record Proof(String conversation, String proposal, String branch, long version, Basis basis,
-                 String bodyDigest, long expires) {}
+                 String bodyDigest, String connectionDigest, long expires) {}
     record Receipt(String digest, String status, long revision, String draftETag) {}
     private final ConversationAccess a;
 
@@ -49,7 +49,8 @@ public final class ConversationReview {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
             var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
-                    a.basis(db, head.path()), a.digest(input.draft()), System.currentTimeMillis() + 300_000);
+                    a.basis(db, head.path()), a.digest(input.draft()),
+                    validated.connectionDigest(head.path().proposal().dependencies(), a), System.currentTimeMillis() + 300_000);
             return Map.of("reviewToken", db.seal("apply", a.encode(proof)), "draftETag", input.draftETag());
         });
     }
@@ -152,7 +153,9 @@ public final class ConversationReview {
             }
             Head head = pending(db, h, proof.version(), proof.proposal(), true, visible);
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
-                    || !proof.basis().equals(a.basis(db, head.path()))) throw changed();
+                    || !proof.basis().equals(a.basis(db, head.path()))
+                    || !validated.connectionDigest(head.path().proposal().dependencies(), a).equals(proof.connectionDigest()))
+                throw changed();
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);
             dispose(db, h, head, "applied");
             db.recordReceipt(id, action, a.encode(new Receipt(digest, "applied", saved.revision(), DraftVersionTag.format(saved))));

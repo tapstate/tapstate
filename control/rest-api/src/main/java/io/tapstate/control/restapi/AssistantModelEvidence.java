@@ -221,9 +221,11 @@ final class AssistantModelEvidence {
         return List.copyOf(rows);
     }
 
+    private record OutputFields(List<String> names, PipelineDraft.Shape shape) {}
+
     private static Map<String,List<String>> directFields(PipelineDraft.Wizard wizard, Map<Name,Table> catalog) {
         if (wizard == null || wizard.root() == null) return Map.of();
-        var fields = new LinkedHashMap<String,List<String>>();
+        var fields = new LinkedHashMap<String,OutputFields>();
         for (var child : wizard.related()) {
             var table = catalog.get(new Name(child.sourceId(), child.table()));
             var path = child.relation().path();
@@ -231,16 +233,18 @@ final class AssistantModelEvidence {
                     || !child.relation().shape().hasPath() || path == null || path.contains(".")
                     || !child.parentId().equals(wizard.root().id()) || !child.preTransforms().isEmpty()
                     || wizard.related().stream().anyMatch(row -> row.parentId().equals(child.id()))) continue;
-            fields.put(path, List.copyOf(table.types().keySet()));
+            fields.put(path, new OutputFields(List.copyOf(table.types().keySet()), child.relation().shape()));
         }
         for (var step : wizard.transforms()) {
             if ("filter".equals(step.type())) continue;
             if (!"map".equals(step.type()) || !projectDirectFields(fields, step)) return Map.of();
         }
-        return fields;
+        var names = new LinkedHashMap<String,List<String>>();
+        fields.forEach((path, evidence) -> names.put(path, evidence.names()));
+        return names;
     }
 
-    private static boolean projectDirectFields(Map<String,List<String>> fields, PipelineDraft.Transform step) {
+    private static boolean projectDirectFields(Map<String,OutputFields> fields, PipelineDraft.Transform step) {
         var beforeStep = new LinkedHashMap<>(fields);
         for (var rule : step.fields().entrySet()) {
             fields.remove(rule.getKey());
@@ -253,10 +257,11 @@ final class AssistantModelEvidence {
             var path = rule.getKey();
             if (path.contains(".")) return false;
             var current = beforeStep.get(path);
-            if (path.equals(step.softDelete()) || current == null
+            if (path.equals(step.softDelete()) || current == null || current.shape() != PipelineDraft.Shape.OBJECT
                     || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
             RowExpressions.directObjectProjection(value.substring(1), path)
-                    .filter(current::containsAll).ifPresent(names -> fields.put(path, names));
+                    .filter(current.names()::containsAll)
+                    .ifPresent(names -> fields.put(path, new OutputFields(names, current.shape())));
         }
         return true;
     }

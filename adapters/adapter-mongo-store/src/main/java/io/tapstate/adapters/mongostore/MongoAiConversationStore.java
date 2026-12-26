@@ -27,6 +27,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -37,6 +38,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     private static final TransactionOptions OPTIONS = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final ReplaceOptions UPSERT = new ReplaceOptions().upsert(true);
+    private static final long TOMBSTONE_RETENTION_MILLIS = 90_000_000L;
     private static final String CIPHER_SCOPE = "builder/";
     private static final String ID = "_id";
     private static final String FORMAT = "formatVersion";
@@ -293,18 +295,18 @@ final class MongoAiConversationStore implements AiConversationStore {
         var deleted = heads.find(session, new Document(DELETED, true).append(CLEANED, false))
                 .sort(new Document(ACTIVITY, 1)).first();
         var aged = new Document(DELETED, true).append(CLEANED, true)
-                .append(ACTIVITY, new Document("$lt", now - 90_000_000L));
+                .append(ACTIVITY, new Document("$lt", now - TOMBSTONE_RETENTION_MILLIS));
         Document obsolete = heads.find(session, aged).first();
         if (retirement == null && deleted == null && obsolete == null) {
             cleanupRecovery = null;
             return false;
         }
         var key = fencedKey == null ? maintenanceKey(session) : fencedKey;
-        if (obsolete != null) heads.deleteOne(session, id(obsolete.getString(ID)).append(CLEANED, true));
         if (cleanupRecovery != null) {
             recoverCleanup(session, key, now);
             return true;
         }
+        if (obsolete != null) cleanHeader(session, key, obsolete, now);
         if (retirement != null) {
             var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
                     .append(DELETED, false)).first();
@@ -317,6 +319,18 @@ final class MongoAiConversationStore implements AiConversationStore {
 
     private void cleanHeader(ClientSession session, SourceConfigCipher key, Document row, long now) {
         try {
+            if (Boolean.TRUE.equals(row.get(CLEANED))) {
+                // Only the compact marker written after child cleanup and quota settlement may expire.
+                if (!row.keySet().equals(Set.of(ID, SCOPE, FORMAT, CREATE_KEY, ACTIVITY, DELETED, CLEANED)))
+                    throw unreadable(row, CLEANED);
+                text(row, ID);
+                text(row, SCOPE);
+                text(row, CREATE_KEY);
+                if (!Integer.valueOf(1).equals(row.get(FORMAT))) throw unreadable(row, FORMAT);
+                if (!deleted(row)) throw unreadable(row, DELETED);
+                if (number(row, ACTIVITY) < now - TOMBSTONE_RETENTION_MILLIS) AI_CONVERSATIONS.on(db).deleteOne(session, row);
+                return;
+            }
             var snapshot = maintenance(session, key, row);
             if (pendingDeletion(row)) snapshot.purge(row);
             else markDeleted(session, id(text(row, ID)).append(DELETED, false), now);
@@ -341,7 +355,8 @@ final class MongoAiConversationStore implements AiConversationStore {
     private void recoverCleanup(ClientSession session, SourceConfigCipher key, long now) {
         var heads = AI_CONVERSATIONS.on(db);
         var page = heads.find(session, cleanupRecovery.page())
-                .sort(new Document(ID, 1)).projection(new Document(EPOCH, 1).append(DELETED, 1).append(CLEANED, 1))
+                .sort(new Document(ID, 1)).projection(new Document(EPOCH, 1).append(DELETED, 1)
+                        .append(CLEANED, 1).append(ACTIVITY, 1))
                 .limit(64).into(new ArrayList<>());
         var bindings = page.stream().filter(row -> Boolean.FALSE.equals(row.get(DELETED)))
                 .map(row -> RETIRED_PREFIX + row.get(EPOCH)).distinct().toList();
@@ -349,8 +364,10 @@ final class MongoAiConversationStore implements AiConversationStore {
                 .append(RETIRED, true)).map(row -> text(row, ID)).into(new java.util.HashSet<>());
         for (var row : page) {
             boolean pending = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.FALSE.equals(row.get(CLEANED));
+            boolean obsolete = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.TRUE.equals(row.get(CLEANED))
+                    && row.get(ACTIVITY) instanceof Long activity && activity < now - TOMBSTONE_RETENTION_MILLIS;
             boolean retiring = Boolean.FALSE.equals(row.get(DELETED)) && retired.contains(RETIRED_PREFIX + row.get(EPOCH));
-            if (pending || retiring) {
+            if (pending || obsolete || retiring) {
                 cleanHeader(session, key, heads.find(session, id(text(row, ID))).first(), now);
                 return;
             }

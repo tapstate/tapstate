@@ -263,7 +263,9 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         if (output != null) result.put("modelQuery", Map.of("revision", base.revision(), "nodeIds", List.of(output)));
         // Display the change from the last pending model. The review and write still use the persisted draft.
         var comparison = base.wizard();
-        if (authorizedContext.containsKey(WORKING_WIZARD)) {
+        boolean fromProposal = authorizedContext.containsKey(WORKING_WIZARD);
+        result.put("comparisonBase", fromProposal ? "proposal" : "draft");
+        if (fromProposal) {
             var prior = AssistantWizardJson.object(authorizedContext.get(WORKING_WIZARD));
             input.put(WIZARD, AssistantWizardJson.wire(prior, wizard(base)));
             comparison = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy()).wizard();

@@ -44,6 +44,17 @@ public final class ConversationDependencies {
             return dependencies.stream().allMatch(value -> visible(value, dependencies, sources));
         }
 
+        // Bind just the connections used by this proposal. Table grants are checked independently.
+        String connectionDigest(Set<String> dependencies, ConversationAccess access) {
+            var bindings = new java.util.TreeMap<String, Object>();
+            for (String id : sourceIds(dependencies)) {
+                var source = sources.get(id);
+                if (source == null) throw ConversationState.missing();
+                bindings.put(id, java.util.List.of(source.connector(), source.config()));
+            }
+            return access.digest(bindings);
+        }
+
         Predicate<Set<String>> checkedAgainst(Snapshot validated) {
             return dependencies -> {
                 if (!test(dependencies)) return false;

@@ -75,12 +75,18 @@ class PipelineAssistantControllerTest {
                 org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
         var mapper = JsonMapper.builder().build();
         var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
-        var result = controller(service).validateAuthorized(base, candidate,
-                Map.of("proposalEnabled", true, "sources", List.of(Map.of("sourceId", "src", "tables", List.of(
-                        Map.of("name", "orders", "primaryKey", List.of("id"),
-                                "fields", List.of(Map.of("name", "id", "type", "int"))))))), java.util.Locale.ENGLISH);
-        assertThat(result).containsEntry("valid", true).containsEntry("modelQuery",
-                Map.of("revision", 1L, "nodeIds", List.of("dst_orders"))).doesNotContainKeys("outputShape", "modelShape");
+        var context = new java.util.LinkedHashMap<String, Object>();
+        context.put("proposalEnabled", true);
+        context.put("sources", List.of(Map.of("sourceId", "src", "tables", List.of(
+                Map.of("name", "orders", "primaryKey", List.of("id"),
+                        "fields", List.of(Map.of("name", "id", "type", "int")))))));
+        var result = controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+        assertThat(result).containsEntry("valid", true).containsEntry("comparisonBase", "draft")
+                .containsEntry("modelQuery", Map.of("revision", 1L, "nodeIds", List.of("dst_orders")))
+                .doesNotContainKeys("outputShape", "modelShape");
+        context.put("workingWizard", candidate);
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .containsEntry("comparisonBase", "proposal");
     }
 
     @Test void durableMapDeletionDoesNotAuthorizeCredentialsInOtherRulesOrNestedValues() {

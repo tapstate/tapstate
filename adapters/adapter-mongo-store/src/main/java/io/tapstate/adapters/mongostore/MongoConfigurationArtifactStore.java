@@ -152,16 +152,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 throw new Refused(id, ArtifactMutation.VERSION_CONFLICT);
             }
             requireUnmanaged(stored);
-            if ("source".equals(stored.get("kind"))) {
-                String keyId = ciphers.currentForWrite().activeKeyId();
-                MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database, keyId), stored, id);
-                MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, id);
-                refuseLiveSharedReaders(session, id);
-                // As for create and replace, invalidate any reviewed write that observed this Source.
-                if (ciphers.requiresWriteFence() && !ciphers.fenceWrite(new SourceConfigWriteScope(session), keyId)) {
-                    throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_NOT_READY, Map.of(), null);
-                }
-            }
+            if ("source".equals(stored.get("kind"))) requireSourceRemoval(session, stored, id);
             requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id), "pipeline".equals(stored.get("kind")));
             if ("pipeline".equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
@@ -169,6 +160,17 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             collection(stored.getString("kind")).deleteOne(session, new Document("_id", id));
             return ArtifactMutation.DELETED;
         }, refused -> refused.outcome);
+    }
+
+    // A cross-kind replacement removes the Source just as an explicit delete does.
+    private void requireSourceRemoval(ClientSession session, Document stored, String id) {
+        String keyId = ciphers.currentForWrite().activeKeyId();
+        MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database, keyId), stored, id);
+        MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, id);
+        refuseLiveSharedReaders(session, id);
+        if (ciphers.requiresWriteFence() && !ciphers.fenceWrite(new SourceConfigWriteScope(session), keyId)) {
+            throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_NOT_READY, Map.of(), null);
+        }
     }
 
     /** Only the validated original lifecycle transaction may remove a Pipeline whose notes are retired. */
@@ -740,9 +742,11 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                     .orElseThrow(MongoPipelineRetirementFacts::fenced).businessScope());
         }
         MongoSourceIdentitySchema.State sourceState = null;
-        if ("source".equals(resource.kind()) || observed != null && "source".equals(observed.get("kind"))) {
+        if ("source".equals(resource.kind())) {
             sourceState = MongoSourceIdentitySchema.read(session, database, ciphers.current().activeKeyId());
             MongoSourceIdentity.requireWritable(sourceState, observed, resource.id());
+        } else if (observed != null && "source".equals(observed.get("kind"))) {
+            requireSourceRemoval(session, observed, resource.id());
         }
         // Unconditional apply may replace a kind, but must never leave the same id in both tables.
         if (observed != null && !resource.kind().equals(observed.getString("kind"))) {

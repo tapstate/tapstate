@@ -95,6 +95,35 @@ class ConversationDraftContractTest {
         }
     }
 
+    @Test void arrayElementsCannotProveADirectObjectProjection() throws Exception {
+        var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")),
+                "orders-sync", 1, "author").wizard();
+        Map<String,Object> context = Map.of("sources", List.of(Map.of("sourceId", "orders_mysql",
+                "tables", List.of(table("order_items", List.of("id"), "int", "product")))));
+        var rows = List.of(Map.of("id", 1L, "product", "keyboard"), Map.of("id", 2L, "product", "mouse"));
+        var runtime = dev.cel.runtime.CelRuntimeFactory.standardCelRuntimeBuilder().build();
+        String objectProjection = "{'product': after.items.product}";
+        var invalid = runtime.createProgram(io.tapstate.core.dsl.RowExpressions.valueAst(objectProjection));
+        assertThatThrownBy(() -> invalid.eval(Map.of("after", Map.of("items", rows))))
+                .isInstanceOf(dev.cel.runtime.CelEvaluationException.class);
+        var candidate = new PipelineDraft.Wizard(wizard.root(), wizard.related(), List.of(
+                new PipelineDraft.Transform("project-items", "map", Map.of("items", "=" + objectProjection))), wizard.output());
+        assertThat(AssistantModelEvidence.outputFields(wizard, candidate, context)).isEmpty();
+
+        String arrayProjection = "after.items.map(item, {'product': item.product})";
+        var valid = runtime.createProgram(io.tapstate.core.dsl.RowExpressions.valueAst(arrayProjection));
+        assertThat(valid.eval(Map.of("after", Map.of("items", rows))))
+                .isEqualTo(List.of(Map.of("product", "keyboard"), Map.of("product", "mouse")));
+        var mapped = new PipelineDraft.Wizard(wizard.root(), wizard.related(), List.of(
+                new PipelineDraft.Transform("project-items", "map", Map.of("items", "=" + arrayProjection))), wizard.output());
+        // Array mapping remains valid, but its element projection is outside this evidence recognizer.
+        assertThat(AssistantModelEvidence.outputFields(wizard, mapped, context)).isEmpty();
+        assertThat(AssistantModelEvidence.outputFields(wizard, wizard, context))
+                .containsExactly(Map.of("path", "items", "before", List.of("id", "product"), "after", List.of("id", "product")));
+    }
+
     @Test void preprocessingMustPreserveItemIdentityAndBothJoinSides() throws Exception {
         var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(), Map.class));
         var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")), "orders-sync", 1, "author").wizard();

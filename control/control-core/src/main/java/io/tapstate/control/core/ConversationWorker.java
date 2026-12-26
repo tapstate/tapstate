@@ -159,7 +159,8 @@ public final class ConversationWorker {
         sources = dependencies(input, draft, context);
         selections = input.scope();
         Object reason = input.clarification().get("reason");
-        if (input.clarification().isEmpty() || "select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
+        if (input.clarification().isEmpty() || input.clarification().containsKey("diagnostics")
+                || "select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
             answer = input.question().references();
         }
         if (!a.visible(sources)) throw missing();

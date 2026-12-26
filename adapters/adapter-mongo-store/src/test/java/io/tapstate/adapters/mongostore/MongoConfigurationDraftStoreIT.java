@@ -966,6 +966,15 @@ class MongoConfigurationDraftStoreIT {
 
     @Test
     void reviewedSaveCannotCommitAfterItsSelectedSourceIsDeletedAtFinalAuthorization() {
+        assertSourceRemovalInvalidatesReview(false);
+    }
+
+    @Test
+    void replacingASelectedSourceWithAViewInvalidatesTheReviewedSave() {
+        assertSourceRemovalInvalidatesReview(true);
+    }
+
+    private void assertSourceRemovalInvalidatesReview(boolean replaceWithView) {
         withConfiguration((domain, database) -> {
             var selected = source("selected", "secret");
             assertThat(domain.artifacts().create(selected)).isEqualTo(io.tapstate.spi.store.ArtifactMutation.CREATED);
@@ -985,20 +994,28 @@ class MongoConfigurationDraftStoreIT {
             });
             var checks = new java.util.concurrent.atomic.AtomicInteger();
             assertThatThrownBy(() -> store.write(actor, () -> {
-                if (domain.artifacts().get(selected.id()).isEmpty()) {
+                if (domain.artifacts().get(selected.id()).filter(SourceResource.class::isInstance).isEmpty()) {
                     throw new IllegalStateException("selected source is no longer visible");
                 }
                 if (checks.incrementAndGet() == 2) {
-                    // Delete after visibility succeeds and before the conversation's final fence.
-                    assertThat(domain.artifacts().delete(selected.id(), CanonicalHash.of(selected)))
-                            .isEqualTo(io.tapstate.spi.store.ArtifactMutation.DELETED);
+                    // Remove the Source after visibility succeeds and before the final write fence.
+                    if (replaceWithView) {
+                        domain.artifacts().save(new io.tapstate.core.model.ViewResource(selected.id(), null, "id", null, null));
+                    } else {
+                        assertThat(domain.artifacts().delete(selected.id(), CanonicalHash.of(selected)))
+                                .isEqualTo(io.tapstate.spi.store.ArtifactMutation.DELETED);
+                    }
                 }
             }, tx -> {
                 assertThat(tx.replaceDraft(candidate)).isEqualTo(PipelineDraftMutation.REPLACED);
                 tx.recordReceipt("chat", "apply", "saved");
                 return null;
             })).isInstanceOf(IllegalStateException.class).hasMessage("selected source is no longer visible");
-            assertThat(domain.artifacts().get(selected.id())).isEmpty();
+            if (replaceWithView) {
+                assertThat(domain.artifacts().get(selected.id())).get().isInstanceOf(io.tapstate.core.model.ViewResource.class);
+            } else {
+                assertThat(domain.artifacts().get(selected.id())).isEmpty();
+            }
             assertThat(domain.drafts().get("orders")).contains(first);
             boolean receiptAbsent = store.read(actor, tx -> tx.receipt("chat", "apply").isEmpty());
             assertThat(receiptAbsent).isTrue();
@@ -1452,6 +1469,67 @@ class MongoConfigurationDraftStoreIT {
             heads.replaceOne(damaged, original);
             for (int i = 0; i < 5; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
             assertThat(heads.find(damaged).first()).containsEntry("cleaned", true);
+        });
+    }
+
+    @Test
+    void prematureCleanedFlagCannotDiscardPendingDeletionOrStarveMaintenance() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var scope = new AiConversationStore.Scope("space", "account", "orders");
+            store.create(scope, () -> {}, tx -> {
+                for (String name : List.of("damaged", "deleted", "expiring")) {
+                    String turn = name.equals("expiring") ? "turn" : name + "-turn";
+                    tx.create(new AiConversationStore.Header(name, name, 1, 1, "private-title"));
+                    tx.reserve(name, 1, 8192);
+                    tx.save(name, new AiConversationStore.Attempt(turn, "1",
+                            name.equals("expiring") ? 20 : Long.MAX_VALUE, "running"));
+                    tx.append(name, new AiConversationStore.Turn(turn, 1, name, "private-question"));
+                    if (!name.equals("expiring")) tx.delete(tx.header(name).orElseThrow());
+                }
+                return null;
+            });
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var damagedKey = new Document("_id", "damaged");
+            var original = heads.find(damagedKey).first();
+            heads.updateOne(damagedKey, new Document("$set", new Document("cleaned", true).append("activity", 1L)));
+            var damaged = heads.find(damagedKey).first();
+            var attempts = SystemCollections.AI_ATTEMPTS.on(database);
+            var damagedAttempt = attempts.find(new Document("conversation", "damaged")).first();
+            var usage = SystemCollections.AI_USAGE_LIMITS.on(database);
+            var before = usage.find().into(new java.util.ArrayList<>());
+            long now = 91_000_002L;
+            assertThatThrownBy(() -> store.maintain(now, MongoConfigurationDraftStoreIT::interruptWorker))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsEntry("id", "damaged").containsEntry("field", "cleaned");
+                    });
+            assertThat(heads.find(damagedKey).first()).isEqualTo(damaged);
+            assertThat(attempts.find(new Document("conversation", "damaged")).first()).isEqualTo(damagedAttempt);
+            assertThat(usage.find().into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
+            for (int n = 0; n < 10; n++) {
+                try { store.maintain(now, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("field", "cleaned");
+                }
+            }
+            assertThat(heads.find(damagedKey).first()).isEqualTo(damaged);
+            assertThat(attempts.find(new Document("conversation", "damaged")).first()).isEqualTo(damagedAttempt);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "damaged"))).isOne();
+            assertThat(attempts.find(new Document("conversation", "expiring")).first()).containsEntry("leaseUntil", 0L);
+            assertThat(heads.find(new Document("_id", "deleted")).first()).containsEntry("cleaned", true);
+            heads.replaceOne(damagedKey, original);
+            for (int n = 0; n < 6; n++) store.maintain(now, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(heads.find(damagedKey).first()).containsEntry("cleaned", true);
+            assertThat(attempts.countDocuments(new Document("conversation", "damaged"))).isZero();
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "damaged"))).isZero();
+            // The surviving header keeps its 4096-byte base and the unreturned half of its reservation.
+            assertThat(usage.find().into(new java.util.ArrayList<>())).hasSize(2).allSatisfy(row -> {
+                assertThat(row.getInteger("active")).isZero();
+                assertThat(row.getLong("bytes")).isEqualTo(8192L);
+            });
         });
     }
 

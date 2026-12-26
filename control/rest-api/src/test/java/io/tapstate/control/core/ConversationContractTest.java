@@ -596,7 +596,7 @@ class ConversationContractTest {
                 "", 1L, null, null, null, now, now, "author"));
         when(db.header("c")).thenReturn(Optional.of(new Header("c", "create", 2, 100L, scoped.encode(Head.empty(null, "a")))));
         var proof = new ConversationReview.Proof("c", "p", "a", 2, new Basis("tag", "req"),
-                scoped.digest(Map.of()), Long.MAX_VALUE);
+                scoped.digest(Map.of()), scoped.digest(Map.of()), Long.MAX_VALUE);
         when(db.unseal("apply", "token")).thenReturn(scoped.encode(proof));
         var conflict = new TapstateException(io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT,
                 Map.of("id", "orders-sync"), null);
@@ -666,7 +666,8 @@ class ConversationContractTest {
         when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
         when(assistant.validateAuthorized(any(), anyMap(), anyMap(), any())).thenReturn(Map.of("valid", true));
         var body = Map.<String,Object>of();
-        var proof = new ConversationReview.Proof("c", "p", "main", 2, basis, scoped.digest(body), Long.MAX_VALUE);
+        var proof = new ConversationReview.Proof("c", "p", "main", 2, basis, scoped.digest(body),
+                scoped.digest(Map.of("sales", List.of("mongodb", Map.of()))), Long.MAX_VALUE);
         String encodedProof = scoped.encode(proof);
         when(db.unseal("apply", "token")).thenReturn(encodedProof);
         when(db.receipt("c", "action")).thenReturn(Optional.empty());

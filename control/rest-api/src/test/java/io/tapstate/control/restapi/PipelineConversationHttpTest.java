@@ -340,8 +340,11 @@ class PipelineConversationHttpTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"src", "dst", "unrelated"})
-    void reviewedSaveBindsOnlyTheSourcesWhoseSchemaWasValidated(String replaced) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({
+            "src, beforePut", "dst, beforePut", "unrelated, beforePut",
+            "src, duringValidation", "dst, duringValidation", "unrelated, duringValidation"
+    })
+    void reviewedSaveBindsOnlyTheSourcesWhoseSchemaWasValidated(String replaced, String phase) throws Exception {
         var client = client();
         var initial = create(client);
         String path = ROOT + "/" + initial.get("id");
@@ -350,7 +353,6 @@ class PipelineConversationHttpTest {
         var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
         mutation.put("wizard", AssistantWizardJson.wire(candidate(), AssistantWizardJson.object(mutation.get("wizard"))));
         var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
-        var proof = request(client, body(post(proposal + ":review"), review), 200);
         var scope = new DeliveryScope();
         var connections = new HashMap<String, String>();
         when(scope.artifacts.resourceInventory("source")).thenAnswer(call -> {
@@ -362,12 +364,17 @@ class PipelineConversationHttpTest {
             return new ArtifactQueryService.ResourceInventory(resources, Optional.empty(), Optional.empty(), Set.of());
         });
         when(sources.conversationVisibility()).thenAnswer(call -> scope.projection.conversationVisibility());
-        var orders = schemas.find("src");
-        when(schemas.find("src")).thenAnswer(call -> {
-            // The read returns the old schema while an independent write keeps the same ID and table.
+        var proof = request(client, body(post(proposal + ":review"), review), 200);
+        if ("beforePut".equals(phase)) {
             connections.put(replaced, "other-database");
-            return orders;
-        });
+        } else {
+            var orders = schemas.find("src");
+            when(schemas.find("src")).thenAnswer(call -> {
+                // The read returns the old schema while an independent write keeps the same ID and table.
+                connections.put(replaced, "other-database");
+                return orders;
+            });
+        }
         when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
         var put = reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
         if (replaced.equals("unrelated")) {
@@ -564,6 +571,44 @@ class PipelineConversationHttpTest {
         assertThat(clarification).containsEntry("originalRequest", "Design one record per order")
                 .containsEntry("text", "Use the selected order table");
         assertThat(contexts.getLast().get("sources").toString()).doesNotContain("alternate", "other");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void correctionAfterInvalidDesignRetainsItsAddedTableAndDiagnosticsAcrossReopen() throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        var tables = List.of("orders", "customers").stream()
+                .map(table -> new SchemaReport.Table(table, List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
+        when(schemas.find("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
+        enableModel();
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            if (contexts.size() == 1) {
+                var invalid = candidate();
+                invalid.put("destinationSourceId", "unavailable");
+                return Optional.of(invalid);
+            }
+            call.getArgument(4, AiProviderClient.Output.class).accept("I will use those tables.");
+            return Optional.empty();
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var initial = submission(head, "initial");
+        initial.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(first, path, initial)).contains("needs-input", "diagnostics").doesNotContain("data-proposal");
+        var correction = submission(request(first, get(path), 200), "correction");
+        correction.put("text", "Include customer information");
+        correction.put("references", List.of(Map.of("sourceId", "src", "table", "customers")));
+        assertThat(send(first, path, correction)).contains("text-delta", "completed").doesNotContain("data-proposal");
+        assertThat(contexts.getLast().get("sources").toString()).contains("orders", "customers");
+        var reopened = client();
+        var followup = submission(request(reopened, get(path), 200), "continue");
+        followup.put("text", "Keep the original destination");
+        assertThat(send(reopened, path, followup)).contains("text-delta", "completed").doesNotContain("data-proposal");
+        assertThat(contexts).hasSize(3);
+        assertThat(contexts.getLast().get("sources").toString()).contains("orders", "customers").doesNotContain("alternate");
+        assertThat(AssistantWizardJson.object(contexts.getLast().get("necessaryClarification"))).containsKey("diagnostics");
         verify(fixture.db, never()).replaceDraft(any());
     }
 
