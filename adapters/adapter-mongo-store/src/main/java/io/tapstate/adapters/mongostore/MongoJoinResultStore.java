@@ -726,11 +726,26 @@ public final class MongoJoinResultStore {
     public Optional<byte[]> keyedBeforeImage(String operation) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
-            var head = intent(session, state(session), operation);
+            var progress = state(session);
+            var head = intent(session, progress, operation);
             if (!head.getBoolean("keyed")) throw refused();
-            if (head.getBoolean("target") && head.getLong("count") != 0L) return Optional.empty();
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
-            var previous = results.find(session, new Document("_id", id)).first();
+            Document previous = null;
+            if (progress.containsKey("candidateItems")) {
+                // Settlement removes the staged row. Even a receipt only acknowledges that exact image.
+                var staged = stagedId(head.getString("fact"), head.getString("value"));
+                var ids = new Document("$in", java.util.List.of(id, staged));
+                Document candidate = null;
+                for (var row : results.find(session, new Document("_id", ids))) {
+                    if (staged.equals(row.get("_id"))) candidate = row;
+                    else previous = row;
+                }
+                if (!checkedContribution(candidate).getBoolean("keyed") || !head.get("count").equals(candidate.get("count"))
+                        || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
+            } else {
+                previous = results.find(session, new Document("_id", id)).first();
+            }
+            if (head.getBoolean("target") && head.getLong("count") != 0L) return Optional.empty();
             if (head.getLong("count") == 0L) {
                 // A withdrawal cannot change the native predicate of the frozen contribution.
                 if (!checkedContribution(previous).getBoolean("keyed") || !head.get("row").equals(previous.get("row")))

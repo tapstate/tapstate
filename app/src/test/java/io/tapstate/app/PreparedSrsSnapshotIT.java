@@ -316,7 +316,8 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"WRONG_PRIOR", "NATIVE_PRIOR", "INVALID_INT32", "INVALID_FLOAT32", "INVALID_EXACT", "INVALID_RAW"})
+    @EnumSource(value = JoinScenario.class, names = {"WRONG_PRIOR", "NATIVE_PRIOR", "INVALID_INT32", "INVALID_FLOAT32", "INVALID_EXACT", "INVALID_RAW",
+            "ACK_IMAGE", "INVALID_CLOCK", "INVALID_ZONE"})
     void damagedResultImagesStopTakeoverBeforeAnyTargetEffect(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -347,6 +348,7 @@ class PreparedSrsSnapshotIT {
     }
 
     private enum JoinScenario {
+        ACK_IMAGE, INVALID_CLOCK, INVALID_ZONE,
         WRONG_PRIOR, NATIVE_PRIOR, INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
         CURRENT_NUMBER, HALF_FIRST, HALF_SECOND, SHARED_HALF, REVERSE_SHARED_HALF, KEY_BINARY, KEY_DECIMAL,
         SHARED_LONG_DOUBLE, SHARED_DECIMAL_LONG, SHARED_SCALE,
@@ -386,7 +388,8 @@ class PreparedSrsSnapshotIT {
         boolean damagedIntent() {
             return this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
                     || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
-                    || this == INVALID_EXACT || this == INVALID_RAW;
+                    || this == INVALID_EXACT || this == INVALID_RAW
+                    || this == ACK_IMAGE || this == INVALID_CLOCK || this == INVALID_ZONE;
         }
         boolean damaged() {
             return this == INVALID_BINARY || this == UNREADABLE || this == MISSING_IMAGE
@@ -405,7 +408,9 @@ class PreparedSrsSnapshotIT {
     private void replicaJoin(JoinScenario scenario, Path directory) throws Exception {
         boolean offsetKey = scenario == JoinScenario.OFFSET_ASSOCIATION;
         boolean selectedInput = scenario == JoinScenario.SELECTED_INPUT;
-        boolean delivery = scenario == JoinScenario.KEYED_DELIVERY;
+        boolean acknowledged = scenario == JoinScenario.ACK_IMAGE;
+        boolean delivery = scenario == JoinScenario.KEYED_DELIVERY || scenario == JoinScenario.INVALID_CLOCK
+                || scenario == JoinScenario.INVALID_ZONE;
         boolean wideMatch = scenario == JoinScenario.WIDE_MATCH;
         boolean association = scenario == JoinScenario.NESTED_MATCH || wideMatch;
         boolean localClock = scenario == JoinScenario.LOCAL_CLOCK;
@@ -650,7 +655,7 @@ class PreparedSrsSnapshotIT {
             if (directory != null) {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
                         io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
-                                calls, scenario.lookupFails(), nativeKey || countedNumbers && !sharedPredicate || scenario.changedPrior()
+                                calls, scenario.lookupFails(), nativeKey || acknowledged || countedNumbers && !sharedPredicate || scenario.changedPrior()
                                         || badCounted, orderedKey || orderedCount && !interrupted,
                                 widened || selectedFloat, widenDocuments,
                                 delivery ? List.of("code", "amount") : List.of("code"),
@@ -782,7 +787,7 @@ class PreparedSrsSnapshotIT {
                 }
                 return;
             }
-            if (delivery) {
+            if (scenario == JoinScenario.KEYED_DELIVERY) {
                 try (load) {
                     var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
                     var offset = stamp.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
@@ -1405,8 +1410,14 @@ class PreparedSrsSnapshotIT {
                     SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(new Document(),
                             new Document("$set", new Document("items", 16_384L)));
                 } else if (!freshInput) {
-                    results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
-                            "41", collision ? resultKey + ":" + resultKey : resultKey, result, 1, selectedInput || scenario.damagedIntent() || refusal || scenario.pendingNumber()));
+                    var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "41", collision ? resultKey + ":" + resultKey : resultKey, result, 1, selectedInput || scenario.damagedIntent() || refusal || scenario.pendingNumber());
+                    if (acknowledged) results.stage(change);
+                    var effect = results.dispatch(change);
+                    if (acknowledged) {
+                        targetRows.add(Map.of("code", 7L));
+                        results.committed(effect.operation());
+                    }
                 }
                 var beforeEffect = results.pending();
                 assertThat(beforeEffect.isPresent()).isEqualTo(!full && !freshInput);
@@ -1430,6 +1441,15 @@ class PreparedSrsSnapshotIT {
                                 .getModifiedCount()).isOne();
                     }
                     var damage = switch (scenario) {
+                        case ACK_IMAGE, INVALID_CLOCK, INVALID_ZONE -> {
+                            var clock = scenario == JoinScenario.INVALID_ZONE
+                                    ? new io.tapstate.core.event.ConvertedValue(Instant.EPOCH, null, "ZonedDateTime", "private-row", null)
+                                    : new io.tapstate.core.event.ConvertedValue("private-row", null, "LocalDateTime", null, null);
+                            var wrong = new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null);
+                            var damaged = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(acknowledged
+                                    ? Map.of("code", wrong) : Map.of("code", 7L, "amount", clock));
+                            yield new Document("$set", new Document("row", new org.bson.types.Binary(damaged)));
+                        }
                         case INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW -> {
                             var invalid = switch (scenario) {
                                 case INVALID_INT32 -> new io.tapstate.core.event.ConvertedValue(2147483648L, null, "Int32", null, null);
@@ -1498,6 +1518,9 @@ class PreparedSrsSnapshotIT {
                     if (scenario.changedPrior()) {
                         assertThat(targetRows).containsExactly(Map.of("code", 7L),
                                 scenario == JoinScenario.NATIVE_PRIOR ? Map.of("code", 7.0f) : Map.of("code", 8L));
+                        assertThat(calls).isEmpty();
+                    } else if (acknowledged) {
+                        assertThat(targetRows).containsExactly(Map.of("code", 7L));
                         assertThat(calls).isEmpty();
                     } else if (selectedInput || scenario.damaged() || scenario.damagedIntent()) {
                         assertThat(targetRows).isEmpty();

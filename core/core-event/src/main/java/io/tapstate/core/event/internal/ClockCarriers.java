@@ -1,0 +1,64 @@
+package io.tapstate.core.event.internal;
+
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.event.ConvertedValue;
+
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+
+/** Validate the clock and optional raw descriptor before replaying a stored conversion. */
+public final class ClockCarriers {
+    private ClockCarriers() { }
+
+    public static boolean malformed(ConvertedValue carrier) {
+        var value = carrier.value();
+        var description = carrier.typeDescription();
+        try {
+            return switch (carrier.valueKind()) {
+                case "ZonedDateTime", "RawZonedDateTime" ->
+                        invalidZone(value, description, false);
+                case "OffsetDateTime", "RawOffsetDateTime" ->
+                        invalidZone(value, description, true);
+                case "LocalDateTime" -> !(value instanceof LocalDateTime) || !matches(value, description);
+                case "LocalDate" -> !(value instanceof LocalDate) || !matches(value, description);
+                case "LocalTime" -> !(value instanceof LocalTime) || !matches(value, description);
+                case "OffsetTime" -> !(value instanceof OffsetTime) || !matches(value, description);
+                case null, default -> false;
+            };
+        } catch (DateTimeException | IllegalArgumentException malformed) {
+            return true;
+        }
+    }
+
+    private static boolean matches(Object value, String description) {
+        return description == null || value.toString().equals(typedClock(description));
+    }
+
+    private static boolean invalidZone(Object value, String description, boolean offset) {
+        if (!(value instanceof Instant instant) || description == null) return true;
+        var zone = description.startsWith("[") ? typedClock(description) : description;
+        if (offset) instant.atOffset(ZoneOffset.of(zone));
+        else instant.atZone(ZoneId.of(zone));
+        return false;
+    }
+
+    /** Parser failures can quote field contents. Only return a payload-free rejection. */
+    public static String typedClock(String description) {
+        try {
+            if (JsonReader.parseUnique(description) instanceof List<?> parts && parts.size() == 2
+                    && parts.getFirst() instanceof String clock && parts.getLast() instanceof String raw
+                    && JsonReader.parseUnique(raw) instanceof Map<?, ?>) return clock;
+        } catch (IllegalArgumentException invalid) {
+            // Discard the parser message together with the stored value.
+        }
+        throw new IllegalArgumentException();
+    }
+}

@@ -133,6 +133,20 @@ class CopyWideIntegerTest {
                     .containsExactly(Map.entry("n", new DriverValue(supported)));
             assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, codecs)).getAfter())
                     .containsExactly(Map.entry("n", original));
+            var calls = new java.util.ArrayList<String>();
+            var decline = new TapCodecsRegistry().registerFromTapValue(TapNumberValue.class, value -> {
+                calls.add("value");
+                return null;
+            });
+            var declineWithField = new TapCodecsRegistry().registerFromTapValueV2(TapNumberValue.class, (value, column) -> {
+                calls.add("field");
+                return null;
+            });
+            for (var fallback : List.of(decline, declineWithField)) {
+                assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, fallback)).getAfter())
+                        .containsExactly(Map.entry("n", original));
+            }
+            assertThat(calls).containsExactly("value", "field");
             assertThat(field.valueKind()).isEqualTo("ExactNumber");
         }
     }

@@ -206,7 +206,7 @@ final class RowImages {
                 // A typed raw clock also retains its descriptor alongside the exact wall time.
                 String clock = description;
                 if (local && description.startsWith("[")) {
-                    clock = (String) ((List<?>) io.tapstate.core.common.JsonReader.parseUnique(description)).getFirst();
+                    clock = io.tapstate.core.event.internal.ClockCarriers.typedClock(description);
                 } else if (local) {
                     description = null;
                 }
@@ -220,7 +220,8 @@ final class RowImages {
                 };
                 var carrier = new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
                         description, (String) map.get(TEMPORAL_DESCRIPTION));
-                if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)) throw new IllegalArgumentException();
+                if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)
+                        || io.tapstate.core.event.internal.ClockCarriers.malformed(carrier)) throw new IllegalArgumentException();
                 return carrier;
             }
             if (map.get(INSTANT) instanceof String instant) {

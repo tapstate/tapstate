@@ -306,7 +306,9 @@ final class PdkValueConversions {
 
         private static Object retain(TapValue<?, ?> value, Object result) {
             // A codec returning null must not drop the portable value or its container.
-            return result == null ? payloadValue(value) : result;
+            if (result != null) return result;
+            if (value instanceof TapNumberValue && value.getOriginValue() instanceof Number original) return original;
+            return payloadValue(value);
         }
     }
 

@@ -354,6 +354,7 @@ class MongoSrsLogStoreIT {
                     new ConvertedValue(0.1d, null, "Float32", null, null),
                     new ConvertedValue("private-row", null, "ExactNumber", null, null),
                     new ConvertedValue("private-row", null, "RawNumber", null, null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "[12345678901234567890e+]", null),
                     new ConvertedValue("private-row", null, "OffsetTime", null, null),
                     new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "private-row", null),
                     new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "private-row", null),
@@ -372,7 +373,8 @@ class MongoSrsLogStoreIT {
                     assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                     assertThat(failure.args()).containsOnly(Map.entry("id", MongoSrsLogStore.key(RING, seq).toString()),
                             Map.entry("field", "record"));
-                    assertThat(org.assertj.core.util.Throwables.getStackTrace(failure)).doesNotContain("private-row");
+                    assertThat(org.assertj.core.util.Throwables.getStackTrace(failure))
+                            .doesNotContain("private-row", "12345678901234567890");
                 });
                 assertThat(store.bounds(RING)).isEqualTo(bounds);
             }

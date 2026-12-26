@@ -51,6 +51,38 @@ class JoinStateMapStoreTest {
         }
     }
 
+    @Test void retainedClocksRequireTheirDeclaredTypeAndDescriptor() {
+        var time = java.time.Instant.EPOCH;
+        var local = java.time.LocalTime.NOON;
+        var broken = List.of(
+                new ConvertedValue("private-value", null, "LocalDateTime", null, null),
+                new ConvertedValue(time, null, "LocalDate", null, null),
+                new ConvertedValue(time, null, "LocalTime", null, null),
+                new ConvertedValue(local, null, "OffsetTime", null, null),
+                new ConvertedValue(time, null, "OffsetDateTime", "Asia/Kathmandu", null),
+                new ConvertedValue(time, null, "RawOffsetDateTime", null, null),
+                new ConvertedValue(time, null, "RawZonedDateTime", "private-zone", null),
+                new ConvertedValue(time, null, "ZonedDateTime", "[]", null),
+                new ConvertedValue(local, null, "LocalTime", "[12345678901234567890e+]", null),
+                new ConvertedValue(local, null, "LocalTime", "[\"12:00\",\"private-value\"]", null),
+                new ConvertedValue(local, null, "LocalTime", "[\"01:00\",\"{}\"]", null));
+        for (var clock : broken) {
+            var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(clock)));
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(bytes))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "join-result"), Map.entry("field", "join-state"));
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+        var row = Map.<String, Object>of("items", List.of(
+                new ConvertedValue(time, null, "ZonedDateTime", "[\"Asia/Kathmandu\",\"{}\"]", null),
+                new ConvertedValue(time, null, "RawOffsetDateTime", "+05:45", null),
+                new ConvertedValue(local, null, "LocalTime", "[\"12:00\",\"{}\"]", null),
+                new ConvertedValue(local, null, "FutureClock", "opaque", null)));
+        assertThat(JoinStateEncoding.decodeRow(JoinStateEncoding.encodeRow(row))).isEqualTo(row);
+    }
+
     @Test void knownWidthsMustMatchTheirPayloadsButUnknownKindsRemainReadable() {
         for (var broken : List.of(new ConvertedValue(128L, null, "Int8", null, null),
                 new ConvertedValue(-32769L, null, "Int16", null, null),

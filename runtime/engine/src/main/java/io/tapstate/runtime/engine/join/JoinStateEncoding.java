@@ -246,7 +246,8 @@ public final class JoinStateEncoding {
                 if (fields.size() != 5) throw new IllegalArgumentException();
                 var carrier = new ConvertedValue(read(fields.getFirst()), (String) fields.get(1), (String) fields.get(2),
                         (String) fields.get(3), (String) fields.get(4));
-                if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)) throw new IllegalArgumentException();
+                if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)
+                        || io.tapstate.core.event.internal.ClockCarriers.malformed(carrier)) throw new IllegalArgumentException();
                 yield carrier;
             }
             case "instant" -> {
