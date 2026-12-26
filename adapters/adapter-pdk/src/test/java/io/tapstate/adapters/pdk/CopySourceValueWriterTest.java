@@ -267,7 +267,11 @@ class CopySourceValueWriterTest {
         var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
         var integer = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         try (var writer = writer(directory)) {
-            for (var number : List.of(integer, retainedRaw(integer))) {
+            for (var number : List.of(integer, retainedRaw(integer),
+                    new io.tapstate.core.event.ConvertedValue(integer, "numeric"),
+                    new io.tapstate.core.event.ConvertedValue(integer, "numeric", "TapNumberValue", null, null),
+                    new io.tapstate.core.event.ConvertedValue(integer, null, "ExactNumber", null, null),
+                    new io.tapstate.core.event.ConvertedValue(integer, null, "RawNumber", null, null))) {
                 var invalid = Envelope.insert(2L, "orders", Map.of("nested", List.of(number)), null);
                 assertThatThrownBy(() -> writer.write(List.of(ordinary, invalid)).toCompletableFuture().get(5, TimeUnit.SECONDS))
                         .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
@@ -305,12 +309,15 @@ class CopySourceValueWriterTest {
     @Test
     void exactRetainedRawIntegerReachesTheWriterAsDecimal(@TempDir Path directory) throws Exception {
         var wide = BigInteger.TEN.pow(38);
-        var row = Map.<String, Object>of("n", retainedRaw(wide), "nested", List.of(retainedRaw(wide)));
+        var legacy = new io.tapstate.core.event.ConvertedValue(wide, "numeric");
+        var row = Map.<String, Object>of("n", retainedRaw(wide), "legacy", legacy,
+                "nested", List.of(retainedRaw(wide), legacy));
         try (var writer = writer(directory)) {
             writer.write(List.of(Envelope.insert(1L, "orders", row, null))).toCompletableFuture().get(5, TimeUnit.SECONDS);
         }
         assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter())
-                .containsEntry("n", new BigDecimal(wide)).containsEntry("nested", List.of(new BigDecimal(wide)));
+                .containsEntry("n", new BigDecimal(wide)).containsEntry("legacy", new BigDecimal(wide))
+                .containsEntry("nested", List.of(new BigDecimal(wide), new BigDecimal(wide)));
     }
 
     @Test

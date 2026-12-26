@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
@@ -17,6 +18,7 @@ import io.tapstate.spi.store.IoError;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
@@ -149,6 +151,10 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             }
         }
 
+        private static final Set<TapstateErrorCode> REFUSALS = Set.of(
+                IoError.JOIN_RESULT_KEY_CONFLICT, IoError.JOIN_STATE_REBUILD_REQUIRED,
+                IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STAGING_CAPACITY,
+                RowValueError.INTEGER_NOT_EXACT, RowValueError.DECIMAL_NOT_EXACT);
         private TapstateException refusal;
 
         @Override public CompletionStage<WriteResult> write(List<Envelope> records) {
@@ -156,10 +162,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             try {
                 return deliver(records);
             } catch (TapstateException failure) {
-                if (failure.code() != IoError.JOIN_RESULT_KEY_CONFLICT
-                        && failure.code() != IoError.JOIN_STATE_REBUILD_REQUIRED
-                        && failure.code() != RowValueError.INTEGER_NOT_EXACT
-                        && failure.code() != RowValueError.DECIMAL_NOT_EXACT) throw failure;
+                if (!REFUSALS.contains(failure.code())) throw failure;
                 // The sink processor records failed stages before Jet discards the typed cause.
                 refusal = failure;
                 return CompletableFuture.failedFuture(failure);

@@ -149,9 +149,21 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.UNSIGNED);
     }
 
+    @Test void anInconsistentRetainedVariantFailsBeforeTargetLookup() throws Exception {
+        replicaJoin(JoinScenario.COLLISION);
+    }
+
+    @Test void aFullStagingWindowStopsRecoveryBeforeDispatch() throws Exception {
+        replicaJoin(JoinScenario.CAPACITY);
+    }
+
+    @Test void theSameWideKeyCannotRetractItselfOrDisplaceAnotherOwner() throws Exception {
+        replicaJoin(JoinScenario.WIDE_KEY);
+    }
+
     private enum JoinScenario {
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, MIXED,
-        UNSIGNED, PENDING_INTEGER, PENDING_DECIMAL;
+        UNSIGNED, WIDE_KEY, COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL;
 
         boolean pendingNumber() { return this == PENDING_INTEGER || this == PENDING_DECIMAL; }
     }
@@ -160,6 +172,9 @@ class PreparedSrsSnapshotIT {
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
         boolean unsigned = scenario == JoinScenario.UNSIGNED;
+        boolean collision = scenario == JoinScenario.COLLISION;
+        boolean full = scenario == JoinScenario.CAPACITY;
+        boolean wideKey = scenario == JoinScenario.WIDE_KEY;
         withFixture(f -> {
             var run = f.run;
             var cache = run.cacheScope();
@@ -198,6 +213,7 @@ class PreparedSrsSnapshotIT {
                     new io.tapstate.core.sql.SourceColumn("stamp", io.tapstate.core.common.TapstateType.DATETIME, false));
             var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
                     scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : wideKey ? "SELECT o.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
                             : mixed || unsigned ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : "SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
@@ -209,6 +225,9 @@ class PreparedSrsSnapshotIT {
             var delivered = new ArrayList<Object>();
             org.mockito.Mockito.doAnswer(invocation -> {
                 invocation.getArgument(3, Runnable.class).run();
+                if (collision) {
+                    invocation.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class).variant(null);
+                }
                 if (scenario.pendingNumber() || unsigned) {
                     var event = Envelope.insert(1L, "physical", invocation.getArgument(0), null);
                     var encoded = (io.tapdata.entity.event.dml.TapInsertRecordEvent)
@@ -229,7 +248,7 @@ class PreparedSrsSnapshotIT {
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             var left = new Document("_id", 1).append("code", 7);
-            var right = new Document("_id", 2).append("code", keyed ? 8 : 7);
+            var right = new Document("_id", 2).append("code", keyed || wideKey ? 8 : 7);
             var min = new java.math.BigDecimal("9223372036854775808");
             var max = new java.math.BigDecimal("18446744073709551615");
             if (unsigned) {
@@ -253,7 +272,7 @@ class PreparedSrsSnapshotIT {
                     new io.tapstate.spi.sink.TargetField("code", "integer", true),
                     new io.tapstate.spi.sink.TargetField("amount", "decimal", false)) : List.of(
                     keyed ? new io.tapstate.spi.sink.TargetField("stamp", "datetime", true)
-                            : new io.tapstate.spi.sink.TargetField("code", "integer", false)));
+                            : new io.tapstate.spi.sink.TargetField("code", "integer", wideKey)));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
                     io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
@@ -304,6 +323,21 @@ class PreparedSrsSnapshotIT {
                 assertThat(load.fact("41", io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
                         later, codecs, Map.of()).after())).isTrue();
                 assertThat(totals).as("a distinct instant must retract the earlier one").containsExactly(1L, 1L, 1L, 1L, 0L);
+                load.close();
+                return;
+            }
+            if (wideKey) {
+                var integer = io.tapstate.spi.sink.internal.SourceNumbers.carry(min.toBigIntegerExact());
+                var carried = Map.<String, Object>of("code", 7L, "amount", integer);
+                var replica = Map.<String, Object>of("code", 7L, "amount", min);
+                for (var image : List.of(carried, replica, carried)) assertThat(load.fact("41", image)).isTrue();
+                assertThat(totals).containsExactly(1L, 1L, 1L);
+                assertThatThrownBy(() -> load.fact("42", replica)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.JOIN_RESULT_KEY_CONFLICT);
+                    assertThat(failure.args()).containsExactly(Map.entry("pipeline", run.scope().pipelineId()));
+                });
+                assertThat(totals).containsExactly(1L, 1L, 1L);
+                assertThat(consumers.progress(run.context())).contains(pinned);
                 load.close();
                 return;
             }
@@ -423,10 +457,11 @@ class PreparedSrsSnapshotIT {
                 assertThat(totals).isEmpty();
                 return;
             }
-            if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT || scenario.pendingNumber()) {
+            if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT
+                    || collision || full || scenario.pendingNumber()) {
                 var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
                 var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
-                        Map.of("id", 41L, "code", scenario.pendingNumber() ? 7L : legacy));
+                        Map.of("id", 41L, "code", scenario.pendingNumber() || collision || full ? 7L : legacy));
                 var output = new LinkedHashMap<String, Object>();
                 output.put("code", 7L);
                 if (scenario.pendingNumber()) {
@@ -435,10 +470,28 @@ class PreparedSrsSnapshotIT {
                             scenario == JoinScenario.PENDING_INTEGER ? invalid : new java.math.BigDecimal(invalid),
                             null, "TapRawValue", null, null));
                 }
+                if (collision) {
+                    // Retain a different logical value under the pending group's digest prefix.
+                    results.beginFact("40", image);
+                    var other = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 8L));
+                    var prior = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "40", "same:a", other, 1, false));
+                    results.committed(prior.operation());
+                    results.settle(prior.operation());
+                    results.confirmPrivate("40", true);
+                }
                 results.beginFact("41", image);
-                var effect = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
-                        "41", "key", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output),
-                        1, scenario.pendingNumber()));
+                if (full) {
+                    // Simulate a full retained window without creating thousands of unrelated rows.
+                    SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(new Document(),
+                            new Document("$set", new Document("items", 16_384L)));
+                } else {
+                    results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "41", collision ? "same:b" : "key",
+                            io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output), 1, scenario.pendingNumber()));
+                }
+                var beforeEffect = results.pending();
+                assertThat(beforeEffect.isPresent()).isEqualTo(!full);
                 assertThat(privateState.fact("41")).isNull();
                 var beforeTakeover = results.checkpoint();
                 load.close();
@@ -447,13 +500,13 @@ class PreparedSrsSnapshotIT {
                 signer.update(renewed.prepare(destination.contract(), "allocation", expires));
                 renewed.submit(destination.contract(), signer.sign());
                 var takeover = submitted.get();
-                if (scenario == JoinScenario.OPEN_FACT || scenario.pendingNumber()) {
+                if (scenario != JoinScenario.AMBIGUOUS) {
                     var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
                             .withOrder(SourceOrder.snapshotRow(1));
                     verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
                     var saved = takeover.prepared().results();
                     assertThat(saved.checkpoint()).isEqualTo(beforeTakeover);
-                    assertThat(saved.pending().orElseThrow().operation()).isEqualTo(effect.operation());
+                    assertThat(saved.pending()).isEqualTo(beforeEffect);
                     assertThat(saved.recoveryInput("41")).isEqualTo(image);
                     assertThat(privateState.fact("41")).isNull();
                     assertThat(totals).isEmpty();
@@ -470,7 +523,7 @@ class PreparedSrsSnapshotIT {
                         assertThat(problem.args()).containsEntry("pipeline", run.scope().pipelineId());
                     });
                     assertThat(saved.checkpoint()).isEqualTo(checkpoint);
-                    assertThat(saved.pending().orElseThrow().operation()).isEqualTo(effect.operation());
+                    assertThat(saved.pending()).isEqualTo(beforeEffect);
                     assertThat(saved.recoveryInput("41")).isEqualTo(image);
                     assertThat(privateState.fact("41")).isNull();
                     assertThat(consumers.progress(run.context())).contains(pinned);
@@ -625,7 +678,12 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("targetType", "Decimal128"));
                 assertThat(terminal.toString()).doesNotContain(java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE).toString());
             } else {
-                assertThat(terminal.getString("code")).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                var expected = switch (scenario) {
+                    case COLLISION -> IoError.JOIN_TARGET_UNPROVEN;
+                    case CAPACITY -> IoError.JOIN_STAGING_CAPACITY;
+                    default -> IoError.JOIN_STATE_REBUILD_REQUIRED;
+                };
+                assertThat(terminal.getString("code")).isEqualTo(expected.code());
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("pipeline", pipeline));
             }
         } finally {

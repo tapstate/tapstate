@@ -970,6 +970,44 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void uniqueClockKeyComparesInstantsWithoutChangingTheUpdate(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(new TargetField("stamp", "timestamp", true)),
+                List.of(), null, List.of("stamp"), null, true, false);
+        var zone = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123-04:00[America/New_York]");
+        var offset = zone.toInstant().atOffset(java.time.ZoneOffset.UTC);
+        var later = zone.withLaterOffsetAtOverlap();
+        var writes = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writes.addAll(events);
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            for (var next : List.of(offset, later)) {
+                var input = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders")
+                        .before(Map.of("stamp", zone)).after(Map.of("stamp", next));
+                var event = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of());
+                if (next == later) {
+                    assertThatThrownBy(() -> await(writer, List.of(event))).cause()
+                            .isInstanceOfSatisfying(TapstateException.class, error -> {
+                                assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                                assertThat(error.args()).containsEntry("detail",
+                                        "unique match_fields key move requires query support to verify destination key");
+                            });
+                } else {
+                    assertThat(await(writer, List.of(event)).acknowledgedRows()).isOne();
+                    assertThat(writes).singleElement().isInstanceOfSatisfying(
+                            io.tapdata.entity.event.dml.TapUpdateRecordEvent.class, update -> {
+                                assertThat(update.getBefore()).containsEntry("stamp", zone);
+                                assertThat(update.getAfter()).containsEntry("stamp", offset);
+                            });
+                }
+            }
+            assertThat(writes).hasSize(1);
+        }
+    }
+
+    @Test
     void uniqueMatchKeyChangeSplitsIntoDeleteAndAfterUpsertWithLogicalRowConfirmation(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());

@@ -46,14 +46,16 @@ class JoinReplicaMatchesTest {
             var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
             var min = java.math.BigInteger.ONE.shiftLeft(63);
             var max = java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE);
-            for (Object id : List.of(25L, 25, io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L), min, max)) {
+            var values = List.of(25L, 25, io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L), min, max,
+                    new java.math.BigDecimal(min), new java.math.BigDecimal(max).setScale(2), Long.MIN_VALUE);
+            for (Object id : values) {
                 var input = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
                         .after(Map.of("code", "C8", "id", id));
                 var row = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(input, codecs, Map.of()).after();
                 assertThat(load.fact("42", row)).isTrue();
             }
             var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
-            verify(store, times(5)).stage(changes.capture());
+            verify(store, times(values.size())).stage(changes.capture());
             var staged = changes.getAllValues();
             if (keys.isEmpty()) {
                 assertThat(staged.subList(0, 3)).extracting(MongoJoinResultStore.Change::identity)
@@ -64,6 +66,13 @@ class JoinReplicaMatchesTest {
                 assertThat(staged.subList(0, 3)).extracting(MongoJoinResultStore.Change::identity)
                         .containsOnly(staged.getFirst().identity());
             }
+            for (int i = 3; i <= 4; i++) {
+                String original = staged.get(i).identity();
+                String decimal = staged.get(i + 2).identity();
+                if (keys.isEmpty()) assertThat(decimal.split(":")[0]).isEqualTo(original.split(":")[0]);
+                else assertThat(decimal).isEqualTo(original);
+                assertThat(original).isNotEqualTo(staged.getLast().identity());
+            }
             assertThat(staged.subList(2, 5)).extracting(MongoJoinResultStore.Change::identity)
                     .doesNotHaveDuplicates();
             var target = new io.tapdata.entity.codec.TapCodecsRegistry()
@@ -73,7 +82,8 @@ class JoinReplicaMatchesTest {
                 var event = Envelope.insert(1, "wide", projection, null);
                 return ((io.tapdata.entity.event.dml.TapInsertRecordEvent)
                         io.tapstate.adapters.pdk.TapEventCodec.encode(event, target)).getAfter().get("renamed");
-            }).containsExactly(25L, 25, "exact:25", new java.math.BigDecimal(min), new java.math.BigDecimal(max));
+            }).containsExactly(25L, 25, "exact:25", new java.math.BigDecimal(min), new java.math.BigDecimal(max),
+                    new java.math.BigDecimal(min), new java.math.BigDecimal(max).setScale(2), Long.MIN_VALUE);
         }
     }
 
@@ -239,7 +249,8 @@ class JoinReplicaMatchesTest {
                 List.of(new java.math.BigDecimal("25.00")), List.of(25d),
                 List.of(new ConvertedValue(25L, null, "BigInteger", null, null))));
         assertOneCountedGroup(matches, List.of(List.of(0.1d), List.of(new java.math.BigDecimal("0.10")),
-                List.of(new ConvertedValue((double) 0.1f, null, "Float32", null, null))));
+                List.of(new ConvertedValue((double) 0.1f, null, "Float32", null, null)),
+                List.of(new ConvertedValue((double) 0.1f, null, "TapFloatValue", null, null))));
         var stamp = java.time.Instant.parse("2026-11-01T05:30:12.123Z");
         assertOneCountedGroup(matches, List.of(List.of(stamp),
                 List.of(new ConvertedValue(stamp, null, "ZonedDateTime", "America/New_York", null)),

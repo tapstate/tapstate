@@ -629,22 +629,13 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         }
         if (encoded instanceof java.math.BigDecimal amount && stored instanceof java.math.BigDecimal actual)
             return amount.compareTo(actual) == 0;
-        return Objects.deepEquals(deleteScalar(stored), deleteScalar(encoded));
+        return Objects.deepEquals(normalizeKeyComponent(stored), normalizeKeyComponent(encoded));
     }
 
     private static Bytes binaryValue(Object value) {
         if (value instanceof Bytes bytes) return bytes;
         var data = (ByteData) value;
         return new Bytes(data.getType(), data.getValue());
-    }
-
-    private static Object deleteScalar(Object value) {
-        if (value instanceof java.time.ZonedDateTime zoned) return zoned.toInstant();
-        if (value instanceof java.time.OffsetDateTime offset) return offset.toInstant();
-        if (value instanceof java.util.Date date
-                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
-            return date.toInstant();
-        return normalizeKeyComponent(value);
     }
 
     private WriteResult executeBatchPlan(List<BatchOp> plan) throws Throwable {
@@ -1092,6 +1083,11 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private static Object normalizeKeyComponent(Object value) {
+        if (value instanceof java.time.ZonedDateTime zoned) return zoned.toInstant();
+        if (value instanceof java.time.OffsetDateTime offset) return offset.toInstant();
+        if (value instanceof java.util.Date date
+                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
+            return date.toInstant();
         return value instanceof Number number ? SourceNumbers.logical(number) : value;
     }
 

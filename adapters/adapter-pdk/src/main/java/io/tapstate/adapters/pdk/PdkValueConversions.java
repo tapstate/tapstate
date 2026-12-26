@@ -330,6 +330,11 @@ final class PdkValueConversions {
             java.util.function.Function<ConvertedValue, Object> legacy) {
         if (carrier.value() instanceof BigDecimal decimal) RowDecimals.requireExact(decimal);
         if (SourceNumbers.marked(carrier)) return SourceNumbers.restore(carrier);
+        // Retained values may predate both the kind field and the wide-integer marker.
+        if (carrier.value() instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE) {
+            carrier = new ConvertedValue(SourceNumbers.exactDecimal(integer), carrier.originType(),
+                    carrier.valueKind(), carrier.typeDescription(), carrier.temporalDescription());
+        }
         if (carrier.valueKind() == null) {
             return legacy.apply(carrier);
         }
@@ -393,10 +398,6 @@ final class PdkValueConversions {
             return restoreTime(carrier.temporalDescription(), carrier.valueKind());
         }
         Object payload = carrier.value();
-        // A retained raw value can predate the explicit wide-integer marker.
-        if (payload instanceof java.math.BigInteger && "TapRawValue".equals(carrier.valueKind())) {
-            return restore(payload, legacy);
-        }
         if (payload instanceof ConvertedValue number && SourceNumbers.marked(number)) {
             return SourceNumbers.restore(number);
         }

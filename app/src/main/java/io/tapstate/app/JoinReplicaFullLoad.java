@@ -196,8 +196,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         var raw = value;
         while (raw instanceof ConvertedValue carrier) {
             // Match the decimal spelling of a delivered Float, not its widened binary value.
-            raw = carrier.value() instanceof Double && SourceNumbers.marked(carrier)
-                    ? SourceNumbers.restore(carrier) : carrier.value();
+            raw = carrier.value() instanceof Double number
+                    && (SourceNumbers.marked(carrier) || "TapFloatValue".equals(carrier.valueKind()))
+                    ? number.floatValue() : carrier.value();
         }
         if (raw instanceof java.time.Instant) return raw;
         if (raw instanceof Map<?, ?> map) {
@@ -226,9 +227,13 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         for (var key : keys) {
             if (row.get(key) == null)
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
-            var value = row.get(key);
-            selected.put(key, value instanceof java.math.BigDecimal decimal
-                    ? decimal.stripTrailingZeros() : PdkJoinWriter.contributionValue(value));
+            var value = PdkJoinWriter.contributionValue(row.get(key));
+            // A direct wide integer and its physical decimal replica reach the same target key.
+            // Other output types can already have distinct retained integer and decimal keys.
+            if (value instanceof java.math.BigInteger wide && wide.bitLength() >= Long.SIZE && matches.integerColumn(key)) {
+                value = SourceNumbers.exactDecimal(wide);
+            }
+            selected.put(key, value instanceof java.math.BigDecimal decimal ? decimal.stripTrailingZeros() : value);
         }
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }
