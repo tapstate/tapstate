@@ -84,8 +84,10 @@ assert workflow.index('branch=$(python3 -B "$resolver" bom/pom.xml)') < workflow
 
 import importlib.util
 import io
+import json
 import subprocess
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from unittest.mock import patch
 from xml.etree import ElementTree
 
@@ -239,6 +241,67 @@ except AssertionError:
     pass
 else:
     raise AssertionError('Removing the lane grouping survived the test-entry guard check')
+
+def check_blocked_connector_verdict(text):
+    aggregate = text.split('\n  real-connectors:\n', 1)[1]
+    steps = re.split(r'^      - ', aggregate, flags=re.M)[1:]
+    plan, = (step for step in steps if '}}connector-shard-plan' in step)
+    identity, = (step for step in steps if '}}connector-input-identity' in step)
+    blocked = next((step for step in steps if step.startswith('name: Report blocked connector witnesses')), None)
+    assert blocked is not None, 'The collector downloads connector identity before it can report blocked witnesses'
+    plan_guard, = (step for step in steps if step.startswith('name: Require a published connector plan'))
+    assert steps.index(plan_guard) < steps.index(plan) < steps.index(blocked) < steps.index(identity)
+    assert "needs.connector-plan.result != 'success'" in plan_guard
+    assert "inputs.artifact-lane != '' && needs.connector-plan.outputs.artifact-prefix == ''" in plan_guard
+    assert "needs.connector-jars.result != 'success'" in blocked.split("        env:", 1)[0]
+    assert "inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == ''" in blocked.split("        env:", 1)[0]
+    assert 'JARS_RESULT: ${{ needs.connector-jars.result }}' in blocked
+    assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
+    assert not any('continue-on-error:' in step for step in (plan_guard, plan, blocked, identity))
+    assert 'if:' not in identity and not any('always()' in step for step in steps[steps.index(identity):])
+    return re.search(r'^        run: \|\n((?:^          .+\n)+)', blocked, re.M)[1]
+
+blocked_script = check_blocked_connector_verdict(workflow)
+with TemporaryDirectory() as tmp:
+    work = pathlib.Path(tmp)
+    plan = work/'connector-shards.json'
+    summary = work/'summary.md'
+    selectors = [
+        {'module': 'e2e', 'class': 'sample.ConnectorIT'},
+        {'module': 'e2e', 'class': 'sample.PublishedExamplesIT', 'example': 'examples/one/case.e2e.yml'},
+    ]
+    for lane in ('basic', 'feature'):
+        plan_data = dict(source_sha=revision, nightly_lane=lane,
+                         connector_input_mode='upstream', expected=selectors)
+        plan.write_text(json.dumps(plan_data))
+        env = dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=str(summary), SOURCE_SHA=revision,
+                   NIGHTLY_LANE=lane, CONNECTOR_INPUT_MODE='upstream')
+        for status, missing_prefix, message in (
+            ('failure', 'false', 'Connector JAR producer did not succeed (connector-jars: failure).'),
+            ('success', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: success).'),
+            ('cancelled', 'true', 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'),
+        ):
+            case_env = dict(env, JARS_RESULT=status, MISSING_IDENTITY_PREFIX=missing_prefix)
+            result = subprocess.run(['bash', '-e', '-c', dedent(blocked_script)], cwd=work, env=case_env,
+                                    capture_output=True, text=True)
+            assert result.returncode == 1, result
+            assert result.stdout.strip() == '::error::' + message, result
+            assert summary.read_text().splitlines() == [
+                '## Blocked connector witnesses',
+                message,
+                '- Not covered: e2e/sample.ConnectorIT',
+                '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml',
+            ]
+            assert set(work.iterdir()) == {plan, summary}, 'Blocked witnesses must not produce test reports'
+            summary.unlink()
+        mismatch_env = dict(env, JARS_RESULT='cancelled', MISSING_IDENTITY_PREFIX='true')
+        for key, mismatch in (('source_sha', 'a' * 40), ('nightly_lane', 'wrong'), ('connector_input_mode', 'release')):
+            plan.write_text(json.dumps(dict(plan_data, **{key: mismatch})))
+            result = subprocess.run(['bash', '-e', '-c', dedent(blocked_script)], cwd=work, env=mismatch_env,
+                                    capture_output=True, text=True)
+            assert result.returncode != 0 and 'plan does not match' in result.stderr, result
+            assert 'Not covered:' not in summary.read_text()
+            summary.unlink()
 
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
