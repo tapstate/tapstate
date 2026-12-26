@@ -16,10 +16,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 
 /**
  * What the harness is allowed to read into a status answer.
@@ -565,18 +568,18 @@ class ControlPlaneTest {
                     awaitHandoverReply(exchange, 503, coded(ClusterError.MEMBERSHIP_UNREADABLE.code()));
                 } else {
                     String owner = read == 2 ? "node-a" : "node-b";
-                    awaitHandoverReply(exchange, 200, JsonWriter.write(Map.of("pipelines", List.of(Map.of(
-                            "pipelineId", PIPELINE, "controllerClaim", Map.of("ownerNodeId", owner))))));
+                    awaitHandoverReply(exchange, 200, handoverTopology(owner));
                 }
             });
             fixture.server.createContext("/api/pipelines/" + PIPELINE + "/status", exchange ->
                     awaitHandoverReply(exchange, 200, JsonWriter.write(Map.of(
-                            "observedAgeMillis", statusReads.incrementAndGet() == 1 ? 1_000 : 999))));
+                            "observedState", "FAILED",
+                            "observedAgeMillis", statusReads.incrementAndGet() < 3 ? 1_000 : 999))));
 
             fixture.control.awaitPipelineControllerHandover(PIPELINE, "node-b", Duration.ofSeconds(3));
 
             assertThat(membershipReads.get()).isEqualTo(4);
-            assertThat(statusReads.get()).isEqualTo(2);
+            assertThat(statusReads.get()).isEqualTo(3);
         }
     }
 
@@ -590,8 +593,79 @@ class ControlPlaneTest {
             assertThatThrownBy(() -> fixture.control.awaitPipelineControllerHandover(
                     PIPELINE, "node-b", Duration.ofMillis(300)))
                     .isInstanceOf(AssertionError.class)
-                    .hasMessageContaining("timed out", "HTTP 503", code);
+                    .hasMessageContaining("timed out")
+                    .hasMessageContaining("HTTP 503")
+                    .hasMessageContaining(code);
         }
+    }
+
+    @Test
+    void handoverTimeoutKeepsTheLastPublishedStateAndTheLatestRefusal() throws Exception {
+        try (var fixture = new SnapshotMetrics(List.of())) {
+            var reads = new AtomicInteger();
+            String code = ClusterError.MEMBERSHIP_UNREADABLE.code();
+            fixture.server.createContext("/api/cluster/members", exchange -> {
+                if (reads.incrementAndGet() == 1) {
+                    awaitHandoverReply(exchange, 200, handoverTopology("node-b"));
+                } else {
+                    awaitHandoverReply(exchange, 503, coded(code));
+                }
+            });
+            fixture.server.createContext("/api/pipelines/" + PIPELINE + "/status", exchange ->
+                    awaitHandoverReply(exchange, 200, JsonWriter.write(Map.of(
+                            "observedState", "FAILED", "observedAgeMillis", 1_200))));
+
+            assertThatThrownBy(() -> fixture.control.awaitPipelineControllerHandover(
+                    PIPELINE, "node-b", Duration.ofMillis(600)))
+                    .isInstanceOf(AssertionError.class)
+                    .hasMessageContaining("timed out")
+                    .hasMessageContaining("node-b")
+                    .hasMessageContaining("FAILED")
+                    .hasMessageContaining("1200")
+                    .hasMessageContaining("HTTP 503")
+                    .hasMessageContaining(code);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void handoverDeadlineAlsoBoundsAStalledResponseBody(boolean statusRead) throws Exception {
+        try (var fixture = new SnapshotMetrics(List.of())) {
+            var releaseBody = new CountDownLatch(1);
+            var requests = new AtomicInteger();
+            if (statusRead) {
+                fixture.server.createContext("/api/cluster/members",
+                        exchange -> awaitHandoverReply(exchange, 200, handoverTopology("node-b")));
+            }
+            String endpoint = statusRead ? "/api/pipelines/" + PIPELINE + "/status" : "/api/cluster/members";
+            fixture.server.createContext(endpoint, exchange -> {
+                requests.incrementAndGet();
+                exchange.sendResponseHeaders(200, 1);
+                try (var output = exchange.getResponseBody()) {
+                    releaseBody.await(3, TimeUnit.SECONDS);
+                    output.write('{');
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            try {
+                assertTimeout(Duration.ofSeconds(2), () ->
+                        assertThatThrownBy(() -> fixture.control.awaitPipelineControllerHandover(
+                                PIPELINE, "node-b", Duration.ofMillis(500)))
+                                .isInstanceOf(AssertionError.class)
+                                .hasMessageContaining("timed out")
+                                .hasMessageContaining(endpoint));
+                assertThat(requests.get()).isEqualTo(1);
+            } finally {
+                releaseBody.countDown();
+            }
+        }
+    }
+
+    private static String handoverTopology(String owner) {
+        return JsonWriter.write(Map.of("pipelines", List.of(Map.of(
+                "pipelineId", PIPELINE, "controllerClaim", Map.of("ownerNodeId", owner)))));
     }
 
     @Test
