@@ -40,6 +40,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         all.add(this);
         var coordinated = List.copyOf(all);
         store.coordinate(peers.stream().map(peer -> peer.store).toList());
+        if (!peers.isEmpty()) matches.includeRequirements(peers.stream().map(peer -> peer.matches).toList());
         targets = coordinated;
     }
 

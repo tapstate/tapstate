@@ -34,12 +34,77 @@ class CopySourceValueWriterTest {
     private final List<TapRecordEvent> writes = new ArrayList<>();
 
     private PdkSinkWriter writer(Path directory) {
+        return writer(directory, codecs -> {});
+    }
+
+    private PdkSinkWriter writer(Path directory, java.util.function.Consumer<TapCodecsRegistry> configure) {
         var ref = new ConnectorRef(List.of(Synthetic.countingSink(directory)), "synthetic.CountingSink", "2.0.8", null);
         var connector = PdkConnector.open("demo", ref, Map.of());
+        configure.accept(connector.codecs());
         return new PdkSinkWriter(connector, (context, events, table, callback) -> {
             writes.addAll(events);
             callback.accept(new WriteListResult<>((long) events.size(), 0L, 0L));
         }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of());
+    }
+
+    @Test
+    void validateWideInputsBeforeARegisteredCodecCanRoundThem(@TempDir Path directory) throws Exception {
+        var seen = new ArrayList<BigInteger>();
+        var source = new TapCodecsRegistry().registerToTapValue(BigInteger.class, (value, type) -> {
+            var integer = (BigInteger) value;
+            seen.add(integer);
+            return new TapNumberValue(integer.doubleValue());
+        });
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        try (var writer = writer(directory)) {
+            for (var value : List.of(invalid, List.of(invalid.negate()))) {
+                for (boolean snapshot : List.of(true, false)) {
+                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("n", value));
+                    assertThatThrownBy(() -> {
+                        var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                                : TapEventCodec.decodeChange(input, source, Map.of());
+                        writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                    }).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.INTEGER_NOT_EXACT);
+                        assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                        assertThat(failure.getMessage()).doesNotContain(invalid.toString());
+                    });
+                }
+            }
+            assertThat(seen).isEmpty();
+            assertThat(writes).isEmpty();
+            var exact = BigInteger.TEN.pow(19);
+            var input = TapInsertRecordEvent.create().table("orders").after(Map.of("n", exact));
+            writer.write(List.of(TapEventCodec.decodeChange(input, source, Map.of())))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(seen).containsExactly(exact);
+            assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter().get("n"))
+                    .isInstanceOfSatisfying(BigDecimal.class, value ->
+                            assertThat(value).isEqualByComparingTo(new BigDecimal(exact)));
+        }
+    }
+
+    @Test
+    void reverseArrayCodecStillConvertsTheChildren(@TempDir Path directory) throws Exception {
+        var time = java.time.LocalTime.of(1, 2, 3, 123456789);
+        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("times", List.of(time)));
+        var calls = new ArrayList<String>();
+        try (var writer = writer(directory, codecs -> {
+            codecs.registerFromTapValue(TapArrayValue.class, array -> {
+                calls.add("array");
+                return array.getValue().toArray();
+            });
+            codecs.registerFromTapValue(TapRawValue.class, raw -> {
+                calls.add("clock");
+                return raw.getValue();
+            });
+        })) {
+            writer.write(List.of(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        var output = ((TapInsertRecordEvent) writes.getFirst()).getAfter();
+        assertThat((Object[]) output.get("times")).containsExactly(time);
+        assertThat(calls).containsExactlyInAnyOrder("array", "clock");
     }
 
     @Test

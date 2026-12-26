@@ -52,7 +52,7 @@ final class JoinReplicaMatches {
         boolean matches(Map<String, Object> fact, Map<String, Object> row) {
             for (var pair : pairs) {
                 Object left = logical(fact.get(pair.left().column()));
-                if (left == null || !sameAssociation(left, logical(row.get(pair.right().column())))) return false;
+                if (left == null || !left.equals(logical(row.get(pair.right().column())))) return false;
             }
             return true;
         }
@@ -141,6 +141,21 @@ final class JoinReplicaMatches {
         indexes.add(index);
         indexes.add(new Index(dimension.table(), List.of()));
         alias.branches().add(new Branch(source.name(), join.on(), index));
+    }
+
+    // All destinations have the same anchors. The first reader must enforce every
+    // destination's numeric key requirements, including on subsequent snapshots.
+    void includeRequirements(List<JoinReplicaMatches> peers) {
+        var dimensions = new LinkedHashMap<String, Dimension>();
+        for (var alias : aliases) dimensions.put(alias.name(), alias.dimension());
+        for (var peer : peers) {
+            for (var alias : peer.aliases) {
+                if (alias.dimension().table().numericKey()) dimensions.put(alias.name(), alias.dimension());
+            }
+        }
+        aliases.clear();
+        indexes.clear();
+        collect(plan.from(), dimensions);
     }
 
     boolean prepare() {
@@ -418,17 +433,16 @@ final class JoinReplicaMatches {
         return value instanceof Double d && !Double.isFinite(d) || value instanceof Float f && !Float.isFinite(f);
     }
 
-    private static boolean sameAssociation(Object left, Object right) {
-        if (left.equals(right)) return true;
-        if (right == null || !(left instanceof Map<?, ?> || left instanceof List<?> || left instanceof Object[]))
-            return false;
-        // Use the reverse reference encoding for nested values too. Physical BSON
-        // integers and carried integers can have different Java widths.
-        return java.util.Arrays.equals(RowKeyV1.encode(Map.of("key", left)), RowKeyV1.encode(Map.of("key", right)));
-    }
-
-    private static Object logical(Object raw) {
-        var value = ConvertedValue.unwrap(raw);
+    // Use the same logical leaves for association predicates and reverse references.
+    private static Object logical(Object value) {
+        if (value instanceof ConvertedValue carrier) return logical(carrier.value());
+        if (value instanceof Map<?, ?> map) {
+            var result = new LinkedHashMap<Object, Object>();
+            map.forEach((key, item) -> result.put(key, logical(item)));
+            return result;
+        }
+        if (value instanceof List<?> list) return list.stream().map(JoinReplicaMatches::logical).toList();
+        if (value instanceof Object[] array) return java.util.Arrays.stream(array).map(JoinReplicaMatches::logical).toList();
         if (value instanceof Number number && nonFinite(number)) return number.doubleValue();
         if (value instanceof Number) return ((BigDecimal) Expressions.coerce(value, TapstateType.DECIMAL)).stripTrailingZeros();
         if (value instanceof byte[] bytes) return new Bytes((byte) 0, bytes);

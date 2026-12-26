@@ -366,7 +366,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         return values;
     }
 
-    /** Reproduce the scalar identity used before source widths and zones were retained for delivery. */
+    /** Group by the logical number or clock. The full carrier stays in the delivery image. */
     public static Object contributionValue(Object value) {
         if (!(value instanceof ConvertedValue carrier)) return value;
         if (ConvertedValue.unwrap(carrier) instanceof Number number) {
@@ -374,12 +374,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         }
         return switch (carrier.valueKind()) {
             case "ZonedDateTime", "OffsetDateTime", "RawZonedDateTime", "RawOffsetDateTime",
-                    "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> {
-                var description = carrier.typeDescription();
-                var descriptor = description != null && description.startsWith("[")
-                        ? (String) ((List<?>) io.tapstate.core.common.JsonReader.parseUnique(description)).getLast() : null;
-                yield new ConvertedValue(carrier.value(), carrier.originType(), "TapRawValue", descriptor, null);
-            }
+                    "LocalDateTime", "LocalDate", "LocalTime", "OffsetTime" -> carrier.value();
             case null, default -> carrier;
         };
     }

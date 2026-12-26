@@ -104,6 +104,47 @@ class JoinReplicaPreparationTest {
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
                         assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
 
+        var scan = (SrsReplicaScan) lookup;
+        when(scan.snapshot(any(), any())).thenAnswer(call -> {
+            java.util.Set<SrsReplicaScan.Index> requested = call.getArgument(0);
+            requested.forEach(index -> index.table().requireCompatible(controls.load(id).orElseThrow()));
+            return true;
+        });
+        for (var order : List.of(List.of("id", "projected"), List.of("projected", "id"))) {
+            when(controls.load(id)).thenReturn(Optional.of(ready));
+            var loads = new java.util.ArrayList<JoinReplicaFullLoad>();
+            var readers = new java.util.ArrayList<JoinReplicaMatches>();
+            var checkpoints = new java.util.ArrayList<MongoJoinResultStore>();
+            var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+            var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+            for (String column : order) {
+                when(target.table()).thenReturn(new io.tapstate.spi.sink.TargetTable(
+                        "output", output, List.of(), null, List.of(column)));
+                var match = JoinReplicaPreparation.submitted(cache, settings, "step", selected,
+                        Map.of("f", factInput, "d", dimensionInput), target, null, health, active)
+                        .orElseThrow().prepared().matches();
+                readers.add(match);
+                checkpoints.add(mock(MongoJoinResultStore.class));
+                loads.add(new JoinReplicaFullLoad("step", match, checkpoints.getLast(),
+                        List.of(column), writer, Runnable::run, state));
+            }
+            var first = loads.getFirst();
+            first.coordinate(List.of(loads.getLast()));
+            when(controls.load(id)).thenReturn(Optional.of(legacy));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> first.fact("one", Map.of("id", "one")))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED);
+                        assertThat(error.args()).containsOnly(Map.entry("source", id.sourceId()), Map.entry("table", id.table()));
+                    });
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    readers.getFirst().awaitApplied(java.util.Set.of("d"), -1, active))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
+            assertThat(state.fact("one")).isNull();
+            checkpoints.forEach(store -> verify(store, never()).confirmPrivate(anyString(), anyBoolean()));
+            verifyNoInteractions(writer);
+        }
+
         var numericIdentity = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED,
                 List.of("id", "other"));
         when(settings.get(identity)).thenReturn(Optional.of(

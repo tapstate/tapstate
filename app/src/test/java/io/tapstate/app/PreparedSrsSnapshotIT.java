@@ -224,6 +224,14 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.UNREADABLE, dir);
     }
 
+    @Test void nestedAssociationMatchesWideIntegersAndTheirDecimalReplica() throws Exception {
+        replicaJoin(JoinScenario.WIDE_MATCH);
+    }
+
+    @Test void countedLocalClocksShareAGroupAcrossRawDescriptors(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.LOCAL_CLOCK, dir);
+    }
+
     @Test void nestedAssociationMatchesNativeReplicaIntegersAndReverseReferences() throws Exception {
         replicaJoin(JoinScenario.NESTED_MATCH);
     }
@@ -242,7 +250,7 @@ class PreparedSrsSnapshotIT {
 
     private enum JoinScenario {
         NATIVE_MAP, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY, ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT,
-        KEYED_DELIVERY,
+        KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
         OLD_DIMENSION,
         EMPTY, OVERSIZED, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, MIXED,
@@ -263,10 +271,12 @@ class PreparedSrsSnapshotIT {
     private void replicaJoin(JoinScenario scenario, Path directory) throws Exception {
         boolean selectedInput = scenario == JoinScenario.SELECTED_INPUT;
         boolean delivery = scenario == JoinScenario.KEYED_DELIVERY;
-        boolean association = scenario == JoinScenario.NESTED_MATCH;
+        boolean wideMatch = scenario == JoinScenario.WIDE_MATCH;
+        boolean association = scenario == JoinScenario.NESTED_MATCH || wideMatch;
+        boolean localClock = scenario == JoinScenario.LOCAL_CLOCK;
         boolean orderedKey = scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
         boolean orderedCount = scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
-        boolean order = orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER;
+        boolean order = localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
@@ -358,8 +368,10 @@ class PreparedSrsSnapshotIT {
             var min = new java.math.BigDecimal("9223372036854775808");
             var max = new java.math.BigDecimal("18446744073709551615");
             if (association) {
-                left.put("code", new Document("items", List.of(new Document("qty", 25))));
-                right.put("code", new Document("items", List.of(new Document("qty", 26))));
+                var first = wideMatch ? new org.bson.types.Decimal128(min) : 25;
+                var next = wideMatch ? new org.bson.types.Decimal128(min.add(java.math.BigDecimal.ONE)) : 26;
+                left.put("code", new Document("items", List.of(new Document("qty", first))));
+                right.put("code", new Document("items", List.of(new Document("qty", next))));
             } else if (unsigned) {
                 left.append("amount", new org.bson.types.Decimal128(min));
                 right.append("amount", new org.bson.types.Decimal128(max));
@@ -518,14 +530,19 @@ class PreparedSrsSnapshotIT {
             long scan = load.beginScan();
             if (association) {
                 try (load) {
+                    var original = wideMatch ? Map.of("items", List.of(Map.of("qty", min.toBigIntegerExact()))) : left.get("code");
                     var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
-                            .after(Map.of("id", 41L, "code", left.get("code")));
+                            .after(Map.of("id", 41L, "code", original));
                     var fact = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
                             new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
                     assertThat(io.tapstate.core.event.ConvertedValue.unwrap(fact.get("code")))
-                            .isEqualTo(Map.of("items", List.of(Map.of("qty", 25L))));
+                            .isEqualTo(Map.of("items", List.of(Map.of("qty", wideMatch ? min.toBigIntegerExact() : 25L))));
                     assertThat(load.fact("41", fact)).isTrue();
                     assertThat(totals).containsExactly(1L);
+                    if (wideMatch) {
+                        left.put("code", Map.of("items", List.of(Map.of("qty", min))));
+                        right.put("code", Map.of("items", List.of(Map.of("qty", min.add(java.math.BigDecimal.ONE)))));
+                    }
                     assertThat(delivered).containsExactly(left.get("code"));
                     var visited = new ArrayList<String>();
                     assertThat(prepared.matches().affected(Set.of("c"), left, null, privateState,
@@ -586,6 +603,28 @@ class PreparedSrsSnapshotIT {
                         later, codecs, Map.of()).after())).isTrue();
                 assertThat(totals).as("a distinct instant must retract the earlier one").containsExactly(1L, 1L, 1L, 1L, 0L);
                 load.close();
+                return;
+            }
+            if (localClock) {
+                try (load) {
+                    var clock = java.time.LocalTime.of(1, 2, 3, 123456789);
+                    var typed = new io.tapdata.entity.schema.value.TapRawValue(clock);
+                    typed.setTapType(new io.tapdata.entity.schema.type.TapRaw());
+                    var values = List.of(typed, new io.tapdata.entity.schema.value.TapRawValue(clock));
+                    Map<String, Object> item = Map.of("code", clock);
+                    for (int i = 0; i < values.size(); i++) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("id", 41L + i, "code", 7L, "amount", values.get(i)));
+                        var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
+                                new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                        assertThat(load.fact(Integer.toString(41 + i), image)).isTrue();
+                        assertThat(targetRows).containsExactlyElementsOf(java.util.Collections.nCopies(i + 1, item));
+                    }
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(targetRows).containsExactly(item);
+                    assertThat(load.fact("42", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
                 return;
             }
             if (order) {
