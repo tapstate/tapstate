@@ -246,7 +246,7 @@ final class AssistantModelEvidence {
         for (var child : wizard.related()) {
             var table = catalog.get(new Name(child.sourceId(), child.table()));
             var path = child.relation().path();
-            if (table == null || table.types().isEmpty() || table.types().size() > 100
+            if (table == null || table.types().isEmpty()
                     || !child.relation().shape().hasPath() || path == null || path.contains(".")
                     || !child.parentId().equals(wizard.root().id()) || !child.preTransforms().isEmpty()
                     || wizard.related().stream().anyMatch(row -> row.parentId().equals(child.id()))) continue;

@@ -619,7 +619,7 @@ class ConversationContractTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"before-attempt", "retry", "before-commit", "unrelated-table",
-            "replace-on-retry", "replace-before-commit", "rediscovery"})
+            "replace-on-retry", "replace-before-commit", "rediscovery", "logout-during-discovery"})
     void reviewedSaveRollsBackWhenTableAccessNarrowsOrConnectionChanges(String boundary) {
         var db = mock(Write.class);
         var store = mock(AiConversationStore.class);
@@ -627,8 +627,11 @@ class ConversationContractTest {
         var assistant = mock(ConversationAssistant.class);
         var codec = spy(new ConversationJson(json));
         doNothing().when(codec).checkMutation(any(), anyMap(), anyMap(), anyString());
+        var revoked = new java.util.concurrent.atomic.AtomicBoolean();
         var scoped = new ConversationAccess(store, access.scope(), "author", drafts, assistant,
-                codec, Locale.ENGLISH, () -> {});
+                codec, Locale.ENGLISH, () -> {
+                    if (revoked.get()) throw AiProviderService.error(ControlError.UNAUTHENTICATED);
+                });
         var now = java.time.Instant.EPOCH;
         var summary = new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD, "Orders",
                 "", 1L, null, null, null, now, now, "author");
@@ -669,9 +672,12 @@ class ConversationContractTest {
                 "type", "data-proposal", "data", Map.of("candidateWizard", Map.of()))));
         when(db.parts("c", "t", "1", 0, 1, 1)).thenReturn(List.of(candidatePart));
         var columns = new java.util.concurrent.atomic.AtomicReference<>(List.of("id", "name", "phone"));
-        when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenAnswer(call ->
-                Map.of("sources", List.of(Map.of("sourceId", "sales", "tables",
-                        List.of(Map.of("name", "customers", "fields", columns.get()))))));
+        var finalEvidenceRead = new java.util.concurrent.atomic.AtomicBoolean();
+        when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenAnswer(call -> {
+            if (finalEvidenceRead.get() && "logout-during-discovery".equals(boundary)) revoked.set(true);
+            return Map.of("sources", List.of(Map.of("sourceId", "sales", "tables",
+                    List.of(Map.of("name", "customers", "fields", columns.get())))));
+        });
         when(assistant.validateAuthorized(any(), anyMap(), anyMap(), any())).thenReturn(Map.of("valid", true));
         var body = Map.<String,Object>of();
         var proof = new ConversationReview.Proof("c", "p", "main", 2, basis, scoped.digest(body),
@@ -703,6 +709,7 @@ class ConversationContractTest {
                 guard.run();
                 result = write.apply(db);
             }
+            finalEvidenceRead.set(true);
             if ("rediscovery".equals(boundary)) columns.set(List.of("id", "name"));
             if (boundary.endsWith("before-commit") || "unrelated-table".equals(boundary)) inventory.set(updated);
             guard.run();
@@ -718,7 +725,9 @@ class ConversationContractTest {
         } else {
             assertThatThrownBy(() -> new ConversationReview(scoped).apply(basis.tag(), "token", "action", body, replacement))
                     .isInstanceOfSatisfying(TapstateException.class,
-                            ex -> assertThat(ex.code()).isEqualTo(replaced || "rediscovery".equals(boundary) ? changed().code() : missing().code()));
+                            ex -> assertThat(ex.code()).isEqualTo("logout-during-discovery".equals(boundary)
+                                    ? ControlError.UNAUTHENTICATED
+                                    : replaced || "rediscovery".equals(boundary) ? changed().code() : missing().code()));
             assertThat(committed).containsExactly(original, header, attempt, null);
         }
         assertThat(ConversationDependencies.visibility(Map.of("sales", inventory.get()))

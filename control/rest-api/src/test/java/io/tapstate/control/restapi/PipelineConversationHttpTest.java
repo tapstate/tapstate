@@ -461,7 +461,9 @@ class PipelineConversationHttpTest {
         assertThat(request(client, put, 200)).containsEntry("revision", 2);
     }
 
-    @Test void losingAProjectedColumnAfterReviewInvalidatesTheSave() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {0, 99})
+    void losingAProjectedColumnAfterReviewInvalidatesTheSave(int extraFields) throws Exception {
         var client = client();
         var initial = create(client);
         String path = ROOT + "/" + initial.get("id");
@@ -470,13 +472,17 @@ class PipelineConversationHttpTest {
         var phone = new SchemaReport.Field("phone", "string");
         var orders = new SchemaReport.Table("orders", List.of(id, new SchemaReport.Field("customer_id", "int")),
                 List.of("id"), List.of());
-        var customers = new SchemaReport.Table("customers", List.of(id, name, phone), List.of("id"), List.of());
+        var fields = new ArrayList<>(List.of(id, name));
+        for (int i = 0; i < extraFields; i++) fields.add(new SchemaReport.Field("field_" + i, "string"));
+        var original = new ArrayList<>(fields);
+        original.add(phone);
+        var customers = new SchemaReport.Table("customers", original, List.of("id"), List.of());
         when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         var project = new PipelineDraft.Transform("project", "map", Map.of("customer",
                 "=has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)"));
         var put = reviewedCustomerUpdate(client, path, initial, List.of(project));
-        var withoutPhone = new SchemaReport.Table("customers", List.of(id, name), List.of("id"), List.of());
+        var withoutPhone = new SchemaReport.Table("customers", fields, List.of("id"), List.of());
         when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, withoutPhone), 2)));
         when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
@@ -639,6 +645,32 @@ class PipelineConversationHttpTest {
         }
         assertThat(send(client, path, submission(request(client, get(path), 200), "continue"))).contains("Using that ", "completed");
         assertThat(inventories.getLast()).contains("customers").doesNotContain("alternate");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void addingASecondOrdersSourceRetainsTheConfirmedRootThroughReview() throws Exception {
+        blankWizard("src", "alternate");
+        enableModel();
+        var combined = candidate();
+        combined.put("transforms", List.of(Map.of("id", "merge", "name", "union", "type", "union",
+                "enabled", true, "config", Map.of("union", Map.of("from", List.of("alternate.orders"))))));
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any()))
+                .thenReturn(Optional.of(candidate()), Optional.of(combined));
+        var client = client();
+        var head = create(client);
+        var path = ROOT + "/" + head.get("id");
+        for (String source : List.of("src", "alternate")) {
+            var input = submission(head, source);
+            input.put("text", source.equals("src") ? "Use these orders" : "Union with the other orders");
+            input.put("references", List.of(Map.of("sourceId", source, "table", "orders")));
+            assertThat(send(client, path, input)).as(source).contains("data-proposal").doesNotContain("ambiguous-table");
+            head = request(client, get(path), 200);
+        }
+        var proposal = AssistantWizardJson.object(head.get("proposal")).get("id");
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, drafts.get("orders").orElseThrow()));
+        mutation.put("wizard", AssistantWizardJson.wire(combined, AssistantWizardJson.object(mutation.get("wizard"))));
+        var review = Map.of("draft", mutation, "draftETag", head.get("draftETag"), "expectedVersion", head.get("version"));
+        request(client, body(post(path + "/proposals/" + proposal + ":review"), review), 200);
         verify(fixture.db, never()).replaceDraft(any());
     }
 

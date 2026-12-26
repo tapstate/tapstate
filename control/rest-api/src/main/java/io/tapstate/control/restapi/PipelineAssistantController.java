@@ -164,6 +164,11 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, List.of());
     }
 
+    @Override public List<Reference> selectedInputs(Map<String,Object> candidate, List<Reference> selections) {
+        var tables = wireSelectedTables(AssistantWizardJson.wire(candidate, Map.of()));
+        return selections.stream().filter(ref -> tables.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())).toList();
+    }
+
     @Override public void checkReferences(PipelineDraft base, List<Reference> refs) {
         if (refs.isEmpty()) return;
         requireTableBudget(selectedInputScope(base, refs));

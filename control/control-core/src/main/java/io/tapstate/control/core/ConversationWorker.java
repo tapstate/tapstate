@@ -145,10 +145,24 @@ public final class ConversationWorker {
             scope = prior.scope(scope);
         }
         var selected = new java.util.LinkedHashSet<>(scope);
+        // Adding an input keeps the author's choices used by the working Wizard.
+        // Discovery alone cannot confirm a same-named table.
+        if (!candidate.isEmpty() && !question.references().isEmpty() && request == null) {
+            selected.addAll(a.assistant().selectedInputs(candidate, proposal.selections()));
+        }
         for (var requirement : requirements) selected.addAll(requirement.references());
         return new Inputs(question, head.lastSeq(), run.basis(),
                 requirements.stream().map(ConversationHistory.ResolvedRequirement::modelContext).toList(),
                 candidate, clarification, List.copyOf(selected), Set.copyOf(dependencies));
+    }
+
+    private boolean exceedsComparisonBudget(List<?> rows) {
+        for (var row : rows) {
+            var columns = ConversationCodec.object(row);
+            if (columns.get("before") instanceof List<?> before && before.size() > 100
+                    || columns.get("after") instanceof List<?> after && after.size() > 100) return true;
+        }
+        return a.encode(rows).getBytes(StandardCharsets.UTF_8).length > 16 * 1024;
     }
 
     private void execute(ConversationAssistant.Generator generator) {
@@ -334,7 +348,7 @@ public final class ConversationWorker {
                     ConversationDependencies.proposalDigest(generationConnections, candidate, a));
             // Bind all verified outputs above. Only the optional transcript comparison has a display budget.
             var fields = candidate.get("outputFields");
-            if (fields != null && a.encode(fields).getBytes(StandardCharsets.UTF_8).length > 16 * 1024) {
+            if (fields instanceof List<?> rows && exceedsComparisonBudget(rows)) {
                 var summary = new LinkedHashMap<>(candidate);
                 summary.remove("outputFields");
                 data.put("data", summary);

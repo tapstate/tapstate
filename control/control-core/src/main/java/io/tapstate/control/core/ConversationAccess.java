@@ -113,7 +113,11 @@ public final class ConversationAccess {
         // The store guards every transaction attempt and guards it again before commit.
         return write(() -> {
             requireVisibleScopes(scopes, validated);
-            if (!scopes.isEmpty()) verifyEvidence.run();
+            if (validated != null && !scopes.isEmpty()) {
+                verifyEvidence.run();
+                // Discovery may outlive the caller's session.
+                guard.run();
+            }
         }, db -> {
             scopes.clear();
             var current = visibility(validated);
