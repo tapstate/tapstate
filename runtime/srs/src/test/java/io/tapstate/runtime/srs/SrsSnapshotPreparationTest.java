@@ -10,6 +10,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
@@ -420,28 +421,28 @@ class SrsSnapshotPreparationTest {
 
     @Test void shutdownWaitsForTheFailedFreshFullOpeningToCloseOnce() throws Exception {
         var f = new Fixture();
-        var entered = new CountDownLatch(1);
+        var closingThread = new CompletableFuture<Long>();
         var release = new CompletableFuture<Void>();
-        var stopping = new CountDownLatch(1);
+        var shutdownThread = new CompletableFuture<Long>();
         var failure = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", "chain"), null);
         try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember());
                 var calls = Executors.newFixedThreadPool(2)) {
             var opening = calls.submit(() -> unit.beginSnapshot(RUN, config(), 2, owner -> {
                 var port = new Port(f, owner);
-                port.closeEntered = entered;
-                port.beforeSessionClose = release::join;
+                port.beforeSessionClose = () -> {
+                    closingThread.complete(Thread.currentThread().threadId());
+                    release.join();
+                };
                 return port;
             }, CaptureHandoff.of(row -> fail("a refused load cannot deliver rows")), () -> {}, freshFull(f),
                     java.time.Instant.EPOCH, receipt -> { throw failure; }));
             try {
-                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                long owner = closingThread.get(5, TimeUnit.SECONDS);
                 var shutdown = calls.submit(() -> {
-                    stopping.countDown();
+                    shutdownThread.complete(Thread.currentThread().threadId());
                     unit.close();
                 });
-                assertThat(stopping.await(5, TimeUnit.SECONDS)).isTrue();
-                assertThatThrownBy(() -> shutdown.get(250, TimeUnit.MILLISECONDS))
-                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+                awaitContendedClose(shutdownThread.get(5, TimeUnit.SECONDS), owner, shutdown);
                 release.complete(null);
                 shutdown.get(5, TimeUnit.SECONDS);
                 assertThatThrownBy(() -> opening.get(5, TimeUnit.SECONDS)).hasCauseReference(failure);
@@ -451,6 +452,18 @@ class SrsSnapshotPreparationTest {
                 assertThat(pendingCloseCount(unit)).isZero();
             } finally { release.complete(null); }
         }
+    }
+
+    private static void awaitContendedClose(long closer, long owner, Future<?> shutdown) throws Exception {
+        var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline && !shutdown.isDone()) {
+            var info = threads.getThreadInfo(closer);
+            if (info != null && info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == owner) return;
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
+        if (shutdown.isDone()) shutdown.get();
+        fail("Shutdown did not wait for the failed opening to release its session");
     }
 
     @Test void aFailedFreshFullOpeningRetainsOnlyThePendingSessionClose() throws Exception {
