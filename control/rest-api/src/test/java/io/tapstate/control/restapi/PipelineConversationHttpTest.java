@@ -900,7 +900,7 @@ class PipelineConversationHttpTest {
 
     @Test void correctionAfterInvalidDesignRetainsItsAddedTableAndDiagnosticsAcrossReopen() throws Exception {
         blankWizard("src", "alternate", "other", "last");
-        var tables = List.of("orders", "customers").stream()
+        var tables = List.of("orders", "customers", "payments").stream()
                 .map(table -> new SchemaReport.Table(table, List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
         when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
         enableModel();
@@ -933,6 +933,11 @@ class PipelineConversationHttpTest {
         assertThat(contexts).hasSize(3);
         assertThat(contexts.getLast().get("sources").toString()).contains("orders", "customers").doesNotContain("alternate");
         assertThat(AssistantWizardJson.object(contexts.getLast().get("necessaryClarification"))).containsKey("diagnostics");
+        var added = submission(request(reopened, get(path), 200), "add-payment");
+        added.put("text", "Include payment information");
+        added.put("references", List.of(Map.of("sourceId", "src", "table", "payments")));
+        assertThat(send(reopened, path, added)).contains("text-delta", "completed");
+        assertThat(contexts.getLast().get("sources").toString()).contains("orders", "customers", "payments");
         verify(fixture.db, never()).replaceDraft(any());
     }
 
@@ -1030,8 +1035,13 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
-    @Test void discardingAProposalKeepsTheAuthorSelectedTableButDropsTheWorkingWizard() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void discardingAProposalKeepsTheAuthorSelectedTableButDropsTheWorkingWizard(boolean additionalTable) throws Exception {
         blankWizard("src", "alternate", "other", "last");
+        var tables = List.of("orders", "customers").stream()
+                .map(table -> new SchemaReport.Table(table, List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
         enableModel();
         var contexts = new ArrayList<Map<String, Object>>();
         var histories = new ArrayList<List<?>>();
@@ -1055,12 +1065,60 @@ class PipelineConversationHttpTest {
         var reopened = client();
         var followup = submission(request(reopened, get(path), 200), "next");
         followup.put("text", "Design a different model using only the order id");
+        if (additionalTable) {
+            followup.put("text", "Add customer information to a different model");
+            followup.put("references", List.of(Map.of("sourceId", "src", "table", "customers")));
+        }
         assertThat(send(reopened, path, followup)).contains("data-proposal", "completed").doesNotContain("select-tables");
         assertThat(contexts).hasSize(2);
         assertThat(histories.getLast()).isEmpty();
         assertThat(contexts.getLast()).doesNotContainKey("workingWizard");
         assertThat(contexts.getLast().get("sources").toString()).contains("src", "orders")
                 .doesNotContain("alternate", "other", "last");
+        if (additionalTable) assertThat(contexts.getLast().get("sources").toString()).contains("customers");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"withdraw", "replace"})
+    void aChangedRequirementCannotRestoreItsEarlierClarification(String action) throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            call.getArgument(4, AiProviderClient.Output.class).accept("I will use those tables.");
+            return Optional.empty();
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var initial = submission(head, "obsolete");
+        initial.put("text", "Obsolete request for private totals");
+        var original = request(first, body(post(path + "/turns"), initial), 202);
+        assertThat(stream(first, path + "/turns/" + original.get("turnId"), null)).contains("select-tables");
+        var confirm = submission(request(first, get(path), 200), "confirm-obsolete");
+        confirm.remove("text");
+        confirm.put("decision", Map.of("type", "confirm", "sourceTurnId", original.get("turnId"), "attemptId", "1"));
+        request(first, body(post(path + "/turns"), confirm), 200);
+        Object replacement = original.get("turnId");
+        if ("replace".equals(action)) {
+            var newer = submission(request(first, get(path), 200), "replacement");
+            newer.put("text", "Use the current order id");
+            newer.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+            replacement = request(first, body(post(path + "/turns"), newer), 202).get("turnId");
+            assertThat(stream(first, path + "/turns/" + replacement, null)).contains("completed");
+        }
+        var change = submission(request(first, get(path), 200), "change-requirement");
+        change.remove("text");
+        change.put("decision", Map.of("type", action, "sourceTurnId", replacement, "attemptId", "1", "requirementId", original.get("turnId")));
+        request(first, body(post(path + "/turns"), change), 200);
+        var reopened = client();
+        var followup = submission(request(reopened, get(path), 200), "fresh-request");
+        followup.put("text", "Use the current order id");
+        followup.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(reopened, path, followup)).contains("completed");
+        assertThat(contexts.getLast().toString()).doesNotContain("Obsolete request for private totals");
         verify(fixture.db, never()).replaceDraft(any());
     }
 

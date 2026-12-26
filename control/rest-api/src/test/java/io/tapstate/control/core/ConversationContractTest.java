@@ -797,6 +797,23 @@ class ConversationContractTest {
         assertThat(confirmed.decide("withdraw", new Requirement("r","t1","1"), 5).requirements()).isEmpty();
     }
 
+    @Test void silentProviderStillOwnsItsAttemptWhenTheTransportTimesOut() {
+        var f = new QuotaFixture();
+        var run = new Run(f.basis, "running", 1, Set.of(), null, null, 80);
+        f.header = new Header("c", "key", 2, 100, f.scoped.encode(Head.empty(null, "digest").progress(1, f.path,
+                new Generation("t", "1", "running"), Set.of(), 80)));
+        f.active = 1;
+        f.used = ConversationTurns.ALLOWANCE + 80L;
+        long nearExpiry = System.currentTimeMillis() + 10_000;
+        f.attempts.put("t/1", new Attempt("t", "1", nearExpiry, f.scoped.encode(run)));
+        var worker = new ConversationWorker(f.scoped, new ConversationTurns.Accepted("c", "t", "1", "accepted", 2));
+        worker.checkGeneration();
+        assertThat(f.attempts.get("t/1").leaseUntil()).isGreaterThan(nearExpiry);
+        assertThat(f.parts).isEmpty();
+        worker.fail(ControlError.AI_PROVIDER_FAILED);
+        assertThat(f.scoped.head(f.header).generation().state()).isEqualTo("failed");
+    }
+
     @Test void expiredFailureCannotReplaceTheInterruptionBeforeMaintenanceRuns() {
         var db = mock(Write.class);
         var store = mock(AiConversationStore.class);
@@ -824,7 +841,7 @@ class ConversationContractTest {
     @Test void labeledCredentialsAreRejectedBeforeAdmissionOrDispatch() {
         for (String label : List.of("refresh_token", "client_secret", "refreshToken", "client-secret",
                 "session_token", "db_password", "private_key", "authorization", "cookie", "credentials",
-                "API key", "private key", "api   key", "set-cookie", "connection_string", "pwd")) {
+                "API key", "private key", "api   key", "set-cookie", "connection_string", "connection string", "pwd")) {
             var fixture = new QuotaFixture();
             var generator = mock(ConversationAssistant.Generator.class);
             var request = new ConversationTurns.Submit("credential", 2, "main", "pipeline-assist", 1,
@@ -884,7 +901,7 @@ class ConversationContractTest {
                 "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
                 "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private",
                 "API key = private", "Private key: private", "Set-Cookie: sessionid=private",
-                "connection_string=Server=db;Pwd=private", "Pwd=private")) {
+                "connection_string=Server=db;Pwd=private", "Connection string: private", "Pwd=private")) {
             for (int i = 1; i < value.length(); i++) {
                 var boundary = new ConversationWorker.TextBoundary();
                 int split = i;

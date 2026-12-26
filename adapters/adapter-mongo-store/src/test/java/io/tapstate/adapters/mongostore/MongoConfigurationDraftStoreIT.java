@@ -1522,6 +1522,52 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
+    @Test
+    void malformedRetirementCannotRetainHealthyRetirementMarkers() {
+        withConfiguration((domain, database) -> {
+            var store = domain.drafts().conversations().orElseThrow();
+            var bindings = SystemCollections.AI_PIPELINE_BINDINGS.on(database);
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            for (var pipeline : List.of("active", "healthy")) {
+                domain.drafts().create(draft(pipeline, 1, PipelineDraft.Mode.WIZARD, null, null, null));
+                store.create(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header(pipeline, pipeline, 1, 1, "title"));
+                    tx.append(pipeline, new AiConversationStore.Turn("turn-" + pipeline, 1, "key", "question"));
+                    return null;
+                });
+            }
+            var active = heads.find(new Document("_id", "active")).first();
+            var damaged = new Document("_id", "retired/00000000-0000-4000-8000-000000000000")
+                    .append("retired", true).append("formatVersion", 2)
+                    .append("epoch", "00000000-0000-4000-8000-000000000000");
+            bindings.insertOne(damaged);
+            var healthy = heads.find(new Document("_id", "healthy")).first();
+            var marker = new Document("_id", "retired/" + healthy.getString("epoch"));
+            domain.drafts().delete("healthy", 1);
+            int failures = 0;
+            for (int i = 0; i < 24; i++) {
+                try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("field", "formatVersion");
+                    failures++;
+                }
+            }
+            assertThat(heads.find(new Document("_id", "healthy")).first()).containsEntry("cleaned", true);
+            assertThat(bindings.find(marker).first()).as("healthy retirement marker reclaimed").isNull();
+            assertThat(bindings.find(new Document("_id", damaged.getString("_id"))).first()).isEqualTo(damaged);
+            assertThat(heads.find(new Document("_id", "active")).first()).isEqualTo(active);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "healthy"))).isZero();
+            assertThat(failures).isPositive();
+            bindings.updateOne(new Document("_id", damaged.getString("_id")),
+                    new Document("$set", new Document("formatVersion", 1)));
+            for (int i = 0; i < 8; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(bindings.find(new Document("_id", damaged.getString("_id"))).first())
+                    .as("repaired marker is revisited").isNull();
+            assertThat(heads.find(new Document("_id", "active")).first()).isEqualTo(active);
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"turn", "initial", "parts"})
     void malformedTranscriptSequencesAreCoded(String read) {

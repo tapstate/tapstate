@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import dev.cel.common.ast.CelExpr;
 import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.spi.store.PipelineDraft;
@@ -92,7 +93,41 @@ final class AssistantModelEvidence {
     static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context, PipelineDraft.Wizard saved) {
         Set<String> ambiguous = new HashSet<>();
         var inventory = inventory(context, ambiguous);
-        return validJoins(wizard, context, inventory, ambiguous, saved);
+        return validJoins(wizard, context, inventory, ambiguous, saved) && validArrayReads(wizard);
+    }
+
+    // A compiled dynamic expression can still treat an assembled array as an object.
+    // Check only shapes established by the Wizard, up to their first replacement.
+    private static boolean validArrayReads(PipelineDraft.Wizard wizard) {
+        Set<String> arrays = new HashSet<>();
+        for (var child : wizard.related()) {
+            if (child.relation().shape() == PipelineDraft.Shape.ARRAY && child.parentId().equals(wizard.root().id()))
+                arrays.add(child.relation().path());
+        }
+        for (var step : wizard.transforms()) {
+            if (arrays.isEmpty() || !"map".equals(step.type())) break;
+            for (var value : step.fields().values()) {
+                if (value instanceof String expression && expression.startsWith("=")
+                        && readsArrayMember(RowExpressions.valueAst(expression.substring(1)).getExpr(), arrays))
+                    return false;
+            }
+            arrays.removeAll(step.fields().keySet());
+        }
+        return true;
+    }
+
+    private static boolean readsArrayMember(CelExpr expr, Set<String> arrays) {
+        return switch (expr.getKind()) {
+            case MAP -> expr.map().entries().stream().anyMatch(entry -> readsArrayMember(entry.value(), arrays));
+            case LIST -> expr.list().elements().stream().anyMatch(item -> readsArrayMember(item, arrays));
+            case SELECT -> {
+                var target = expr.select().operand();
+                yield target.getKind() == CelExpr.ExprKind.Kind.SELECT && arrays.contains(target.select().field())
+                        && target.select().operand().getKind() == CelExpr.ExprKind.Kind.IDENT
+                        && "after".equals(target.select().operand().ident().name());
+            }
+            default -> false;
+        };
     }
 
     private static Map<Name,Table> inventory(Map<String,Object> context, Set<String> ambiguous) {

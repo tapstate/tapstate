@@ -133,8 +133,10 @@ public final class ConversationWorker {
         }
         // Rejecting the proposed Wizard or changing a requirement does not undo the author's
         // table choices. Revalidate those independently until the saved Wizard takes over.
-        if (scope.isEmpty() && request == null && proposal != null && !"applied".equals(status)) {
-            scope = proposal.selections();
+        if (request == null && proposal != null && !"applied".equals(status)) {
+            var retained = new java.util.LinkedHashSet<>(proposal.selections());
+            retained.addAll(scope);
+            scope = List.copyOf(retained);
         }
         if (request != null) {
             var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
@@ -203,7 +205,9 @@ public final class ConversationWorker {
         Object reason = input.clarification().get("reason");
         if (input.clarification().isEmpty() || input.clarification().containsKey("diagnostics")
                 || "select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
-            answer = input.question().references();
+            // The resolved scope includes companion choices from an earlier correction.
+            // Retain them only after an explicit author selection has completed.
+            answer = input.question().references().isEmpty() ? List.of() : input.scope();
         }
         var historyVisibility = a.visibility();
         if (!historyVisibility.checkedAgainst(visible).test(sources)) throw missing();
@@ -311,13 +315,20 @@ public final class ConversationWorker {
         }
     }
 
-    // Published chunks already check the lease and permissions transactionally. Only silent
-    // periods need a separate read, including a provider sending fragments of a single word.
-    private void checkGeneration() {
+    // Silent providers can outlive a lease. Poll cheaply and renew only near expiry,
+    // under the same ownership and visibility checks as a published chunk.
+    void checkGeneration() {
         a.guard().run();
         if (System.nanoTime() - lastOwnershipCheck < java.util.concurrent.TimeUnit.SECONDS.toNanos(1)) return;
-        a.read(db -> owned(db, a.head(a.header(db, id))));
+        var attempt = a.read(db -> owned(db, a.head(a.header(db, id))));
         if (!a.visible(sources)) throw missing();
+        if (attempt.leaseUntil() - System.currentTimeMillis() <= ConversationTurns.LEASE_MS / 3) {
+            a.write(this::requireActive, db -> {
+                var current = owned(db, a.head(a.header(db, id)));
+                db.save(id, new Attempt(current.turn(), current.id(), ConversationTurns.deadline(), current.data()));
+                return null;
+            });
+        }
         lastOwnershipCheck = System.nanoTime();
     }
 

@@ -133,6 +133,12 @@ class ConversationDraftContractTest {
                 .isEqualTo(List.of(Map.of("product", "keyboard"), Map.of("product", "mouse")));
         var mapped = new PipelineDraft.Wizard(wizard.root(), wizard.related(), List.of(
                 new PipelineDraft.Transform("project-items", "map", Map.of("items", "=" + arrayProjection))), wizard.output());
+        var inputs = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "orders_mysql", "tables", List.of(
+                table("orders", List.of("id"), "int", "customer_id"),
+                table("order_items", List.of("id"), "int", "order_id"),
+                table("customers", List.of("id"), "int", "name")))));
+        assertThat(AssistantModelEvidence.supports(mapped, inputs)).isTrue();
+        assertThat(AssistantModelEvidence.supports(candidate, inputs)).isFalse();
         // Array mapping remains valid, but its element projection is outside this evidence recognizer.
         assertThat(AssistantModelEvidence.outputFields(wizard, mapped, context)).isEmpty();
         assertThat(AssistantModelEvidence.outputFields(wizard, wizard, context))

@@ -73,6 +73,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     private final MongoConfigurationDraftStore drafts;
     private RecoveryCursor<ObjectId> recovery;
     private RecoveryCursor<String> cleanupRecovery;
+    private RecoveryCursor<String> retirementRecovery;
 
     /** A failed sweep must revisit repaired entries even while new entries keep arriving. */
     private record RecoveryCursor<T>(T after, T through) {
@@ -309,7 +310,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     private boolean clean(ClientSession session, long now, SourceConfigCipher fencedKey) {
         var bindings = AI_PIPELINE_BINDINGS.on(db);
         var heads = AI_CONVERSATIONS.on(db);
-        Document retirement = bindings.find(session, new Document(RETIRED, true)).first();
+        Document retirement = selectRetirement(session);
         var deleted = heads.find(session, new Document(DELETED, true).append(CLEANED, false))
                 .sort(new Document(ACTIVITY, 1)).first();
         var aged = new Document(DELETED, true).append(CLEANED, true)
@@ -329,6 +330,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             var damage = retirementDamage(retirement);
             if (damage != null) {
                 beginCleanupRecovery(session);
+                skipDamagedRetirement(session, retirement);
                 throw unreadable(retirement, damage);
             }
             // Only payload-free pending tombstones can defer cleanup to the deletion path.
@@ -339,9 +341,36 @@ final class MongoAiConversationStore implements AiConversationStore {
                             new Document(VERSION, new Document("$exists", true))))).first();
             if (live == null) bindings.deleteOne(session, retirement);
             else cleanHeader(session, key, live, now);
+            advanceRetirement(retirement);
         }
         if (deleted != null) cleanHeader(session, key, deleted, now);
         return true;
+    }
+
+    private Document selectRetirement(ClientSession session) {
+        var query = new Document(RETIRED, true);
+        if (retirementRecovery != null) query.putAll(retirementRecovery.page());
+        var marker = AI_PIPELINE_BINDINGS.on(db).find(session, query).sort(new Document(ID, 1)).first();
+        if (marker == null) retirementRecovery = null;
+        return marker;
+    }
+
+    private void advanceRetirement(Document marker) {
+        if (retirementRecovery != null)
+            retirementRecovery = retirementRecovery.advance(text(marker, ID));
+    }
+
+    private void skipDamagedRetirement(ClientSession session, Document damaged) {
+        if (retirementRecovery != null) {
+            advanceRetirement(damaged);
+            return;
+        }
+        // A healthy retirement can outlive all of its headers. Recover the markers
+        // themselves over a fixed range, including earlier IDs after a later repair.
+        var last = AI_PIPELINE_BINDINGS.on(db).find(session, new Document(RETIRED, true)
+                .append(ID, new Document("$type", "string"))).sort(new Document(ID, -1))
+                .projection(new Document(ID, 1)).first();
+        if (last != null) retirementRecovery = new RecoveryCursor<>(null, text(last, ID));
     }
 
     private static String retirementDamage(Document marker) {

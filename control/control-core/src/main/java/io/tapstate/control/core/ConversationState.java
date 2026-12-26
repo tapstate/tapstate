@@ -16,7 +16,7 @@ public final class ConversationState {
             "connectionstring", "pwd");
     // Consume one boundary before each label and leave its delimiter available for the next one.
     private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
-            "(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]++(?:\\s++(?i:key))?)\\s*+(?:[\"']\\s*+)?(?=[:=])");
+            "(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]++(?:\\s++(?i:key|string))?)\\s*+(?:[\"']\\s*+)?(?=[:=])");
     private static final Pattern LABEL_SEPARATOR = Pattern.compile("[\\s_-]");
     private static final Pattern URI_AUTHORITY = Pattern.compile("://([^/\\s]++)");
     private static final Pattern CREDENTIAL = Pattern.compile(
@@ -85,7 +85,9 @@ public final class ConversationState {
                 }
                 default -> throw invalid();
             }
-            return new Path(branch, tip, depth, List.copyOf(remaining), proposal, clarification, seq, answer);
+            // A prompt based on withdrawn or replaced requirements must be regenerated.
+            String outstanding = "confirm".equals(action) ? clarification : null;
+            return new Path(branch, tip, depth, List.copyOf(remaining), proposal, outstanding, seq, answer);
         }
     }
     public record Head(String title, String titleSource, Set<String> titleDependencies, String creationDigest,
