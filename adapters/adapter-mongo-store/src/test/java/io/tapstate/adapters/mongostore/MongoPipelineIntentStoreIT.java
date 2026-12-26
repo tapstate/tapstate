@@ -596,6 +596,30 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void idlePollingAvoidsCommitsButRechecksALateRunningPermitInATransaction() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            var store = domain.intents();
+            var original = store.loadForActuation(scope.pipelineId()).orElseThrow();
+            var commands = new ArrayList<String>();
+            MongoCommandObservation.CURRENT.set(commands::add);
+            try {
+                assertThat(store.scanCandidates()).hasSize(1);
+                assertThat(store.stopCompletionPermit(original)).isEmpty();
+                assertThat(commands).containsExactly("find", "find");
+                var permit = new io.tapstate.spi.store.StopReservation.StopPermit(original.intentRevision(), 2, UUID.randomUUID());
+                SystemCollections.PIPELINE_INTENTS.on(database).updateOne(new Document("_id", scope.pipelineId()),
+                        new Document("$set", new Document(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(permit))));
+                commands.clear();
+                assertThat(store.stopCompletionPermit(original)).contains(permit);
+                assertThat(commands).containsSubsequence("find", "find", "commitTransaction");
+            } finally {
+                MongoCommandObservation.CURRENT.remove();
+            }
+        });
+    }
+
+    @Test
     void actuationRetainsForeignCollectionCollationAndErrorPriority() {
         withConfiguration((domain, database, scope) -> {
             readyForActuation(domain, database, scope);
@@ -725,6 +749,9 @@ class MongoPipelineIntentStoreIT {
                         .when(fallback).getClusterDescription();
                 var direct = new MongoPipelineIntentStore(fallback, db, scope.clusterId(), new MongoStorageBindingStore(fallback, db, ciphers));
                 assertThat(direct.loadForSnapshot(scope.pipelineId())).contains(expected);
+                assertThat(direct.scanCandidates()).containsExactly(new io.tapstate.spi.store.PipelineIntentStore.ScanCandidate(
+                        scope.pipelineId(), 1, scope, 1, PipelineState.RUNNING));
+                assertThat(direct.stopCompletionPermit(expected)).isEmpty();
 
                 var key = new Document("_id", scope.pipelineId());
                 assertThat(SystemCollections.PIPELINE_INTENTS.on(database).updateOne(key,

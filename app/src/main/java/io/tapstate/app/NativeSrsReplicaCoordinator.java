@@ -301,7 +301,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         if (job == null) {
             var vertices = new LinkedHashMap<String, Supplier<SrsReplicaTableRun>>();
             slots.forEach((id, factory) -> vertices.put(id.table(), factory));
-            job = table.submit(vertices);
+            job = table.submit(vertices, active);
             jobs.put(logicalJob, job);
             for (var entry : slots.entrySet()) {
                 if (entry.getValue() != null) assignJob(entry.getKey(), job);
