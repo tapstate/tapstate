@@ -201,11 +201,12 @@ final class NativeSrsManagement implements SrsManagementViews {
                 if (capture == null) {
                     java.util.function.Function<String, Optional<CapturePreparation>> read =
                             id -> configuration.capturePreparations().read(scope(), id);
-                    var held = LegacySharedCapture.find(() -> port.scope(pipeline.id()), selected, read, consumers)
-                            .or(() -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
-                                    .filter(summary -> summary.targetScope().equals(port.scope(pipeline.id())))
-                                    .flatMap(summary -> LegacySharedCapture.recovered(summary.targetScope(), selected,
-                                            read, consumers, configuration.requiredNotes())));
+                    var original = port.scope(pipeline.id());
+                    var held = LegacySharedCapture.retained(original, selected, read, consumers, configuration::requiredNotes,
+                            () -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
+                                    .filter(summary -> summary.targetScope().equals(original)).isPresent(),
+                            () -> configuration.retainedCaptureSourceBinding(source.id())
+                                    .map(io.tapstate.spi.store.SourceBindingSnapshot::identity));
                     if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
                 } else if (preparation.canonicalChainId().equals(selected.config().directCoordinate())) {
                     if (!retained.scope().equals(port.scope(pipeline.id()))

@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCaptureCancellation;
+import io.tapstate.adapters.mongostore.MongoSrsConsumerStore;
 import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -337,7 +338,11 @@ final class PipelineConnectorExecutions {
     List<Version> replacementVersions(ConnectorRunBindings state, Runnable guard) {
         var scope = state.scope();
         var consumers = srs.srs(business(scope), guard).consumers();
-        var members = LegacySharedCapture.active(scope, consumers).stream()
+        // This read-only usage projection needs only this Pipeline's own evidence. Lifecycle
+        // operations still validate the complete administrative membership closure.
+        var active = consumers instanceof MongoSrsConsumerStore mongo
+                ? mongo.activeMemberships(scope) : LegacySharedCapture.active(scope, consumers);
+        var members = active.stream()
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
@@ -549,6 +554,10 @@ final class PipelineConnectorExecutions {
             var old = find(effective, node.id(), node.purpose());
             var pinned = find(retained, node.id(), node.purpose());
             var existing = node.purpose() == PipelineNode.Purpose.CAPTURE ? attached.get(node.id()) : null;
+            // With a partial effective roster, the old reader cannot be seeded. Staging it as a
+            // candidate would make rollback delete its original offset. Resume it by membership.
+            if (old == null && pinned == null && existing != null && node.canonicalSharedChain() != null
+                    && !effective.isEmpty()) continue;
             var candidate = pinned != null ? retryBinding(scope, node, old, pinned, fixed, claim, guard)
                     : old == null && existing != null && node.canonicalSharedChain() == null
                     ? selectArtifactBinding(scope, intent.intentRevision(), node, null, existing.origin().artifactHash(), fixed, guard)
@@ -707,7 +716,7 @@ final class PipelineConnectorExecutions {
                 return binding(node, origin.artifactHash(), token, null, null);
             }).orElse(null);
         }
-        var retained = retainedCapture(scope, node, fixed, guard);
+        var retained = publishedCapture(scope, node, fixed, guard, false);
         return retained == null ? null : retained.binding();
     }
 

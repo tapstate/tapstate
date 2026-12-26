@@ -629,6 +629,25 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             });
         };
     }
+    /** Current routing evidence only. Rebuild and retirement require the full administrative closure in forPipeline. */
+    public List<SrsConsumerMembership> activeMemberships(PipelineIntentScope original) {
+        if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation())))
+            throw MongoCacheBusinessIdentity.businessFenced();
+        return transaction(session -> {
+            var filter = new Document(CACHE_INCARNATION_PATH, scope.cacheIncarnation())
+                    .append("pipelineId", original.pipelineId()).append("stateGeneration", original.stateGeneration())
+                    .append("detached", false);
+            var result = new ArrayList<SrsConsumerMembership>();
+            for (var row : SystemCollections.SRS_CONSUMERS.on(database).find(session, filter)) {
+                var member = records.membership(row);
+                if (!member.equals(requireOwn(session, member.context()).member()))
+                    throw unavailable(member.context().key().miningChainId());
+                result.add(member);
+            }
+            return List.copyOf(result);
+        });
+    }
+
     @Override public List<SrsConsumerMembership> forPipeline(io.tapstate.spi.store.PipelineIntentScope original) {
         Objects.requireNonNull(original, "original");
         if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation())))

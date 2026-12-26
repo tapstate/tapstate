@@ -59,6 +59,36 @@ final class LegacySharedCapture {
             throw PipelineConnectorExecutions.rebuildRequired(scope);
     }
 
+    static boolean authored(SourceCaptureResolution source, String chain, String hash) {
+        return matchesBase(chain, source.priorAuthoredChain(), hash)
+                || chain.startsWith("mcv-") && !matchesBase(chain, source.chainId().value(), hash);
+    }
+
+    static Optional<Retained> retained(PipelineIntentScope scope, SourceCaptureResolution canonical,
+            Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers,
+            Supplier<RequiredNoteStore> required, java.util.function.BooleanSupplier recovery,
+            Supplier<Optional<SourceBindingIdentity>> identity) {
+        var legacy = find(scope, canonical, read, consumers);
+        if (legacy.isPresent()) return legacy;
+        if (recovery.getAsBoolean()) return recovered(scope, canonical, read, consumers, required.get());
+        // A handoff discriminator cannot be reconstructed from a later intent. Follow the actual reader.
+        var versioned = published(scope, canonical.sourceId(), consumers.get())
+                .filter(member -> member.context().key().miningChainId().startsWith("mcv-"));
+        if (versioned.isEmpty()) return Optional.empty();
+        var member = versioned.orElseThrow();
+        var chain = member.context().key().miningChainId();
+        var retained = read.apply(SourceCaptureIdentity.sharedCapture(chain))
+                .filter(prepared -> chain.equals(prepared.canonicalChainId()) && chain.equals(prepared.chainId()))
+                .flatMap(prepared -> attached(scope, canonical, prepared, consumers))
+                .filter(value -> value.member().equals(member)).orElseThrow(ThreeLayerStorePort::refused);
+        var notes = required.get();
+        var origin = notes.originIfPresent(notes.open(PipelineConnectorExecutions.chainOwner(scope, chain)))
+                .orElseThrow(ThreeLayerStorePort::refused);
+        String base = canonical.priorAuthoredChain() == null ? canonical.chainId().value() : canonical.priorAuthoredChain();
+        requireBase(scope, member, base, origin.artifactHash(), identity);
+        return Optional.of(retained);
+    }
+
     /** Recovery could publish a versioned member without a run binding. Only its private pin identifies that version. */
     static Optional<Retained> recovered(PipelineIntentScope scope, SourceCaptureResolution source,
             Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers, RequiredNoteStore notes) {

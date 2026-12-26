@@ -295,7 +295,7 @@ class NativeSrsManagementTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"authored,true", "versioned,true", "legacy,true", "legacy,false", "unkeyed,true", "unkeyed,false", "published,true", "published,false",
+    @org.junit.jupiter.params.provider.CsvSource({"authored,true", "versioned,true", "handoff,true", "legacy,true", "legacy,false", "unkeyed,true", "unkeyed,false", "published,true", "published,false",
             "published-unkeyed,true", "published-unkeyed,false"})
     void unboundReplicaFollowsOnlyThisReadersCurrentMembership(String coordinate, boolean repeated) {
         var f = new Fixture();
@@ -310,10 +310,11 @@ class NativeSrsManagementTest {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String chain = PipelineSourceConfig.authoredChain(ref, source);
-        if (coordinate.equals("versioned")) {
+        boolean handoff = coordinate.equals("handoff");
+        if (handoff || coordinate.equals("versioned")) {
             var recovery = mock(io.tapstate.spi.store.CacheRecoveryStore.class);
             when(f.config.cacheRecoveries()).thenReturn(recovery);
-            when(recovery.readForCaptureStartup(pipeline.id())).thenReturn(Optional.of(
+            when(recovery.readForCaptureStartup(pipeline.id())).thenReturn(handoff ? Optional.empty() : Optional.of(
                     new io.tapstate.spi.store.PipelineCacheRecovery(java.util.UUID.randomUUID().toString(), null, scope)));
             var notes = mock(io.tapstate.spi.store.RequiredNoteStore.class);
             when(f.config.requiredNotes()).thenReturn(notes);
@@ -323,7 +324,8 @@ class NativeSrsManagementTest {
             var origin = io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
                     source.connector(), "a".repeat(64), source.config());
             when(notes.originIfPresent(token)).thenReturn(Optional.of(origin));
-            chain = SourceCaptureIdentity.versionedSharedChain(chain, origin.artifactHash(), null);
+            chain = SourceCaptureIdentity.versionedSharedChain(chain, origin.artifactHash(),
+                    handoff ? PipelineConnectorExecutions.discriminator(scope, 1) : null);
             var retained = new io.tapstate.spi.store.RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
             when(notes.open(retained.owner())).thenReturn(retained);
             when(notes.originIfPresent(retained)).thenReturn(Optional.of(origin));
@@ -346,6 +348,13 @@ class NativeSrsManagementTest {
         var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
                 pipeline.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
         var attached = new SrsConsumerMembership(new SrsConsumerContext(key, 2), 1, false, Set.of(TABLE), fence);
+        if (handoff) {
+            var identity = new io.tapstate.spi.store.SourceBindingIdentity(SOURCE, java.util.UUID.randomUUID().toString(), 1);
+            attached = new SrsConsumerMembership(attached.context(), 1, false, Set.of(TABLE), fence, identity);
+            when(f.consumers.forPipeline(scope)).thenReturn(List.of(attached));
+            when(f.config.retainedCaptureSourceBinding(SOURCE)).thenReturn(
+                    Optional.of(new io.tapstate.spi.store.SourceBindingSnapshot(source, "b".repeat(64), identity)));
+        }
         when(f.consumers.findMembership(key)).thenReturn(Optional.of(attached));
         var replica = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
         var control = mock(SrsReplicaControl.class);

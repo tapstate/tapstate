@@ -357,28 +357,10 @@ final class ThreeLayerStorePort implements StorePort {
     private Optional<LegacySharedCapture.Retained> retainedShared(PipelineIntentScope scope, String sourceId,
             SourceCaptureResolution canonical,
             java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
-        var legacy = LegacySharedCapture.find(scope, canonical, read, consumers);
-        if (legacy.isPresent()) return legacy;
-        if (configuration.cacheRecoveries().readForCaptureStartup(scope.pipelineId())
-                .filter(recovery -> recovery.targetScope().equals(scope)).isPresent())
-            return LegacySharedCapture.recovered(scope, canonical, read, consumers, startPlanningNotes());
-        // A handoff discriminator cannot be reconstructed from a later intent. Follow the actual reader.
-        var versioned = LegacySharedCapture.published(scope, canonical.sourceId(), consumers.get())
-                .filter(member -> member.context().key().miningChainId().startsWith("mcv-"));
-        if (versioned.isEmpty()) return Optional.empty();
-        var member = versioned.orElseThrow();
-        var chain = member.context().key().miningChainId();
-        var retained = read.apply(io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain))
-                .filter(prepared -> chain.equals(prepared.canonicalChainId()) && chain.equals(prepared.chainId()))
-                .flatMap(prepared -> LegacySharedCapture.attached(scope, canonical, prepared, consumers))
-                .filter(value -> value.member().equals(member)).orElseThrow(ThreeLayerStorePort::refused);
-        var notes = startPlanningNotes();
-        var origin = notes.originIfPresent(notes.open(PipelineConnectorExecutions.chainOwner(scope, chain)))
-                .orElseThrow(ThreeLayerStorePort::refused);
-        String base = canonical.priorAuthoredChain() == null ? canonical.chainId().value() : canonical.priorAuthoredChain();
-        LegacySharedCapture.requireBase(scope, member, base, origin.artifactHash(),
+        return LegacySharedCapture.retained(scope, canonical, read, consumers, this::startPlanningNotes,
+                () -> configuration.cacheRecoveries().readForCaptureStartup(scope.pipelineId())
+                        .filter(recovery -> recovery.targetScope().equals(scope)).isPresent(),
                 () -> configuration.retainedCaptureSourceBinding(sourceId).map(SourceBindingSnapshot::identity));
-        return Optional.of(retained);
     }
 
     record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
@@ -402,9 +384,7 @@ final class ThreeLayerStorePort implements StorePort {
         return notes.originIfPresent(notes.open(owner)).filter(origin ->
                 io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
                         origin.artifactHash(), selected.config().settings(),
-                        LegacySharedCapture.matchesBase(chain, canonical.priorAuthoredChain(), origin.artifactHash())
-                                || chain.startsWith("mcv-") && !LegacySharedCapture.matchesBase(
-                                        chain, canonical.chainId().value(), origin.artifactHash())
+                        LegacySharedCapture.authored(canonical, chain, origin.artifactHash())
                                 ? reference.nodeConfig() : canonical.config().nodeConfig()))
                 .map(origin -> new StartArtifact(origin.artifactHash(), retained.orElseThrow()));
     }

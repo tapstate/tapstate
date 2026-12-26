@@ -228,12 +228,19 @@ fail policy and arrange target cleanup or a new destination before proceeding.
 
 1. Stop all affected readers. Clear their state only when ready to discard
    checkpoints and operator state. Include any readers whose startup failed.
-2. Disable sharing on every Source owning the old log and verify that the
+2. Disable all enabled table replicas on the affected Sources. Aggregate
+   enables its input replica automatically. Stopping the reader and clearing
+   its state leave that replica enabled. If disabling sharing returns
+   `TS0220008`, check the tables listed in the error. Read each replica with
+   `GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`, then
+   send a `PUT` to the same URL with `enabled` set to `false` and
+   `expectedKeyVersion` set to the returned `keyVersion`.
+3. Disable sharing on every Source owning the old log and verify that the
    log has stopped. Other owners can keep the old log running.
-3. Apply a fresh `srs.key` and re-enable sharing with the intended connector.
+4. Apply a fresh `srs.key` and re-enable sharing with the intended connector.
    If PreImage is required, save `preImage: true` on the Source. Update
    any conflicting Pipeline settings.
-4. Clear any remaining reader state prepared against the old configuration.
+5. Clear any remaining reader state prepared against the old configuration.
    Start the readers and verify the full load, updates and deletes. The old
    log's retained records are not deleted by this procedure.
 

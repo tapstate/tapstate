@@ -3918,6 +3918,43 @@ class MongoSrsConsumerStoreIT {
         log.storeAll(ring("orders"),0,events);return log;
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {4, 16})
+    void routingReadsOnlyTheOriginalMemberOnASharedChain(int readers) {
+        withBusiness(f -> {
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            var scopes = new ArrayList<io.tapstate.spi.store.PipelineIntentScope>();
+            for (int i = 0; i < readers; i++) {
+                String id = "reader_" + i;
+                var claim = pipeline(claims, id);
+                preparePipelineScope(f.database(), id, 1);
+                var context = new SrsConsumerContext(new SrsConsumerKey(CHAIN, id, "input"), 1);
+                f.consumers().attach(context, 0, Set.of("orders"), WorkloadClaimFence.from(claim)).orElseThrow();
+                scopes.add(new io.tapstate.spi.store.PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(),
+                        SCOPE.cacheIncarnation(), id, 1));
+            }
+            var batches = new ArrayList<Integer>();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                    if (!event.getCommandName().equals("find")) return;
+                    var cursor = event.getResponse().getDocument("cursor");
+                    if (cursor.getString("ns").getValue().endsWith(".srs_consumers"))
+                        batches.add(cursor.getArray("firstBatch").size());
+                }
+            };
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var store = new MongoSrsConsumerStore(client, client.getDatabase(f.database().getName()), SCOPE);
+                for (var scope : scopes)
+                    assertThat(store.activeMemberships(scope)).singleElement().satisfies(member ->
+                            assertThat(member.context().key().pipelineId()).isEqualTo(scope.pipelineId()));
+                assertThat(batches).isNotEmpty().allSatisfy(rows -> assertThat(rows).isLessThanOrEqualTo(1));
+                assertThat(batches.size()).isLessThanOrEqualTo(2 * readers);
+            }
+        });
+    }
+
     @Test void rebuildPreflightRequiresOnlyAConsumerDetachedAndKeepsBUnchanged() {
         withBusiness(f -> {
             f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();

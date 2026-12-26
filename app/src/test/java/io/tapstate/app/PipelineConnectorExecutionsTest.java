@@ -478,6 +478,7 @@ class PipelineConnectorExecutionsTest {
         when(f.capture.read(scope, original.captureId())).thenReturn(Optional.of(prepared));
         when(f.notes.origin(original.notes())).thenReturn(origin(SOURCE, OLD_HASH));
         var originalMember = f.member(CHAIN);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(originalMember));
 
         f.executions.publish(START, List.of(SOURCE), CLAIM, ACTIVE);
         verify(f.bindings).seed(START, List.of(original));
@@ -487,6 +488,7 @@ class PipelineConnectorExecutionsTest {
         var detached = new SrsConsumerMembership(originalMember.context(), originalMember.revision() + 1,
                 true, Set.of(), CLAIM);
         when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(detached));
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(detached));
         f.executions.publish(START, List.of(SOURCE), CLAIM, ACTIVE);
         verify(f.bindings, times(1)).seed(START, List.of(original));
         verify(f.consumers, times(1)).find(key(CHAIN));
@@ -925,10 +927,13 @@ class PipelineConnectorExecutionsTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"mcn-requested,true", "mc-legacy,true", "mck-legacy,true", "mcn-requested,false",
             "upgraded,true", "upgraded,false", "edited-key,true", "unproved,true", "recalculated,true",
-            "unbound-edited-key,true", "unbound-unproved,true", "unbound-upgraded,true"})
+            "unbound-edited-key,true", "unbound-unproved,true", "unbound-upgraded,true",
+            "abort-upgraded,true", "stop-upgraded,true"})
     void returningFromDirectKeepsTheRetainedReaderOnItsOwnChain(String chain, boolean sameVersion) {
-        boolean unbound = chain.startsWith("unbound-");
-        if (unbound) chain = chain.substring("unbound-".length());
+        boolean abort = chain.startsWith("abort-");
+        boolean stop = chain.startsWith("stop-");
+        boolean unbound = abort || stop || chain.startsWith("unbound-");
+        if (unbound) chain = chain.substring(chain.indexOf('-') + 1);
         var f = new Fixture();
         var requested = preImageSource(Map.of("preImage", true));
         var node = new PipelineConnectorExecutions.Node(requested.id(), requested.purpose(), CONNECTOR,
@@ -963,10 +968,29 @@ class PipelineConnectorExecutionsTest {
             f.sourceIdentity = edited ? new io.tapstate.spi.store.SourceBindingIdentity("input", saved.incarnation(), 2) : saved;
         }
         when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
-        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(unbound ? privateBinding(TARGET, OLD_HASH) : direct),
-                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        var request = new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of());
+        if (unbound && !abort && !stop) {
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), request)));
+            when(f.bindings.seed(START, List.of(retained))).thenReturn(state(1, List.of(retained), request));
+        } else {
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1,
+                    List.of(unbound ? privateBinding(TARGET, OLD_HASH) : direct), request)));
+        }
         prepareEmptySelection(f);
-        if (edited || unproved) {
+        if (abort || stop) {
+            var sink = List.of(privateBinding(TARGET, OLD_HASH));
+            when(f.bindings.prepare(eq(START), any())).thenAnswer(call -> {
+                var preparedState = state(1, sink, new Handoff(START.intentRevision(), Phase.PREPARED,
+                        call.getArgument(1), List.of()));
+                when(f.bindings.load(SCOPE)).thenReturn(Optional.of(preparedState));
+                return preparedState;
+            });
+            f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
+            verify(f.bindings).prepare(START, List.of());
+            if (stop) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+            else f.executions.abandon(START, CLAIM, ACTIVE);
+            verify(f.bindings).abort(SCOPE, START.intentRevision());
+        } else if (edited || unproved) {
             assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
                     .isInstanceOfSatisfying(TapstateException.class, error ->
                             assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
@@ -1373,6 +1397,12 @@ class PipelineConnectorExecutionsTest {
                                 assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
                 verify(f.bindings, never()).prepare(any(), any());
             } else {
+                if (!previous.replacement()) {
+                    var request = new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of());
+                    var bound = shared(node.subscription(), chain, OLD_HASH);
+                    when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), request)));
+                    when(f.bindings.seed(START, List.of(bound))).thenReturn(state(1, List.of(bound), request));
+                }
                 f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
                 verify(f.bindings).prepare(START, previous.replacement() ? List.of() : List.of(shared(node.subscription(), chain, OLD_HASH)));
             }

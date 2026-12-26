@@ -2506,6 +2506,23 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void aPublishedAuthoredReplacementCanKeepOnlyTheRemainingTable() {
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
+                mock(SrsLogStore.class), mock(SrsConsumerStore.class));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores, true)) {
+            var flow = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var base = PipelineSourceConfig.authoredChain(flow.sourceReference("input"), f.source);
+            var previous = new WorkloadClaimFence(PIPELINE.key(), PIPELINE.owner(), PIPELINE.claimGeneration() - 1,
+                    PIPELINE.executionGeneration(), PIPELINE.topologyRevision());
+            var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
+                    () -> {}, false, previous, null, base, true);
+            var logged = held.run().captureBindings().logged().get("input");
+            assertThat(logged.run().miningChainId()).isEqualTo(held.chain()).startsWith("srs-recovery-");
+            assertThat(logged.recoveryAfter()).containsExactly(entry("orders", 9L));
+            verify(f.configuration, never()).issueFirstCreate(any());
+        }
+    }
+
     @Test void aLegacyVersionedBindingStillResumesItsExistingMembership() {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var binding = versionedBinding(f, BOUNDED_CHAIN, null);
@@ -2749,14 +2766,20 @@ class ScopedPipelineCaptureCoordinatorTest {
     private static OwnedShared ownedShared(Fixture f, boolean openPort,
             java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail,
             WorkloadClaimFence legacyFence, ConnectorRunBindings.Binding versioned, String recoveredChain) {
+        return ownedShared(f, openPort, start, afterPort, realTail, legacyFence, versioned, recoveredChain, false);
+    }
+
+    private static OwnedShared ownedShared(Fixture f, boolean openPort,
+            java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail,
+            WorkloadClaimFence legacyFence, ConnectorRunBindings.Binding versioned, String recoveredChain, boolean narrower) {
         String canonical = versioned == null ? (legacyFence == null ? SHARED_CHAIN : BOUNDED_CHAIN) : versioned.chainId();
         if (recoveredChain != null) canonical = recoveredChain;
-        String physical = versioned == null && recoveredChain == null ? "srs-recovery-" + "b".repeat(64) : canonical;
+        String physical = versioned == null && (narrower || recoveredChain == null) ? "srs-recovery-" + "b".repeat(64) : canonical;
         String operation = UUID.randomUUID().toString();
         String captureId=SourceCaptureIdentity.sharedCapture(canonical);
         var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
                 SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),operation,canonical,
-                versioned == null && recoveredChain == null ? UUID.randomUUID().toString() : operation);
+                versioned == null && (narrower || recoveredChain == null) ? UUID.randomUUID().toString() : operation);
         var capture=new WorkloadClaim(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,captureId),OWNER,4,2,1,Instant.now().plusSeconds(60));
         var context=new SrsConsumerContext(new SrsConsumerKey(physical,"flow","input"),7);
         long revision = legacyFence != null && !legacyFence.equals(PIPELINE) ? 2 : 1;
@@ -2779,7 +2802,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 .thenAnswer(call -> Optional.of(new SrsConsumerMembership(context, revision, false,
                         Set.of("orders"), PIPELINE, call.getArgument(4))));
         if (legacyFence != null) {
-            var original = new SrsConsumerMembership(context, 1, false, Set.of("orders"), legacyFence);
+            var original = new SrsConsumerMembership(context, 1, false, narrower ? Set.of("orders", "customers") : Set.of("orders"), legacyFence);
             when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
             when(consumers.findMembership(context.key())).thenReturn(Optional.of(original));
             when(consumers.attach(context, 1, Set.of("orders"), PIPELINE, null)).thenReturn(Optional.of(membership));
