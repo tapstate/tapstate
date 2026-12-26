@@ -87,6 +87,20 @@ final class NativeCdcStartAssessment {
         }
     }
 
+    private Optional<ThreeLayerStorePort.StartArtifact> startArtifact(StoreBackedDagSource.CdcStartInput first, SourceCaptureResolution selected,
+            io.tapstate.spi.store.ConnectorRunBindings.Binding pinned, LocalConnectorArtifacts local) {
+        var canonical = first.selection();
+        var connector = selected.config().connectorId();
+        if (pinned == null) {
+            var retained = store.startRetainedArtifact(scope, selected, canonical,
+                    pipeline.sourceReference(canonical.sourceId()), local);
+            if (retained.isPresent()) return retained;
+        }
+        String hash = pinned != null && pinned.chainId() != null ? pinned.sha256() : local.resolve(connector).contentHash();
+        return store.startReadsSameCapture(scope, selected, canonical, hash)
+                ? Optional.of(new ThreeLayerStorePort.StartArtifact(hash, null)) : Optional.empty();
+    }
+
     private List<StartFinding> assessSource(List<StoreBackedDagSource.CdcStartInput> inputs, boolean clearsFirst,
             ExecutorService executor, Clock clock, Instant deadline, Map<String, StartFinding> provenBlocks) {
         var first = inputs.getFirst();
@@ -98,12 +112,11 @@ final class NativeCdcStartAssessment {
         var selected = store.startPlanningDescriptor(scope, pipeline, first.source(), first.selection());
         if (selected.isEmpty()) return unknown(inputs);
         var resolved = selected.orElseThrow();
-        // A new connector selection can open a new physical chain even with the same source settings.
-        if (!(connectors instanceof LocalConnectorArtifacts local)
-                || !store.startReadsSameCapture(scope, resolved, first.selection(),
-                        local.resolve(resolved.config().connectorId()).contentHash())) {
-            return unknown(inputs);
-        }
+        if (!(connectors instanceof LocalConnectorArtifacts local)) return unknown(inputs);
+        // The active catalog may already have advanced past this reader's retained capture.
+        var pinned = store.captureBinding(scope, resolved);
+        var artifact = startArtifact(first, resolved, pinned, local);
+        if (artifact.isEmpty()) return unknown(inputs);
         String chain = resolved.chainId().value();
         var srs = store.startPlanningSrs();
         var planning = srs.consumers().planningProgress(scope, chain, Set.of(binding));
@@ -143,8 +156,9 @@ final class NativeCdcStartAssessment {
                         window = CdcStartReplay.read(srs.log(), ring, floor, verify);
                     }
                     var history = selectedInputs.stream().map(input -> historyDecision(input, window)).toList();
-                    if (!store.startReadsSameCapture(scope, resolved, first.selection(),
-                            local.resolve(resolved.config().connectorId()).contentHash())) return unknown(selectedInputs);
+                    if (!java.util.Objects.equals(pinned, store.captureBinding(scope, resolved))
+                            || !artifact.equals(startArtifact(first, resolved, pinned, local)))
+                        return unknown(selectedInputs);
                     for (int index = 0; index < selectedInputs.size(); index++) {
                         var replay = history.get(index);
                         if (replay.decision() == CdcStartEvidence.Decision.BLOCK) {

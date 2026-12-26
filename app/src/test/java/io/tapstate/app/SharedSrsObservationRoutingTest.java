@@ -40,6 +40,7 @@ class SharedSrsObservationRoutingTest {
         var bindings = mock(ConnectorBindingStore.class);
         when(bindings.load(any())).thenReturn(Optional.empty());
         when(intents.connectorBindings()).thenReturn(bindings);
+        when(configuration.cacheRecoveries()).thenReturn(mock(CacheRecoveryStore.class));
         when(configuration.intents()).thenReturn(intents);
         when(configuration.artifacts()).thenReturn(memory.artifacts());when(configuration.pipelineStates()).thenReturn(mappings);
         when(mappings.read("flow")).thenReturn(Optional.of(new PipelineStateMapping("flow",2,PipelineStateMapping.Phase.ACTIVE,null)));
@@ -221,6 +222,141 @@ class SharedSrsObservationRoutingTest {
         assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, "b".repeat(64))).isFalse();
         when(configuration.startPlanningCapture(scope, BUSINESS, preparation.captureId())).thenReturn(Optional.empty());
         assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, hash)).isFalse();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true,true,none", "true,false,true,none", "false,false,true,none",
+            "false,false,false,none", "true,false,false,none", "true,true,true,recovery", "false,false,true,recovery",
+            "true,true,true,handoff", "false,false,true,handoff"})
+    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored, boolean upgrade, String version) {
+        boolean versioned = !version.equals("none");
+        boolean handoff = version.equals("handoff");
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        var saved = new SourceResource("input", null, "mongo", Map.of("preImage", true), SourceMode.CDC,
+                List.of(TableRef.literal("orders")), source.srs(), null);
+        var ref = new SourceRef.Spec("input", true, repeated ? Map.of("preImage", true) : Map.of(), null);
+        var flow = new PipelineResource("flow", null, List.of(ref), null, null, null, null, null);
+        var selection = SourceCaptureResolution.forPipeline(flow, saved, model).orElseThrow().forNativeScope(flow, saved);
+        String chain = authored ? PipelineSourceConfig.authoredChain(ref, saved) : PipelineSourceConfig.chain(ref, saved);
+        if (versioned) {
+            var current = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, selection.chainId().value(),
+                    SourceCaptureIdentity.sharedCapture(selection.chainId().value()),
+                    SourceCaptureIdentity.physical(saved.connector(), saved.config()), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, current.captureId())).thenReturn(Optional.of(current));
+            chain = SourceCaptureIdentity.versionedSharedChain(chain, "a".repeat(64),
+                    handoff ? PipelineConnectorExecutions.discriminator(scope, 1) : null);
+        }
+        if (version.equals("recovery")) {
+            var recovered = mock(PipelineCacheRecovery.class);
+            when(recovered.targetScope()).thenReturn(scope);
+            var recoveries = mock(CacheRecoveryStore.class);
+            when(configuration.cacheRecoveries()).thenReturn(recoveries);
+            when(recoveries.readForCaptureStartup(scope.pipelineId())).thenReturn(Optional.of(recovered));
+        }
+        var old = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
+                SourceCaptureIdentity.sharedCapture(chain), SourceCaptureIdentity.physical(saved.connector(), saved.config()),
+                UUID.randomUUID().toString());
+        when(captures.read(BUSINESS, old.captureId())).thenReturn(Optional.of(old));
+        var member = legacyMember(old);
+        if (handoff) {
+            var identity = new SourceBindingIdentity("input", UUID.randomUUID().toString(), 1);
+            when(configuration.retainedCaptureSourceBinding("input")).thenReturn(
+                    Optional.of(new SourceBindingSnapshot(saved, "c".repeat(64), identity)));
+            member = new SrsConsumerMembership(member.context(), member.revision(), false, member.tables(), member.commandFence(), identity);
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+        }
+        var key = member.context().key();
+        when(consumers.findMembership(key)).thenReturn(Optional.of(member));
+        var log = mock(SrsLogStore.class);
+        when(configuration.startAdmissionEnabled()).thenReturn(true);
+        when(cache.startPlanningSrs(eq(BUSINESS), any())).thenReturn(new SrsStores(chains, mock(SrsModelStore.class), log, consumers));
+        var notes = mock(RequiredNoteStore.class);
+        when(configuration.requiredNotes()).thenReturn(notes);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
+        when(notes.open(token.owner())).thenReturn(token);
+        var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, "a".repeat(64), false);
+        when(notes.originIfPresent(token)).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
+                saved.connector(), artifact, saved.config(), authored ? ref.nodeConfig() : Map.of())));
+        if (version.equals("recovery")) {
+            var owner = RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"), PipelineNode.Purpose.CAPTURE, 2);
+            var original = new RequiredNoteScope(owner, 1);
+            when(notes.open(owner)).thenReturn(original);
+            var pinned = notes.originIfPresent(token);
+            when(notes.originIfPresent(original)).thenReturn(pinned);
+        }
+        var local = mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class);
+        when(local.resolve("mongo")).thenReturn(upgrade ? new io.tapstate.adapters.pdk.ConnectorRef(
+                List.of(), "unused", "2.0", null, null, "b".repeat(64), false) : artifact);
+        when(local.resolve("mongo", artifact.contentHash())).thenReturn(artifact);
+        var position = new ChainPosition(new SourceOrder(1, 9), "confirmed");
+        var cursor = new ConsumerOffset(key.consumerId(), Map.of("orders", 9L), position, List.of(),
+                null, 0, Map.of("orders", position), ConsumerProgressKind.SRS);
+        var progress = new SrsConsumerProgress(member.context(), 1, 1, cursor, null, null, Map.of("orders", 9L));
+        var state = new SrsChainState(chain, old.captureId(), null, 1, Set.of("orders"), Set.of("orders"), 0, null, null, 1, 1);
+        when(consumers.planningProgress(scope, chain, Set.of("input")))
+                .thenReturn(Optional.of(new SrsConsumerStore.PlanningProgress(state, List.of(progress))));
+        var selected = port.startPlanningDescriptor(scope, flow, saved, selection).orElseThrow();
+        assertThat(selected.chainId().value()).isEqualTo(chain);
+        String ring = selected.ringName("orders");
+        when(log.bounds(ring)).thenReturn(new SrsLogBounds(10, -1));
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, old.captureId()),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        when(log.cdcCapabilityRanges(ring, 10, 10)).thenReturn(List.of(new SrsCdcCapabilityRange(10, 10, 1, fence,
+                Map.of(Op.UPDATE, new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.NONE)))));
+        when(log.activeCdcCapabilities(ring, 1)).thenReturn(Map.of(Op.UPDATE,
+                new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL)));
+        var required = new CdcUnwindRequirements.Subject("input", "expand", Op.UPDATE, "items",
+                io.tapstate.control.core.CdcStartEvidence.Requirement.FULL_OLD_ROW,
+                io.tapstate.control.core.CdcStartEvidence.PathEvidence.AVAILABLE);
+        var input = new StoreBackedDagSource.CdcStartInput(required, "orders", selection, saved);
+        var assessment = new NativeCdcStartAssessment(port, flow, scope, () -> {}, local, () -> List.of(input));
+        var clock = java.time.Clock.systemUTC();
+        assertThat(assessment.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding -> {
+            assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.BLOCK);
+            assertThat(finding.params()).containsEntry("first", 10L);
+        });
+        if (version.equals("recovery")) {
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+            var changed = new SourceResource("input", null, saved.connector(), saved.config(), SourceMode.CDC,
+                    List.of(TableRef.literal("orders")), new Srs("changed", null, null, null, true), null);
+            var moved = SourceCaptureResolution.forPipeline(flow, changed, model).orElseThrow().forNativeScope(flow, changed);
+            var next = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, moved.chainId().value(),
+                    SourceCaptureIdentity.sharedCapture(moved.chainId().value()), old.sourceIdentityHash(), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, next.captureId())).thenReturn(Optional.of(next));
+            assertThatThrownBy(() -> port.startPlanningDescriptor(scope, flow, changed, moved))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+            assertThat(port.startPlanningDescriptor(scope, flow, saved, selection)).contains(selected);
+            when(consumers.forPipeline(scope)).thenReturn(List.of());
+        }
+        if (authored && !versioned) {
+            var canonical = selection.chainId().value();
+            var other = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, canonical,
+                    SourceCaptureIdentity.sharedCapture(canonical), old.sourceIdentityHash(), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, other.captureId())).thenReturn(Optional.of(other));
+            var second = legacyMember(other);
+            when(consumers.findMembership(second.context().key())).thenReturn(Optional.of(second));
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member, second));
+            var ack = new ChainPosition(new SourceOrder(1, 3), "normalized");
+            var offset = new ConsumerOffset(key.consumerId(), Map.of("orders", 3L), ack, List.of(),
+                    null, 0, Map.of("orders", ack), ConsumerProgressKind.SRS);
+            var alternate = new SrsConsumerProgress(second.context(), 1, 1, offset, null, null, Map.of("orders", 3L));
+            var root = new SrsChainState(canonical, other.captureId(), null, 1, Set.of("orders"), Set.of("orders"), 0, null, null, 1, 1);
+            when(consumers.planningProgress(scope, canonical, Set.of("input")))
+                    .thenReturn(Optional.of(new SrsConsumerStore.PlanningProgress(root, List.of(alternate))));
+            assertThat(assessment.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding ->
+                    assertThat(finding.params()).containsEntry("reasonCode", "TS0480016").doesNotContainKey("first"));
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+            when(consumers.findMembership(second.context().key())).thenReturn(Optional.empty());
+        }
+        var pending = log.cdcCapabilityRanges(ring, 10, 10);
+        when(log.cdcCapabilityRanges(ring, 10, 10)).thenAnswer(call -> {
+            when(consumers.findMembership(key)).thenReturn(Optional.empty());
+            return pending;
+        });
+        assertThat(assessment.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding ->
+                assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.WARN));
     }
 
     private CapturePreparation legacyPreparation(String chain) {

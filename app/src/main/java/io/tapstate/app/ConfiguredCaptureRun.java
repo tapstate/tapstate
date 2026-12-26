@@ -78,11 +78,14 @@ record ConfiguredCaptureRun(ExecutionFence original, PipelineNode node, Required
                     PipelineNode.Purpose.CAPTURE, scope.stateGeneration()));
             pinned = fixed.origin(retainedScope);
         }
-        if (pinned != null && !matches(pinned, config, pinned.artifactHash())) throw unavailable();
+        boolean normalize = pinned != null && !matches(pinned, config, pinned.artifactHash());
+        if (normalize && (retainedScope.equals(primary) || !config.nodeConfig().isEmpty())) throw unavailable();
         var artifact = pinned != null ? provisioner.resolveRetained(fixed, retainedScope, pinned)
                 : startup ? provisioner.resolveCaptureStartup(config.connectorId()) : provisioner.resolve(config.connectorId());
         requireOriginalStart.run();
-        var expected = pinned == null
+        if (normalize && !LegacySharedCapture.inheritedOrigin(pinned, config.connectorId(), artifact, config.settings()))
+            throw unavailable();
+        var expected = pinned == null || normalize
                 ? ConnectorNoteOrigin.capturePipeline(config.connectorId(), artifact, config.settings(), config.nodeConfig())
                 : pinned;
         if (pinned == null) provisioner.retain(artifact);

@@ -316,7 +316,7 @@ final class ThreeLayerStorePort implements StorePort {
 
     Optional<SourceCaptureResolution> sharedReadingForStart(io.tapstate.core.model.PipelineResource pipeline,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical, Supplier<SrsStores> stores) {
-        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline), true, stores, false);
+        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline, source), true, stores, false);
     }
 
     boolean sharedStartSource(io.tapstate.core.model.PipelineResource pipeline, io.tapstate.core.model.SourceResource source) {
@@ -340,7 +340,7 @@ final class ThreeLayerStorePort implements StorePort {
             SourceCaptureResolution canonical) {
         active();
         if (!sharedStartSource(pipeline, pipeline.sourceReference(canonical.sourceId()))) return Optional.of(canonical);
-        var isolated = canonical.forNativeScope(pipeline);
+        var isolated = canonical.forNativeScope(pipeline, source);
         return sharedDescriptor(original, source, isolated,
                 id -> configuration.startPlanningCapture(original, business(), id), this::startPlanningSrs)
                 .map(fixed -> isolated.onPhysicalChain(isolated.chainId().value(), fixed.chainId()));
@@ -352,6 +352,45 @@ final class ThreeLayerStorePort implements StorePort {
         return sharedDescriptor(scope(pipeline.id()), source, canonical,
                 id -> configuration.capturePreparations().read(business(), id), this::metadataStores)
                 .map(CapturePreparation::captureId);
+    }
+
+    private Optional<LegacySharedCapture.Retained> retainedShared(PipelineIntentScope scope, String sourceId,
+            SourceCaptureResolution canonical,
+            java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
+        return LegacySharedCapture.retained(scope, canonical, read, consumers, this::startPlanningNotes,
+                () -> configuration.cacheRecoveries().readForCaptureStartup(scope.pipelineId())
+                        .filter(recovery -> recovery.targetScope().equals(scope)).isPresent(),
+                () -> configuration.retainedCaptureSourceBinding(sourceId).map(SourceBindingSnapshot::identity));
+    }
+
+    record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
+
+    Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
+            SourceCaptureResolution canonical, io.tapstate.core.model.SourceRef reference,
+            io.tapstate.adapters.pdk.LocalConnectorArtifacts local) {
+        active();
+        var previous = retainedShared(scope, reference.id(), canonical,
+                capture -> configuration.startPlanningCapture(scope, business(), capture),
+                () -> startPlanningSrs().consumers());
+        String chain = previous.map(value -> value.preparation().canonicalChainId()).orElse(canonical.chainId().value());
+        var retained = previous.or(() -> configuration.startPlanningCapture(scope, business(),
+                        io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain))
+                .filter(prepared -> chain.equals(prepared.canonicalChainId()))
+                .flatMap(prepared -> LegacySharedCapture.attached(scope, canonical, prepared,
+                        () -> startPlanningSrs().consumers())));
+        if (retained.isEmpty() || !selected.chainId().value().equals(retained.orElseThrow().preparation().chainId()))
+            return Optional.empty();
+        var notes = startPlanningNotes();
+        var owner = PipelineConnectorExecutions.chainOwner(scope, chain);
+        var config = selected.config();
+        return notes.originIfPresent(notes.open(owner)).filter(origin -> {
+            var artifact = local.resolve(config.connectorId(), origin.artifactHash());
+            if (!origin.artifactHash().equals(artifact.contentHash())) return false;
+            var authored = LegacySharedCapture.authored(canonical, chain, origin, artifact, reference.nodeConfig());
+            return io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, config.connectorId(),
+                    artifact.contentHash(), config.settings(), authored ? reference.nodeConfig() : canonical.config().nodeConfig());
+        })
+                .map(origin -> new StartArtifact(origin.artifactHash(), retained.orElseThrow()));
     }
 
     boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected,
@@ -375,7 +414,7 @@ final class ThreeLayerStorePort implements StorePort {
                         artifactHash, selected.config().settings(), selected.config().nodeConfig())).isPresent();
     }
 
-    private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
+    ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
         return configuration.intents().connectorBindings().load(scope)
                 .flatMap(value -> value.find(canonical.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
     }
@@ -397,7 +436,7 @@ final class ThreeLayerStorePort implements StorePort {
             ConnectorRunBindings.Binding binding,
             java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
         if (binding == null) {
-            var legacy = LegacySharedCapture.find(original, canonical, read, () -> stores.get().consumers());
+            var legacy = retainedShared(original, source.id(), canonical, read, () -> stores.get().consumers());
             if (legacy.isPresent()) return legacy.map(LegacySharedCapture.Retained::preparation);
         }
         String capture = captureId(binding, canonical);

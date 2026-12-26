@@ -54,14 +54,19 @@ final class SharedSrsRecoveryInspector {
             var key=consumer.context().key();
             var pipeline=StoredArtifacts.requirePipeline(artifacts,key.pipelineId());
             if (!pipeline.sourceBindings().contains(key.sourceId())) throw fenced();
-            var ref=pipeline.sourceReference(key.sourceId());
+            // The observed member still owns this shared cursor during a direct interval.
+            var current = pipeline.sourceReference(key.sourceId());
+            var ref = SourceRef.of(current.id(), true, current.nodeConfig(), current.alias(), current.startFrom());
             var source=StoredArtifacts.requireSource(artifacts,ref.id());
             var settings=io.tapstate.core.model.PipelineSourceConfig.settings(ref,source);
             String canonical=io.tapstate.core.model.PipelineSourceConfig.chain(ref,source);
             var retained = io.tapstate.core.model.PipelineSourceConfig.directCoordinate(ref, source);
-            if ((!canonical.equals(selection.canonicalChain()) && !retained.equals(selection.canonicalChain()))
+            var authored = PipelineSourceConfig.authoredChain(ref, source);
+            var selected = canonical.equals(selection.canonicalChain()) ? PipelineSourceConfig.sharedReference(ref, source) : ref;
+            if ((!canonical.equals(selection.canonicalChain()) && !retained.equals(selection.canonicalChain())
+                    && !authored.equals(selection.canonicalChain()))
                     || !SourceCaptureIdentity.physical(source.connector(),settings).equals(observed.previous().sourceIdentityHash())
-                    || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,ref.nodeConfig()))throw fenced();
+                    || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,selected.nodeConfig()))throw fenced();
         }
         for(var resource:artifacts.list())if(resource instanceof SourceResource source) {
             String key = source.srs() == null ? null : source.srs().key();

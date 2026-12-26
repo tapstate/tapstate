@@ -154,10 +154,13 @@ final class NativePipelineRecovery {
         requireOriginalMatchFields(pipeline, recovered.targets());
         var contexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
+        var repeated = new HashSet<String>();
         for(var ref:pipeline.sources()) {
             var namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
-            contexts.put(namespace, io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
+            contexts.put(namespace, PipelineSourceConfig.effective(ref,sources.get(ref.id())));
             nodeConfigs.put(namespace, ref.nodeConfig());
+            if (ref instanceof SourceRef.Spec spec && spec.srs() && readMode(authored) != ReadMode.SNAPSHOT_ONLY
+                    && PipelineSourceConfig.sharedReference(ref, sources.get(ref.id())) != ref) repeated.add(namespace);
         }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())
             contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));
@@ -169,8 +172,13 @@ final class NativePipelineRecovery {
         for(var entry:contexts.entrySet()) {
             var token=notes.open(new RequiredNoteOwner(auth.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,pass.scope().stateGeneration()));
             var origin=notes.origin(token);var source=entry.getValue();
-            if(!ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),source.config(),nodeConfigs.get(entry.getKey())))throw fenced();
-            connectors.resolveRetained(notes, token, origin);
+            var requested = nodeConfigs.get(entry.getKey());
+            boolean exact = ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(), source.config(), requested);
+            if (!exact && (!repeated.contains(entry.getKey()) || !ConnectorNoteOrigin.matches(
+                    origin, source.connector(), origin.artifactHash(), source.config(), Map.of()))) throw fenced();
+            var retained = connectors.resolveRetained(notes, token, origin);
+            if (!exact && (!ConnectorNoteOrigin.inheritsNodeSettings(source.connector(), retained, source.config(), requested)
+                    || !ConnectorNoteOrigin.sourcePreImageMatches(origin, retained, source.config(), requested))) throw fenced();
             String prior=hashes.putIfAbsent(source.connector(),origin.artifactHash());if(prior!=null && !prior.equals(origin.artifactHash()))throw fenced();
         }
         ConnectorProvisioner pinned=fixed(hashes);
@@ -183,6 +191,10 @@ final class NativePipelineRecovery {
             requireSame(plan,inspected);configuration.cacheRecoveries().authorizeFull(plan,id).requireActive();
         }
         pass.requirePipeline(id);
+        // Keep recovery authorization tied to the original inputs. Only planning may use the reader's snapshot.
+        if (!recovered.hasPreparedModels() && pipeline.sources().stream().anyMatch(ref ->
+                ref instanceof SourceRef.Spec spec && spec.srs() && "mongodb".equals(sources.get(ref.id()).connector())))
+            models = captures.retainedPlanningModels(pass, snapshot, models, guard -> false);
         return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models, recovered.targets());
     }
 

@@ -69,6 +69,135 @@ class NativeSrsManagementIT {
     @TempDir
     Path work;
 
+    @Test
+    @Timeout(180)
+    void incompatibleAggregateCannotStartAnotherLog() throws Exception {
+        withApp("srs_conflict", Set.of(TABLE), fixture -> {
+            fixture.source().runCommand(new Document("collMod", TABLE)
+                    .append("changeStreamPreAndPostImages", new Document("enabled", true)));
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING"));
+            String capture = (String) fixture.get(SOURCE_PATH).get("capture");
+            fixture.applyAggregate(true);
+            fixture.command("start");
+            await().atMost(BOUND).untilAsserted(() -> {
+                Map<String, Object> status = fixture.http.get().uri("/api/pipelines/" + PIPELINE + "/status")
+                        .header("Accept-Language", "en").retrieve().body(new ParameterizedTypeReference<>() {});
+                assertThat(status).containsEntry("state", "FAILED");
+                var failure = (Map<?, ?>) status.get("failure");
+                assertThat(failure.get("code")).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
+                var params = Map.<String, Object>of("source", "input", "capture", capture, "pipelines", PIPELINE);
+                assertThat(failure.get("params")).isEqualTo(params);
+                assertThat(failure.toString()).doesNotContain("mongodb://", "mongodb+srv://");
+                assertThat((String) failure.get("message")).contains("input", capture, PIPELINE);
+                assertThat((String) failure.get("solution")).contains("Source settings", "full reload", "checkpoints");
+            });
+            assertThat(SystemCollections.SRS_CHAINS.on(fixture.cache).countDocuments()).isOne();
+            assertThat(SystemCollections.SRS_CONSUMERS.on(fixture.cache).countDocuments()).isZero();
+            assertThat(fixture.get(SOURCE_PATH)).containsEntry("capture", capture).containsEntry("logState", "RUNNING");
+            assertThat(fixture.replicaControl(TABLE)).isNull();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(180)
+    void repeatedPreImageUsesTheRunningSourceLog(boolean repeat) throws Exception {
+        withApp("srs_repeat", Set.of(TABLE), true, Set.of(), fixture -> {
+            var source = fixture.source(TABLE);
+            var target = fixture.target.getCollection(TABLE);
+            var chains = SystemCollections.SRS_CHAINS.on(fixture.cache);
+            var events = SystemCollections.SRS_EVENTS.on(fixture.cache);
+            var bounds = SystemCollections.SRS_LOG_BOUNDS.on(fixture.cache);
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING"));
+            String capture = (String) fixture.get(SOURCE_PATH).get("capture");
+            String chain = chains.find(new Document("captureId", capture)).first().getString("_id");
+            assertThat(chains.countDocuments()).isOne();
+            fixture.applyPipelineDraft("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: %s
+                    source: [{ id: input, srs: true%s }]
+                    settings: { read_mode: snapshot_and_cdc }
+                    serve:
+                      from: orders
+                      sync: [{ source: srs_output, write_mode: upsert, on_full_load: clear }]
+                    """.formatted(PIPELINE, repeat ? ", nodeConfig: {preImage: true}" : ""));
+            fixture.command("start");
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(target.find(new Document("_id", 1L)).first()).containsEntry("payload", TABLE));
+            source.insertOne(row(2, "inserted"));
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(target.find(new Document("_id", 2L)).first()).containsEntry("payload", "inserted"));
+            source.updateOne(new Document("_id", 2L), new Document("$set", new Document("payload", "updated")));
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(target.find(new Document("_id", 2L)).first()).containsEntry("payload", "updated"));
+            assertThat(chains.countDocuments()).isOne();
+            String ring = SrsRingbuffer.ringName(chain, TABLE);
+            for (var value : List.of("inserted", "updated")) {
+                await().atMost(BOUND).untilAsserted(() -> assertThat(events.countDocuments(
+                        new Document("_id.ring", ring).append("after.payload", value))).isOne());
+            }
+            var member = SystemCollections.SRS_CONSUMERS.on(fixture.cache)
+                    .find(new Document("pipelineId", PIPELINE).append("detached", false)).first();
+            assertThat(bounds.countDocuments()).isOne();
+            assertThat(member.get("_id", Document.class)).containsEntry("chain", chain);
+        });
+    }
+
+    @Test
+    @Timeout(180)
+    void anAggregateAndACopyShareOnlyTheSelectedTableAndResumeIndependently() throws Exception {
+        withApp("srs_overlap", Set.of(TABLE, OTHER), true, Set.of(), fixture -> {
+            // A reader can open orders before the saved Source has added items to its capture.
+            var chains = SystemCollections.SRS_CHAINS.on(fixture.cache);
+            await().atMost(BOUND).untilAsserted(() -> {
+                assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING");
+                assertThat(chains.find().first().getList("servingTables", String.class)).contains(TABLE, OTHER);
+            });
+            fixture.applyAggregate(true);
+            fixture.command("start");
+            var totals = fixture.target.getCollection("totals");
+            var group = new Document("bucket", "retire");
+            await().atMost(BOUND).untilAsserted(() -> assertThat(totals.find(group).first()).isNotNull());
+            fixture.post("/api/artifacts:apply", Map.of("resolveStored", true, "drafts", List.of(
+                    Map.of("source", "peer.tap.yml", "content", """
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: peer
+                            source: [{ id: input, srs: true }]
+                            settings: { read_mode: snapshot_and_cdc }
+                            serve:
+                              from: orders
+                              sync: [{ source: srs_output, write_mode: upsert, on_full_load: clear }]
+                            """))));
+            fixture.post("/api/pipelines/peer:start", Map.of());
+            var copy = fixture.target.getCollection(TABLE);
+            await().atMost(BOUND).untilAsserted(() -> assertThat(copy.countDocuments()).isOne());
+            fixture.command("pause");
+            await().atMost(BOUND).untilAsserted(() -> assertThat(fixture.get("/api/pipelines/" + PIPELINE + "/status"))
+                    .containsEntry("state", "PAUSED"));
+            fixture.source(OTHER).insertOne(row(3, "unselected"));
+            fixture.source(TABLE).insertOne(row(2, "selected"));
+            await().atMost(BOUND).untilAsserted(() -> assertThat(copy.find(new Document("_id", 2L)).first())
+                    .containsEntry("payload", "selected"));
+            fixture.command("resume");
+            await().atMost(BOUND).untilAsserted(() -> assertThat(number(totals.find(group).first(), "order_count")).isEqualTo(2));
+            assertThat(chains.countDocuments()).isOne();
+            String chain = chains.find().first().getString("_id");
+            var members = SystemCollections.SRS_CONSUMERS.on(fixture.cache);
+            for (String id : List.of(PIPELINE, "peer"))
+                assertThat(members.countDocuments(new Document("pipelineId", id).append("detached", false)
+                        .append("_id.chain", chain))).isOne();
+            var events = SystemCollections.SRS_EVENTS.on(fixture.cache);
+            await().atMost(BOUND).untilAsserted(() -> assertThat(events.countDocuments(
+                    new Document("_id.ring", SrsRingbuffer.ringName(chain, OTHER))
+                            .append("after.payload", "unselected"))).isOne());
+            assertThat(copy.countDocuments()).isEqualTo(2);
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @Timeout(180)
@@ -384,6 +513,9 @@ class NativeSrsManagementIT {
     @Timeout(180)
     void aClearedDirectGenerationCanStartOnSharedWithoutBorrowingAnOldAck() throws Exception {
         withApp("srs_cleared_route", Set.of(TABLE), fixture -> {
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING"));
+            var sourceCapture = fixture.get(SOURCE_PATH).get("capture");
             fixture.applyPipeline(false);
             fixture.command("start");
             var target = fixture.target().getCollection(TABLE);
@@ -399,6 +531,9 @@ class NativeSrsManagementIT {
                 assertThat(target.find(new Document("_id", 2L)).first()).containsEntry("payload", "confirmed-direct");
                 assertThat(channels.find(route).first().get("cursor", Document.class).get("sinkAcked")).isNotNull();
             });
+            assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING").containsEntry("capture", sourceCapture);
+            assertThat(SystemCollections.SRS_CHAINS.on(fixture.cache).countDocuments()).isOne();
+            assertThat(SystemCollections.SRS_CONSUMERS.on(fixture.cache).countDocuments()).isZero();
             long original = generations.find(pipeline).first().getLong("stateGeneration");
 
             fixture.post("/api/pipelines/" + PIPELINE + ":stop", Map.of("purgeState", true));
@@ -432,10 +567,8 @@ class NativeSrsManagementIT {
     @ValueSource(booleans = {false, true})
     @Timeout(180)
     void anAggregateAdmitsItsInputReplicaAndCatchesUpOnResume(boolean override) throws Exception {
-        withApp("srs_aggregate", Set.of(TABLE), fixture -> {
+        withApp("srs_aggregate", Set.of(TABLE), override, Set.of(), fixture -> {
             String defaultCapture = (String) fixture.get(SOURCE_PATH).get("capture");
-            if (override) fixture.source().runCommand(new Document("collMod", TABLE)
-                    .append("changeStreamPreAndPostImages", new Document("enabled", true)));
             fixture.applyAggregate(override);
             fixture.command("start");
             var totals = fixture.target().getCollection("totals");
@@ -456,22 +589,13 @@ class NativeSrsManagementIT {
                     });
             assertThat(sourcePageCommands.get().collectionCommands()).containsEntry("insert:audit", 1)
                     .doesNotContainKeys("update:srs_replica_settings", "update:srs_replica_control");
-            if (override) {
-                assertThat(capture).isNotEqualTo(defaultCapture);
-                // The override can be ready before the independent Source log has published its binding.
-                var defaultReplica = await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
-                        .until(() -> fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + defaultCapture),
-                                java.util.Objects::nonNull);
-                assertThat(defaultReplica).containsEntry("state", "EXCLUDED");
-            } else {
-                assertThat(capture).isEqualTo(defaultCapture);
-                assertThatThrownBy(() -> fixture.updateReplica(TABLE, capture,
-                        Map.of("enabled", false, "expectedKeyVersion", original.get("keyVersion"))))
-                        .isInstanceOfSatisfying(RestClientResponseException.class, failure -> {
-                            assertThat(failure.getStatusCode().value()).isEqualTo(409);
-                            assertThat(failure.getResponseBodyAsString()).contains(IoError.SRS_REPLICA_IN_USE.code());
-                        });
-            }
+            assertThat(capture).isEqualTo(defaultCapture);
+            assertThatThrownBy(() -> fixture.updateReplica(TABLE, capture,
+                    Map.of("enabled", false, "expectedKeyVersion", original.get("keyVersion"))))
+                    .isInstanceOfSatisfying(RestClientResponseException.class, failure -> {
+                        assertThat(failure.getStatusCode().value()).isEqualTo(409);
+                        assertThat(failure.getResponseBodyAsString()).contains(IoError.SRS_REPLICA_IN_USE.code());
+                    });
 
             fixture.command("pause");
             await().atMost(BOUND).untilAsserted(() -> assertThat(fixture.get("/api/pipelines/" + PIPELINE + "/status"))
@@ -490,14 +614,6 @@ class NativeSrsManagementIT {
                 assertThat(updated).containsEntry("generation", original.get("generation"));
                 assertThat(acknowledged(updated)).isGreaterThan(acknowledged(original));
             });
-            if (override) {
-                fixture.command("pause");
-                await().atMost(BOUND).untilAsserted(() -> assertThat(fixture.get("/api/pipelines/" + PIPELINE + "/status"))
-                        .containsEntry("state", "PAUSED"));
-                fixture.applyAggregate(false);
-                assertThatThrownBy(() -> fixture.get(SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + capture))
-                        .isInstanceOf(HttpClientErrorException.NotFound.class);
-            }
         });
     }
 

@@ -195,13 +195,39 @@ final class NativeSrsManagement implements SrsManagementViews {
                     readBinding = true;
                 }
                 var capture = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
-                if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)) continue;
+                var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
+                        .orElseThrow().forNativeScope(pipeline, source);
+                Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
+                if (capture == null) {
+                    java.util.function.Function<String, Optional<CapturePreparation>> read =
+                            id -> configuration.capturePreparations().read(scope(), id);
+                    var original = port.scope(pipeline.id());
+                    var member = LegacySharedCapture.published(original, selected.sourceId(), consumers.get());
+                    if (onAnotherLog(member, preparation)) continue;
+                    var held = LegacySharedCapture.retained(original, selected, read, consumers, configuration::requiredNotes,
+                            () -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
+                                    .filter(summary -> summary.targetScope().equals(original)).isPresent(),
+                            () -> configuration.retainedCaptureSourceBinding(source.id())
+                                    .map(SourceBindingSnapshot::identity), member);
+                    if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
+                } else if (preparation.canonicalChainId().equals(selected.config().directCoordinate())) {
+                    if (!retained.scope().equals(port.scope(pipeline.id()))
+                            || LegacySharedCapture.find(retained.scope(), selected, preparation, consumers).isEmpty()) continue;
+                    chain = preparation.canonicalChainId();
+                }
+                if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)
+                        && !(capture != null && matchesPublishedBinding(preparation,
+                                PipelineSourceConfig.authoredChain(node, source), source.connector(), capture))) continue;
                 proved = true;
                 if (dependencyNodes.contains(node.binding())) dependents.add(pipeline.id());
                 if (!withDependents) return new Binding(preparation, override, Set.of());
             }
         }
         return proved ? new Binding(preparation, override, Set.copyOf(dependents)) : null;
+    }
+
+    private static boolean onAnotherLog(Optional<SrsConsumerMembership> member, CapturePreparation preparation) {
+        return member.isPresent() && !member.get().context().key().miningChainId().equals(preparation.chainId());
     }
 
     private static boolean matchesPublishedBinding(CapturePreparation preparation, String baseChain, String connector,
@@ -272,12 +298,15 @@ final class NativeSrsManagement implements SrsManagementViews {
         var store = configuration.srsReplicaSettings();
         long revision = store.configurationRevision();
         var saved = saved(source).orElse(null);
-        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
+        if (saved == null) return Optional.empty();
+        boolean override = preparation(saved, capture).isEmpty();
+        if (override && (enabled || key != null || expectedKeyVersion == null)) return Optional.empty();
         var schema = discovered(saved);
         var model = schema == null ? null : schema.tables().stream().filter(value -> value.name().equals(table)).findFirst().orElse(null);
         if (model == null) return Optional.empty();
         var id = identity(saved, capture, table);
         var previous = store.get(id).orElse(null);
+        if (override) return disableHistoricalReplica(saved, id, previous, expectedKeyVersion, revision);
         Long keyVersion = previous == null ? null : previous.keyVersion();
         if (!Objects.equals(expectedKeyVersion, keyVersion)) throw ThreeLayerStorePort.refused();
         var desiredKey = key == null && previous != null ? previous.rowKey() : key;
@@ -293,6 +322,97 @@ final class NativeSrsManagement implements SrsManagementViews {
             throw new TapstateException(IoError.SRS_REPLICA_IN_USE, Map.of("source", source, "table", table, "pipelines", linked), null);
         if (store.compareAndSave(id, revision, enabled, desiredKey).isEmpty()) throw ThreeLayerStorePort.refused();
         return replica(source, capture, table, browser);
+    }
+
+    private boolean neverStarted(PipelineIntentScope scope) {
+        String id = scope.pipelineId();
+        return scope.stateGeneration() == 1 && configuration.preparations().read(id)
+                .filter(preparation -> preparation.pipelineId().equals(id)
+                        && preparation.stateGeneration() == scope.stateGeneration()
+                        && preparation.phase() == PipelinePreparation.Phase.UNASSIGNED).isPresent()
+                && port.desired().read(id).isEmpty() && port.state().read(id).isEmpty()
+                && port.workloadClaims().read(new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, id))
+                        .filter(NativeSrsManagement::liveClaim).isEmpty();
+    }
+
+    private static boolean ownsVersion(CapturePreparation preparation, String base, String connector,
+            ConnectorRunBindings.Binding binding) {
+        return LegacySharedCapture.provesBase(binding, base) && matchesPublishedBinding(preparation, base, connector, binding);
+    }
+
+    /** A cleared reader loses its published binding. Require the original shared input
+     * and the same CONFIG and CACHE identities before retiring its existing replica. */
+    private Optional<Replica> disableHistoricalReplica(SourceResource source, SrsReplicaSettingsStore.Identity id,
+            SrsReplicaSettingsStore.Settings previous, long expectedVersion, long revision) {
+        if (previous == null || !previous.enabled() || !id.equals(previous.identity())) return Optional.empty();
+        var preparation = configuration.capturePreparations().read(scope(), id.binding()).orElse(null);
+        if (preparation == null || !scope().equals(preparation.scope()) || preparation.mode() != CapturePreparation.Mode.SHARED_SRS
+                || !id.binding().equals(preparation.captureId())
+                || !id.binding().equals(SourceCaptureIdentity.sharedCapture(preparation.canonicalChainId()))) return Optional.empty();
+        var control = loadControl(source, id.binding(), id.table());
+        if (control == null || !control.id().equals(physical(id))) return Optional.empty();
+        var resources = new LinkedHashMap<String, Resource>();
+        port.artifacts().list().forEach(value -> resources.put(value.id(), value));
+        if (!source.equals(resources.get(source.id()))) return Optional.empty();
+        var readers = new TreeSet<String>();
+        for (var resource : resources.values()) {
+            if (!(resource instanceof PipelineResource pipeline)
+                    || pipeline.sources().stream().noneMatch(node -> node.id().equals(source.id()))) continue;
+            for (var input : SharedReplicaInputs.resolve(pipeline, resources)) {
+                if (input.table() != null && !id.table().equals(input.table())) continue;
+                var node = pipeline.sourceReference(input.node());
+                if (!source.id().equals(node.id())
+                        || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(
+                                source.connector(), PipelineSourceConfig.settings(node, source)))) continue;
+                var original = port.scope(pipeline.id());
+                var roster = configuration.intents().connectorBindings().loadCurrent(pipeline.id());
+                var binding = roster.filter(current -> current.scope().equals(original))
+                        .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
+                Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
+                var member = LegacySharedCapture.published(original, node.binding(), consumers.get());
+                String base = PipelineSourceConfig.authoredChain(node, source);
+                if (base.equals(preparation.canonicalChainId())) {
+                    if (node.nodeConfig().isEmpty()
+                            || member.isEmpty() && roster.isEmpty() && neverStarted(original)) continue;
+                    if (onAnotherLog(member, preparation)) {
+                        // A published handoff proves ownership of its predecessor. An independent peer does not.
+                        var successor = member.orElseThrow();
+                        if (!LegacySharedCapture.provesBase(binding, base) || !source.connector().equals(binding.connectorId())
+                                || !successor.context().key().miningChainId().equals(binding.chainId())
+                                || !successor.tables().contains(id.table())) continue;
+                    }
+                } else if (onAnotherLog(member, preparation)) continue;
+                else if (preparation.canonicalChainId().equals(PipelineSourceConfig.directCoordinate(node, source))) {
+                    var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(id.table()))
+                            .orElseThrow().forNativeScope(pipeline, source);
+                    if (LegacySharedCapture.find(original, selected, preparation, consumers)
+                            .filter(value -> value.member().tables().contains(id.table())).isEmpty()
+                            || !matchesPublishedBinding(preparation, preparation.canonicalChainId(), source.connector(), binding))
+                        continue;
+                } else if (!ownsVersion(preparation, base, source.connector(), binding)
+                        && !ownsVersion(preparation, PipelineSourceConfig.chain(node, source), source.connector(), binding)) continue;
+                readers.add(pipeline.id());
+            }
+        }
+        if (readers.isEmpty()) return Optional.empty();
+        var stores = srs.get();
+        var attached = stores.consumers().attachedWithChain(preparation.chainId(), stores.chains());
+        if (!id.binding().equals(attached.chain().captureId()) || !scope().equals(attached.topology().scope())
+                || !preparation.chainId().equals(attached.chain().miningChainId())) return Optional.empty();
+        for (var member : attached.topology().consumers())
+            if (member.tables().contains(id.table())) readers.add(member.context().key().pipelineId());
+        if (previous.keyVersion() != expectedVersion || control.keyVersion() != expectedVersion) throw ThreeLayerStorePort.refused();
+        for (String reader : readers) {
+            if (port.state().read(reader).filter(state -> StateJson.parse(state.stateJson()) == PipelineState.STOPPED).isEmpty()
+                    || port.desired().read(reader).filter(intent -> intent.targetState() != PipelineState.STOPPED).isPresent())
+                throw new TapstateException(IoError.SRS_REPLICA_IN_USE,
+                        Map.of("source", source.id(), "table", id.table(), "pipelines", readers), null);
+        }
+        var store = configuration.srsReplicaSettings();
+        if (store.compareAndSave(id, revision, false, previous.rowKey()).isEmpty()) throw ThreeLayerStorePort.refused();
+        return Optional.of(new Replica(id.table(), id.binding(), ReplicaState.DISABLED, previous.rowKey(), expectedVersion,
+                acknowledged(control), control.catchUpThrough(), false, control.collection(), null, readers.size(),
+                List.of(), null, control.generation(), store.configurationRevision()));
     }
 
     @Override public Optional<Replica> rebuild(String source, String capture, String table, long expectedKeyVersion,

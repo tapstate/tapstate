@@ -486,11 +486,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             checks.connectors.requireCurrent().run();
             var selected = executions.selection(scope, guard);
             for (var node : nodes) {
-                var binding = selected.binding(node.id(), node.purpose());
-                var ref = node.purpose() == PipelineNode.Purpose.CAPTURE
-                        ? checks.connectors.source(node.id()) : checks.connectors.target(node.id());
-                if (binding == null ? !selected.current().isEmpty() : !binding.sha256().equals(ref.contentHash())
-                        || node.purpose() == PipelineNode.Purpose.CAPTURE && !Objects.equals(chains.get(node.id()), binding.chainId())) {
+                if (!checks.connectors.matches(selected, node, chains.get(node.id()))) {
                     throw ThreeLayerStorePort.refused();
                 }
             }
@@ -1119,8 +1115,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 HazelcastInstance member, ValidationCaptureObservations observations) {
             return new NativeSrsCaptureRunUnit(owner.original.preparation().businessScope(), sources, member, observations);
         }
-        @Bean io.tapstate.control.core.ConnectorUsageQuery pipelineConnectorUsage(NativeBusinessContext owner) {
-            return new PipelineConnectorUsage(owner.configuration.intents(), owner.configuration.drafts(), owner.original::requireBusiness);
+        @Bean io.tapstate.control.core.ConnectorUsageQuery pipelineConnectorUsage(NativeBusinessContext owner, PipelineConnectorExecutions executions) {
+            return new PipelineConnectorUsage(owner.configuration.intents(), owner.configuration.drafts(),
+                    owner.original::requireBusiness, executions);
         }
 
         @Bean PipelineConnectorExecutions pipelineConnectorExecutions(NativeBusinessContext owner,
@@ -1128,7 +1125,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new PipelineConnectorExecutions(owner.configuration.intents(), owner.configuration.capturePreparations(),
                     owner.configuration.requiredNotes(), owner.memberStorage.sourceViews(), connectors, owner::captureRecoveryPinned,
                     cluster.getWorkloadClaimTtl(), System::nanoTime,
-                    owner.original.cache().capturePreparations(owner.original.preparation().businessScope(), owner.memberStorage::requireNode));
+                    owner.original.cache().capturePreparations(owner.original.preparation().businessScope(), owner.memberStorage::requireNode),
+                    id -> owner.configuration.retainedCaptureSourceBinding(id).map(io.tapstate.spi.store.SourceBindingSnapshot::identity));
         }
         @Bean(destroyMethod = "close") PipelineCaptureCoordinator pipelineCaptureCoordinator(NativeBusinessContext owner,
                 NodeSessionLease node, ExecutionAuthorization authorization, CaptureOwnership ownership, ClusterProperties cluster,

@@ -64,9 +64,10 @@ import static org.mockito.Mockito.when;
 
 class NativeCdcStartAssessmentTest {
     @ParameterizedTest
-    @CsvSource({"9, true, true, BLOCK", "10, true, true, PASS", "9, false, true, WARN", "9, true, false, WARN"})
+    @CsvSource({"9, true, true, BLOCK, false", "10, true, true, PASS, false", "9, false, true, WARN, false",
+            "9, true, false, WARN, false", "9, true, true, BLOCK, true", "9, true, false, WARN, true"})
     void slowBindingDoesNotHideACompletedConflictFromAnotherBinding(
-            long doneThrough, boolean covered, boolean sameBinding, String expected) throws Exception {
+            long doneThrough, boolean covered, boolean sameBinding, String expected, boolean upgraded) throws Exception {
         var pipeline = (PipelineResource) new DslParser().parse("""
                 version: tapstate/v1
                 kind: pipeline
@@ -80,8 +81,12 @@ class NativeCdcStartAssessmentTest {
         var local = mock(LocalConnectorArtifacts.class);
         var artifact = mock(ConnectorRef.class);
         when(local.resolve("test")).thenReturn(artifact);
-        when(artifact.contentHash()).thenReturn("artifact");
+        when(artifact.contentHash()).thenReturn(upgraded ? "upgraded" : "artifact");
         var a = input("a");
+        var pinned = mock(io.tapstate.spi.store.ConnectorRunBindings.Binding.class);
+        when(pinned.chainId()).thenReturn("a");
+        when(pinned.sha256()).thenReturn("artifact");
+        if (upgraded) when(store.captureBinding(scope, a.selection())).thenReturn(pinned);
         var b = input("b");
         var stalled = new CountDownLatch(1);
         var released = new CountDownLatch(1);

@@ -28,6 +28,7 @@ import java.util.stream.Stream;
  * @param config   the connector, its settings, and the selected streams to read
  * @param tables   the selected tables in deterministic selector/discovery order
  * @param srsKey   the explicit mining-chain key, or null to derive from the config hash
+ * @param priorAuthoredChain the pre-normalization coordinate to check for an existing member
  * @param chainId  the mining-chain id both the writer and the reader key the ring under
  */
 record SourceCaptureResolution(
@@ -35,7 +36,12 @@ record SourceCaptureResolution(
         CaptureConfig config,
         List<String> tables,
         String srsKey,
-        MiningChainId chainId) {
+        MiningChainId chainId,
+        String priorAuthoredChain) {
+
+    SourceCaptureResolution(String sourceId, CaptureConfig config, List<String> tables, String srsKey, MiningChainId chainId) {
+        this(sourceId, config, tables, srsKey, chainId, null);
+    }
 
     static SourceCaptureResolution of(SourceResource source) {
         return of(source, null);
@@ -64,10 +70,19 @@ record SourceCaptureResolution(
     }
 
     /** Native scoped capture preparations give new shared readers their own coordinate. */
-    SourceCaptureResolution forNativeScope(PipelineResource pipeline) {
+    SourceCaptureResolution forNativeScope(PipelineResource pipeline, SourceResource source) {
         if (pipeline.sourceReference(sourceId) instanceof SourceRef.Spec spec && !spec.srs()
                 || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
             return this;
+        var reference = pipeline.sourceReference(sourceId);
+        var shared = PipelineSourceConfig.sharedReference(reference, source);
+        if (shared == reference) return nativeShared();
+        var normalized = withTables(source, tables, shared).nativeShared();
+        return new SourceCaptureResolution(sourceId, normalized.config(), tables, srsKey, normalized.chainId(),
+                PipelineSourceConfig.authoredChain(reference, source));
+    }
+
+    private SourceCaptureResolution nativeShared() {
         String isolated = SourceCaptureIdentity.pipelineShared(
                 config.connectorId(), config.settings(), srsKey, config.nodeConfig());
         return new SourceCaptureResolution(sourceId, config, tables, srsKey, new MiningChainId(isolated));
@@ -89,7 +104,7 @@ record SourceCaptureResolution(
             PipelineResource pipeline, SourceRef ref, SourceResource source, SourceModel discovered,
             boolean requireAttachment) {
         return forPipeline(pipeline,ref,source,discovered).flatMap(resolution -> store instanceof ThreeLayerStorePort nativeStore
-                ?nativeStore.sharedReading(pipeline,source,resolution.forNativeScope(pipeline),requireAttachment):Optional.of(resolution));
+                ?nativeStore.sharedReading(pipeline,source,resolution.forNativeScope(pipeline, source),requireAttachment):Optional.of(resolution));
     }
 
     /** Resolves the same recovery namespace as the corresponding capture run. */

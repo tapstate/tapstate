@@ -79,7 +79,8 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                     for (var candidateRef:candidate.sources()) {
                         if (!(candidateRef instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())) continue;
                         var declared=StoredArtifacts.requireSource(configuration.artifacts(),candidateRef.id());
-                        if (move.getKey().equals(PipelineSourceConfig.chain(candidateRef, declared)))
+                        if (!readers.contains(candidate.id()) && move.getKey().equals(PipelineSourceConfig.chain(candidateRef, declared))
+                                && !separateReader(candidate, candidateRef, declared, before, sourceReading.tables(), shared.consumers()))
                             readers.add(candidate.id());
                     }
                 }
@@ -101,6 +102,17 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
     }
 
     // Rewriting a capture replaces the cursor and writer records needed to verify its outstanding moves.
+    private boolean separateReader(PipelineResource pipeline, SourceRef reference, SourceResource source,
+            SrsChainState target, List<String> tables, SrsConsumerStore consumers) {
+        if (target.miningChainId().equals(PipelineSourceConfig.authoredChain(reference, source))) return false;
+        var member = LegacySharedCapture.published(port.scope(pipeline.id()), reference.binding(), consumers);
+        if (member.isEmpty() || target.miningChainId().equals(member.get().context().key().miningChainId())) return false;
+        var selected = SourceCaptureResolution.forSelectedTables(pipeline, reference, source, tables)
+                .orElseThrow(NativeSourcePositionEdits::fenced).forNativeScope(pipeline, source);
+        return port.sharedCaptureForTopology(pipeline, source, selected)
+                .filter(capture -> !target.captureId().equals(capture)).isPresent();
+    }
+
     private void requireRecoverablePositions(String pipeline, Set<String> captures) {
         var window = configuration.keyMoveWindows().read(pipeline);
         if (window.isEmpty()) return;

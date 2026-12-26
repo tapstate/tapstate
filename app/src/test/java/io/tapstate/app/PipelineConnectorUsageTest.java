@@ -32,8 +32,12 @@ class PipelineConnectorUsageTest {
                     null, null, null, Instant.EPOCH, Instant.EPOCH, "user"));
         }
         when(bindings.loadAll()).thenReturn(states);
+        when(intents.pipelineIds()).thenReturn(List.of("reader_00", "reader_unavailable"));
         when(drafts.listSummaries()).thenReturn(names);
-        var query = new PipelineConnectorUsage(intents, drafts, () -> {});
+        var executions = mock(PipelineConnectorExecutions.class);
+        when(executions.recoveredVersions(eq("reader_unavailable"), any())).thenThrow(ThreeLayerStorePort.refused());
+        when(executions.replacementVersions(eq(states.get("reader_01")), any())).thenThrow(ThreeLayerStorePort.refused());
+        var query = new PipelineConnectorUsage(intents, drafts, () -> {}, executions);
         var page = query.usages("mongodb", OLD, null, 2, 10);
         assertThat(page.total()).isEqualTo(11);
         assertThat(page.pipelines()).singleElement().satisfies(row -> {
@@ -58,7 +62,8 @@ class PipelineConnectorUsageTest {
         var bindings = mock(ConnectorBindingStore.class);
         when(intents.connectorBindings()).thenReturn(bindings);
         var scope = new PipelineIntentScope("cluster", 1, "cache", "reader", 1);
-        var query = new PipelineConnectorUsage(intents, mock(PipelineDraftStore.class), () -> {});
+        var query = new PipelineConnectorUsage(intents, mock(PipelineDraftStore.class), () -> {},
+                mock(PipelineConnectorExecutions.class));
         when(bindings.loadCurrent("reader")).thenReturn(Optional.empty());
         assertThat(query.forPipeline("reader")).isEmpty();
         when(bindings.loadCurrent("reader")).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1,

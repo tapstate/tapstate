@@ -20,18 +20,33 @@ class PipelineSourceConfigTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
-    @Test void evenAnExplicitValueEqualToTheSourceSettingHasItsOwnCaptureIdentity() {
+    @Test void onlyRepeatedPreImageSharesTheSourceDefaultAndPreservesItsAuthoredIdentity() {
         var unconfigured = pipeline(Map.of());
         var explicit = pipeline(Map.of("preImage", true));
         var overridden = pipeline(Map.of("preImage", false));
         String legacy = SourceCaptureIdentity.resolve(source.connector(), source.config(), source.srs().key());
         assertThat(PipelineSourceConfig.chain(unconfigured, source)).isNotEqualTo(legacy);
         assertThat(PipelineSourceConfig.chain(explicit, source)).isNotEqualTo(legacy);
+        assertThat(PipelineSourceConfig.chain(explicit, source)).isEqualTo(PipelineSourceConfig.chain(unconfigured, source));
+        assertThat(PipelineSourceConfig.authoredChain(explicit.sourceReference(source.id()), source))
+                .isNotEqualTo(PipelineSourceConfig.chain(explicit, source)).startsWith("mcn-");
+        assertThat(PipelineSourceConfig.chain(overridden, source)).isNotEqualTo(PipelineSourceConfig.chain(explicit, source));
+        assertThat(PipelineSourceConfig.chain(pipeline(Map.of("host", "shared")), source))
+                .isNotEqualTo(PipelineSourceConfig.chain(unconfigured, source));
         assertThat(PipelineSourceConfig.overrides(explicit, source)).containsEntry("preImage", true);
         assertThat(PipelineSourceConfig.chain(overridden, source)).isNotEqualTo(legacy);
         assertThat(PipelineSourceConfig.physical(overridden, source)).isNotEqualTo(PipelineSourceConfig.physical(unconfigured, source));
         assertThat(SourceCaptureIdentity.resolve(source.connector(), source.config(), null, Map.of("preImage", true)))
                 .isNotEqualTo(SourceCaptureIdentity.resolve(source.connector(), source.config(), null));
+    }
+
+    @Test void onlySharedReadsDropTheRepeatedValueAndKeepTheAddressAndStartTime() {
+        var repeated = Map.<String, Object>of("preImage", true);
+        var direct = SourceRef.of("source", false, repeated, "orders", "latest");
+        assertThat(PipelineSourceConfig.sharedReference(direct, source)).isSameAs(direct);
+        var shared = SourceRef.of("source", true, repeated, "orders", "latest");
+        assertThat(PipelineSourceConfig.sharedReference(shared, source))
+                .isEqualTo(SourceRef.of("source", true, Map.of(), "orders", "latest"));
     }
 
     @Test void unchangedDirectDefinitionsFindTheirPreUpgradeCaptureCoordinates() {

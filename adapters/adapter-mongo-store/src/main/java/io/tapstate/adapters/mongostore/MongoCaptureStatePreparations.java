@@ -130,6 +130,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
         String legacy = PipelineSourceConfig.directCoordinate(reference, source);
         if (!CanonicalHash.of(source).equals(sourceHash) || !original.canonicalChainId().startsWith("mcv-")
                 && !chain.equals(original.canonicalChainId()) && !legacy.equals(original.canonicalChainId())
+                && !PipelineSourceConfig.authoredChain(reference, source).equals(original.canonicalChainId())
                 || !SourceCaptureIdentity.sharedCapture(original.canonicalChainId()).equals(original.captureId())
                 || !SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(reference, source)).equals(original.sourceIdentityHash())) throw fenced();
         var table = SystemCollections.CAPTURE_PREPARATIONS.on(database);
@@ -323,7 +324,16 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (sharedArtifact != null && mode != CapturePreparation.Mode.SHARED_SRS) throw fenced();
             if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null) requireHandoffIntent(session, request);
             String artifactHash = sharedArtifact == null ? null : sharedArtifact.sha256();
-            String chain = captureChain(canonical, request);
+            String normalized = captureChain(canonical, request);
+            String chain = normalized;
+            if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null) {
+                // An interrupted handoff may have prepared its candidate before redundant settings were normalized.
+                String authored = PipelineSourceConfig.authoredChain(reference, source);
+                if (!canonical.equals(authored)) {
+                    String prior = captureChain(authored, request);
+                    if (handoffCandidate(mapping, request, SourceCaptureIdentity.sharedCapture(prior), prior)) chain = prior;
+                }
+            }
             var tables=request.inputs().selectedTables().get(reference.binding());
             String capture=switch(mode){
                 case SHARED_SRS -> SourceCaptureIdentity.sharedCapture(chain);
@@ -345,6 +355,8 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 }
                 return new Issuance(retained,false,null,null,false);
             }
+            // Only resume the exact preparation. Never create a new capture on the legacy base.
+            if (!chain.equals(normalized)) throw fenced();
             // This is the existing CONFIG contention point used by authoring, binding and rebuild.
             // A dependency changed after our snapshot must abort and revalidate before any grant.
             ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);

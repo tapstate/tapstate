@@ -184,8 +184,8 @@
     "solution": "Keep the original pipeline state. Save its status and available logs, and ask your deployment administrator to inspect the original preparation and cache evidence."
   },
   "TS0480046": {
-    "message": "Source '{source}' requires PreImage, but retained shared capture '{capture}' was created without it. Existing readers: {pipelines}.",
-    "solution": "Ask the deployment administrator to stop all affected readers, assign a new shared capture key to the Source, enable PreImage consistently in every reader, and clear their state before a full reload. Plan checkpoint loss and target cleanup first. An ordinary restart keeps the old capture settings."
+    "message": "The settings or connector version requested for Source '{source}' conflict with shared capture '{capture}'. Affected pipelines: {pipelines}.",
+    "solution": "Use the Source settings and the capture's connector version, or set srs: false where independent reads are supported. Restarting keeps existing bindings. To change versions or enable missing PreImage, ask an administrator to plan a full reload, stop all readers and Source logs, and use a new srs.key. Clearing reader state discards checkpoints."
   },
   "TS0480047": {
     "message": "Pipeline '{pipeline}' finished clearing state. Its accepted Start expected input revision '{requested}'. The current applied revision is '{latest}'.",

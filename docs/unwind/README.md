@@ -203,29 +203,88 @@ empty or key-only previous image stops with
 binlog row images. For MongoDB CDC, enable source collection pre-images.
 
 For a connector that declares a boolean `preImage` node option, an explicit
-Pipeline value takes precedence. An omitted value uses the Source's saved
-PreImage default. Other node options remain local to each Pipeline.
+Pipeline value takes precedence on an independent read. An omitted value uses
+the Source's saved PreImage default. Other node options remain local to each Pipeline.
 
-An existing shared capture keeps its recorded settings and checkpoint on an
-ordinary restart. If it was created without PreImage before upgrading, a new
-reader that requires PreImage stops with `TS0480046` before joining that capture
-or starting another CDC capture. The diagnostic identifies the Source, retained
-capture and attached readers. Enabling the option only on the new reader does
-not repair that retained capture.
+A new shared CDC reader (including an Aggregate input) uses the Source log for
+the selected tables. Repeating the saved boolean PreImage setting shares that
+log. Each reader retains its own position. If the shared configuration cannot
+honor a node setting, startup stops with `TS0480046`. Align the settings with
+the Source or use `srs: false` where independent reads are supported. An
+independent reader does not create a shared log.
 
-Have the deployment administrator coordinate this transition:
+Readers already bound to a separate log keep their chain and checkpoint across
+restarts. Only an explicit state clear makes a reader select a new subscription.
+Plan a full reload and check the target policy before clearing state.
 
-1. Stop all affected readers with their state kept and confirm the old capture
-   has stopped. Do not run replacement readers alongside it.
-2. Apply a new `srs.key` on the Source and the same explicit
-   `nodeConfig: { preImage: true }` on every affected Pipeline source reference.
-3. Clear each affected Pipeline's state with `stop <pipeline>` without
-   `--keep-state`, and wait for clearing to finish. This discards the readers'
-   checkpoints and operator state. Check the target's clear/append/fail policy
-   and arrange target cleanup or a new target before the next full read.
-4. Start the readers and verify their full read, updates and deletes. Readers
-   with these same settings share the replacement capture. The old capture's
-   retained records are not deleted by this procedure.
+If the process stops while a reader waits for a replacement log, the next
+process may be unable to tell whether the reader joined during this start.
+It keeps the subscription and any checkpoint, even if the retry fails or
+the reader stops without clearing state. Resume the same reader to advance
+its position. If retiring it, disable its replicas first, then explicitly clear
+the reader state. Clearing discards progress and can require a full reload.
+
+For each table, ordinary trimming follows the lowest confirmed position
+among attached readers. Reading ahead does not advance that position.
+A stopped reader, snapshot or replica can hold back trimming. Time-based
+expiry is separate and can remove older events even if a reader still needs
+them. A retained position does not guarantee that its events remain available.
+
+Registering a new connector version leaves the running log on its original
+artifact. A new reader requesting a different version stops with
+`TS0480046`. A retained log created without PreImage also rejects new
+readers that require it. Clearing a reader alone cannot upgrade the Source log.
+
+To replace a log, have the deployment administrator coordinate a maintenance
+window. This requires a full reload. Check the destination clear, append or
+fail policy and arrange target cleanup or a new destination before proceeding.
+
+**Before the first connector handoff or state clear**, record each replica
+while its reader still uses it. Read `GET /api/pipelines/{pipeline}/status`
+and find the matching
+`CAPTURE` entry in `connectorVersions`. Use its `captureId` in
+`GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`. Save the
+Source, table, capture ID and returned `keyVersion` together. Repeat for the
+successor after the handoff. A handoff can make the predecessor return 404
+even before you clear reader state. The successor's version cannot establish
+the predecessor's version.
+
+1. Stop all affected readers, including readers whose startup failed.
+   Keep their definitions, Source settings and reader state until you
+   have recorded the capture IDs and disabled the replicas. Pausing a
+   reader does not release its replica.
+2. Disable all enabled table replicas on the affected Sources. Aggregate,
+   Join and Nest can enable their input replicas automatically. Stopping
+   or clearing a reader leaves the replica enabled. If disabling sharing
+   returns `TS0220008`, check the tables in the error. Refresh each readable
+   replica with the GET above. Send a `PUT` to each replica URL with `enabled`
+   set to `false` and `expectedKeyVersion` set to that replica's returned
+   `keyVersion`. Omit `rowKey`.
+
+   Use the original capture ID for each retained Pipeline replica. An
+   earlier connector upgrade can leave both the old and the versioned
+   replica enabled. Disable the versioned replica while the original
+   published connector binding is still available, then retire the old
+   replica using its recorded pair. If the old replica already returns 404
+   and its ID or version was never recorded, stop the upgrade. The public API
+   cannot recover that pair. Stopping the reader does not restore access.
+   **Disable before clearing state.** A clear can remove the only
+   proof that a versioned replica belongs to this Source. A saved capture ID
+   and key version cannot replace that proof.
+
+   After a clear the replica may no longer appear in GET. The same disable
+   request can still succeed if the original input definition, Source, chain
+   and table prove ownership of the stored replica. Missing proof or a stale
+   version blocks the operation. Do not guess an ID or edit stored metadata.
+   Retire every affected replica before changing definitions.
+3. Disable sharing on every Source owning the old log and verify that the
+   log has stopped. Other owners can keep the old log running.
+4. Apply a fresh `srs.key` and re-enable sharing with the intended connector.
+   If PreImage is required, save `preImage: true` on the Source. Update
+   any conflicting Pipeline settings.
+5. Clear any remaining reader state prepared against the old configuration.
+   Start the readers and verify the full load, updates and deletes. The old
+   log's retained records are not deleted by this procedure.
 
 A full document without the optional array field is allowed when it has another
 non-key field. A document consisting only of its key cannot be distinguished from

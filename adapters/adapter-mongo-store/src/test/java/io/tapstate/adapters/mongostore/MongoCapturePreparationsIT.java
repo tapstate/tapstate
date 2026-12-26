@@ -332,6 +332,55 @@ class MongoCapturePreparationsIT {
     }
 
     @Test
+    void resumesOnlyAnExistingPreparedHandoffOnTheAuthoredBase() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var artifacts = f.configuration.artifacts();
+            var saved = (SourceResource) artifacts.get("input").orElseThrow();
+            var config = new java.util.LinkedHashMap<>(saved.config());
+            config.put("preImage", true);
+            var source = new SourceResource(saved.id(), saved.metadata(), saved.connector(), config,
+                    saved.mode(), saved.tables(), saved.srs(), saved.experimental());
+            artifacts.save(source);
+            var initial = f.pipeline("repeat", CapturePreparation.Mode.SHARED_SRS, Set.of("orders"), Map.of("preImage", true));
+            var scope = initial.pipeline();
+            var pipeline = (PipelineResource) artifacts.get("repeat").orElseThrow();
+            var ref = pipeline.sourceReference("input");
+            String base = PipelineSourceConfig.authoredChain(ref, source);
+            assertThat(base).isNotEqualTo(PipelineSourceConfig.chain(ref, source));
+            var store = f.configuration.intents();
+            var start = store.load(scope.pipelineId()).orElseThrow();
+            var bindings = store.connectorBindings();
+            var oldOwner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + base,
+                    RequiredNoteOwner.Kind.CHAIN, base, 0);
+            var previous = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "mysql", "1.0",
+                    "a".repeat(64), new RequiredNoteScope(oldOwner, 1), SourceCaptureIdentity.sharedCapture(base), base, base);
+            bindings.seed(start, List.of(previous));
+            assertThat(store.compareAndSetExplicitStart(scope, start.intentRevision(), start.desired())).isTrue();
+            var restart = store.load(scope.pipelineId()).orElseThrow();
+            String hash = "b".repeat(64);
+            String chain = SourceCaptureIdentity.versionedSharedChain(base, hash,
+                    scope.pipelineId() + ":" + scope.stateGeneration() + ":" + restart.intentRevision());
+            String id = SourceCaptureIdentity.sharedCapture(chain);
+            var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain,
+                    RequiredNoteOwner.Kind.CHAIN, chain, 0);
+            var candidate = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "mysql", "2.0",
+                    hash, new RequiredNoteScope(owner, 1), id, chain, base);
+            bindings.prepare(restart, List.of(candidate));
+            var request = new CapturePreparationRequest(scope, initial.originalPipeline(), initial.originalNode(),
+                    initial.sourceId(), initial.inputs(), new CapturePreparationRequest.SharedArtifact(hash, restart.intentRevision()));
+            assertCode(() -> f.configuration.capturePreparations().issueFirstCreate(request), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.controls().countDocuments()).isZero();
+
+            var retained = new CapturePreparation(f.scope, CapturePreparation.Mode.SHARED_SRS, chain, id,
+                    SourceCaptureIdentity.physical(source.connector(), source.config()), UUID.randomUUID().toString());
+            f.controls().insertOne(MongoCapturePreparationFacts.withArtifact(MongoCapturePreparationFacts.row(retained), hash));
+            assertThat(f.issue(request).preparation()).isEqualTo(retained);
+            assertThat(bindings.load(scope).orElseThrow().effective()).containsExactly(previous);
+            assertThat(f.controls().countDocuments()).isOne();
+        });
+    }
+
+    @Test
     void aVersionedCaptureGrantRequiresTheExactPreparedRevisionAndRetainsItsArtifact() {
         withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
             var original = f.issue(f.request).preparation();

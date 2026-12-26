@@ -195,7 +195,7 @@ class AConnectorsOwnWordsReachTheLogsFaceIT {
                   sync:
                     - source: tgt_file
                 """.formatted(pipelineId, sourceId.equals("src_tail")
-                        ? "{ id: src_tail, nodeConfig: { fail_cdc: true } }" : sourceId);
+                        ? "{ id: src_tail, srs: false, nodeConfig: { fail_cdc: true } }" : sourceId);
     }
 
     private static byte[] read(Path file) {

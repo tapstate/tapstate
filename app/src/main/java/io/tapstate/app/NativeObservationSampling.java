@@ -214,8 +214,9 @@ final class NativeObservationSampling {
             var model = SourceDiscovery.matched(Optional.ofNullable(facts.schemas().get(source.id())), source);
             if (model == null) return false;
             var resolved = SourceCaptureResolution.forPipeline(current.pipeline(), ref, source, model)
-                    .map(resolution -> resolution.forNativeScope(current.pipeline()));
+                    .map(resolution -> resolution.forNativeScope(current.pipeline(), source));
             if (resolved.isEmpty() || !resolved.get().chainId().value().equals(prepared.canonicalChainId())
+                    && !io.tapstate.core.model.PipelineSourceConfig.authoredChain(ref, source).equals(prepared.canonicalChainId())
                     && !LegacySharedCapture.legacyCoordinate(resolved.get(), prepared)
                     || !Set.copyOf(resolved.get().tables()).equals(entry.getValue().tables())) return false;
         }

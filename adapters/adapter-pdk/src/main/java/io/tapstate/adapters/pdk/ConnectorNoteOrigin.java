@@ -87,6 +87,14 @@ public final class ConnectorNoteOrigin {
 
     static PdkConnector.PipelineSettings pipelineSettings(RequiredNoteOrigin origin) { return payload(origin).effective(); }
 
+    /** The connector must actually inherit every repeated option on the Source log. */
+    public static boolean inheritsNodeSettings(String connectorId, ConnectorRef ref,
+            Map<String, Object> settings, Map<String, Object> requested) {
+        var inherited = PdkConnector.pipelineSettings(connectorId, ref.spec(), settings, Map.of());
+        return inherited.node().keySet().containsAll(requested.keySet())
+                && inherited.equals(PdkConnector.pipelineSettings(connectorId, ref.spec(), settings, requested));
+    }
+
     /** Checks requested pre-images against retained settings without exposing connection credentials. */
     public static boolean sourcePreImageMatches(RequiredNoteOrigin origin, ConnectorRef ref,
             Map<String, Object> settings, Map<String, Object> nodeConfig) {

@@ -19,8 +19,11 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
     private final PipelineIntentStore intents;
     private final PipelineDraftStore drafts;
     private final Runnable active;
+    private final PipelineConnectorExecutions executions;
 
-    PipelineConnectorUsage(PipelineIntentStore intents, PipelineDraftStore drafts, Runnable active) {
+    PipelineConnectorUsage(PipelineIntentStore intents, PipelineDraftStore drafts, Runnable active,
+            PipelineConnectorExecutions executions) {
+        this.executions = executions;
         this.intents = Objects.requireNonNull(intents);
         this.drafts = Objects.requireNonNull(drafts);
         this.active = Objects.requireNonNull(active);
@@ -30,7 +33,9 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
         active.run();
         var current = intents.connectorBindings().loadCurrent(pipelineId);
         active.run();
-        return current.map(value -> versions(value.effective())).orElseGet(List::of);
+        var result = versions(pipelineId, current.orElse(null));
+        active.run();
+        return result;
     }
 
     @Override public Page usages(String connectorId, String sha256, String search, int page, int pageSize) {
@@ -44,13 +49,15 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
             if (draft.name() != null && !draft.name().isBlank()) names.put(draft.pipelineId(), draft.name());
         String query = search == null ? "" : search.strip().toLowerCase(Locale.ROOT);
         var rows = new ArrayList<Pipeline>();
-        for (var entry : bindings.entrySet()) {
-            var current = entry.getValue().effective().stream()
+        var ids = new java.util.HashSet<>(bindings.keySet());
+        ids.addAll(intents.pipelineIds());
+        for (var id : ids) {
+            String name = names.getOrDefault(id, id);
+            if (!id.toLowerCase(Locale.ROOT).contains(query) && !name.toLowerCase(Locale.ROOT).contains(query)) continue;
+            var current = versions(id, bindings.get(id)).stream()
                     .filter(value -> value.connectorId().equals(connectorId) && value.sha256().equals(sha256)).toList();
             if (current.isEmpty()) continue;
-            String id = entry.getKey(), name = names.getOrDefault(id, id);
-            if (!id.toLowerCase(Locale.ROOT).contains(query) && !name.toLowerCase(Locale.ROOT).contains(query)) continue;
-            rows.add(new Pipeline(id, name, versions(current)));
+            rows.add(new Pipeline(id, name, current));
         }
         rows.sort(Comparator.comparing(Pipeline::pipelineId));
         long offset = (long) (page - 1) * pageSize;
@@ -60,9 +67,21 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
         return new Page(page, pageSize, rows.size(), selected);
     }
 
-    private static List<Version> versions(List<ConnectorRunBindings.Binding> bindings) {
-        return bindings.stream().map(value -> new Version(value.nodeId(), value.purpose(), value.connectorId(),
-                value.version(), value.sha256(), value.captureId(), value.chainId()))
+    private List<Version> versions(String pipelineId, ConnectorRunBindings state) {
+        var versions = new ArrayList<Version>();
+        if (state != null) {
+            for (var value : state.effective())
+                versions.add(new Version(value.nodeId(), value.purpose(), value.connectorId(),
+                        value.version(), value.sha256(), value.captureId(), value.chainId()));
+        }
+        try {
+            if (state == null || state.effectiveIntentRevision() == 0) versions.addAll(executions.recoveredVersions(pipelineId, active));
+            else versions.addAll(executions.replacementVersions(state, active));
+        } catch (TapstateException unavailable) {
+            // Additional membership evidence is optional. Keep the effective bindings, but never mask a lost business scope.
+            active.run();
+        }
+        return versions.stream()
                 .sorted(Comparator.comparing(Version::purpose).thenComparing(Version::nodeId)).toList();
     }
 

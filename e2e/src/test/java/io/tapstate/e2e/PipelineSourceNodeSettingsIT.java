@@ -30,7 +30,7 @@ class PipelineSourceNodeSettingsIT {
     private static final Duration TIMEOUT = Duration.ofSeconds(90);
 
     @Test
-    void aNewConnectorVersionCanStartTwoSharedReadersWhileTheOriginalKeepsDelivering(@TempDir Path directory)
+    void aNewConnectorVersionWaitsForExplicitReplacementOfTheSourceLog(@TempDir Path directory)
             throws Exception {
         String original = "reader_original";
         String first = "reader_new_first";
@@ -48,7 +48,7 @@ class PipelineSourceNodeSettingsIT {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
-            control.apply(Map.of("source.tap.yml", """
+            String source = """
                     version: tapstate/v1
                     kind: source
                     id: shared_orders
@@ -57,7 +57,8 @@ class PipelineSourceNodeSettingsIT {
                     mode: cdc
                     tables: [orders]
                     srs: { key: versioned_first_start }
-                    """.formatted(input),
+                    """.formatted(input);
+            control.apply(Map.of("source.tap.yml", source,
                     "old_output.tap.yml", Workspaces.targetYaml("old_output", oldOutput),
                     "first_output.tap.yml", Workspaces.targetYaml("first_output", firstOutput),
                     "second_output.tap.yml", Workspaces.targetYaml("second_output", secondOutput),
@@ -71,19 +72,49 @@ class PipelineSourceNodeSettingsIT {
 
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
                     Files.readAllBytes(E2eConnectorJar.buildVersionInto(newConnector, "2.0")));
+            FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n");
+            awaitRow(files, oldOutput, 2);
+            control.lifecycle(first, LifecycleVerb.START);
+            awaitState(control, first, PipelineState.FAILED);
+            assertThat(control.failure(first).orElseThrow().code())
+                    .isEqualTo(io.tapstate.spi.store.IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
+            assertThat(documents.miningChainIds()).containsExactly(oldChain);
+            control.stop(first, false);
+            awaitState(control, first, PipelineState.STOPPED);
+
+            control.stop(original, false);
+            awaitState(control, original, PipelineState.STOPPED);
+            FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n3,30\n");
+            Await.until("the Source to continue while its reader is stopped", TIMEOUT,
+                    () -> documents.largestSequence(oldChain, "orders") >= 2,
+                    () -> control.srsDetails(SOURCE, "").toString());
+            control.lifecycle(original, LifecycleVerb.START);
+            awaitRow(files, oldOutput, 3);
+            assertThat(chainFor(documents, original)).isEqualTo(oldChain);
+            assertThat(documents.miningChainIds()).containsExactly(oldChain);
+
+            control.stop(original, false);
+            awaitState(control, original, PipelineState.STOPPED);
+            clearForUpdatedSelection(control, storage, original);
+            assertThat(documents.consumersOf(oldChain)).isEmpty();
+            control.apply(Map.of("source.tap.yml", source.replace("key:", "enabled: false, key:")));
+            Await.until("the original log to stop", TIMEOUT,
+                    () -> documents.chain(oldChain).get("retentionPolicy", org.bson.Document.class).getBoolean("trimOnly"),
+                    () -> control.srsDetails(SOURCE, "").toString());
+            long lastSequence = documents.largestSequence(oldChain, "orders");
+            control.apply(Map.of("source.tap.yml", source.replace("versioned_first_start", "replacement")));
+            clearForUpdatedSelection(control, storage, first);
             control.lifecycle(first, LifecycleVerb.START);
             control.lifecycle(second, LifecycleVerb.START);
             awaitStartupRow(control, files, first, firstOutput);
             awaitStartupRow(control, files, second, secondOutput);
-
             String newChain = chainFor(documents, first);
-            assertThat(newChain).startsWith("mcv-").isNotEqualTo(oldChain);
+            assertThat(newChain).startsWith("mcp-").isNotEqualTo(oldChain);
             assertThat(chainFor(documents, second)).isEqualTo(newChain);
-            assertThat(chainFor(documents, original)).isEqualTo(oldChain);
-            FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n");
-            awaitRow(files, oldOutput, 2);
-            awaitRow(files, firstOutput, 2);
-            awaitRow(files, secondOutput, 2);
+            FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n3,30\n4,40\n");
+            awaitRow(files, firstOutput, 4);
+            awaitRow(files, secondOutput, 4);
+            assertThat(documents.largestSequence(oldChain, "orders")).isEqualTo(lastSequence);
         }
     }
 
@@ -150,6 +181,8 @@ class PipelineSourceNodeSettingsIT {
             assertThat(control.state(UNCONFIGURED)).contains(PipelineState.RUNNING);
             control.lifecycle(EXPLICIT, LifecycleVerb.START);
             awaitState(control, EXPLICIT, PipelineState.FAILED);
+            assertThat(control.failure(EXPLICIT).orElseThrow().code())
+                    .isEqualTo(io.tapstate.spi.store.IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
 
             FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n");
             EndpointAddress target = EndpointAddress.uri(healthyOutput.toString());
@@ -269,7 +302,7 @@ class PipelineSourceNodeSettingsIT {
     }
 
     @Test
-    void nodesOfOnePipelineOpenSeparateCapturesAndClearOneNodeSetting(@TempDir Path directory) throws Exception {
+    void aNestCanClearAnIncompatibleNodeSettingAndKeepTheOther(@TempDir Path directory) throws Exception {
         Path input = Files.createDirectory(directory.resolve("input"));
         Path output = Files.createDirectory(directory.resolve("output"));
         FileEndpoints.replaceTable(input.resolve("orders.csv"), "id,seq\n1,10\n");
@@ -285,7 +318,7 @@ class PipelineSourceNodeSettingsIT {
                     kind: source
                     id: shared_orders
                     connector: e2e_file
-                    config: { uri: "%s", fail_cdc: false }
+                    config: { uri: "%s", preImage: false }
                     mode: cdc
                     tables: [orders, items]
                     srs: { key: order_database }
@@ -295,7 +328,7 @@ class PipelineSourceNodeSettingsIT {
             String pipeline = "orders_with_items";
             String endpoint = "/api/pipelines/" + pipeline;
             Map<String, Object> overrides = Map.of(
-                    "orders", Map.of("fail_cdc", false), "items", Map.of("fail_cdc", true));
+                    "orders", Map.of("preImage", false), "items", Map.of("fail_cdc", true));
             control.createPipelineDraft(pipeline, draftWithItems(pipeline, overrides));
             control.sourceRequest("POST", endpoint + "/draft:publish", Map.of("revision", 1), null, 200);
 
@@ -310,17 +343,16 @@ class PipelineSourceNodeSettingsIT {
             assertThat(sources.stream().map(value -> (String) ((Map<?, ?>) value).get("alias")).toList())
                     .containsExactly(expectedOrdersAlias, expectedItemsAlias);
             assertThat(sources.stream().map(value -> ((Map<?, ?>) value).get("nodeConfig")).toList())
-                    .isEqualTo(List.of(Map.of("fail_cdc", false), Map.of("fail_cdc", true)));
+                    .isEqualTo(List.of(Map.of("preImage", false), Map.of("fail_cdc", true)));
             control.lifecycle(pipeline, LifecycleVerb.START);
             awaitState(control, pipeline, PipelineState.FAILED);
-            Await.until("the failure to come from the configured connector", TIMEOUT,
-                    () -> control.logs(pipeline).contains("the change stream stopped and will not resume"),
-                    () -> control.logs(pipeline));
+            assertThat(control.failure(pipeline).orElseThrow().code())
+                    .isEqualTo(io.tapstate.spi.store.IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
             control.stop(pipeline, false);
             awaitState(control, pipeline, PipelineState.STOPPED);
 
             String previousArtifact = control.contentHash(pipeline);
-            Map<String, Object> restored = Map.of("orders", Map.of("fail_cdc", false));
+            Map<String, Object> restored = Map.of("orders", Map.of("preImage", false));
             control.sourceRequest("PUT", endpoint + "/draft", draftWithItems(pipeline, restored), "\"1\"", 200);
             control.sourceRequest("POST", endpoint + "/draft:publish",
                     Map.of("revision", 2, "artifactHash", previousArtifact), null, 200);
