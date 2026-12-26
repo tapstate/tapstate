@@ -158,7 +158,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private final AtomicBoolean closed=new AtomicBoolean();
     private final Object hostShutdown = new Object();
     private boolean hostClosing;
-    private final Map<SrsConsumerKey,Long> waiting=new HashMap<>();
+    private record RingWait(PipelineIntentScope scope, long intentRevision, long began) {}
+    private final Map<SrsConsumerKey, RingWait> waiting = new HashMap<>();
     private final ScheduledExecutorService maintenance=Executors.newSingleThreadScheduledExecutor(task -> {
         var thread=new Thread(task,"tapstate-native-shared-capture");thread.setDaemon(true);return thread;
     });
@@ -1145,7 +1146,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             // Only the owner can publish the first origin. A remote reader must wait before
             // it creates replica settings or attaches to a log opened by another artifact.
             if (published.isEmpty() && source.owner == null)
-                throw awaiting(new SrsConsumerKey(fixed.chainId(), pipeline.id(), reference.binding()), fixed.captureId());
+                throw awaiting(session, source);
             if (published.isPresent() && !binding.sha256().equals(published.orElseThrow().artifactHash()))
                 throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
                         "capture", fixed.captureId(), "pipelines", pipeline.id()), null);
@@ -1559,7 +1560,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     () -> prepareInitialArrivals(session, source, chain, start, sampled.progress(), bounds, true));
         } else {
             chain = source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-            if (chain.epoch() == 0 || !chain.servingTables().containsAll(rings.keySet())) throw awaiting(source);
+            if (chain.epoch() == 0 || !chain.servingTables().containsAll(rings.keySet())) throw awaiting(session, source);
             var published = source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings);
             var current = consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             requirePublishedTables(session, source, chain, published, current);
@@ -1659,7 +1660,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     TimeUnit.NANOSECONDS.timedWait(this, Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)));
                 requireCurrent.run();
                 requireOpening(session);
-                if (System.nanoTime() - deadline >= 0) throw awaiting(source);
+                if (System.nanoTime() - deadline >= 0) throw awaiting(session, source);
                 sample = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
                 var refreshed = stores.preparations().load(source.prepared);
                 if (sample.chain().epoch() != epoch || sample.chain().checkpoint() == null
@@ -1691,11 +1692,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private void requirePublishedTables(Session session, Source source, SrsChainState chain,
             Optional<Map<String, SrsModel>> published, SrsConsumerProgress progress) {
-        if (chain.epoch() == 0 || !chain.servingTables().containsAll(source.selected.tables())) throw awaiting(source);
+        if (chain.epoch() == 0 || !chain.servingTables().containsAll(source.selected.tables())) throw awaiting(session, source);
         if (published.isEmpty()
                 || published.orElseThrow().values().stream()
                         .anyMatch(model -> model.key().captureEpoch() != chain.epoch()))
-            throw awaiting(source);
+            throw awaiting(session, source);
         if (source.owner == null && session.snapshot && source.expectedModels != null && needsInitialBaseline(progress))
             requireRemoteModels(session, source, chain, published.orElseThrow());
     }
@@ -1714,7 +1715,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (var table : source.selected.tables()) {
             // A pending full pins the original cut even if the current head has advanced.
             var model = chain.pendingFreshFull() == null ? published.get(table) : pendingModel(source, chain, table);
-            if (model == null) throw awaiting(source);
+            if (model == null) throw awaiting(session, source);
             var expected = source.expectedModels.get(table);
             if (expected == null || !comparison.acceptsObservation(model.table(), expected)) throw modelUnproven(source);
         }
@@ -3060,15 +3061,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             throw StorageRuntime.unavailable();
         }
     }
-    private RingNotOpenYet awaiting(Source source) {
-        return awaiting(source.consumer.context().key(), source.prepared.captureId());
-    }
-
-    private RingNotOpenYet awaiting(SrsConsumerKey key, String capture) {
+    private RingNotOpenYet awaiting(Session session, Source source) {
+        var scope = session.original.scope();
+        var key = new SrsConsumerKey(source.prepared.chainId(), scope.pipelineId(), source.id);
+        var capture = source.prepared.captureId();
         long now = System.nanoTime();
-        long began = waiting.computeIfAbsent(key, ignored -> now);
+        long revision = session.selection.intentRevision();
+        // Retries of one start share a deadline, including the transition from origin to model publication.
+        var pending = waiting.compute(key, (ignored, prior) ->
+                prior != null && prior.scope().equals(scope) && prior.intentRevision() == revision
+                        ? prior : new RingWait(scope, revision, now));
         var ttl = execution.ownership().ttl();
-        if (now - began >= ttl.toNanos()) throw new TapstateException(CaptureError.NO_RING_TO_ATTACH,
+        if (now - pending.began() >= ttl.toNanos()) throw new TapstateException(CaptureError.NO_RING_TO_ATTACH,
                 Map.of("captureId", capture, "seconds", ttl.toSeconds()), null);
         return new RingNotOpenYet(new CaptureId(capture));
     }

@@ -2636,7 +2636,7 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published"})
+    @ValueSource(strings = {"local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published", "cancel-timeout", "generation-timeout"})
     void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(String outcome) {
         boolean local = outcome.endsWith("local");
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
@@ -2652,7 +2652,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
             var artifact = f.connectors.resolve("fixture");
             var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE,
-                    "fixture", "1.0", local ? artifact.contentHash() : "b".repeat(64), notes,
+                    "fixture", "1.0", local || outcome.endsWith("timeout") ? artifact.contentHash() : "b".repeat(64), notes,
                     SourceCaptureIdentity.sharedCapture(chain), chain, chain);
             var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
             when(f.notes.originIfPresent(notes)).thenReturn(Optional.empty());
@@ -2704,13 +2704,50 @@ class ScopedPipelineCaptureCoordinatorTest {
                 assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
                 verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
                 if (!timeout) when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
-                var next = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
-                assertThatThrownBy(() -> next.startCapture("flow", f.snapshot(), f.models()))
-                        .isInstanceOfSatisfying(TapstateException.class, error ->
-                                assertThat(error.code()).isEqualTo(timeout ? CaptureError.NO_RING_TO_ATTACH
-                                        : IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
-                verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
-                verify(readers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                if (!outcome.equals("cancel-timeout")) {
+                    var next = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                    assertThatThrownBy(() -> next.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOfSatisfying(TapstateException.class, error ->
+                                    assertThat(error.code()).isEqualTo(timeout ? CaptureError.NO_RING_TO_ATTACH
+                                            : IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                    verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+                    verify(readers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                }
+                if (outcome.equals("generation-timeout")) {
+                    var cleared = new PipelineIntentScope("cluster", 1, "cache", "flow", SCOPE.stateGeneration() + 1);
+                    var opening = new ExecutionFence(cleared, PIPELINE);
+                    when(executions.selection(eq(cleared), any())).thenReturn(
+                            new PipelineConnectorExecutions.Selection(1, List.of(binding), List.of(), true));
+                    var restart = f.coordinator.forRun(cleared, PIPELINE, opening);
+                    assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOf(RingNotOpenYet.class);
+                    when(f.authorization.require(ORIGINAL)).thenReturn(null);
+                    var delayed = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                    assertThatThrownBy(() -> delayed.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+                    var retry = f.coordinator.forRun(cleared, PIPELINE, opening);
+                    assertThatThrownBy(() -> retry.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOfSatisfying(TapstateException.class, error ->
+                                    assertThat(error.code()).isEqualTo(CaptureError.NO_RING_TO_ATTACH));
+                    verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+                    return;
+                }
+                if (timeout) {
+                    when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+                    when(executions.selection(eq(SCOPE), any())).thenReturn(
+                            new PipelineConnectorExecutions.Selection(3, List.of(binding), List.of(), true));
+                    var stores = f.sources.srs(BUSINESS, () -> {});
+                    var tables = Set.of("orders");
+                    when(stores.chains().load(chain)).thenReturn(Optional.of(new SrsChainState(chain,
+                            binding.captureId(), "1h", 1, tables, tables, 0, null, null, 1, 1)));
+                    when(stores.models().publishedForNewSnapshot(anyString(), anyMap())).thenReturn(Optional.empty());
+                    var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                    assertThatThrownBy(() -> restart.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOf(RingNotOpenYet.class);
+                    verify(stores.models()).publishedForNewSnapshot(eq(chain), anyMap());
+                    verify(settings).compareAndSave(id, 0, true, key);
+                }
             }, () -> {}, false, null, null, chain);
         }
     }
@@ -2801,8 +2838,8 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test
-    void unboundHandoffRestartsWithTheRetainedSourceDefault() {
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void unboundHandoffRestartsWithTheRetainedSourceDefault(boolean discriminated) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
         try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores, true, false)) {
@@ -2812,7 +2849,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                     "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
             when(f.connectors.resolve("fixture", artifact.contentHash())).thenReturn(artifact);
             var chain = SourceCaptureIdentity.versionedSharedChain(PipelineSourceConfig.chain(ref, f.source),
-                    artifact.contentHash(), PipelineConnectorExecutions.discriminator(SCOPE, 2));
+                    artifact.contentHash(), discriminated ? PipelineConnectorExecutions.discriminator(SCOPE, 2) : null);
             var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
             var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
             when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
@@ -2824,7 +2861,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var held = ownedShared(f, false, run -> {
                 var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
                 var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
-                var member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE, saved.identity());
+                var member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE, discriminated ? saved.identity() : null);
                 when(readers.findMembership(context.key())).thenReturn(Optional.of(member));
                 when(readers.find(context.key())).thenReturn(Optional.of(member));
                 when(readers.forPipeline(SCOPE)).thenReturn(List.of(member));
@@ -3846,11 +3883,12 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"recovery", "default", "authored", "unbound-default"})
+    @ValueSource(strings = {"recovery", "default", "authored", "unbound-default", "reproducible-default"})
     void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember(String scenario) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
-        boolean unbound = scenario.equals("unbound-default");
+        boolean reproducible = scenario.equals("reproducible-default");
+        boolean unbound = reproducible || scenario.equals("unbound-default");
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb", stores, true, !unbound)) {
             when(f.sources.srs(any(), any())).thenReturn(stores);
             var sample = new SourceTable("orders", List.of(new SourceField("current", "STRING(100)")), List.of(), List.of());
@@ -3869,7 +3907,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                     normalized ? Map.of() : ref.nodeConfig());
             var base = normalized ? PipelineSourceConfig.chain(ref, f.source) : PipelineSourceConfig.authoredChain(ref, f.source);
             var chain = SourceCaptureIdentity.versionedSharedChain(base, origin.artifactHash(),
-                    handoff ? PipelineConnectorExecutions.discriminator(SCOPE, 2) : null);
+                    handoff && !reproducible ? PipelineConnectorExecutions.discriminator(SCOPE, 2) : null);
             var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
             if (handoff && !unbound) {
                 var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE,
@@ -3895,7 +3933,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var saved = new SourceBindingSnapshot(f.source, io.tapstate.core.model.canonical.CanonicalHash.of(f.source),
                         new SourceBindingIdentity("input", UUID.randomUUID().toString(), 1));
                 f.coordinator.withSharedStartupSourceIdentities(id -> Optional.of(saved));
-                member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE, saved.identity());
+                member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE, reproducible ? null : saved.identity());
                 when(stores.consumers().forPipeline(SCOPE)).thenReturn(List.of(member));
             }
             when(stores.consumers().findMembership(context.key())).thenReturn(Optional.of(member));

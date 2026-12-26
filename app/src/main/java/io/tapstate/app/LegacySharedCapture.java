@@ -129,8 +129,8 @@ final class LegacySharedCapture {
         var notes = required.get();
         var origin = notes.originIfPresent(notes.open(PipelineConnectorExecutions.chainOwner(scope, chain)))
                 .orElseThrow(ThreeLayerStorePort::refused);
-        String base = canonical.priorAuthoredChain() == null ? canonical.chainId().value() : canonical.priorAuthoredChain();
-        requireBase(scope, member, base, origin.artifactHash(), identity);
+        if (!matchesBase(chain, canonical.chainId().value(), origin.artifactHash()))
+            requireBase(scope, member, canonical.priorAuthoredChain(), origin.artifactHash(), identity);
         return Optional.of(retained);
     }
 
