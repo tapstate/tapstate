@@ -65,6 +65,53 @@ class SrsReplicaTableRunTest {
     }
 
     @Test
+    void idleReplicaChecksLocalShutdownEvenWhenTheRingIsEmpty() {
+        var fixture = new Fixture(initial());
+        var stopped = new TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE, Map.of(), null);
+        fixture.requireActive = () -> { throw stopped; };
+        try (var run = fixture.run(-1)) {
+            run.pump().toCompletableFuture().join();
+            run.pump().toCompletableFuture().join();
+            assertThatThrownBy(() -> run.idle(System.nanoTime())).isSameAs(stopped);
+        }
+        assertThat(fixture.store.current.writer()).isNull();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"writer", "generation", "deadline", "pause", "handoff"})
+    void idleReplicaRechecksAuthorityBeforeReadingOrRelinquishing(String wake) {
+        var fixture = new Fixture(initial());
+        var run = fixture.run(-1);
+        run.pump().toCompletableFuture().join();
+        run.pump().toCompletableFuture().join();
+        long now = System.nanoTime();
+        assertThat(run.idle(now)).isTrue();
+        var released = fixture.store.current.release(OWNER);
+        var successor = wake.equals("generation")
+                ? released.startBuild(OWNER, 1, new SrsTableCheckpoint(MODEL, -1)) : released.resume("other", 1);
+        fixture.store.current = successor;
+        if (wake.equals("deadline")) {
+            assertThat(run.idle(now + TimeUnit.SECONDS.toNanos(2))).isFalse();
+        } else if (wake.equals("writer") || wake.equals("generation")) {
+            fixture.change(0, new SrsItem(null, Op.INSERT, 1, null, Map.of("id", 1), 0, null, 1));
+            assertThat(run.idle(now)).isFalse();
+        }
+        assertThatThrownBy(() -> {
+            switch (wake) {
+                case "pause" -> run.pause();
+                case "handoff" -> run.handoff("next");
+                default -> run.pump();
+            }
+        }).isInstanceOfSatisfying(TapstateException.class, failure ->
+                assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED));
+        assertThatThrownBy(run::close).isInstanceOf(TapstateException.class);
+        assertThat(fixture.store.current).isEqualTo(successor);
+        assertThat(fixture.hotReads).isEmpty();
+        assertThat(fixture.coldReads).isEmpty();
+        assertThat(fixture.target.writeCalls).isZero();
+    }
+
+    @Test
     void quietTablePublishesAfterItsBoundedScanAndEmptyReplayRange() {
         var fixture = new Fixture(initial());
         fixture.snapshot.add(row(1));
@@ -381,6 +428,7 @@ class SrsReplicaTableRunTest {
         private long hotHead;
         private long trimmedThrough = -1;
         private boolean forbidSnapshot;
+        private Runnable requireActive = () -> {};
         private java.util.function.UnaryOperator<Envelope> snapshotRows = java.util.function.UnaryOperator.identity();
 
         private Fixture(SrsReplicaControl control) { store = new Control(control); }
@@ -433,7 +481,7 @@ class SrsReplicaTableRunTest {
                     (control, events) -> events.stream().map(event -> {
                         var item = event.item();
                         return List.of(new Envelope(item.op(), item.ts(), "orders", item.before(), item.after(), null));
-                    }).toList(), 1);
+                    }).toList(), 1, requireActive);
         }
     }
 

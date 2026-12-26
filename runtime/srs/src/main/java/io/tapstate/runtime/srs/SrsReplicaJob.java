@@ -241,6 +241,7 @@ public final class SrsReplicaJob {
                 }
                 Handoff handoff = slot.pendingHandoff();
                 if (handoff == null) {
+                    if (run.idle(System.nanoTime())) return false;
                     workRevision = run.control().revision();
                     workStarted = timer.begin();
                     work = run.pump().toCompletableFuture();

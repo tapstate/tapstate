@@ -90,6 +90,7 @@ class SrsReplicaJobTopologyIT {
                 var independent = controls.find(items).first();
                 assertThat(original).containsEntry("formatVersion", 2);
                 assertThat(original.getString("homeJob")).isEqualTo(independent.getString("homeJob"));
+                assertIdleControlReads(cache.getDatabase(storage.cacheDatabase()));
                 var details = control.srsDetails(SOURCE, "/replicas/orders?capture=" + capture);
                 var rebuild = control.sourceResponse("POST", "/api/sources/" + SOURCE + "/srs/replicas/orders/rebuild?capture=" + capture,
                         Map.of("expectedKeyVersion", details.get("keyVersion"), "expectedGeneration", details.get("generation"),
@@ -156,6 +157,20 @@ class SrsReplicaJobTopologyIT {
             }
         }
     }
+    private static void assertIdleControlReads(com.mongodb.client.MongoDatabase cache) throws InterruptedException {
+        var filter = new Document("command.find", "srs_replica_control");
+        cache.runCommand(new Document("profile", 1).append("filter", filter));
+        long start = System.nanoTime();
+        try {
+            Thread.sleep(2000);
+        } finally {
+            cache.runCommand(new Document("profile", 0).append("filter", "unset"));
+        }
+        double seconds = (System.nanoTime() - start) / 1e9;
+        long reads = cache.getCollection("system.profile").countDocuments(filter);
+        assertThat(reads / seconds).as("idle replica control reads per second for two ready tables").isLessThanOrEqualTo(10);
+    }
+
     private static List<Long> replicaJobs(PreparedNativeStore storage) {
         return Hazelcast.getAllHazelcastInstances().stream()
                 .filter(member -> storage.clusterId().equals(member.getConfig().getClusterName()))

@@ -183,6 +183,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public Optional<StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
+        // A running replacement can still owe a late stop. Only a matching negative observation
+        // can finish here. The transaction below validates any permit against the admitted scope.
+        if (!original.deleted() && original.desired().targetState() == PipelineState.RUNNING
+                && intents.getReadPreference().equals(com.mongodb.ReadPreference.primary())
+                && MongoReadBudget.supportsSnapshotReads(client)
+                && readSnapshot(session -> {
+                    var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
+                    return row != null && original.equals(decode(row)) && MongoStopReservation.readPermit(row) == null;
+                })) return Optional.empty();
         return transaction(session -> {
             var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
             if (row == null || !original.equals(decode(row))) return Optional.empty();
@@ -493,7 +502,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 }).into(new ArrayList<>()));
     }
     @Override public List<ScanCandidate> scanCandidates() {
-        return transaction(session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
+        Function<ClientSession, List<ScanCandidate>> scan = session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
                 .projection(new Document("_id", 1).append("intentRevision", 1).append(TARGET_STATE, 1).append(FAILURE, 1).append(ADMISSION_PHASE, 1)
                         .append("clusterId", 1).append("bindingVersion", 1).append("cacheIncarnation", 1)
                         .append("stateGeneration", 1))
@@ -512,7 +521,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                         // The full actuation read retains responsibility for diagnosing malformed rows.
                         return new ScanCandidate(id, start);
                     }
-                }).into(new ArrayList<>()));
+                }).into(new ArrayList<>());
+        return intents.getReadPreference().equals(com.mongodb.ReadPreference.primary()) ? readSnapshot(scan) : transaction(scan);
     }
 
     @Override public boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired) {
