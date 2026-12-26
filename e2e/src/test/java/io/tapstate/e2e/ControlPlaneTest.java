@@ -555,6 +555,79 @@ class ControlPlaneTest {
     }
 
     @Test
+    void handoverWaitRequiresTheSuccessorAndAFreshObservationAfterATransientRefusal() throws Exception {
+        try (var fixture = new SnapshotMetrics(List.of())) {
+            var membershipReads = new AtomicInteger();
+            var statusReads = new AtomicInteger();
+            fixture.server.createContext("/api/cluster/members", exchange -> {
+                int read = membershipReads.incrementAndGet();
+                if (read == 1) {
+                    awaitHandoverReply(exchange, 503, coded(ClusterError.MEMBERSHIP_UNREADABLE.code()));
+                } else {
+                    String owner = read == 2 ? "node-a" : "node-b";
+                    awaitHandoverReply(exchange, 200, JsonWriter.write(Map.of("pipelines", List.of(Map.of(
+                            "pipelineId", PIPELINE, "controllerClaim", Map.of("ownerNodeId", owner))))));
+                }
+            });
+            fixture.server.createContext("/api/pipelines/" + PIPELINE + "/status", exchange ->
+                    awaitHandoverReply(exchange, 200, JsonWriter.write(Map.of(
+                            "observedAgeMillis", statusReads.incrementAndGet() == 1 ? 1_000 : 999))));
+
+            fixture.control.awaitPipelineControllerHandover(PIPELINE, "node-b", Duration.ofSeconds(3));
+
+            assertThat(membershipReads.get()).isEqualTo(4);
+            assertThat(statusReads.get()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void persistentMembershipRefusalFailsAtTheHandoverDeadline() throws Exception {
+        try (var fixture = new SnapshotMetrics(List.of())) {
+            String code = ClusterError.MEMBERSHIP_UNREADABLE.code();
+            fixture.server.createContext("/api/cluster/members",
+                    exchange -> awaitHandoverReply(exchange, 503, coded(code)));
+
+            assertThatThrownBy(() -> fixture.control.awaitPipelineControllerHandover(
+                    PIPELINE, "node-b", Duration.ofMillis(300)))
+                    .isInstanceOf(AssertionError.class)
+                    .hasMessageContaining("timed out", "HTTP 503", code);
+        }
+    }
+
+    @Test
+    void unrelatedMembershipErrorsEndTheHandoverWaitImmediately() throws Exception {
+        try (var fixture = new SnapshotMetrics(List.of())) {
+            var reads = new AtomicInteger();
+            fixture.server.createContext("/api/cluster/members", exchange -> {
+                boolean first = reads.incrementAndGet() == 1;
+                awaitHandoverReply(exchange, first ? 503 : 500, coded(first
+                        ? LifecycleError.UNKNOWN_PIPELINE.code() : ClusterError.MEMBERSHIP_UNREADABLE.code()));
+            });
+
+            assertThatThrownBy(() -> fixture.control.awaitPipelineControllerHandover(
+                    PIPELINE, "node-b", Duration.ofSeconds(3)))
+                    .isInstanceOf(AssertionError.class).hasMessageContaining("got 503")
+                    .hasMessageNotContaining("timed out");
+            assertThat(reads.get()).isEqualTo(1);
+
+            assertThatThrownBy(() -> fixture.control.awaitPipelineControllerHandover(
+                    PIPELINE, "node-b", Duration.ofSeconds(3)))
+                    .isInstanceOf(AssertionError.class).hasMessageContaining("got 500")
+                    .hasMessageNotContaining("timed out");
+            assertThat(reads.get()).isEqualTo(2);
+        }
+    }
+
+    private static void awaitHandoverReply(com.sun.net.httpserver.HttpExchange exchange, int status, String body)
+            throws java.io.IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (var output = exchange.getResponseBody()) {
+            output.write(bytes);
+        }
+    }
+
+    @Test
     void tellsARefusalsCodeFromHavingBeenAnsweredAtAll() {
         assertThat(ControlPlane.interpretClusterRefusal(200, topology("node-a"))).isEmpty();
         assertThat(ControlPlane.interpretClusterRefusal(

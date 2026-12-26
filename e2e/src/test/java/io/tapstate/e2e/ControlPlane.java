@@ -624,7 +624,33 @@ final class ControlPlane {
     Optional<String> pipelineControllerOf(String pipelineId) {
         HttpResponse<String> response = send(authedGet("/api/cluster/members"));
         expect(response, 200, "read who drives " + pipelineId);
-        for (Object pipeline : pipelinesOf(response.body())) {
+        return pipelineControllerIn(response.body(), pipelineId);
+    }
+
+    /** Wait for the successor's claim and a fresh observation within the same handover budget. */
+    void awaitPipelineControllerHandover(String pipelineId, String successor, Duration bound) {
+        var lastReading = new AtomicReference<>("");
+        Await.until("the surviving member to take over the failed run", bound, () -> {
+            HttpResponse<String> response = send(authedGet("/api/cluster/members"));
+            // A member can refuse the topology read while its engine settles after a peer exits.
+            if (response.statusCode() == 503 && ClusterError.MEMBERSHIP_UNREADABLE.code().equals(codeOf(response.body()))) {
+                lastReading.set("HTTP 503 " + ClusterError.MEMBERSHIP_UNREADABLE.code());
+                return false;
+            }
+            expect(response, 200, "read who drives " + pipelineId);
+            Optional<String> controller = pipelineControllerIn(response.body(), pipelineId);
+            lastReading.set("controller=" + controller);
+            if (controller.filter(successor::equals).isEmpty()) {
+                return false;
+            }
+            Optional<Long> age = observedAgeMillis(pipelineId);
+            lastReading.set("controller=" + controller + ", observedAgeMillis=" + age);
+            return age.filter(value -> value < 1_000).isPresent();
+        }, lastReading::get);
+    }
+
+    private static Optional<String> pipelineControllerIn(String body, String pipelineId) {
+        for (Object pipeline : pipelinesOf(body)) {
             if (pipeline instanceof Map<?, ?> one && pipelineId.equals(one.get("pipelineId"))
                     && one.get("controllerClaim") instanceof Map<?, ?> claim
                     && claim.get("ownerNodeId") instanceof String nodeId) {
