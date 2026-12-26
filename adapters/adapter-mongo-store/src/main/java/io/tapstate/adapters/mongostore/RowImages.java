@@ -1,15 +1,18 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.RowMapKeys;
 import io.tapstate.core.event.RowDecimals;
+import io.tapstate.core.event.RowValueError;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -105,8 +108,8 @@ final class RowImages {
             String description = carrier.typeDescription();
             Object stored = switch (carrier.valueKind()) {
                 case "WideInteger" -> new BigDecimal((BigInteger) payload);
-                case "LocalDateTime" -> Date.from(((LocalDateTime) payload).toInstant(ZoneOffset.UTC));
-                case "LocalDate" -> Date.from(((LocalDate) payload).atStartOfDay().toInstant(ZoneOffset.UTC));
+                case "LocalDateTime" -> bsonDate(((LocalDateTime) payload).toInstant(ZoneOffset.UTC));
+                case "LocalDate" -> bsonDate(((LocalDate) payload).atStartOfDay().toInstant(ZoneOffset.UTC));
                 case "LocalTime" -> Date.from(((LocalTime) payload).atDate(LocalDate.EPOCH).toInstant(ZoneOffset.UTC));
                 case "OffsetTime" -> payload.toString();
                 case null, default -> encoded(payload);
@@ -150,6 +153,15 @@ final class RowImages {
             return elements;
         }
         return value;
+    }
+
+    private static Date bsonDate(Instant instant) {
+        try {
+            return new Date(instant.toEpochMilli());
+        } catch (ArithmeticException overflow) {
+            throw new TapstateException(RowValueError.LOCAL_DATE_OUT_OF_RANGE,
+                    Map.of("targetType", "BSON Date"), overflow);
+        }
     }
 
     private static Object decoded(Object value) {

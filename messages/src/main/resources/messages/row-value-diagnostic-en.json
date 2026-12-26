@@ -10,5 +10,9 @@
   "TS0430003": {
     "message": "A source decimal cannot be represented exactly as {targetType}.",
     "solution": "Check the precision and exponent at the source or supply the value as text. The row was rejected before delivery to prevent rounding."
+  },
+  "TS0430004": {
+    "message": "A local date or date and time falls outside the range of {targetType}.",
+    "solution": "Use a date within the supported range or supply the value as text. The row was refused before storage."
   }
 }

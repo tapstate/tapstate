@@ -576,6 +576,9 @@ public class CsvConnector implements TapConnector {
                 && context.getConnectionConfig().getObject("decimal_field") instanceof String field) {
             row.computeIfPresent(field, (key, value) -> new java.math.BigDecimal(value.toString()));
         } else if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject("local_time_field") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> java.time.LocalDateTime.parse(value.toString()));
+        } else if (context.getConnectionConfig() != null
                 && context.getConnectionConfig().getObject(table + "_double") instanceof String field) {
             row.computeIfPresent(field, (key, value) -> new io.tapdata.entity.schema.value.TapNumberValue(
                     Double.valueOf(value.toString())));

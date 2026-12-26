@@ -61,6 +61,29 @@ class RowImagesTest {
     }
 
     @Test
+    void localClocksRespectBothMillisecondLimitsWithoutLeakingDates() {
+        var start = java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(Long.MIN_VALUE), java.time.ZoneOffset.UTC);
+        var end = java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(Long.MAX_VALUE), java.time.ZoneOffset.UTC);
+        for (var value : List.of(start, end.plusNanos(999999), start.toLocalDate().plusDays(1), end.toLocalDate())) {
+            var clock = new ConvertedValue(value, null, value.getClass().getSimpleName(), null, null);
+            var document = new org.bson.RawBsonDocument(RowImages.toDocument(Map.of("t", clock)), new DocumentCodec());
+            assertThat(RowImages.toRow(document.decode(new DocumentCodec()))).containsEntry("t", clock);
+        }
+        for (var value : List.of(start.minusNanos(1), end.plusNanos(1000000), start.toLocalDate(),
+                end.toLocalDate().plusDays(1), java.time.LocalDate.MIN, java.time.LocalDate.MAX,
+                java.time.LocalDateTime.MIN, java.time.LocalDateTime.MAX)) {
+            var clock = new ConvertedValue(value, null, value.getClass().getSimpleName(), null, null);
+            assertThatThrownBy(() -> RowImages.toDocument(Map.of("nested", List.of(clock))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.LOCAL_DATE_OUT_OF_RANGE);
+                        assertThat(failure.args()).containsExactly(Map.entry("targetType", "BSON Date"));
+                        assertThat(failure).hasStackTraceContaining("ArithmeticException");
+                        assertThat(failure.getMessage()).doesNotContain(value.toString());
+                    });
+        }
+    }
+
+    @Test
     void refusesAnInexactDecimalBeforeBsonCanDiscloseItsValue() {
         for (String text : List.of("1E6145", "1E-6177", "12345678901234567890123456789012345.678")) {
             var decimal = new BigDecimal(text);

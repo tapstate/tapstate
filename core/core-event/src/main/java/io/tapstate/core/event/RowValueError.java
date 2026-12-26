@@ -10,7 +10,8 @@ import java.util.Set;
 public enum RowValueError implements TapstateErrorCode {
     NON_STRING_MAP_KEY(RowValueErrorDefinitions.NON_STRING_MAP_KEY),
     INTEGER_NOT_EXACT(RowValueErrorDefinitions.INTEGER_NOT_EXACT),
-    DECIMAL_NOT_EXACT(RowValueErrorDefinitions.DECIMAL_NOT_EXACT);
+    DECIMAL_NOT_EXACT(RowValueErrorDefinitions.DECIMAL_NOT_EXACT),
+    LOCAL_DATE_OUT_OF_RANGE(RowValueErrorDefinitions.LOCAL_DATE_OUT_OF_RANGE);
 
     private final ProductErrorDefinition definition;
 

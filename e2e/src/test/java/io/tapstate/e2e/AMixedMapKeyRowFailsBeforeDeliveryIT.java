@@ -80,6 +80,17 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
                 "12345678901234567890.123456789012345", RowValueError.DECIMAL_NOT_EXACT);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharedLogRefusesOutOfRangeLocalClocksBeforeDelivery(boolean upper, @TempDir Path dir) throws Exception {
+        // The snapshot goes straight to the writer. Only retained changes require a BSON date.
+        var lowerLimit = java.time.LocalDateTime.MIN.toString();
+        var upperLimit = java.time.LocalDateTime.MAX.toString();
+        refuseInexact(true, true, dir, "local_time_field", upper ? lowerLimit : upperLimit,
+                upper ? upperLimit : lowerLimit,
+                RowValueError.LOCAL_DATE_OUT_OF_RANGE);
+    }
+
     private static void refuseInexact(boolean shared, boolean duringCdc, Path dir, String option,
             String exact, String invalid, RowValueError expected) throws Exception {
         var source = Files.createDirectory(dir.resolve("source"));
@@ -105,9 +116,11 @@ class AMixedMapKeyRowFailsBeforeDeliveryIT {
                 assertThat(Files.readAllLines(output)).containsExactly(header, "1,1," + exact);
                 Files.writeString(input, "2,2," + invalid + "\n", java.nio.file.StandardOpenOption.APPEND);
             }
-            var failure = Await.answered("the precision refusal", () -> control.failure(PIPELINE));
+            var failure = Await.answered("the row refusal", () -> control.failure(PIPELINE));
+            assertThat(failure.toString()).doesNotContain(invalid);
             assertThat(failure.code()).isEqualTo(expected.code());
-            assertThat(failure.params()).containsOnlyKeys("targetType").containsEntry("targetType", "Decimal128");
+            String targetType = expected == RowValueError.LOCAL_DATE_OUT_OF_RANGE ? "BSON Date" : "Decimal128";
+            assertThat(failure.params()).containsOnlyKeys("targetType").containsEntry("targetType", targetType);
             assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
             if (duringCdc) {
                 assertThat(Files.readAllLines(output)).containsExactly(header, "1,1," + exact);
