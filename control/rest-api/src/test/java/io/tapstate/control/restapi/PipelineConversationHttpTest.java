@@ -521,6 +521,86 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
+    @Test void tableSelectionIgnoresRemovedOptionalSourcesButRejectsARevokedSelectedTable() throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var resources = new ArrayList<io.tapstate.core.model.SourceResource>();
+        for (String id : List.of("src", "alternate", "other", "last", "dst")) {
+            resources.add(new io.tapstate.core.model.SourceResource(id, null, "mysql", Map.of(), null,
+                    List.of(io.tapstate.core.model.TableRef.literal("orders")), null, null));
+        }
+        var artifacts = mock(ArtifactQueryService.class);
+        when(artifacts.resourceInventory("source")).thenAnswer(call -> new ArtifactQueryService.ResourceInventory(
+                resources.stream().map(source -> new StoredResource(source, "scope")).toList(),
+                Optional.empty(), Optional.empty(), Set.of()));
+        var projection = new SourceProjectionService(mock(ApplyService.class), artifacts,
+                mock(ArtifactMutationService.class), mock(SourceRepresentation.class));
+        when(sources.conversationVisibility()).thenAnswer(call -> projection.conversationVisibility());
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            return Optional.of(candidate());
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        assertThat(send(first, path, submission(head, "ask"))).contains("select-tables")
+                .doesNotContain("alternate", "other", "last", "data-proposal");
+        verifyNoInteractions(model);
+        var waiting = request(first, get(path), 200);
+        resources.removeIf(source -> source.id().equals("last"));
+        blankWizard("src", "alternate", "other");
+        var selection = submission(waiting, "choose");
+        selection.put("text", "Use the selected order table");
+        selection.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(client(), path, selection)).contains("data-proposal", "completed");
+        assertThat(contexts).hasSize(1);
+        assertThat(contexts.getFirst().get("sources").toString()).contains("src", "orders")
+                .doesNotContain("alternate", "other", "last");
+        var ready = request(first, get(path), 200);
+        resources.replaceAll(source -> source.id().equals("src")
+                ? new io.tapstate.core.model.SourceResource("src", null, "mysql", Map.of(), null, List.of(), null, null)
+                : source);
+        assertThat(request(first, body(post(path + "/turns"), submission(ready, "revoked")), 404))
+                .containsEntry("code", ControlError.AI_CONVERSATION_NOT_FOUND.code());
+        assertThat(contexts).hasSize(1);
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void confirmingAReferenceFreeRequirementKeepsExplicitSelectionsWhenTheProposalBecomesStale() throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            return Optional.of(candidate());
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var original = request(first, body(post(path + "/turns"), submission(head, "ask")), 202);
+        assertThat(stream(first, path + "/turns/" + original.get("turnId"), null)).contains("select-tables");
+        var selection = submission(request(first, get(path), 200), "choose");
+        selection.put("text", "Use the selected order table");
+        selection.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(first, path, selection)).contains("data-proposal");
+        var confirm = submission(request(first, get(path), 200), "confirm");
+        confirm.remove("text");
+        confirm.put("decision", Map.of("type", "confirm", "sourceTurnId", original.get("turnId"), "attemptId", "1"));
+        request(first, body(post(path + "/turns"), confirm), 200);
+        var reopened = client();
+        var stale = request(reopened, get(path), 200);
+        assertThat(AssistantWizardJson.object(stale.get("proposal"))).containsEntry("status", "stale");
+        assertThat(send(reopened, path, submission(stale, "regenerate")))
+                .contains("data-proposal", "completed").doesNotContain("select-tables");
+        assertThat(contexts).hasSize(2);
+        assertThat(contexts.getLast()).doesNotContainKey("workingWizard");
+        assertThat(contexts.getLast().get("sources").toString()).contains("src", "orders")
+                .doesNotContain("alternate", "other", "last");
+        assertThat(contexts.getLast().get("effectiveRequirements").toString()).contains("Design one record per order");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
     @Test void aNewClientRestoresManualTitlesAndStaleRenameCannotOverwriteThem() throws Exception {
         var first = client();
         var head = create(first);

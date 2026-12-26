@@ -116,7 +116,10 @@ class PipelineAssistantControllerTest {
         }
     }
 
-    @Test void durableDestinationEditPreservesAnAuthoredFallbackWithoutAuthorizingNewOnes() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void durableDestinationEditPreservesAnAuthoredFallbackWithoutAuthorizingNewOnes(
+            boolean childFilter, boolean nestedFallback) throws Exception {
         var mapper = JsonMapper.builder().build();
         var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
                 .readAllBytes(), Map.class));
@@ -126,6 +129,11 @@ class PipelineAssistantControllerTest {
         var customer = AssistantWizardJson.object(AssistantWizardJson.list(wizard.get("related")).getFirst());
         var relation = AssistantWizardJson.object(customer.get("relation"));
         relation.put("orOn", List.of(Map.of("id", "id")));
+        if (nestedFallback) {
+            var items = AssistantWizardJson.object(AssistantWizardJson.list(wizard.get("related")).get(1));
+            items.put("parentId", "customer");
+            AssistantWizardJson.object(items.get("relation")).put("orOn", List.of(Map.of("id", "id")));
+        }
         var base = PipelineDraftJson.read(mapper, draft, "orders", 1, "author");
         var service = org.mockito.Mockito.mock(PipelineDraftService.class);
         org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
@@ -135,6 +143,11 @@ class PipelineAssistantControllerTest {
                 org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
         var candidate = AssistantWizardJson.view(wizard);
         candidate.put("destinationTable", "archived_orders");
+        var customerView = AssistantWizardJson.object(AssistantWizardJson.list(candidate.get("relations")).getFirst());
+        if (childFilter) {
+            customerView.put("transforms", List.of(Map.of("id", "positive-customers", "type", "filter", "enabled", true,
+                    "config", Map.of("filter", Map.of("expr", "after.id > 0")))));
+        }
         var fields = List.of(Map.of("name", "id", "type", "int"), Map.of("name", "customer_id", "type", "int"),
                 Map.of("name", "order_id", "type", "int"));
         var tables = List.of("orders", "customers", "order_items").stream()
@@ -144,6 +157,18 @@ class PipelineAssistantControllerTest {
         assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
                 .containsEntry("valid", true);
         assertThat(AssistantModelEvidence.supports(base.wizard(), context)).isFalse();
+
+        customerView.put("conditions", List.of(Map.of("childKey", "id", "parentKey", "order_id")));
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .as("an existing fallback does not authorize a changed primary join")
+                .containsEntry("valid", false).doesNotContainKey("candidateWizard");
+        customerView.put("conditions", List.of(Map.of("childKey", "id", "parentKey", "customer_id")));
+        customerView.put("transforms", List.of(Map.of("id", "replace-customer-key", "type", "map", "enabled", true,
+                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(
+                        Map.of("outputField", "id", "ruleType", "literal", "value", "1")))))));
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .as("an existing fallback does not authorize overwritten join-key provenance")
+                .containsEntry("valid", false).doesNotContainKey("candidateWizard");
     }
 
     @org.junit.jupiter.params.ParameterizedTest

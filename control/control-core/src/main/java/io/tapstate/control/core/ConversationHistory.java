@@ -202,26 +202,34 @@ public final class ConversationHistory {
             var head = access.head(access.header(db, id));
             var position = messagePosition(db, id, head, branch, before);
             var batch = branch(access, db, id, position.tip(), position.before(), limit);
-            var runs = access.runs(db, batch.stream().map(Row::ref).toList());
-            var preload = messagePreload(scope, batch, runs);
-            var parts = db.initialParts(preload, 64);
-            var items = new ArrayList<Map<String,Object>>();
-            int remaining = MESSAGE_PAGE_BYTES;
-            for (Row row : batch) {
-                var run = runs.get(row.ref());
-                boolean readable = scope.visible(run.dependencies());
-                // Leave visible rows beyond this preload at the next page's cursor.
-                if (readable && !preload.contains(row.ref())) break;
-                var item = messageView(db, row, run, readable, parts);
-                remaining -= access.encode(item).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-                if (remaining < 0 && !items.isEmpty()) break;
-                items.add(item);
-                if (readable) scope.expose(run.dependencies());
-                position = new Previous(row.question().parent(), position.branch(), row.turn().seq());
-            }
-            Collections.reverse(items);
-            return page(items, position.tip() == null ? null : access.cursor(db, "messages/" + id, position));
+            var page = messagePage(db, scope, batch, position);
+            return page(page.items(), page.next().tip() == null ? null
+                    : access.cursor(db, "messages/" + id, page.next()));
         });
+    }
+
+    private record MessagePage(List<Map<String,Object>> items, Previous next) {}
+
+    private MessagePage messagePage(Read db, ReadScope scope, List<Row> batch, Previous position) {
+        var runs = access.runs(db, batch.stream().map(Row::ref).toList());
+        var preload = messagePreload(scope, batch, runs);
+        var parts = db.initialParts(preload, 64);
+        var items = new ArrayList<Map<String,Object>>();
+        int remaining = MESSAGE_PAGE_BYTES;
+        for (Row row : batch) {
+            var run = runs.get(row.ref());
+            boolean readable = scope.visible(run.dependencies());
+            // Leave visible rows beyond this preload at the next page's cursor.
+            if (readable && !preload.contains(row.ref())) break;
+            var item = messageView(db, row, run, readable, parts);
+            remaining -= access.encode(item).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (remaining < 0 && !items.isEmpty()) break;
+            items.add(item);
+            if (readable) scope.expose(run.dependencies());
+            position = new Previous(row.question().parent(), position.branch(), row.turn().seq());
+        }
+        Collections.reverse(items);
+        return new MessagePage(items, position);
     }
 
     private Previous messagePosition(Read db, String id, Head head, String branch, String before) {
@@ -353,6 +361,16 @@ public final class ConversationHistory {
         var offset = cursor == null ? new Offset(seq, run.through(), run.state())
                 : access.cursor(db, purpose, cursor, Offset.class);
         if (offset.seq() > offset.through() || offset.through() > run.through()) throw changed();
+        var parts = frameParts(db, ref, offset, preload);
+        long last = offset.seq() + parts.size();
+        String next = last < offset.through()
+                ? access.cursor(db, purpose, new Offset(last, offset.through(), offset.state())) : null;
+        return new Frames(parts, offset.through(), last == 0 ? null : eventId(turn, attempt, last), offset.state(), next);
+    }
+
+    private List<Map<String,Object>> frameParts(Read db, Ref ref, Offset offset, List<Part> preload) {
+        String turn = ref.turn();
+        String attempt = ref.attempt();
         var parts = new ArrayList<Map<String,Object>>();
         long last = offset.seq();
         if (last < offset.through()) {
@@ -364,8 +382,6 @@ public final class ConversationHistory {
             }
             if (last == offset.seq()) throw changed();
         }
-        String next = last < offset.through()
-                ? access.cursor(db, purpose, new Offset(last, offset.through(), offset.state())) : null;
-        return new Frames(parts, offset.through(), last == 0 ? null : eventId(turn, attempt, last), offset.state(), next);
+        return parts;
     }
 }

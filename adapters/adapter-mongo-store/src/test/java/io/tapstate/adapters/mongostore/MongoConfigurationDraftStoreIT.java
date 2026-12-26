@@ -1169,7 +1169,7 @@ class MongoConfigurationDraftStoreIT {
     @ParameterizedTest
     @CsvSource({"data,missing", "data,bson", "data,envelope", "turn,missing", "turn,bson", "attempt,missing",
             "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson", "scope,text", "conversation,text", "conversation,foreign",
-            "deleted,header-missing", "deleted,header-bson", "ownerProof,header-missing"})
+            "deleted,header-missing", "deleted,header-bson", "deleted,header-flipped", "ownerProof,header-missing"})
     void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried(String field, String damage) {
         withConfiguration((domain, database) -> {
             domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
@@ -1213,6 +1213,7 @@ class MongoConfigurationDraftStoreIT {
                     : new Document("$set", new Document(field, corrupt));
             var heads = SystemCollections.AI_CONVERSATIONS.on(database);
             var originalHead = heads.find(new Document("_id", "poison")).first();
+            if (damage.equals("header-flipped")) update = new Document("$set", new Document("deleted", true));
             if (damage.startsWith("header-")) heads.updateOne(new Document("_id", "poison"), update);
             else attempts.updateOne(poisonKey, update);
             var damaged = attempts.find(poisonKey).first();
@@ -1252,6 +1253,30 @@ class MongoConfigurationDraftStoreIT {
             for (int n = 0; n < 8 && !recoveries.contains("poison"); n++) store.maintain(now, interrupt);
             assertThat(recoveries).containsExactly("healthy", "poison");
             assertThat(attempts.find(poisonKey).first()).containsEntry("leaseUntil", 0L);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "wrong-type"})
+    void batchedTranscriptRejectsUnreadableLeases(String damage) {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("space", "account", "orders");
+            store.create(actor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "title"));
+                tx.save("chat", new AiConversationStore.Attempt("turn", "1", 20, "private"));
+                return null;
+            });
+            var update = damage.equals("missing") ? new Document("$unset", new Document("leaseUntil", ""))
+                    : new Document("$set", new Document("leaseUntil", 10.5));
+            SystemCollections.AI_ATTEMPTS.on(database).updateOne(new Document("conversation", "chat"), update);
+            var refs = List.of(new AiConversationStore.Ref("chat", "turn", "1"));
+            assertThatThrownBy(() -> store.read(actor, tx -> tx.attempts(refs)))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(error.args()).containsEntry("field", "leaseUntil");
+                    });
         });
     }
 

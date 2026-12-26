@@ -280,10 +280,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> body = proposalBody(settings, messages, context, proposalEnabled);
         if (signer != null) return read(settings, body, output, proposalEnabled);
         var safeOutput = new RedactedOutput(settings.apiKey(), output);
-        Optional<Map<String, Object>> candidate = read(settings, body, safeOutput, proposalEnabled);
-        if (candidate.stream().anyMatch(value -> containsSecret(value, settings.apiKey()))) throw invalid();
-        safeOutput.finish();
-        return candidate;
+        return safeOutput.finish(read(settings, body, safeOutput, proposalEnabled));
     }
 
     @Override public Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
@@ -300,25 +297,15 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         }
         try {
             // The durable caller owns retries. A lost stream must never dispatch the same turn again.
-            var safe = signer == null ? new RedactedOutput(settings.apiKey(), output) : null;
-            AiProviderClient.Output target = safe == null ? output : safe;
-            Optional<Map<String, Object>> candidate;
-            if (signer != null) {
-                candidate = readStreamAttempt(settings, selected.body(), target, enabled, STREAM_ATTEMPTS);
-            } else {
-                long deadline = System.nanoTime() + responseTimeout.toNanos();
-                var response = http.send(request(settings, selected.body()), HttpResponse.BodyHandlers.ofInputStream());
-                candidate = readStreamResponse(response, target, enabled, responses(settings), null, false, deadline);
-            }
-            if (safe != null) {
-                if (candidate.stream().anyMatch(value -> containsSecret(value, settings.apiKey()))) throw invalid();
-                safe.finish();
-            }
-            return candidate;
-        } catch (java.io.IOException | InterruptedException failure) {
-            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (signer != null) return readStreamAttempt(settings, selected.body(), output, enabled, STREAM_ATTEMPTS);
+            var safe = new RedactedOutput(settings.apiKey(), output);
+            long deadline = System.nanoTime() + responseTimeout.toNanos();
+            var response = http.send(request(settings, selected.body()), HttpResponse.BodyHandlers.ofInputStream());
+            return safe.finish(readStreamResponse(response, safe, enabled, responses(settings), null, false, deadline));
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
             throw failed();
-        } catch (RetryableStreamException failure) {
+        } catch (java.io.IOException | RetryableStreamException failure) {
             throw failed();
         } catch (IllegalArgumentException | ClassCastException failure) {
             throw invalid();
@@ -495,7 +482,11 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             }
         }
 
-        private void finish() { text.finish(); }
+        private Optional<Map<String, Object>> finish(Optional<Map<String, Object>> candidate) {
+            if (candidate.stream().anyMatch(value -> containsSecret(value, secret))) throw invalid();
+            text.finish();
+            return candidate;
+        }
     }
 
     private static final class RedactedText implements Consumer<String> {

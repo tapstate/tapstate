@@ -22,19 +22,8 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
         if (!visible.test(run.dependencies()) || !"completed".equals(run.state())
                 || !"input_required".equals(run.outcome()) || run.through() < 2 || run.through() > 2049) throw changed();
         dependencies.addAll(run.dependencies());
-        var question = new StringBuilder();
-        Map<String,Object> feedback = Map.of();
-        long sequence = 0;
-        for (var part : db.parts(id, turn, original.selected(), 0, run.through(), 2049)) {
-            if (part.seq() != ++sequence || !turn.equals(part.turn()) || !original.selected().equals(part.attempt()))
-                throw changed();
-            var frame = a.fields(part.data());
-            if ("text-delta".equals(frame.get("type"))) question.append(text(frame.get("delta")));
-            if ("data-status".equals(frame.get("type"))) feedback = object(frame.get("data"));
-        }
-        if (sequence != run.through() || !"needs-input".equals(feedback.get("state"))) throw changed();
-        if (question.length() > 24000) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
-        if (sensitive(question.toString())) throw invalid();
+        var prompt = readPrompt(a, db, id, turn, original.selected(), run.through());
+        var feedback = prompt.feedback();
         var fields = new LinkedHashMap<String,Object>();
         fields.put("turnId", turn);
         fields.put("attemptId", original.selected());
@@ -45,11 +34,31 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
             var goal = a.question(db.turn(id, origin).orElseThrow(ConversationState::missing));
             fields.put("originalRequest", goal.text());
         }
-        if (!question.isEmpty()) fields.put("assistantQuestion", question.toString());
+        // Keep the complete explanation in the transcript. Structured choices still work without oversized prose.
+        if (!prompt.text().isEmpty() && prompt.text().length() <= 24_000) fields.put("assistantQuestion", prompt.text());
         for (String key : List.of("reason", CHOICES_FIELD, "diagnostics", UNRESOLVED_TABLES)) {
             if (feedback.containsKey(key)) fields.put(key, feedback.get(key));
         }
         return new ConversationClarification(Map.copyOf(fields), refs(feedback.get(CHOICES_FIELD)), refs(feedback.get("companionTables")));
+    }
+
+    private record Prompt(String text, Map<String,Object> feedback) {}
+
+    private static Prompt readPrompt(ConversationAccess a, Read db, String id, String turn, String attempt, long through) {
+        var question = new StringBuilder();
+        Map<String,Object> feedback = Map.of();
+        long sequence = 0;
+        for (var part : db.parts(id, turn, attempt, 0, through, 2049)) {
+            if (part.seq() != ++sequence || !turn.equals(part.turn()) || !attempt.equals(part.attempt()))
+                throw changed();
+            var frame = a.fields(part.data());
+            if ("text-delta".equals(frame.get("type"))) question.append(text(frame.get("delta")));
+            if ("data-status".equals(frame.get("type"))) feedback = object(frame.get("data"));
+        }
+        if (sequence != through || !"needs-input".equals(feedback.get("state"))) throw changed();
+        String explanation = question.toString();
+        if (sensitive(explanation)) throw invalid();
+        return new Prompt(explanation, feedback);
     }
 
     private static String text(Object value) { return value instanceof String s ? s : ""; }

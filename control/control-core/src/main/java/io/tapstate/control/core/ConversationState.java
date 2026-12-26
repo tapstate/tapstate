@@ -14,7 +14,8 @@ public final class ConversationState {
     private static final Set<String> SECRET_NAMES = Set.of("password", "passwd", "secret", "token",
             "apikey", "authorization", "cookie", "privatekey", "credential", "credentials");
     private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
-            "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++)\\s*+(?:[\"']\\s*+)?[:=]");
+            "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++(?:\\s++(?i:key))?)\\s*+(?:[\"']\\s*+)?[:=]");
+    private static final Pattern LABEL_SEPARATOR = Pattern.compile("[\\s_-]");
     private static final Pattern URI_AUTHORITY = Pattern.compile("://([^/\\s]++)");
     private static final Pattern CREDENTIAL = Pattern.compile(
             "(?i)(?:\\bbearer\\s+\\S+|-----BEGIN [A-Z ]*PRIVATE KEY|\\bsk-[\\w-]{16,})");
@@ -133,7 +134,7 @@ public final class ConversationState {
     }
 
     public static boolean credentialName(String value) {
-        String normalized = value.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+        String normalized = LABEL_SEPARATOR.matcher(value.toLowerCase(Locale.ROOT)).replaceAll("");
         return SECRET_NAMES.contains(normalized) || normalized.endsWith("password")
                 || normalized.endsWith("secret") || normalized.endsWith("token")
                 || normalized.endsWith("apikey") || normalized.endsWith("privatekey");

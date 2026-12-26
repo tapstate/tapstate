@@ -37,6 +37,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     private static final TransactionOptions OPTIONS = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final ReplaceOptions UPSERT = new ReplaceOptions().upsert(true);
+    private static final String CIPHER_SCOPE = "builder/";
     private static final String ID = "_id";
     private static final String FORMAT = "formatVersion";
     private static final String DELETED = "deleted";
@@ -192,19 +193,23 @@ final class MongoAiConversationStore implements AiConversationStore {
                 recovery = scan.nextPage();
                 return changed || scan.visited != null;
             } catch (TapstateException error) {
-                if (scan.expiring) {
-                    // Expiry rolled back the transaction. Preserve the original diagnostic and
-                    // let unrelated deletion and retirement proceed in a separate transaction.
-                    try { clean(now); }
-                    catch (TapstateException cleanupError) { error.addSuppressed(cleanupError); }
-                    recovery = recovery == null ? startRecovery() : scan.nextPage();
-                } else if (cleanupRecovery != null && recovery == null) {
-                    // An expired attempt on the damaged tombstone can also head the lease index.
-                    recovery = startRecovery();
-                }
+                recoverMaintenance(scan, now, error);
                 throw error;
             }
         });
+    }
+
+    private void recoverMaintenance(ExpirationScan scan, long now, TapstateException error) {
+        if (scan.expiring) {
+            // Expiry rolled back the transaction. Preserve the original diagnostic and
+            // let unrelated deletion and retirement proceed in a separate transaction.
+            try { clean(now); }
+            catch (TapstateException cleanupError) { error.addSuppressed(cleanupError); }
+            recovery = recovery == null ? startRecovery() : scan.nextPage();
+        } else if (cleanupRecovery != null && recovery == null) {
+            // An expired attempt on the damaged tombstone can also head the lease index.
+            recovery = startRecovery();
+        }
     }
 
     private RecoveryCursor<ObjectId> startRecovery() {
@@ -242,7 +247,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             // Resolve metadata before decoding either payload. Only a genuine tombstone
             // can defer expiry to deletion; a broken binding enters bounded recovery.
             if (!scope.equals(text(row, SCOPE))) throw unreadable(selected, SCOPE);
-            if (!deleted(row)) maintenance(session, key, row).expire(row, selected, interrupt);
+            if (!pendingDeletion(row)) maintenance(session, key, row).expire(row, selected, interrupt);
             return true;
         }
 
@@ -313,7 +318,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     private void cleanHeader(ClientSession session, SourceConfigCipher key, Document row, long now) {
         try {
             var snapshot = maintenance(session, key, row);
-            if (deleted(row)) snapshot.purge(row);
+            if (pendingDeletion(row)) snapshot.purge(row);
             else markDeleted(session, id(text(row, ID)).append(DELETED, false), now);
         } catch (TapstateException error) {
             if (error.code() == IoError.DOCUMENT_UNREADABLE) {
@@ -380,6 +385,15 @@ final class MongoAiConversationStore implements AiConversationStore {
         return count;
     }
 
+    // Maintenance may defer an active lease or purge children only after markDeleted removed the live payload.
+    private static boolean pendingDeletion(Document row) {
+        if (!deleted(row)) return false;
+        if (!Boolean.FALSE.equals(row.get(CLEANED)) || row.containsKey(DATA) || row.containsKey(VERSION)) {
+            throw unreadable(row, DELETED);
+        }
+        return true;
+    }
+
     private static boolean deleted(Document row) {
         if (!(row.get(DELETED) instanceof Boolean value)) throw unreadable(row, DELETED);
         return value;
@@ -410,7 +424,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             String proof = text(row, OWNER_PROOF);
             Document routing;
             try {
-                routing = Document.parse(cipher.decrypt("builder/" + scope, "owner/" + id, proof));
+                routing = Document.parse(cipher.decrypt(CIPHER_SCOPE + scope, "owner/" + id, proof));
             } catch (TapstateException | org.bson.json.JsonParseException failure) {
                 throw unreadable(row, OWNER_PROOF, failure);
             }
@@ -449,10 +463,10 @@ final class MongoAiConversationStore implements AiConversationStore {
         @Override public PipelineDraftSummary draft() { return draft; }
         @Override public String epoch() { return owner.epoch(); }
         @Override public String seal(String purpose, String value) {
-            return cipher.encrypt("builder/" + owner.scope(), purpose, value);
+            return cipher.encrypt(CIPHER_SCOPE + owner.scope(), purpose, value);
         }
         @Override public String unseal(String purpose, String value) {
-            return cipher.decrypt("builder/" + owner.scope(), purpose, value);
+            return cipher.decrypt(CIPHER_SCOPE + owner.scope(), purpose, value);
         }
 
         private void expire(Document row, Document expired, Function<Expired, Interruption> interrupt) {
@@ -620,7 +634,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             var result = new java.util.HashMap<Ref, Attempt>();
             table(AI_ATTEMPTS).find(session, refs(refs)).limit(refs.size()).forEach(d -> {
                 var ref = ref(d);
-                result.put(ref, new Attempt(ref.turn(), ref.attempt(), d.getLong(LEASE),
+                result.put(ref, new Attempt(ref.turn(), ref.attempt(), number(d, LEASE),
                         readPayload(d, attemptPurpose(ref.turn(), ref.attempt()))));
             });
             return result;

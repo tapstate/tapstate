@@ -769,7 +769,8 @@ class ConversationContractTest {
 
     @Test void labeledCredentialsAreRejectedBeforeAdmissionOrDispatch() {
         for (String label : List.of("refresh_token", "client_secret", "refreshToken", "client-secret",
-                "session_token", "db_password", "private_key", "authorization", "cookie", "credentials")) {
+                "session_token", "db_password", "private_key", "authorization", "cookie", "credentials",
+                "API key", "private key", "api   key")) {
             var fixture = new QuotaFixture();
             var generator = mock(ConversationAssistant.Generator.class);
             var request = new ConversationTurns.Submit("credential", 2, "main", "pipeline-assist", 1,
@@ -810,7 +811,8 @@ class ConversationContractTest {
         for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
                 "https://user:private:other@host", "redis://:private@host/0",
                 "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
-                "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private")) {
+                "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private",
+                "API key = private", "Private key: private")) {
             for (int i = 1; i < value.length(); i++) {
                 var boundary = new ConversationWorker.TextBoundary();
                 int split = i;
@@ -826,6 +828,55 @@ class ConversationContractTest {
         assertThat(safe.accept("Select the cust", false)).isEqualTo("Select the ");
         assertThat(safe.accept("omer name and phone.", false)).isEqualTo("customer name and ");
         assertThat(safe.accept("", true)).isEqualTo("phone.");
+    }
+
+    @Test void longClarificationTextDoesNotBlockAnAuthorizedAnswerFromHistory() {
+        var db = mock(Read.class);
+        var asked = new Question("One record per order", "digest", null, "1", Path.empty(), 1, null, List.of(), null, null);
+        var run = new Run(new Basis("1",""), "completed", 3, Set.of("source"), "input_required", null, 25000);
+        when(db.turn("c", "ask")).thenReturn(Optional.of(new Turn("ask", 1, "key", access.encode(asked))));
+        when(db.attempt("c", "ask", "1")).thenReturn(Optional.of(new Attempt("ask", "1", 0, access.encode(run))));
+        var choice = new Reference("source", "orders");
+        var feedback = Map.of("state", "needs-input", "reason", "ambiguous-table", "choices", List.of(choice));
+        when(db.parts("c", "ask", "1", 0, 3, 2049)).thenReturn(List.of(
+                new Part("ask", "1", 1, access.encode(Map.of("type", "text-delta", "delta", "word ".repeat(5000)))),
+                new Part("ask", "1", 2, access.encode(Map.of("type", "data-status", "data", feedback))),
+                new Part("ask", "1", 3, access.encode(Map.of("type", "finish")))));
+        var dependencies = new java.util.HashSet<String>();
+        var reply = ConversationClarification.read(access, db, "c", "ask", Set.of("source")::containsAll, dependencies);
+        assertThat(reply.scope(List.of(choice))).containsExactly(choice);
+        assertThat(reply.context()).containsEntry("text", asked.text()).containsEntry("reason", "ambiguous-table");
+        assertThat(reply.context()).doesNotContainKey("assistantQuestion");
+        assertThat(dependencies).containsExactly("source");
+    }
+
+    @Test void historyBoundsReadsAcrossFailedTurnsAndKeepsRecentCompletePairs() {
+        var db = mock(Read.class);
+        var worker = new ConversationWorker(access, new ConversationTurns.Accepted("c", "next", "1", "accepted", 1));
+        var runs = new java.util.HashMap<Ref,Attempt>();
+        var turns = new java.util.ArrayList<Turn>();
+        for (int n = 512; n > 0; n--) {
+            String id = "t" + n;
+            var q = new Question("Question " + n, "digest", n == 1 ? null : "t" + (n-1), "1", Path.empty(), n,
+                    null, List.of(), null, null);
+            turns.add(new Turn(id, n, "k" + n, access.encode(q)));
+            var run = new Run(new Basis("1",""), n == 512 ? "completed" : "failed", 2, Set.of(), "answer", null, 30);
+            runs.put(new Ref("c", id, "1"), new Attempt(id, "1", 0, access.encode(run)));
+        }
+        when(db.turns(eq("c"), anyLong(), anyInt())).thenAnswer(call -> {
+            long before = call.getArgument(1);
+            int count = call.getArgument(2);
+            return turns.stream().filter(t -> t.seq() < before).limit(count).toList();
+        });
+        when(db.attempts(anyList())).thenReturn(runs);
+        when(db.initialParts(anyList(), anyInt())).thenReturn(Map.of(new Ref("c", "t512", "1"), List.of(
+                new Part("t512", "1", 1, access.encode(Map.of("type", "text-delta", "delta", "latest"))),
+                new Part("t512", "1", 2, access.encode(Map.of("type", "finish"))))));
+        var next = new Question("next", "digest", "t512", "1", Path.empty(), 513, null, List.of(), null, null);
+        assertThat(worker.history(db, next, 513, access.visibility())).containsExactly(List.of(
+                Map.of("role", "user", "content", "Question 512"), Map.of("role", "assistant", "content", "latest")));
+        verify(db, atMost(4)).turns(eq("c"), anyLong(), anyInt());
+        verify(db, atMost(4)).attempts(anyList());
     }
 
     @Test void historyWalksPastTheFirstPageWithoutIncludingFailedOrLocalTurns() {

@@ -112,7 +112,8 @@ public final class ConversationWorker {
         var requirements = new ConversationHistory(a).requirements(db, id, head.path(), visible, dependencies::addAll);
         Map<String,Object> candidate = Map.of();
         var proposal = head.path().proposal();
-        if ("pending".equals(a.status(db, id, head))) {
+        String status = a.status(db, id, head);
+        if ("pending".equals(status)) {
             if (!visible.test(proposal.dependencies())) throw changed();
             dependencies.addAll(proposal.dependencies());
             candidate = ConversationReview.candidate(a, db, id, proposal);
@@ -124,7 +125,11 @@ public final class ConversationWorker {
             request = head.path().clarification();
             scope = head.path().answer();
         }
-        if (scope.isEmpty() && request == null && !candidate.isEmpty()) scope = proposal.selections();
+        // A changed requirement invalidates the candidate. The branch's table choices are
+        // independent inputs, subject to fresh discovery and visibility checks.
+        if (scope.isEmpty() && request == null && ("pending".equals(status) || "stale".equals(status))) {
+            scope = proposal.selections();
+        }
         if (request != null) {
             var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
             clarification = prior.context();
@@ -248,8 +253,9 @@ public final class ConversationWorker {
         Object changes = ConversationCodec.object(data.get("diff")).get("changes");
         if (!(changes instanceof List<?> entries) || entries.isEmpty()) return null;
         var paths = entries.stream().map(ConversationCodec::object).map(m -> m.get("path")).toList();
-        String key = paths.contains("wizard.related") ? "relationships" :
-                paths.contains("wizard.transforms") ? "fields" : "model";
+        String key = "model";
+        if (paths.contains("wizard.related")) key = "relationships";
+        else if (paths.contains("wizard.transforms")) key = "fields";
         try {
             return java.util.ResourceBundle.getBundle("BuilderTitles", a.locale(),
                     java.util.ResourceBundle.Control.getNoFallbackControl(java.util.ResourceBundle.Control.FORMAT_PROPERTIES))

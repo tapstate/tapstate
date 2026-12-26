@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static io.tapstate.control.restapi.AssistantWizardJson.*;
@@ -180,7 +181,7 @@ final class AssistantModelEvidence {
     // The relation and both sides of its binding must already belong to the saved Wizard.
     private static boolean authoredBinding(PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate,
                                              PipelineDraft.Related input) {
-        if (saved == null || saved.root() == null || !saved.related().contains(input)) return false;
+        if (saved == null || saved.root() == null || !savedBinding(saved, input)) return false;
         if (input.parentId().equals(candidate.root().id())) {
             // Preprocessing can change without rebinding a table. Key and join provenance are
             // checked separately against the processed rows, including each fallback join.
@@ -190,7 +191,16 @@ final class AssistantModelEvidence {
                     && prior.table().equals(next.table()) && prior.key().equals(next.key());
         }
         return candidate.related().stream().anyMatch(parent -> parent.id().equals(input.parentId())
-                && saved.related().contains(parent));
+                && savedBinding(saved, parent));
+    }
+
+    private static boolean savedBinding(PipelineDraft.Wizard saved, PipelineDraft.Related input) {
+        // Preprocessing is evaluated against field provenance, independently of the authored binding.
+        return saved.related().stream().anyMatch(prior -> prior.id().equals(input.id())
+                && prior.parentId().equals(input.parentId())
+                && Objects.equals(prior.sourceId(), input.sourceId())
+                && Objects.equals(prior.table(), input.table())
+                && prior.relation().equals(input.relation()));
     }
 
     /** Evidence is optional. Never infer a field removal from a sample, a summary or a dynamic expression. */

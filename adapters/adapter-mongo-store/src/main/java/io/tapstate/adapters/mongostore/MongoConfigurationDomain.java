@@ -413,27 +413,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var schema = StoreIo.call(() -> SystemCollections.SCHEMA_MIGRATIONS.on(budget.database(database))
                 .find(new Document("_id", "config")).first());
         var skipped = java.util.EnumSet.noneOf(SystemCollections.class);
-        if (schema != null) {
-            if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
-                required.add(SystemCollections.SRS_REPLICA_SETTINGS);
-            }
-            var installed = MongoFirstClearingStopSchema.componentVersion(schema);
-            if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
-                    || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
-                required.add(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS);
-            if (schema.get("validation") instanceof Document marker && "READY".equals(marker.getString("phase"))) {
-                required.addAll(MongoValidationSchema.CONFIG);
-                if (MongoValidationSuccessHandoffPreparation.ready(marker))
-                    required.add(SystemCollections.VALIDATION_SUCCESS_HANDOFFS);
-            } else skipped.addAll(MongoValidationSchema.CONFIG);
-            if (schema.get(MongoAlertStorageSchema.FIELD) instanceof Document marker
-                    && Integer.valueOf(MongoAlertStorageSchema.VERSION).equals(marker.get("installedVersion")))
-                required.addAll(MongoAlertStorageSchema.COLLECTIONS);
-            else skipped.addAll(MongoAlertStorageSchema.COLLECTIONS);
-            if (MongoAiConversationSchema.ready(schema, clusterId, configurationKey.current().activeKeyId()))
-                required.addAll(MongoAiConversationSchema.TABLES);
-            else skipped.addAll(MongoAiConversationSchema.TABLES);
-        }
+        if (schema != null) selectActivatedCollections(schema, required, skipped);
         var selected = java.util.Arrays.stream(SystemCollections.values())
                 .filter(table -> table.database() == SystemCollections.Database.CONFIG && !skipped.contains(table))
                 .toList();
@@ -444,6 +424,34 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         observationCollectionsInspected = result.stream().noneMatch(difference -> MongoPipelineObservationConfig.COLLECTIONS.stream()
                 .anyMatch(table -> table.collectionName().equals(difference.collection())));
         return result;
+    }
+
+    private void selectActivatedCollections(Document schema, java.util.Set<SystemCollections> required,
+            java.util.Set<SystemCollections> skipped) {
+        if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
+            required.add(SystemCollections.SRS_REPLICA_SETTINGS);
+        }
+        var installed = MongoFirstClearingStopSchema.componentVersion(schema);
+        if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
+                || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
+            required.add(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS);
+        selectValidationCollections(schema, required, skipped);
+        if (schema.get(MongoAlertStorageSchema.FIELD) instanceof Document marker
+                && Integer.valueOf(MongoAlertStorageSchema.VERSION).equals(marker.get("installedVersion")))
+            required.addAll(MongoAlertStorageSchema.COLLECTIONS);
+        else skipped.addAll(MongoAlertStorageSchema.COLLECTIONS);
+        if (MongoAiConversationSchema.ready(schema, clusterId, configurationKey.current().activeKeyId()))
+            required.addAll(MongoAiConversationSchema.TABLES);
+        else skipped.addAll(MongoAiConversationSchema.TABLES);
+    }
+
+    private static void selectValidationCollections(Document schema, java.util.Set<SystemCollections> required,
+            java.util.Set<SystemCollections> skipped) {
+        if (schema.get("validation") instanceof Document marker && "READY".equals(marker.getString("phase"))) {
+            required.addAll(MongoValidationSchema.CONFIG);
+            if (MongoValidationSuccessHandoffPreparation.ready(marker))
+                required.add(SystemCollections.VALIDATION_SUCCESS_HANDOFFS);
+        } else skipped.addAll(MongoValidationSchema.CONFIG);
     }
 
     /** Feature schema validation is load-only and does not change the global CONFIG version. */

@@ -12,6 +12,8 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 
 /** Selects and assembles the bounded, authorized history for one provider call. */
 final class ConversationHistoryContext {
+    // Ineligible attempts cost reads even when they contribute no text to the provider request.
+    private static final int MAX_HISTORY_PAGES = 4;
     private final ConversationAccess access;
     private final String conversationId;
     private final Set<String> sources;
@@ -36,7 +38,7 @@ final class ConversationHistoryContext {
     }
 
     List<List<Map<String,String>>> load(Read db) {
-        while (tip != null) {
+        for (int page = 0; tip != null && page < MAX_HISTORY_PAGES; page++) {
             var batch = ConversationHistory.branch(access, db, conversationId, tip, sequence, 64);
             if (batch.isEmpty()) throw changed();
             var runs = access.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());

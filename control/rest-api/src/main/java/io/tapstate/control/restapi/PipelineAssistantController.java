@@ -1,5 +1,7 @@
 package io.tapstate.control.restapi;
 
+import static io.tapstate.control.restapi.AssistantSchemaContext.*;
+
 import io.tapstate.control.core.AiProviderService;
 import io.tapstate.control.core.AiProviderClient;
 
@@ -66,30 +68,17 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     private static final String FIELDS = "fields";
     private static final String WIZARD = "wizard";
     private static final String NODE_ID = "nodeId";
-    private static final String SOURCE_ID = "sourceId";
     private static final String ERROR_TEXT = "errorText";
-    private static final String SOURCES = "sources";
-    private static final String AVAILABLE_SOURCES = "availableSources";
-    private static final String SCOPE_SELECTION_REQUIRED = "scopeSelectionRequired";
-    private static final String SCHEMA_UNAVAILABLE = "schemaUnavailable";
     private static final String REASON = "reason";
     private static final String REASON_ID = "reasonId";
     private static final String MESSAGE = "message";
     private static final String SOLUTION = "solution";
-    private static final String TABLES = "tables";
     private static final String TABLE = "table";
     private static final String RELATED = "related";
     private static final String UNION = "union";
-    private static final String PROPOSAL_ENABLED = "proposalEnabled";
     private static final int MAX_AUTO_SOURCES = 3;
-    private static final int MAX_AUTO_TABLES = 40;
-    private static final int MAX_AVAILABLE_SOURCES = 30;
-    private static final int MAX_AVAILABLE_TABLES = 20;
-    private static final int MAX_CONTEXT_LENGTH = 120000;
     private static final int MAX_WORKING_WIZARD_BYTES = 32 * 1024;
     private static final int MAX_LAST_VALIDATION_DIAGNOSTICS = 8;
-    private static final String WORKING_WIZARD = "workingWizard";
-    private static final String LAST_VALIDATION_DIAGNOSTICS = "lastValidationDiagnostics";
     private static final String REDACTED_PROBE = "\u0000tapstate-redacted\u0000";
     private static final Semaphore CAPACITY = new Semaphore(4);
     private final ObjectProvider<PipelineDraftService> drafts;
@@ -210,7 +199,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             }
         }
         if (!refs.isEmpty()) {
-            result.put("references", refs.stream().map(r -> Map.of("sourceId", r.sourceId(), "table", r.table())).toList());
+            result.put("references", refs.stream().map(r -> Map.of(SOURCE_ID, r.sourceId(), TABLE, r.table())).toList());
         }
         // These values are loaded and authorized by the conversation service, never from a browser.
         if (!effectiveRequirements.isEmpty()) result.put("effectiveRequirements", List.copyOf(effectiveRequirements));
@@ -224,9 +213,12 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         // Discovery may omit an input that is still present in the saved Wizard sent to the model.
         Set<String> ids = new LinkedHashSet<>(selectedInputScope(base).sourceIds());
         ids.addAll(sourceTables(context).keySet());
-        for (var entry : AssistantWizardJson.list(context.get(AVAILABLE_SOURCES))) {
-            String id = AssistantWizardJson.text(AssistantWizardJson.object(entry).get(SOURCE_ID));
-            if (!id.isBlank()) ids.add(id);
+        // A selection request exposes only its reason and origin, not the optional discovery catalog.
+        if (!Boolean.TRUE.equals(context.get(SCOPE_SELECTION_REQUIRED))) {
+            for (var entry : AssistantWizardJson.list(context.get(AVAILABLE_SOURCES))) {
+                String id = AssistantWizardJson.text(AssistantWizardJson.object(entry).get(SOURCE_ID));
+                if (!id.isBlank()) ids.add(id);
+            }
         }
         Map<String, Object> currentWizard = AssistantWizardJson.object(context.get("currentWizard"));
         String target = AssistantWizardJson.text(currentWizard.get("destinationSourceId"));
@@ -505,38 +497,19 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     private Map<String, Object> context(PipelineDraft base, Map<String, Object> focus,
             Object rawWorkingWizard, Object rawLastValidationDiagnostics,
             Predicate<Map<String, Object>> fitsRequest, boolean preserveMandatory, List<Reference> refs) {
-        Map<String, Object> currentWizard = AssistantWizardJson.view(wizard(base));
-        List<Map<String, Object>> lastValidationDiagnostics = sanitizeLastValidationDiagnostics(rawLastValidationDiagnostics);
+        var currentWizard = AssistantWizardJson.view(wizard(base));
+        var diagnostics = sanitizeLastValidationDiagnostics(rawLastValidationDiagnostics);
         SelectedInputScope selection = selectedInputScope(base, refs);
-        boolean inputSelectionPending = !selection.rootTableSelected() && refs.isEmpty();
+        boolean pending = !selection.rootTableSelected() && refs.isEmpty();
+        var context = new AssistantSchemaContext(currentWizard, pending, diagnostics, focus, fitsRequest);
         Set<String> sourceIds = inputSources(selection);
-        if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES) {
-            Map<String, Object> scoped = new LinkedHashMap<>();
-            requireSourceSelection(scoped, sourceIds);
-            Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    Map.of(), lastValidationDiagnostics, focus);
-            if (!fitsContext(result, fitsRequest)) {
-                return omitOversizedSchema(scoped, List.of(), currentWizard, inputSelectionPending,
-                        lastValidationDiagnostics, focus, fitsRequest);
-            }
-            return result;
-        }
+        if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES)
+            return context.chooseSources(sourceIds);
         if (preserveMandatory) requireTableBudget(selection);
         List<SourceSchemaInventory> discovered = discoverSchemas(sourceIds);
         long tableCount = discovered.stream().mapToLong(source -> source.schema().tables().size()).sum();
-        long selectedTableCount = countSelectedTables(selection.tables());
-        if (selectedTableCount > MAX_AUTO_TABLES
-                || (inputSelectionPending && tableCount > MAX_AUTO_TABLES)) {
-            Map<String, Object> scoped = new LinkedHashMap<>();
-            requireSourceSelection(scoped, discovered);
-            Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    Map.of(), lastValidationDiagnostics, focus);
-            if (!fitsContext(result, fitsRequest)) {
-                return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
-                        lastValidationDiagnostics, focus, fitsRequest);
-            }
-            return result;
-        }
+        if (countSelectedTables(selection.tables()) > MAX_AUTO_TABLES || (pending && tableCount > MAX_AUTO_TABLES))
+            return context.chooseTables(discovered);
         boolean selectedOnly = !refs.isEmpty() || tableCount > MAX_AUTO_TABLES;
         ValidatedWorkingWizard workingWizard = discovered.isEmpty()
                 ? ValidatedWorkingWizard.EMPTY
@@ -548,52 +521,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             activeTables = selection.tables();
             workingWizard = ValidatedWorkingWizard.EMPTY;
         }
-        List<Map<String, Object>> inventory = sourceInventory(discovered, activeTables, selectedOnly);
-        Map<String, Object> scoped = new LinkedHashMap<>();
-        scoped.put(SOURCES, inventory);
-        scoped.put(PROPOSAL_ENABLED, !inventory.isEmpty());
-        Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                workingWizard.view(), lastValidationDiagnostics, focus);
-        if (fitsContext(result, fitsRequest)) return result;
-        if (!selectedOnly && !activeTables.isEmpty() && countSelectedTables(activeTables) <= MAX_AUTO_TABLES) {
-            inventory = sourceInventory(discovered, activeTables, true);
-            scoped.put(SOURCES, inventory);
-            scoped.put(PROPOSAL_ENABLED, !inventory.isEmpty());
-            result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    workingWizard.view(), lastValidationDiagnostics, focus);
-            if (fitsContext(result, fitsRequest)) return result;
-        }
-        // An unscoped catalog is optional. Ask for tables before treating its columns as required input.
-        if (preserveMandatory && inputSelectionPending && activeTables.isEmpty() && !inventory.isEmpty()) {
-            requireSourceSelection(scoped, discovered);
-            result = assembleContext(scoped, currentWizard, true, workingWizard.view(), lastValidationDiagnostics, focus);
-            if (fitsContext(result, fitsRequest)) return result;
-        }
-        if (preserveMandatory) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
-        return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
-                lastValidationDiagnostics, focus, fitsRequest);
-    }
-
-    private static long countSelectedTables(Map<String, Set<String>> tables) {
-        return tables.values().stream().mapToLong(Set::size).sum();
-    }
-
-    /** Stable schema/draft fields come first so prefix prompt caches survive volatile per-turn edits. */
-    private static Map<String, Object> assembleContext(Map<String, Object> scoped, Map<String, Object> currentWizard,
-            boolean inputSelectionPending, Map<String, Object> workingWizard,
-            List<Map<String, Object>> lastValidationDiagnostics, Map<String, Object> focus) {
-        Map<String, Object> ordered = new LinkedHashMap<>();
-        if (scoped.containsKey(AVAILABLE_SOURCES)) ordered.put(AVAILABLE_SOURCES, scoped.get(AVAILABLE_SOURCES));
-        if (scoped.containsKey(SOURCES)) ordered.put(SOURCES, scoped.get(SOURCES));
-        if (scoped.containsKey(PROPOSAL_ENABLED)) ordered.put(PROPOSAL_ENABLED, scoped.get(PROPOSAL_ENABLED));
-        if (scoped.containsKey(SCOPE_SELECTION_REQUIRED)) ordered.put(SCOPE_SELECTION_REQUIRED, scoped.get(SCOPE_SELECTION_REQUIRED));
-        if (scoped.containsKey(SCHEMA_UNAVAILABLE)) ordered.put(SCHEMA_UNAVAILABLE, scoped.get(SCHEMA_UNAVAILABLE));
-        ordered.put("currentWizard", currentWizard);
-        ordered.put("inputSelectionPending", inputSelectionPending);
-        if (!workingWizard.isEmpty()) ordered.put(WORKING_WIZARD, workingWizard);
-        if (!lastValidationDiagnostics.isEmpty()) ordered.put(LAST_VALIDATION_DIAGNOSTICS, lastValidationDiagnostics);
-        if (!focus.isEmpty()) ordered.put("focus", focus);
-        return ordered;
+        return context.withSchema(discovered, activeTables, selectedOnly, workingWizard.view(), preserveMandatory);
     }
 
     private record ValidatedWorkingWizard(Map<String, Object> view, Map<String, Set<String>> tables) {
@@ -715,8 +643,6 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return stripped;
     }
 
-    private record SourceSchemaInventory(String sourceId, String connector, SchemaReport schema) { }
-
     private record SelectedInputScope(Set<String> sourceIds, Map<String, Set<String>> tables,
             boolean rootTableSelected) { }
 
@@ -728,71 +654,11 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             if (schema == null || schema.tables().isEmpty()) continue;
             String connector = schema.connectorId().toLowerCase(java.util.Locale.ROOT);
             if (!connector.contains("postgres") && !connector.contains("mysql")) continue;
-            discovered.add(new SourceSchemaInventory(sourceId, schema.connectorId(), schema));
+            discovered.add(new SourceSchemaInventory(sourceId, schema));
         }
         return discovered;
     }
 
-    private static List<Map<String, Object>> sourceInventory(List<SourceSchemaInventory> discovered,
-            Map<String, Set<String>> selectedTables, boolean selectedOnly) {
-        List<Map<String, Object>> inventory = new ArrayList<>();
-        for (SourceSchemaInventory source : discovered) {
-            List<SchemaReport.Table> tables = source.schema().tables();
-            if (selectedOnly) {
-                Set<String> selected = selectedTables.getOrDefault(source.sourceId(), Set.of());
-                tables = tables.stream().filter(table -> selected.contains(table.name())).toList();
-            }
-            if (tables.isEmpty()) continue;
-            List<Map<String, Object>> tableInventory = tables.stream().map(table -> Map.<String, Object>of(
-                    "name", table.name(), "primaryKey", table.primaryKey(), "fields", table.fields().stream()
-                            .map(field -> Map.of("name", field.name(), "type", field.type() == null ? "unknown" : field.type())).toList())).toList();
-            inventory.add(Map.of(SOURCE_ID, source.sourceId(), "connector", source.connector(), TABLES, tableInventory));
-        }
-        return inventory;
-    }
-
-    private static void requireSourceSelection(Map<String, Object> context, Set<String> sourceIds) {
-        context.put(AVAILABLE_SOURCES, sourceIds.stream().limit(MAX_AVAILABLE_SOURCES)
-                .map(sourceId -> Map.of(SOURCE_ID, sourceId)).toList());
-        disableProposalForScopeSelection(context);
-    }
-
-    private static void requireSourceSelection(Map<String, Object> context, List<SourceSchemaInventory> discovered) {
-        context.put(AVAILABLE_SOURCES, discovered.stream().limit(MAX_AVAILABLE_SOURCES).map(source -> Map.of(
-                SOURCE_ID, source.sourceId(), "tableCount", source.schema().tables().size(),
-                TABLES, source.schema().tables().stream().limit(MAX_AVAILABLE_TABLES)
-                        .map(SchemaReport.Table::name).toList())).toList());
-        disableProposalForScopeSelection(context);
-    }
-
-    private static void disableProposalForScopeSelection(Map<String, Object> context) {
-        context.put(SOURCES, List.of());
-        context.put(PROPOSAL_ENABLED, false);
-        context.put(SCOPE_SELECTION_REQUIRED, true);
-    }
-
-    private static boolean fitsContext(Map<String, Object> context, Predicate<Map<String, Object>> fitsRequest) {
-        return JsonWriter.write(context).length() <= MAX_CONTEXT_LENGTH && fitsRequest.test(context);
-    }
-
-    private static Map<String, Object> omitOversizedSchema(Map<String, Object> scoped,
-            List<SourceSchemaInventory> discovered, Map<String, Object> currentWizard, boolean inputSelectionPending,
-            List<Map<String, Object>> lastValidationDiagnostics, Map<String, Object> focus,
-            Predicate<Map<String, Object>> fitsRequest) {
-        scoped.put(SOURCES, List.of());
-        scoped.put(PROPOSAL_ENABLED, false);
-        scoped.put(SCHEMA_UNAVAILABLE, "selected schema is too large to include");
-        if (!scoped.containsKey(AVAILABLE_SOURCES)) requireSourceSelection(scoped, discovered);
-        Map<String, Object> assembled = assembleContext(scoped, currentWizard, inputSelectionPending,
-                Map.of(), lastValidationDiagnostics, focus);
-        if (JsonWriter.write(assembled).length() > MAX_CONTEXT_LENGTH) {
-            throw malformed("pipeline context is too large for the assistant");
-        }
-        if (!fitsRequest.test(assembled)) {
-            throw AiProviderService.error(ControlError.AI_MANAGED_PROVIDER_INPUT_LIMIT);
-        }
-        return assembled;
-    }
     private void enforceScope(PipelineDraft base, Map<String, Object> candidate, Map<String, Object> scopeContext) {
         if (!Boolean.TRUE.equals(scopeContext.get(PROPOSAL_ENABLED))) {
             throw malformed("select an input Source and table before proposing a pipeline for a large schema");

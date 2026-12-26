@@ -84,35 +84,47 @@ final class MongoAiConversationSchema {
             var key = marker.getString("keyId");
             if (ready(original, cluster, key)) return;
             if (!operation.equals(marker.get("operationId"))) throw refused();
-            int cursor = marker.getInteger("cursor");
-            var next = new Document(marker);
-            if (cursor < TABLES.size()) {
-                var table = TABLES.get(cursor);
-                var existing = db.listCollectionNames().into(new java.util.HashSet<>());
-                if (!existing.contains(table.collectionName())) table.prepareCollectionOn(db);
-                var handle = table.on(db);
-                if (handle.find().limit(1).first() != null) throw refused();
-                for (var index : table.indexes()) IndexEnsure.createIfAbsent(handle, index);
-                verify(db, List.of(table));
-                next.put("cursor", cursor + 1);
-            } else {
-                verify(db);
-                next.put("phase", READY);
-            }
-            var budget = new MongoReadBudget(Duration.ofSeconds(10));
-            budget.transaction(connection.client(), session -> {
-                var id = new Document("_id", "cluster");
-                var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(db).find(session, id).first();
-                var keys = SystemCollections.CLUSTER_KEYS.on(db).find(session, id).first();
-                if (identity == null || !cluster.equals(identity.get("clusterId"))
-                        || keys == null || !cluster.equals(keys.get("clusterId")) || !key.equals(keys.get("keyId")))
-                    throw refused();
-                ConfigurationVersion.requireWritable(session, SystemCollections.CONFIGURATION_VERSION.on(db), connection.client());
-                if (schemas.updateOne(session, original, new Document("$set", new Document(FIELD, next)))
-                        .getMatchedCount() != 1) throw refused();
-                return true;
-            });
+            var next = prepareNextMarker(db, marker);
+            persistProgress(connection, cluster, key, original, next);
         }
+    }
+
+    private static Document prepareNextMarker(MongoDatabase db, Document marker) {
+        int cursor = marker.getInteger("cursor");
+        var next = new Document(marker);
+        if (cursor < TABLES.size()) {
+            var table = TABLES.get(cursor);
+            var existing = db.listCollectionNames().into(new java.util.HashSet<>());
+            if (!existing.contains(table.collectionName())) table.prepareCollectionOn(db);
+            var handle = table.on(db);
+            if (handle.find().limit(1).first() != null) throw refused();
+            for (var index : table.indexes()) IndexEnsure.createIfAbsent(handle, index);
+            verify(db, List.of(table));
+            next.put("cursor", cursor + 1);
+        } else {
+            verify(db);
+            next.put("phase", READY);
+        }
+        return next;
+    }
+
+    private static void persistProgress(MongoConnection connection, String cluster, String key,
+            Document original, Document next) {
+        var db = connection.database();
+        var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(db);
+        var budget = new MongoReadBudget(Duration.ofSeconds(10));
+        budget.transaction(connection.client(), session -> {
+            var id = new Document("_id", "cluster");
+            var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(db).find(session, id).first();
+            var keys = SystemCollections.CLUSTER_KEYS.on(db).find(session, id).first();
+            if (identity == null || !cluster.equals(identity.get("clusterId"))
+                    || keys == null || !cluster.equals(keys.get("clusterId")) || !key.equals(keys.get("keyId")))
+                throw refused();
+            ConfigurationVersion.requireWritable(session, SystemCollections.CONFIGURATION_VERSION.on(db), connection.client());
+            if (schemas.updateOne(session, original, new Document("$set", new Document(FIELD, next)))
+                    .getMatchedCount() != 1) throw refused();
+            return true;
+        });
     }
 
     static TapstateException refused() {

@@ -94,34 +94,12 @@ final class MigrateCommand {
                     || argument.startsWith(PREPARE_VALIDATION_ALERTS + "=")).toList();
             boolean validationStatus = given.contains(VALIDATION_ALERTS_STATUS);
             if (validationStatus || !validationPreparation.isEmpty()) {
-                if (given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST)
-                        || !maintenance.isEmpty()
-                        || validationPreparation.size() > 1 || validationStatus && !validationPreparation.isEmpty()) {
-                    throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, Map.of(), null);
-                }
-                UUID operation = validationStatus ? null : validationOperation(validationPreparation.getFirst());
-                var status = validationAlerts(properties, cloud, context.getEnvironment(), operation);
-                out.println("Validation alerts: " + (status.ready() ? "READY" : status.operationId() == null ? "NOT PREPARED" : "PREPARING"));
-                if (status.operationId() != null) out.println("Operation: " + status.operationId());
+                UUID operation = selectValidationOperation(given, maintenance, validationPreparation);
+                printValidationStatus(out, validationAlerts(properties, cloud, context.getEnvironment(), operation));
             } else if (!maintenance.isEmpty()) {
-                if (given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST) || maintenance.size() != 1) {
-                    throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, java.util.Map.of(), null);
-                }
-                var mode = switch (maintenance.getFirst()) {
-                    case ENABLE_FIRST_CLEAR -> Maintenance.FIRST_CLEAR;
-                    case ENABLE_STOP_COMPLETION -> Maintenance.STOP_COMPLETION;
-                    case ENABLE_CONVERSATIONS -> Maintenance.CONVERSATIONS;
-                    case ENABLE_START_ADMISSION -> Maintenance.START_ADMISSION;
-                    default -> Maintenance.COMPONENT_IDENTITY;
-                };
+                var mode = selectMaintenance(given, maintenance);
                 boolean recorded = prepareConfiguration(properties, cloud, context.getEnvironment(), mode);
-                out.println(switch (mode) {
-                    case FIRST_CLEAR -> recorded ? "First clearing Stop enabled." : "First clearing Stop is already enabled.";
-                    case STOP_COMPLETION -> recorded ? "Durable Stop completion enabled." : "Durable Stop completion is already enabled.";
-                    case CONVERSATIONS -> recorded ? "Builder conversations enabled." : "Builder conversations already enabled.";
-                    case START_ADMISSION -> recorded ? "Start admission enabled." : "Start admission is already enabled.";
-                    case COMPONENT_IDENTITY -> recorded ? "CONFIG component identity recorded." : "CONFIG component identity requires no update.";
-                });
+                out.println(maintenanceResult(mode, recorded));
             } else {
                 report(args, properties, cloud, context.getEnvironment(), out);
             }
@@ -134,6 +112,50 @@ final class MigrateCommand {
             }
             return e.code().severity() == Severity.ERROR ? EXIT_CODED_DIAGNOSTIC : 0;
         }
+    }
+
+    private static boolean inspectionRequested(List<String> given) {
+        return given.contains(STATUS) || given.contains(DRY_RUN) || given.contains(LIST);
+    }
+
+    private static UUID selectValidationOperation(List<String> given, List<String> maintenance,
+            List<String> preparation) {
+        boolean status = given.contains(VALIDATION_ALERTS_STATUS);
+        if (inspectionRequested(given) || !maintenance.isEmpty()
+                || preparation.size() > 1 || status && !preparation.isEmpty()) {
+            throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, Map.of(), null);
+        }
+        return status ? null : validationOperation(preparation.getFirst());
+    }
+
+    private static Maintenance selectMaintenance(List<String> given, List<String> maintenance) {
+        if (inspectionRequested(given) || maintenance.size() != 1) {
+            throw new TapstateException(BootError.MIGRATION_MODE_CONFLICT, Map.of(), null);
+        }
+        return switch (maintenance.getFirst()) {
+            case ENABLE_FIRST_CLEAR -> Maintenance.FIRST_CLEAR;
+            case ENABLE_STOP_COMPLETION -> Maintenance.STOP_COMPLETION;
+            case ENABLE_CONVERSATIONS -> Maintenance.CONVERSATIONS;
+            case ENABLE_START_ADMISSION -> Maintenance.START_ADMISSION;
+            default -> Maintenance.COMPONENT_IDENTITY;
+        };
+    }
+
+    private static String maintenanceResult(Maintenance mode, boolean recorded) {
+        return switch (mode) {
+            case FIRST_CLEAR -> recorded ? "First clearing Stop enabled." : "First clearing Stop is already enabled.";
+            case STOP_COMPLETION -> recorded ? "Durable Stop completion enabled." : "Durable Stop completion is already enabled.";
+            case CONVERSATIONS -> recorded ? "Builder conversations enabled." : "Builder conversations already enabled.";
+            case START_ADMISSION -> recorded ? "Start admission enabled." : "Start admission is already enabled.";
+            case COMPONENT_IDENTITY -> recorded ? "CONFIG component identity recorded." : "CONFIG component identity requires no update.";
+        };
+    }
+
+    private static void printValidationStatus(PrintStream out,
+            MongoConfigurationDomain.ValidationSuccessHandoffStatus status) {
+        String phase = status.operationId() == null ? "NOT PREPARED" : "PREPARING";
+        out.println("Validation alerts: " + (status.ready() ? "READY" : phase));
+        if (status.operationId() != null) out.println("Operation: " + status.operationId());
     }
 
     private static UUID validationOperation(String flag) {

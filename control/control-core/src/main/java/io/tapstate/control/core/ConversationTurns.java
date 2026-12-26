@@ -78,30 +78,33 @@ public final class ConversationTurns {
             }
             access.assistant().checkReferences(access.current(input.draftETag()), input.references());
         }
-        return access.writeVisible((db, visible) -> {
-            Header h = access.header(db, id);
-            if (!visible.test(referenced)) throw missing();
-            // Another request may have committed while the schema was being checked.
-            var replay = replay(db, id, clientKey, digest, message.isEmpty());
-            if (replay != null) return replay;
-            version(h, input.expectedVersion());
-            Head head = access.head(h);
-            if (!visible.test(head.dependencies())) throw missing();
-            idle(head);
-            if (!head.path().branch().equals(input.branchId()) || db.draft().revision() != input.revision()
-                    || !DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
-            String turn = uuid();
-            var parent = parent(db, id, input, head);
-            var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
-            String replyTo = checkReply(db, id, input, parent, message, visible);
-            long seq = head.lastSeq() + 1;
-            var decision = input.decision();
-            if (decision != null) path = apply(db, id, path, parent, decision, seq, visible);
-            var q = new Question(message, digest, parent.tip(), "1", path, h.version() + 1,
-                    decision == null ? null : decision.type(), input.references(),
-                    input.editedTurnId() == null ? null : "previous." + head.path().tip(), replyTo);
-            return storeQuestion(db, h, head, turn, input, q, referenced);
-        });
+        return access.writeVisible((db, visible) -> admit(db, visible, id, input, message, digest, referenced));
+    }
+
+    private Admission admit(Write db, Predicate<Set<String>> visible, String id, Submit input,
+                            String message, String digest, Set<String> referenced) {
+        Header h = access.header(db, id);
+        if (!visible.test(referenced)) throw missing();
+        // Another request may have committed while the schema was being checked.
+        var replay = replay(db, id, input.clientTurnId(), digest, message.isEmpty());
+        if (replay != null) return replay;
+        version(h, input.expectedVersion());
+        Head head = access.head(h);
+        if (!visible.test(head.dependencies())) throw missing();
+        idle(head);
+        if (!head.path().branch().equals(input.branchId()) || db.draft().revision() != input.revision()
+                || !DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
+        String turn = uuid();
+        var parent = parent(db, id, input, head);
+        var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
+        String replyTo = checkReply(db, id, input, parent, message, visible);
+        long seq = head.lastSeq() + 1;
+        var decision = input.decision();
+        if (decision != null) path = apply(db, id, path, parent, decision, seq, visible);
+        var q = new Question(message, digest, parent.tip(), "1", path, h.version() + 1,
+                decision == null ? null : decision.type(), input.references(),
+                input.editedTurnId() == null ? null : "previous." + head.path().tip(), replyTo);
+        return storeQuestion(db, h, head, turn, input, q, referenced);
     }
 
     private String checkReply(Read db, String id, Submit input, Path parent, String message,
@@ -204,12 +207,8 @@ public final class ConversationTurns {
         String digest = access.digest(List.of(turn, retry, input));
         return access.writeVisible((db, visible) -> {
             Header h = access.header(db, id);
-            var previous = db.receipt(id, key);
-            if (previous.isPresent()) {
-                var receipt = previous.get();
-                if (!digest.equals(access.fields(receipt).get("digest"))) throw conflict();
-                return new Admission(access.json().readValue(receipt, Receipt.class).result(), false);
-            }
+            var replay = replayAction(db, id, key, digest);
+            if (replay != null) return replay;
             Head head = access.head(h);
             var gen = head.generation();
             if (!turn.equals(gen.turnId()) || !key(input.expectedAttempt()).equals(gen.attemptId())) throw changed();
@@ -242,16 +241,27 @@ public final class ConversationTurns {
             var result = new Accepted(id, turn, attempt, state, h.version());
             // An already terminal attempt is its own stable observation. Fresh stop keys must not
             // manufacture unbounded action records for a transition that never happened.
-            if (retry || gen.active()) {
-                String receipt = access.encode(new Receipt(digest, result));
-                db.recordReceipt(id, key, receipt);
-                var recorded = access.head(h);
-                db.update(new Header(h.id(), h.createKey(), h.version(), h.activity(), access.encode(
-                        recorded.progress(recorded.lastSeq(), recorded.path(), recorded.generation(),
-                                recorded.dependencies(), recorded.bytes() + bytes(receipt)))), h.version());
-            }
+            recordAction(db, h, key, digest, result, retry || gen.active());
             return new Admission(result, retry);
         });
+    }
+
+    private Admission replayAction(Read db, String id, String key, String digest) {
+        var previous = db.receipt(id, key);
+        if (previous.isEmpty()) return null;
+        var receipt = previous.get();
+        if (!digest.equals(access.fields(receipt).get("digest"))) throw conflict();
+        return new Admission(access.json().readValue(receipt, Receipt.class).result(), false);
+    }
+
+    private void recordAction(Write db, Header h, String key, String digest, Accepted result, boolean transitioned) {
+        if (!transitioned) return;
+        String receipt = access.encode(new Receipt(digest, result));
+        db.recordReceipt(h.id(), key, receipt);
+        var recorded = access.head(h);
+        db.update(new Header(h.id(), h.createKey(), h.version(), h.activity(), access.encode(
+                recorded.progress(recorded.lastSeq(), recorded.path(), recorded.generation(),
+                        recorded.dependencies(), recorded.bytes() + bytes(receipt)))), h.version());
     }
 
     static long bytes(String encoded) { return encoded.getBytes(StandardCharsets.UTF_8).length; }
