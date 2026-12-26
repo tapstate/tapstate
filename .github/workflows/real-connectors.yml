@@ -159,7 +159,10 @@ jobs:
           path: .connector-branch-tools
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /.github/scripts/connector-branch.py
+          sparse-checkout: |
+            /.github/scripts/connector-branch.py
+            /.github/scripts/nightly-maven-releases.py
+            /.github/scripts/maven_repository_sources.py
       - name: Select connector branch for the tested engine
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         id: connector-branch
@@ -223,6 +226,12 @@ jobs:
         env:
           MAVEN_ARGS: -nsu -Dmaven.repo.local=${{ runner.temp }}/connector-m2
         run: |
+          tools=.github/scripts
+          if [[ -d .connector-branch-tools ]]; then
+            tools=.connector-branch-tools/$tools
+          fi
+          python3 -B "$tools/nightly-maven-releases.py" prepare-oracle-protoc \
+            "$RUNNER_TEMP/connector-enterprise-source/connectors/oracle-connector/pom.xml" "$RUNNER_TEMP/connector-m2"
           scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" "$RUNNER_TEMP/connectors"
           .github/scripts/connector-cache.sh seal --checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source" --manifest "$RUNNER_TEMP/connector-inputs.json" --repo-local "$RUNNER_TEMP/connector-m2" --jars "$RUNNER_TEMP/connectors"
       - name: Verify exact connector jar evidence

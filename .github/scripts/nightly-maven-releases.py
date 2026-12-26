@@ -5,7 +5,10 @@ from hashlib import sha256
 from http.client import IncompleteRead
 from pathlib import Path
 import json
+import platform
 import re
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
@@ -136,9 +139,90 @@ def copy_release(source, target, relative, key):
         print(f'{relative.name}>{key}=', file=marker)
 
 
+# The Oracle reactor resolves this compiler through a plugin that reports only "missing"
+# after failed transfers. Pin the immutable tool and its POM from the existing Central
+# mirror, and keep the executable in this job's Maven repository.
+ORACLE_PROTOC_VERSION = '3.19.1'
+ORACLE_PROTOC = f'com.google.protobuf:protoc:exe:linux-x86_64:{ORACLE_PROTOC_VERSION}'
+ORACLE_PROTOC_FILES = {
+    f'protoc-{ORACLE_PROTOC_VERSION}.pom': '71a3da76c0c3b7bedb71c1e65f18f47193cc73ef1f27fc26b0a70715794019b7',
+    f'protoc-{ORACLE_PROTOC_VERSION}-linux-x86_64.exe': '0b1099f537d44ee862b0c3708f32f1d66cfd76e2e2c1437f0c57a98476c20605',
+}
+
+
+class ProtocPreparationError(ValueError):
+    pass
+
+
+def download_oracle_protoc(relative, destination):
+    timeout_message = f'{ORACLE_PROTOC}: Central mirror transfer timed out'
+    try:
+        result = subprocess.run(
+            ['curl', '--disable', '--silent', '--proto', '=https',
+             '--connect-timeout', '5', '--max-time', '10', '--retry', '1',
+             '--retry-delay', '1', '--retry-max-time', '12',
+             '--output', str(destination), '--write-out', '%{http_code}', URL + relative.as_posix()],
+            capture_output=True, text=True, timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        raise ProtocPreparationError(timeout_message) from None
+    if result.returncode == 28:  # curl's operation timeout
+        raise ProtocPreparationError(timeout_message)
+    status = result.stdout if re.fullmatch(r'[0-9]{3}', result.stdout) else 'unavailable'
+    if result.returncode or status != '200':
+        raise ProtocPreparationError(f'{ORACLE_PROTOC}: Central mirror transfer failed for {relative.name} '
+                         f'(HTTP {status}, curl exit {result.returncode})')
+
+
+def prepare_oracle_protoc(pom, repository):
+    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+        return
+    if not pom.is_file():
+        return
+    ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+    project = ET.parse(pom).getroot()
+    declaration = project.find(
+        "./m:build/m:plugins/m:plugin[m:artifactId='protobuf-maven-plugin']"
+        "/m:configuration/m:protocArtifact", ns,
+    )
+    if (project.findtext('m:properties/m:protoc.version', namespaces=ns) != ORACLE_PROTOC_VERSION
+            or declaration is None
+            or (declaration.text or '').strip()
+            != 'com.google.protobuf:protoc:${protoc.version}:exe:${os.detected.classifier}'):
+        print('Oracle selects a different protoc coordinate; using normal Maven resolution.')
+        return
+
+    relative = Path('com/google/protobuf/protoc') / ORACLE_PROTOC_VERSION
+    target = repository / relative
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / '_remote.repositories'
+    origins = marker.read_text().splitlines() if marker.exists() else []
+    with tempfile.TemporaryDirectory(dir=target) as temporary:
+        staging = Path(temporary)
+        for name, expected in ORACLE_PROTOC_FILES.items():
+            file = target / name
+            source = file
+            if not file.exists():
+                source = staging / name
+                download_oracle_protoc(relative / name, source)
+            if fingerprint(source) != expected:
+                raise ProtocPreparationError(f'{ORACLE_PROTOC}: SHA-256 mismatch for {name}')
+        for name in ORACLE_PROTOC_FILES:
+            source = staging / name
+            if source.exists():
+                source.replace(target / name)
+            entry = f'{name}>central='
+            if entry not in origins:
+                origins.append(entry)
+        staged_marker = staging / marker.name
+        staged_marker.write_text('\n'.join(origins) + '\n')
+        staged_marker.replace(marker)
+    print(f'Prepared {ORACLE_PROTOC} from the verified Central mirror.')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['inventory', 'publish', 'seed', 'configure'])
+    parser.add_argument('mode', choices=['inventory', 'publish', 'seed', 'configure', 'prepare-oracle-protoc'])
     parser.add_argument('source', type=Path)
     parser.add_argument('target', type=Path)
     parser.add_argument('--previous', type=Path)
@@ -146,6 +230,14 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.mode == 'configure':
         configure(args.source, args.target)
+        raise SystemExit(0)
+    if args.mode == 'prepare-oracle-protoc':
+        try:
+            prepare_oracle_protoc(args.source, args.target)
+        except ProtocPreparationError as error:
+            raise SystemExit(str(error)) from None
+        except (OSError, ET.ParseError, ValueError) as error:
+            raise SystemExit(f'{ORACLE_PROTOC}: cannot read or stage compiler inputs ({type(error).__name__})') from None
         raise SystemExit(0)
     if args.mode == 'inventory':
         inventory(args.source, args.target)
