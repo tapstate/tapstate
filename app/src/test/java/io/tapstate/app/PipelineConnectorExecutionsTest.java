@@ -839,6 +839,40 @@ class PipelineConnectorExecutionsTest {
         verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
 
+    @Test
+    void addingRepeatedPreImageRequiresSupportFromTheRetainedConnector() {
+        var f = new Fixture();
+        var original = preImageSource(Map.of());
+        var old = shared(original, CHAIN, OLD_HASH);
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, ref(OLD_HASH), original.settings(), Map.of());
+        when(f.notes.origin(old.notes())).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, old.notes(), origin)).thenReturn(ref(OLD_HASH));
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(old),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        var edited = preImageSource(Map.of("preImage", true));
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(edited), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verify(f.bindings, never()).prepare(any(), any());
+    }
+
+    @Test
+    void stoppedInspectionUsesTheAttachedAuthoredChainWithoutRunBindings() {
+        var f = new Fixture();
+        var node = preImageSource(Map.of("preImage", true));
+        var chain = node.canonicalSharedChain();
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+        when(f.notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, preImageRef(), node.settings(), node.nodeConfig()));
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(preImageRef());
+        var pinned = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
+                Map.of(node.id(), chain), ACTIVE);
+        assertThat(pinned.source(node.id()).contentHash()).isEqualTo(NEW_HASH);
+        pinned.requireCurrent().run();
+    }
+
     private static ConnectorRef preImageRef() {
         return new ConnectorRef(List.of(), "unused", "2.0.11", null,
                 "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", NEW_HASH, false);

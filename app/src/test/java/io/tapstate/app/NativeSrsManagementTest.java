@@ -294,6 +294,49 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
     }
 
+    @Test
+    void unboundReplicaFollowsOnlyThisReadersCurrentMembership() {
+        var f = new Fixture();
+        var source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
+                SourceMode.CDC, List.of(TableRef.literal(TABLE)), f.source.srs(), null);
+        var ref = new SourceRef.Spec(SOURCE, true, Map.of("preImage", true), "history");
+        var step = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
+                new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
+        var pipeline = new PipelineResource("published", null, List.of(ref), List.of(step), null, null, null, null);
+        when(f.artifacts.get(SOURCE)).thenReturn(Optional.of(source));
+        when(f.artifacts.list()).thenReturn(List.of(source, pipeline));
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        when(f.port.scope(pipeline.id())).thenReturn(scope);
+        String chain = PipelineSourceConfig.authoredChain(ref, source);
+        String capture = SourceCaptureIdentity.sharedCapture(chain);
+        String base = PipelineSourceConfig.chain(ref, source);
+        var shared = SourceCaptureIdentity.sharedCapture(base);
+        var hash = SourceCaptureIdentity.physical(source.connector(), source.config());
+        var old = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
+                chain, capture, hash, java.util.UUID.randomUUID().toString());
+        var current = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
+                base, shared, hash, java.util.UUID.randomUUID().toString());
+        when(f.preparations.read(CACHE.businessScope(), capture)).thenReturn(Optional.of(old));
+        when(f.preparations.readForSource(CACHE.businessScope(), SOURCE, shared)).thenReturn(Optional.of(current));
+        var key = new SrsConsumerKey(chain, pipeline.id(), ref.binding());
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                pipeline.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var attached = new SrsConsumerMembership(new SrsConsumerContext(key, 2), 1, false, Set.of(TABLE), fence);
+        when(f.consumers.findMembership(key)).thenReturn(Optional.of(attached));
+        var replica = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
+        var control = mock(SrsReplicaControl.class);
+        when(control.phase()).thenReturn(SrsReplicaControl.Phase.READY);
+        when(f.controls.load(replica)).thenReturn(Optional.of(control));
+        assertThat(f.management.tableLogPreparation(SOURCE, capture, TABLE)).contains(old);
+        assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isPresent();
+        assertThat(f.management.dependents(SOURCE, capture, TABLE)).containsExactly(pipeline.id());
+        assertThat(f.management.dependents(SOURCE, shared, TABLE)).isEmpty();
+        when(f.port.scope(pipeline.id())).thenReturn(new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 3));
+        assertThat(f.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
+        assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isEmpty();
+        assertThat(f.management.dependents(SOURCE, shared, TABLE)).containsExactly(pipeline.id());
+    }
+
     private static SourceResource saved(String id, boolean enabled) {
         return new SourceResource(id, null, "mongodb", Map.of("database", "events"), SourceMode.CDC,
                 List.of(TableRef.literal(TABLE)), new Srs(null, "3d", null, null, enabled), null);
@@ -314,6 +357,7 @@ class NativeSrsManagementTest {
         final ConnectorBindingStore bindings = mock(ConnectorBindingStore.class);
         final WorkloadClaimStore claims = mock(WorkloadClaimStore.class);
         final ThreeLayerStorePort port = mock(ThreeLayerStorePort.class);
+        final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
         final NativeSrsManagement management;
 
         Fixture() {
@@ -342,7 +386,7 @@ class NativeSrsManagementTest {
             when(preparation.captureId()).thenReturn(capture);
             when(preparation.chainId()).thenReturn(CHAIN);
             when(preparations.readForSource(CACHE.businessScope(), SOURCE, capture)).thenReturn(Optional.of(preparation));
-            var stores = new SrsStores(chains, mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+            var stores = new SrsStores(chains, mock(SrsModelStore.class), log, consumers);
             management = new NativeSrsManagement(config, bound, port, () -> {}, () -> stores, null);
         }
 

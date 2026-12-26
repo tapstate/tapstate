@@ -186,13 +186,14 @@ final class PipelineConnectorExecutions {
         var origins = new LinkedHashMap<RequiredNoteScope, RequiredNoteOrigin>();
         for (var node : nodes) {
             var binding = selection.binding(node.id(), node.purpose());
-            node = node.forBinding(binding);
             boolean capture = node.purpose() == PipelineNode.Purpose.CAPTURE;
             String chain = capture ? sharedChains.get(node.id()) : null;
             if ((chain != null) != (node.canonicalSharedChain() != null)
                     || binding == null && !selection.current().isEmpty()
                     || binding != null && (!binding.connectorId().equals(node.connectorId())
                             || !java.util.Objects.equals(chain, binding.chainId()))) throw fenced();
+            if (binding != null || !java.util.Objects.equals(chain, node.canonicalSharedChain()))
+                node = node.forBinding(binding);
             var owner = chain == null ? node.privateOwner(scope) : chainOwner(scope, chain);
             var token = fixed.open(binding == null ? owner : binding.notes().owner());
             if (binding != null && !token.equals(binding.notes())) throw noteScopeUnavailable();
@@ -365,7 +366,7 @@ final class PipelineConnectorExecutions {
             var pinned = find(retained, node.id(), node.purpose());
             var candidate = pinned == null
                     ? select(scope, intent.intentRevision(), node, old, fixed, guard)
-                    : retryBinding(scope, node.forBinding(pinned), old, pinned, fixed, claim, guard);
+                    : retryBinding(scope, node, old, pinned, fixed, claim, guard);
             if (candidate != null) selected.add(candidate);
         }
         if (!selected.containsAll(retained)) throw rebuildRequired(scope);
@@ -592,7 +593,7 @@ final class PipelineConnectorExecutions {
             if (retained != null) return retained.binding();
         }
         if (old != null && old.chainId() != null) {
-            requireRetainedCapture(scope, node, old, fixed);
+            requireRetainedCapture(scope, authored, old, fixed);
             return old;
         }
 
@@ -663,21 +664,23 @@ final class PipelineConnectorExecutions {
     }
 
     /** A restart keeps the reader's exact capture and artifact until the reader is cleared. */
-    private void requireRetainedCapture(PipelineIntentScope scope, Node node, Binding old, RequiredNoteStore fixed) {
+    private void requireRetainedCapture(PipelineIntentScope scope, Node authored, Binding old, RequiredNoteStore fixed) {
+        var node = authored.forBinding(old);
         if (node.canonicalSharedChain() == null || old.chainId() == null) throw rebuildRequired(scope);
         var origin = fixed.origin(old.notes());
         String base = old.baseSharedChain() == null ? old.notes().owner().ownerId() : old.baseSharedChain();
         // Older versioned bindings stored only the derived chain. Their retained origin proves the settings.
         boolean unknownBase = old.baseSharedChain() == null && base.startsWith("mcv-");
-        if (node.legacySharedChain() != null && (unknownBase || node.legacySharedChain().equals(base))
-                && ConnectorNoteOrigin.matchesLegacy(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig())) {
-            connectors.resolveRetained(fixed, old.notes(), origin);
-            return;
-        }
-        if (!(unknownBase || node.canonicalSharedChain().equals(base))
-                || !ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig()))
+        boolean legacy = node.legacySharedChain() != null && (unknownBase || node.legacySharedChain().equals(base))
+                && ConnectorNoteOrigin.matchesLegacy(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig());
+        if (!legacy && (!(unknownBase || node.canonicalSharedChain().equals(base))
+                || !ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig())))
             throw rebuildRequired(scope);
-        connectors.resolveRetained(fixed, old.notes(), origin);
+        var ref = connectors.resolveRetained(fixed, old.notes(), origin);
+        if (node != authored && (!ConnectorNoteOrigin.inheritsNodeSettings(
+                node.connectorId(), ref, node.settings(), authored.nodeConfig())
+                || !ConnectorNoteOrigin.sourcePreImageMatches(origin, ref, node.settings(), authored.nodeConfig())))
+            throw settingsConflict(scope, authored);
     }
 
     private static TapstateException rebuildRequired(PipelineIntentScope scope) {

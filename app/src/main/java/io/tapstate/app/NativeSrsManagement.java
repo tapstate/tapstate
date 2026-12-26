@@ -195,9 +195,19 @@ final class NativeSrsManagement implements SrsManagementViews {
                     readBinding = true;
                 }
                 var capture = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
+                var authored = PipelineSourceConfig.authoredChain(node, source);
+                if (capture == null && !authored.equals(chain)) {
+                    var previous = configuration.capturePreparations().read(scope(), SourceCaptureIdentity.sharedCapture(authored));
+                    if (previous.isPresent()) {
+                        var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
+                                .orElseThrow().forNativeScope(pipeline, source);
+                        if (LegacySharedCapture.find(port.scope(pipeline.id()), selected, previous.orElseThrow(),
+                                () -> srs.get().consumers()).isPresent()) chain = authored;
+                    }
+                }
                 if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)
                         && !(capture != null && matchesPublishedBinding(preparation,
-                                PipelineSourceConfig.authoredChain(node, source), source.connector(), capture))) continue;
+                                authored, source.connector(), capture))) continue;
                 proved = true;
                 if (dependencyNodes.contains(node.binding())) dependents.add(pipeline.id());
                 if (!withDependents) return new Binding(preparation, override, Set.of());

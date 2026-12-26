@@ -354,6 +354,25 @@ final class ThreeLayerStorePort implements StorePort {
                 .map(CapturePreparation::captureId);
     }
 
+    Optional<String> startAuthoredArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
+            SourceCaptureResolution canonical, Map<String, Object> requested) {
+        active();
+        String chain = canonical.priorAuthoredChain();
+        String capture = io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain);
+        var previous = configuration.startPlanningCapture(scope, business(), capture)
+                .filter(prepared -> chain.equals(prepared.canonicalChainId())
+                        && selected.chainId().value().equals(prepared.chainId()))
+                .flatMap(prepared -> LegacySharedCapture.find(scope, canonical, prepared,
+                        () -> startPlanningSrs().consumers()));
+        if (previous.isEmpty()) return Optional.empty();
+        var notes = startPlanningNotes();
+        var owner = PipelineConnectorExecutions.chainOwner(scope, chain);
+        return notes.originIfPresent(notes.open(owner)).filter(origin ->
+                io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
+                        origin.artifactHash(), selected.config().settings(), requested))
+                .map(io.tapstate.spi.store.RequiredNoteOrigin::artifactHash);
+    }
+
     boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected,
             SourceCaptureResolution canonical, String artifactHash) {
         active();
