@@ -2102,6 +2102,86 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThatThrownBy(() -> run.snapshotProgress("flow")).isSameAs(fenced);
         }
     }
+    @ParameterizedTest
+    @ValueSource(strings = {"surviving-owner", "fenced", "missing-checkpoint", "cancelled", "source-failed"})
+    void onlyTheCurrentAuthorizedLogJobCanReopenAfterATopologyChange(String scenario) throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f);
+            var owner = ownerOf(f, held);
+            var physical = org.springframework.test.util.ReflectionTestUtils.getField(owner, "physical");
+            var log = mock(SrsLogJob.class);
+            var job = mock(com.hazelcast.jet.Job.class);
+            var completion = new CompletableFuture<Void>();
+            when(log.job()).thenReturn(job);
+            when(job.getFuture()).thenReturn(completion);
+            org.springframework.test.util.ReflectionTestUtils.setField(physical, "logJob", log);
+            var fence = WorkloadClaimFence.from(held.claim());
+            var fenced = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+            var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            if (scenario.equals("fenced")) when(f.authorization.requireCapture(BUSINESS, fence)).thenThrow(fenced);
+            if (scenario.equals("source-failed")) held.tail().health().fail(sourceFailure);
+            var resume = scenario.equals("surviving-owner") ? expectSharedReopen(f, held, "saved-cut") : null;
+            if (scenario.equals("cancelled")) completion.cancel(false);
+            else completion.completeExceptionally(new com.hazelcast.jet.core.TopologyChangedException());
+
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            awaitOwnerOperations(f);
+            var failure = held.run().captureFailure("flow");
+            if (resume != null) {
+                assertThat(failure).isEmpty();
+                assertThat(resume.get()).isEqualTo(CaptureStart.resume(new SourcePosition("saved-cut")));
+                verify(log).stop();
+                verify(held.tail()).close();
+                verify(f.ownership, never()).release(held.claim());
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+                awaitOwnerOperations(f);
+                verify(f.runtime, times(2)).startTail(eq(BUSINESS), any(), eq(fence), any(), any(), any(), any(), anyBoolean());
+            } else {
+                verify(f.runtime, times(1)).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
+                switch (scenario) {
+                    case "fenced" -> assertThat(failure).contains(fenced);
+                    case "source-failed" -> assertThat(failure).contains(sourceFailure);
+                    case "missing-checkpoint" -> assertThat(failure).hasValueSatisfying(error ->
+                            assertThat(error).isInstanceOfSatisfying(TapstateException.class, coded ->
+                                    assertThat(coded.code()).isEqualTo(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN)));
+                    default -> assertThat(failure).isEmpty();
+                }
+            }
+        }
+    }
+
+    private static AtomicReference<CaptureStart> expectSharedReopen(Fixture f, OwnedShared held, String persistedToken) {
+        var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 7), persistedToken),
+                Map.of("orders", new SrsTableCheckpoint(new SrsModelKey(held.chain(), "orders", "cache", 1, 0), 0)));
+        String capture = held.preparation().captureId();
+        var old = new SrsChainState(held.chain(), capture, "1h", 1, Set.of("orders"), Set.of("orders"),
+                1, checkpoint, Instant.EPOCH, 1, 1);
+        var next = new SrsChainState(held.chain(), capture, "1h", 2, Set.of("orders"), Set.of("orders"),
+                1, checkpoint, Instant.EPOCH, 1, 1);
+        var stored = new AtomicReference<>(old);
+        var chains = f.sources.srs(BUSINESS, () -> {}).chains();
+        var fence = WorkloadClaimFence.from(held.claim());
+        when(chains.load(held.chain())).thenAnswer(call -> Optional.of(stored.get()));
+        when(chains.requestTables(held.chain(), Set.of("orders"), fence)).thenAnswer(call -> stored.get());
+        when(chains.openEpoch(held.chain(), 1, fence)).thenAnswer(call -> {
+            stored.set(next);
+            return OptionalLong.of(2);
+        });
+        when(chains.publishServingTables(held.chain(), 2, Set.of("orders"), fence)).thenReturn(true);
+        var replacement = mock(NativeSrsCaptureRunUnit.Tail.class);
+        when(replacement.health()).thenReturn(new CaptureHealth());
+        var resume = new AtomicReference<CaptureStart>();
+        doAnswer(call -> {
+            resume.set(call.getArgument(4));
+            return replacement;
+        }).when(f.runtime).startTail(eq(BUSINESS), eq(next), eq(fence), any(), any(), any(), any(), anyBoolean());
+        return resume;
+    }
+
     @Test void retryReopensFromThePersistedCutWhenThePendingCutCannotBeFlushed() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             f.coordinator.withReadRetries(operation -> new io.tapstate.core.common.RetryPolicy(
@@ -2113,30 +2193,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             f.portOverride.set(port);
             var held = ownedShared(f, true);
             var persistedToken = "proved-durable-cut";
-            var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 7), persistedToken),
-                    Map.of("orders", new SrsTableCheckpoint(new SrsModelKey(held.chain(), "orders", "cache", 1, 0), 0)));
-            String capture = held.preparation().captureId();
-            var old = new SrsChainState(held.chain(), capture, "1h", 1, Set.of("orders"), Set.of("orders"),
-                    1, checkpoint, Instant.EPOCH, 1, 1);
-            var next = new SrsChainState(held.chain(), capture, "1h", 2, Set.of("orders"), Set.of("orders"),
-                    1, checkpoint, Instant.EPOCH, 1, 1);
-            var stored = new AtomicReference<>(old);
-            var chains = f.sources.srs(BUSINESS, () -> {}).chains();
-            var fence = WorkloadClaimFence.from(held.claim());
-            when(chains.load(held.chain())).thenAnswer(call -> Optional.of(stored.get()));
-            when(chains.requestTables(held.chain(), Set.of("orders"), fence)).thenAnswer(call -> stored.get());
-            when(chains.openEpoch(held.chain(), 1, fence)).thenAnswer(call -> {
-                stored.set(next);
-                return OptionalLong.of(2);
-            });
-            when(chains.publishServingTables(held.chain(), 2, Set.of("orders"), fence)).thenReturn(true);
-            var replacement = mock(NativeSrsCaptureRunUnit.Tail.class);
-            when(replacement.health()).thenReturn(new CaptureHealth());
-            var resume = new AtomicReference<CaptureStart>();
-            doAnswer(call -> {
-                resume.set(call.getArgument(4));
-                return replacement;
-            }).when(f.runtime).startTail(eq(BUSINESS), eq(next), eq(fence), any(), any(), any(), any(), anyBoolean());
+            var resume = expectSharedReopen(f, held, persistedToken);
             var blockedFlush = new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,
                     Map.of("chain", held.chain(), "table", "orders", "version", "0"), null);
             doThrow(blockedFlush).when(held.tail()).finishCheckpointing();

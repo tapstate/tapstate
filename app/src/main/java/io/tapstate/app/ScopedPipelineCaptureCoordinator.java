@@ -2588,6 +2588,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var opened = tail;
             return opened == null ? Optional.empty() : opened.health().failureFact();
         }
+        // The opening future only reports startup. Jet can later close the tail without a source failure.
+        boolean jobFailedOnTopologyChange() {
+            if (tail == null || logJob == null || !live.get()) return false;
+            var completion = logJob.job().getFuture();
+            return completion.state() == Future.State.FAILED
+                    && completion.exceptionNow() instanceof com.hazelcast.jet.core.TopologyChangedException;
+        }
         void require(){owner.require();if(!live.get())throw refused();}
         void finishCheckpointing() { if (tail != null) tail.finishCheckpointing(); }
         void requireLocal(){active();if(!live.get() || owner.ended.get())throw refused();execution.authorization().requireCaptureLocal(stores.scope(),owner.fence);}
@@ -3183,9 +3190,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (owner.openingWaiters != 0) return;
         var physical = owner.physical;
         var current = owner.controlStores;
+        boolean reopen = physical != null && physical.jobFailedOnTopologyChange();
         if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null
-                || physical == null || !physical.live.get() || physical.tail == null || physical.failureFact().isPresent()) {
-            owner.openingSource = physical == null && !owner.sourceDemand.isEmpty()
+                || physical == null || !physical.live.get() || physical.tail == null || physical.failureFact().isPresent() || reopen) {
+            owner.openingSource = (physical == null || reopen) && !owner.sourceDemand.isEmpty()
                     && !owner.ended.get() && !owner.drainingReports() && !owner.retry.waiting();
             scheduleOwnerOperation(owner, () -> maintainOwner(owner));
             return;
@@ -3285,8 +3293,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var physical = owner.physical;
             var failure = physical == null ? Optional.<io.tapstate.core.common.FailureFact>empty() : physical.failureFact();
             if (failure.isEmpty()) {
-                if (owner.retry.waiting()) recoverSharedRead(owner, physical, openingFailure);
-                else maintainTail(owner, sample, openingFailure::set);
+                if (owner.retry.waiting()) {
+                    recoverSharedRead(owner, physical, openingFailure);
+                } else if (sample == null && physical != null && physical.jobFailedOnTopologyChange()) {
+                    // Only an exclusive owner operation may replace a job. A retention sample can
+                    // race a topology change, so let the next tick reserve the source opening.
+                    if (retireSharedReader(owner, physical)) {
+                        LOG.info("Reopening shared capture {} after a topology change", owner.prepared.captureId());
+                        maintainTail(owner, null, openingFailure::set);
+                    }
+                } else {
+                    maintainTail(owner, sample, openingFailure::set);
+                }
                 return;
             }
             var fact = failure.orElseThrow();
@@ -3309,7 +3327,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private void recoverSharedRead(Owner owner, Physical physical, AtomicReference<FailureFact> openingFailure) {
+    private boolean retireSharedReader(Owner owner, Physical physical) {
         if (physical != null) {
             owner.finishCheckpointingForRetirement();
             physical.close();
@@ -3317,8 +3335,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         if (!owner.demand.get() && !needed(owner)) {
             retireMaintainedOwner(owner);
-            return;
+            return false;
         }
+        return true;
+    }
+
+    private void recoverSharedRead(Owner owner, Physical physical, AtomicReference<FailureFact> openingFailure) {
+        if (!retireSharedReader(owner, physical)) return;
         var pending = owner.retry.decision(streamRetryPolicy());
         if (pending == null) return;
         if (pending.delay() == null) {
