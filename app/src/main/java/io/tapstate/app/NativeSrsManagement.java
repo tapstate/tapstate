@@ -199,16 +199,10 @@ final class NativeSrsManagement implements SrsManagementViews {
                         .orElseThrow().forNativeScope(pipeline, source);
                 Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
                 if (capture == null) {
-                    java.util.function.Function<String, Optional<CapturePreparation>> read =
-                            id -> configuration.capturePreparations().read(scope(), id);
                     var original = port.scope(pipeline.id());
                     var member = LegacySharedCapture.published(original, selected.sourceId(), consumers.get());
                     if (onAnotherLog(member, preparation)) continue;
-                    var held = LegacySharedCapture.retained(original, selected, read, consumers, configuration::requiredNotes,
-                            () -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
-                                    .filter(summary -> summary.targetScope().equals(original)).isPresent(),
-                            () -> configuration.retainedCaptureSourceBinding(source.id())
-                                    .map(SourceBindingSnapshot::identity), member);
+                    var held = retainedReader(pipeline, source, original, selected, member);
                     if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
                 } else if (preparation.canonicalChainId().equals(selected.config().directCoordinate())) {
                     if (!retained.scope().equals(port.scope(pipeline.id()))
@@ -224,6 +218,15 @@ final class NativeSrsManagement implements SrsManagementViews {
             }
         }
         return proved ? new Binding(preparation, override, Set.copyOf(dependents)) : null;
+    }
+
+    private Optional<LegacySharedCapture.Retained> retainedReader(PipelineResource pipeline, SourceResource source,
+            PipelineIntentScope original, SourceCaptureResolution selected, Optional<SrsConsumerMembership> member) {
+        return LegacySharedCapture.retained(original, selected, id -> configuration.capturePreparations().read(scope(), id),
+                () -> srs.get().consumers(), configuration::requiredNotes,
+                () -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
+                        .filter(summary -> summary.targetScope().equals(original)).isPresent(),
+                () -> configuration.retainedCaptureSourceBinding(source.id()).map(SourceBindingSnapshot::identity), member);
     }
 
     private static boolean onAnotherLog(Optional<SrsConsumerMembership> member, CapturePreparation preparation) {
@@ -389,6 +392,16 @@ final class NativeSrsManagement implements SrsManagementViews {
                             .filter(value -> value.member().tables().contains(id.table())).isEmpty()
                             || !matchesPublishedBinding(preparation, preparation.canonicalChainId(), source.connector(), binding))
                         continue;
+                } else if (binding == null && preparation.canonicalChainId().startsWith("mcv-")) {
+                    if (roster.isPresent() && (!roster.get().scope().equals(original) || roster.get().handoff() != null))
+                        continue;
+                    if (LegacySharedCapture.member(original, node.binding(), preparation, consumers.get())
+                            .filter(reader -> reader.tables().contains(id.table())).isEmpty()) continue;
+                    var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(id.table()))
+                            .orElseThrow().forNativeScope(pipeline, source);
+                    if (retainedReader(pipeline, source, original, selected, member)
+                            .filter(held -> held.preparation().equals(preparation)
+                                    && held.member().tables().contains(id.table())).isEmpty()) continue;
                 } else if (!ownsVersion(preparation, base, source.connector(), binding)
                         && !ownsVersion(preparation, PipelineSourceConfig.chain(node, source), source.connector(), binding)) continue;
                 readers.add(pipeline.id());
