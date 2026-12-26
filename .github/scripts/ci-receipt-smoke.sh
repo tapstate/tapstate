@@ -185,6 +185,33 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
         capture,rows=m.runtime_class_metadata(args,value)
         check(len(rows)==1 and rows[0]['name']=='io/tapstate/GeneratedFixture' and 'private-runtime-sentinel' not in json.dumps(rows),'runtime structure emits only Class constants')
         check(capture['capture_origin_sha256']==m.digest(marker) and capture['build_inputs_sha256']==m.digest(before) and capture['dump_class_count']==1,'runtime origin/input/counts bind actual bytes')
+        invalid = first.with_name('private-path-sentinel\n::warning::unsafe.class')
+        valid = first.read_bytes()
+        for reason, payload in [('empty', b''), ('too-short', valid[:11]),
+                                ('bad-magic', b'FAIL' + valid[4:]),
+                                ('too-large', valid.ljust(32 * 1024 * 1024 + 1, b'x'))]:
+            invalid.write_bytes(payload)
+            try:
+                m.runtime_class_metadata(args, value)
+            except ValueError as error:
+                message = str(error)
+                prefix = 'invalid runtime class bytes: '
+                check(message.startswith(prefix), 'header rejection must identify the failed predicate')
+                detail = json.loads(message[len(prefix):])
+                check(detail['reason'] == reason and detail['read_bytes'] == len(payload)
+                      and detail['sha256'] == hashlib.sha256(payload).hexdigest()
+                      and detail['relative_path_sha256'] == hashlib.sha256(os.fsencode(invalid.relative_to(dumps))).hexdigest(),
+                      'identify the rejected dump and actual bytes read')
+                check(detail['verify_ended_utc'] == origin['verify']['ended_utc'] and detail['rejected_at_ns'] > 0
+                      and detail['before'] == detail['after'] == {'size': len(payload), 'mtime_ns': invalid.stat().st_mtime_ns},
+                      'report the completed verify and file observations')
+                check(all(token not in message for token in (str(root), 'private-', '::warning', 'FAIL', '\n')),
+                      'never print paths, workflow commands or bytecode')
+            else:
+                raise AssertionError('invalid runtime dump accepted')
+        del payload
+        invalid.unlink()
+        check(m.runtime_class_metadata(args, value) == (capture, rows), 'valid capture stays unchanged')
         second=put_dump(bytecode('io/tapstate/GeneratedFixture','different-private-literal'))
         check(len(m.runtime_class_metadata(args,value)[1])==2,'same runtime name with distinct CRCs is never collapsed')
         known=copy.deepcopy(value); relative='fixture/target/classes/io/tapstate/GeneratedFixture.class'

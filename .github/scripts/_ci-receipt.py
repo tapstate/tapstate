@@ -228,9 +228,21 @@ def dependency_models(repository, hashes):
     return models, producers
 
 
+class InvalidRuntimeClassBytes(ValueError):
+    def __init__(self, reason):
+        super().__init__('invalid runtime class bytes')
+        self.reason = reason
+
+
 def class_structure(data):
     """Read only JVM Class constants and the class header; never emit other UTF8 constants."""
-    require(data[:4] == b'\xca\xfe\xba\xbe' and 12 <= len(data) <= 32 * 1024 * 1024, 'invalid runtime class bytes')
+    size = len(data)
+    if size < 12:
+        raise InvalidRuntimeClassBytes('too-short' if size else 'empty')
+    if size > 32 * 1024 * 1024:
+        raise InvalidRuntimeClassBytes('too-large')
+    if data[:4] != b'\xca\xfe\xba\xbe':
+        raise InvalidRuntimeClassBytes('bad-magic')
     count = int.from_bytes(data[8:10], 'big')
     position, slot, strings, classes = 10, 1, {}, {}
     sizes = {3: 4, 4: 4, 5: 8, 6: 8, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
@@ -262,6 +274,25 @@ def class_structure(data):
     return dict(name=name(this), access_flags=flags, super_class=name(parent),
                 interfaces=[name(int.from_bytes(data[position+8+i*2:position+10+i*2], 'big')) for i in range(interfaces)],
                 class_references=sorted({name(index) for index in classes}))
+
+
+def runtime_dump_failure(path, relative, before, data, reason, verify):
+    # Keep the original rejection even if the worker file has since disappeared.
+    rejected_at = time.time_ns()
+    try:
+        after = path.lstat()
+    except OSError:
+        after = None
+    # Dump names and content are untrusted. Only publish fixed fields and digests.
+    verify_end = datetime.fromisoformat(verify['ended_utc'].replace('Z', '+00:00'))
+    return json.dumps({
+        'reason': reason,
+        'relative_path_sha256': hashlib.sha256(os.fsencode(relative)).hexdigest(),
+        'read_bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
+        'before': dict(size=before.st_size, mtime_ns=before.st_mtime_ns),
+        'after': dict(size=after.st_size, mtime_ns=after.st_mtime_ns) if after else None,
+        'rejected_at_ns': rejected_at, 'verify_ended_utc': verify_end.isoformat(),
+    }, sort_keys=True)
 
 
 def runtime_class_metadata(args, value):
@@ -330,11 +361,18 @@ def runtime_class_metadata(args, value):
     for path in safe_files(directory):
         if path == origin_path: continue
         require(path.suffix == '.class', 'unexpected private runtime dump file')
-        dump_count += 1; dump_bytes += path.stat().st_size
+        before_read = path.stat()
+        dump_count += 1; dump_bytes += before_read.st_size
         relative = path.relative_to(directory).as_posix()
         if not relative.startswith('io/tapstate/'): continue
         own_count += 1
-        data = path.read_bytes(); structure = class_structure(data); identity = crc64(data); checksum = hashlib.sha256(data).hexdigest()
+        data = path.read_bytes()
+        try:
+            structure = class_structure(data)
+        except InvalidRuntimeClassBytes as error:
+            detail = runtime_dump_failure(path, relative, before_read, data, error.reason, verify)
+            raise ValueError(f'{error}: {detail}') from error
+        identity = crc64(data); checksum = hashlib.sha256(data).hexdigest()
         require(relative == structure['name'] + '.' + identity + '.class', 'runtime dump filename/name/CRC differs')
         if structure['name'] in known:
             require(any(record['class_id']==identity and record['sha256']==checksum for record in known[structure['name']]),
