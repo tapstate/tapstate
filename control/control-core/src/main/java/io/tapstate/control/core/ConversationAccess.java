@@ -12,7 +12,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static io.tapstate.control.core.ConversationState.*;
@@ -87,6 +89,32 @@ public final class ConversationAccess {
             return action.apply(db);
         });
     }
+
+    // Keep each dependency group independent. A table on one row cannot authorize a different row.
+    void requireVisibleScopes(Set<Set<String>> scopes) {
+        if (!scopes.isEmpty()) {
+            var current = visibility();
+            if (scopes.stream().anyMatch(dependencies -> !current.test(dependencies))) throw missing();
+        }
+        guard.run();
+    }
+
+    <T> T writeVisible(BiFunction<Write, Predicate<Set<String>>, T> action) {
+        var scopes = new java.util.LinkedHashSet<Set<String>>();
+        // The store guards every transaction attempt and guards it again before commit.
+        return write(() -> requireVisibleScopes(scopes), db -> {
+            scopes.clear();
+            var current = visibility();
+            return action.apply(db, dependencies -> {
+                if (dependencies.isEmpty()) return true;
+                if (!current.test(dependencies)) return false;
+                scopes.add(Set.copyOf(dependencies));
+                return true;
+            });
+        });
+    }
+
+
     static void requireWizard(Read db) {
         if (db.draft() == null || db.draft().mode() != PipelineDraft.Mode.WIZARD) throw missing();
     }
@@ -143,7 +171,7 @@ public final class ConversationAccess {
         db.update(next, old.version());
         return next;
     }
-    java.util.function.Predicate<Set<String>> visibility() { return assistant.dependencyVisibility(); }
+    Predicate<Set<String>> visibility() { return assistant.dependencyVisibility(); }
     boolean visible(Set<String> ids) { return ids.isEmpty() || assistant.dependenciesVisible(ids); }
     static void version(Header h, long expected) { if (h.version() != expected) throw changed(); }
     static void idle(Head h) {

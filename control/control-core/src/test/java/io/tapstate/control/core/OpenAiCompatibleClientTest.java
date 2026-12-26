@@ -24,6 +24,46 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.*;
 
 class OpenAiCompatibleClientTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2})
+    void optionalCatalogWireOverflowRequiresSelectionWithoutDispatch(int scenario) throws Exception {
+        String fields = scenario == 0 ? "\u4e2d".repeat(30000) : "x".repeat(scenario == 1 ? 25000 : 48000);
+        String latest = scenario == 1 ? "Design orders " + "x".repeat(23000) : "Design orders";
+        var context = Map.<String, Object>of("proposalEnabled", true, "inputSelectionPending", true,
+                "sources", List.of(Map.of("sourceId", "src", "tables",
+                        List.of(Map.of("name", "orders", "fields", fields)))));
+        assertThat(JsonWriter.write(context).length()).isLessThan(120000);
+        var dispatched = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            dispatched.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            byte[] reply = (chunk(Map.of("content", "Choose a table."), "stop") + "data: [DONE]\n\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, reply.length);
+            try (var out = exchange.getResponseBody()) { out.write(reply); }
+        });
+        server.start();
+        try {
+            var client = new OpenAiCompatibleClient(URI::create, Duration.ofSeconds(5), null, 0,
+                    ManagedAiProvider.DEFAULT_REASONING_EFFORT, ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS,
+                    ignored -> new AssistantRequestBudget.Capacity(60000, 8192, 2048, 524288));
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            assertThatThrownBy(() -> client.proposeBudgeted(settings, List.of(), latest, context, ignored -> { }))
+                    .as("wire overflow scenario %s", scenario)
+                    .isInstanceOf(AssistantContextSelection.Required.class);
+            var mandatory = new LinkedHashMap<>(context);
+            mandatory.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+            assertThatThrownBy(() -> client.proposeBudgeted(settings, List.of(), latest, mandatory, ignored -> { }))
+                    .isNotInstanceOf(AssistantContextSelection.Required.class)
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+            assertThat(dispatched).hasValue(0);
+            assertThat(context).doesNotContainKey("scopeSelectionRequired");
+        } finally { server.stop(0); }
+    }
+
     @Test void streamsToolExplanationBeforeTheCandidateCompletes() throws Exception {
         CountDownLatch visibleText = new CountDownLatch(1);
         CountDownLatch releaseCandidate = new CountDownLatch(1);

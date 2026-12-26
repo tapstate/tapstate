@@ -1168,7 +1168,8 @@ class MongoConfigurationDraftStoreIT {
 
     @ParameterizedTest
     @CsvSource({"data,missing", "data,bson", "data,envelope", "turn,missing", "turn,bson", "attempt,missing",
-            "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson"})
+            "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson", "scope,text", "conversation,text", "conversation,foreign",
+            "deleted,header-missing", "deleted,header-bson"})
     void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried(String field, String damage) {
         withConfiguration((domain, database) -> {
             domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
@@ -1198,13 +1199,22 @@ class MongoConfigurationDraftStoreIT {
                 return null;
             });
             domain.drafts().delete("retired", 1);
+            store.create(new AiConversationStore.Scope("local", "another-owner", "orders"), () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("foreign", "foreign-key", 1, 1, "foreign-private-title"));
+                return null;
+            });
+            var foreign = SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "foreign")).first();
             var attempts = SystemCollections.AI_ATTEMPTS.on(database);
             var original = attempts.find(new Document("conversation", "poison").append("turn", "turn")).first();
             var poisonKey = new Document("_id", original.get("_id"));
-            Object corrupt = damage.equals("envelope") ? "unreadable-envelope" : field.equals("leaseUntil") ? 10.5 : 42;
-            var update = damage.equals("missing") ? new Document("$unset", new Document(field, ""))
+            Object corrupt = damage.equals("foreign") ? "foreign" : damage.equals("text") ? "private-wrong-binding"
+                    : damage.equals("envelope") ? "unreadable-envelope" : field.equals("leaseUntil") ? 10.5 : 42;
+            var update = damage.endsWith("missing") ? new Document("$unset", new Document(field, ""))
                     : new Document("$set", new Document(field, corrupt));
-            attempts.updateOne(poisonKey, update);
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var originalHead = heads.find(new Document("_id", "poison")).first();
+            if (damage.startsWith("header-")) heads.updateOne(new Document("_id", "poison"), update);
+            else attempts.updateOne(poisonKey, update);
             var damaged = attempts.find(poisonKey).first();
             long now = System.currentTimeMillis();
             var recoveries = new java.util.ArrayList<String>();
@@ -1216,7 +1226,7 @@ class MongoConfigurationDraftStoreIT {
                         new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
                         new AiConversationStore.Part("turn", "1", 1, "finish"), 4096);
             };
-            String diagnosticField = damage.equals("envelope") ? "secret" : field;
+            String diagnosticField = damage.equals("foreign") ? "scope" : damage.equals("envelope") ? "secret" : field;
             assertThatThrownBy(() -> store.maintain(now, interrupt)).isInstanceOfSatisfying(TapstateException.class, error -> {
                 assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                 assertThat(error.args()).containsEntry("field", diagnosticField);
@@ -1231,11 +1241,14 @@ class MongoConfigurationDraftStoreIT {
                 catch (TapstateException error) { failures++; }
             }
             assertThat(recoveries).containsExactly("healthy");
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "foreign")).first())
+                    .isEqualTo(foreign);
             assertThat(failures).isGreaterThanOrEqualTo(2);
             assertThat(attempts.find(poisonKey).first()).isEqualTo(damaged);
             assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "deleted")).first())
                     .containsEntry("cleaned", true);
             attempts.replaceOne(poisonKey, original);
+            if (damage.startsWith("header-")) heads.replaceOne(new Document("_id", "poison"), originalHead);
             for (int n = 0; n < 8 && !recoveries.contains("poison"); n++) store.maintain(now, interrupt);
             assertThat(recoveries).containsExactly("healthy", "poison");
             assertThat(attempts.find(poisonKey).first()).containsEntry("leaseUntil", 0L);

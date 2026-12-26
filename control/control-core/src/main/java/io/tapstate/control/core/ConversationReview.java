@@ -80,8 +80,7 @@ public final class ConversationReview {
     public void reject(String id, String proposal, Reject input) {
         String action = key(input.actionKey());
         String digest = a.digest(List.of("reject", proposal, input));
-        var visible = a.visibility();
-        a.write(db -> {
+        a.writeVisible((db, visible) -> {
             Header h = a.header(db, id);
             var prior = db.receipt(id, action);
             if (prior.isPresent()) {
@@ -144,19 +143,13 @@ public final class ConversationReview {
         PipelineDraft current = a.current(tag);
         if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();
         validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
-        var dependencies = new java.util.concurrent.atomic.AtomicReference<java.util.Set<String>>(java.util.Set.of());
-        return a.write(() -> {
-            a.guard().run();
-            if (!a.visible(dependencies.get())) throw missing();
-        }, db -> {
+        return a.writeVisible((db, visible) -> {
             Header h = a.header(db, id);
             var previous = db.receipt(id, action);
             if (previous.isPresent()) {
                 return replay(previous.get(), digest);
             }
-            Head head = pending(db, h, proof.version(), proof.proposal(), true, a.visibility());
-            // Refresh on every attempt; the store repeats the guard immediately before commit.
-            dependencies.set(head.path().proposal().dependencies());
+            Head head = pending(db, h, proof.version(), proof.proposal(), true, visible);
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
                     || !proof.basis().equals(a.basis(db, head.path()))) throw changed();
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);

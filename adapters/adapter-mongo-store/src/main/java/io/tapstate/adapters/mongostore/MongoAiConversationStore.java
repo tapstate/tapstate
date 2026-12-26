@@ -214,9 +214,14 @@ final class MongoAiConversationStore implements AiConversationStore {
             var key = maintenanceKey(session);
             clean(session, now, key);
             expiring = true;
-            var row = AI_CONVERSATIONS.on(db).find(session, id(text(selected, CONVERSATION))
-                    .append(SCOPE, text(selected, SCOPE)).append(DELETED, false)).first();
-            if (row != null) maintenance(session, key, row).expire(row, selected, interrupt);
+            var conversation = text(selected, CONVERSATION);
+            var scope = text(selected, SCOPE);
+            var row = AI_CONVERSATIONS.on(db).find(session, id(conversation)).first();
+            if (row == null) throw unreadable(selected, CONVERSATION);
+            // Resolve metadata before decoding either payload. Only a genuine tombstone
+            // can defer expiry to deletion; a broken binding enters bounded recovery.
+            if (!scope.equals(text(row, SCOPE))) throw unreadable(selected, SCOPE);
+            if (!deleted(row)) maintenance(session, key, row).expire(row, selected, interrupt);
             return true;
         }
 
@@ -281,7 +286,8 @@ final class MongoAiConversationStore implements AiConversationStore {
 
     private static TapstateException unreadable(Document row, String field) {
         Object value = row.get(ID);
-        String name = value instanceof String id && id.length() <= 128 ? id : "builder-conversation";
+        String name = value instanceof String id && id.length() <= 128 ? id
+                : value instanceof ObjectId id ? id.toHexString() : "builder-conversation";
         return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", name, "field", field), null);
     }
 

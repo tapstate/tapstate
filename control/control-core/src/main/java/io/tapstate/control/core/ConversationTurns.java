@@ -62,27 +62,31 @@ public final class ConversationTurns {
         String message = text(input);
         String digest = access.digest(input);
         if (!"pipeline-assist".equals(input.capability())) throw invalid();
-        var visible = access.visibility();
         var tables = new java.util.HashMap<String, Set<String>>();
         input.references().forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new java.util.HashSet<>()).add(ref.table()));
         var referenced = ConversationDependencies.capture(Set.of(), tables);
         if (!referenced.isEmpty()) {
-            if (!visible.test(referenced)) throw missing();
+            if (!access.visibility().test(referenced)) throw missing();
             // A lost acceptance still identifies the same turn when discovery is offline.
             var replay = access.read(db -> {
                 access.header(db, id);
                 return replay(db, id, clientKey, digest, false);
             });
-            if (replay != null) return replay;
+            if (replay != null) {
+                access.requireVisibleScopes(Set.of(referenced));
+                return replay;
+            }
             access.assistant().checkReferences(access.current(input.draftETag()), input.references());
         }
-        return access.write(db -> {
+        return access.writeVisible((db, visible) -> {
             Header h = access.header(db, id);
+            if (!visible.test(referenced)) throw missing();
             // Another request may have committed while the schema was being checked.
             var replay = replay(db, id, clientKey, digest, message.isEmpty());
             if (replay != null) return replay;
             version(h, input.expectedVersion());
             Head head = access.head(h);
+            if (!visible.test(head.dependencies())) throw missing();
             idle(head);
             if (!head.path().branch().equals(input.branchId()) || db.draft().revision() != input.revision()
                     || !DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
@@ -198,8 +202,7 @@ public final class ConversationTurns {
     public Admission action(String id, String turn, Action input, boolean retry) {
         String key = key(input.actionKey());
         String digest = access.digest(List.of(turn, retry, input));
-        var visible = access.visibility();
-        return access.write(db -> {
+        return access.writeVisible((db, visible) -> {
             Header h = access.header(db, id);
             var previous = db.receipt(id, key);
             if (previous.isPresent()) {

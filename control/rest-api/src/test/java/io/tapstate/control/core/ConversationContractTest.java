@@ -293,6 +293,61 @@ class ConversationContractTest {
         assertThat(fixture.scoped.head(fixture.header).bytes()).isEqualTo(fixture.used);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void wireBudgetSelectionIsDurableAndRetainsItsOriginalGoal(boolean followup) throws Exception {
+        var fixture = new QuotaFixture();
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList()))
+                .thenReturn(Map.of("proposalEnabled", true));
+        when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(Set.of());
+        var draft = mock(PipelineDraft.class);
+        when(draft.revision()).thenReturn(1L);
+        when(draft.publishedDraftRevision()).thenReturn(null);
+        when(fixture.drafts.find("orders-sync")).thenReturn(Optional.of(draft));
+        String prior = followup ? "original" : null;
+        var question = new Question("Design", "digest", null, "1", fixture.path, 2, null, List.of(), null, prior);
+        when(fixture.db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "first", access.encode(question))));
+        if (followup) {
+            var original = new Question("Design the original order model", "digest", null, "1", fixture.path,
+                    2, null, List.of(), null, null);
+            when(fixture.db.turn("c", "original")).thenReturn(Optional.of(new Turn("original", 0, "goal", access.encode(original))));
+            fixture.attempts.put("original/1", new Attempt("original", "1", 0, access.encode(
+                    new Run(fixture.basis, "completed", 2, Set.of(), "input_required", null, 100))));
+            when(fixture.db.parts("c", "original", "1", 0, 2, 2049)).thenReturn(List.of(
+                    new Part("original", "1", 1, access.encode(Map.of("type", "data-status", "data",
+                            Map.of("state", "needs-input", "reason", "select-tables", "originTurnId", "original")))),
+                    new Part("original", "1", 2, access.encode(Map.of("type", "finish", "state", "completed")))));
+        }
+        fixture.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1,
+                fixture.path, new Generation("t", "1", "accepted"), Set.of(), 0)));
+        fixture.attempts.put("t/1", new Attempt("t", "1", ConversationTurns.deadline(), access.encode(
+                new Run(fixture.basis, "accepted", 0, Set.of(), null, null, 0))));
+        fixture.used = ConversationTurns.ALLOWANCE;
+        fixture.active = 1;
+        var ended = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            fixture.header = call.getArgument(0);
+            if (!fixture.scoped.head(fixture.header).generation().active()) ended.countDown();
+            return null;
+        }).when(fixture.db).update(any(), anyLong());
+        ConversationAssistant.Generator generator = (base, history, text, context, locale, guard, events) -> {
+            events.accept(Map.of("type", "text-start", "id", "budget"));
+            throw new AssistantContextSelection.Required();
+        };
+        new ConversationWorker(fixture.scoped, new ConversationTurns.Accepted("c", "t", "1", "accepted", 2)).launch(generator);
+        assertThat(ended.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        var run = fixture.scoped.run(fixture.attempts.get("t/1"));
+        assertThat(run.state()).isEqualTo("completed");
+        assertThat(run.outcome()).isEqualTo("input_required");
+        assertThat(fixture.active).isZero();
+        var status = fixture.parts.stream().map(part -> access.fields(part.data()))
+                .filter(frame -> "data-status".equals(frame.get("type"))).findFirst().orElseThrow();
+        assertThat(ConversationCodec.object(status.get("data")))
+                .containsEntry("reason", "select-tables").containsEntry("originTurnId", followup ? "original" : "t");
+        assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "completed");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
     @Test void oversizedWorkerMetadataFailsWithoutCallingTheProviderOrStrandingTheAttempt() throws Exception {
         var fixture = new QuotaFixture();
         var tables = java.util.stream.IntStream.range(0, 4000).mapToObj(i -> "table" + i + "x".repeat(245))
@@ -362,6 +417,60 @@ class ConversationContractTest {
         assertThat(f.turns).hasSize(1);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"discovery", "commit", "retry", "stop", "reject", "restart"})
+    void tableRevocationCannotCommitAnActionOrChargeTheConversation(String operation) {
+        var f = new QuotaFixture();
+        var granted = new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(f.assistant.dependencyVisibility()).thenAnswer(call -> {
+            boolean visible = granted.get();
+            return (java.util.function.Predicate<Set<String>>) ids -> visible;
+        });
+        var dependencies = ConversationDependencies.capture(Set.of("src"), Map.of("src", Set.of("orders")));
+        String state = switch (operation) {
+            case "stop" -> "running";
+            case "retry" -> "failed";
+            default -> "completed";
+        };
+        var path = f.path;
+        if ("reject".equals(operation)) path = path.result(new Proposal("p", "t", "1", 1, 1, f.basis, dependencies, List.of()), false);
+        var question = new Question("Design", "digest", null, "1", path, 2, null, List.of(), null, null);
+        when(f.db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "first", access.encode(question))));
+        f.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1, path,
+                new Generation("t", "1", state), Set.of(), 0)));
+        f.attempts.put("t/1", new Attempt("t", "1", 0, access.encode(new Run(f.basis, state, 2, dependencies, null, null, 80))));
+        var before = Map.copyOf(f.attempts);
+        var draft = mock(PipelineDraft.class);
+        when(draft.revision()).thenReturn(1L);
+        when(draft.publishedDraftRevision()).thenReturn(null);
+        when(f.drafts.find("orders-sync")).thenReturn(Optional.of(draft));
+        var refs = List.of(new Reference("src", "orders"));
+        var input = new ConversationTurns.Submit("design", 2, "main", "pipeline-assist", 1,
+                f.basis.tag(), "Design orders", null, null, null, null, null, refs);
+        if ("discovery".equals(operation))
+            doAnswer(call -> { granted.set(false); return null; }).when(f.assistant).checkReferences(draft, refs);
+        else if ("restart".equals(operation)) f.beforeRetry = () -> granted.set(false);
+        else f.beforeCommit = () -> granted.set(false);
+        var turns = new ConversationTurns(f.scoped);
+        var action = new ConversationTurns.Action("key", "1", 2);
+        assertThatThrownBy(() -> {
+            switch (operation) {
+                case "retry", "stop" -> turns.action("c", "t", action, "retry".equals(operation));
+                case "reject" -> new ConversationReview(f.scoped).reject("c", "p", new ConversationReview.Reject(2, "key"));
+                default -> turns.accept("c", input);
+            }
+        }).isInstanceOfSatisfying(TapstateException.class, failure ->
+                assertThat(failure.code()).isEqualTo(ControlError.AI_CONVERSATION_NOT_FOUND));
+        assertThat(granted).isFalse();
+        assertThat(f.header.version()).isEqualTo(2);
+        assertThat(f.used).isZero();
+        assertThat(f.active).isZero();
+        assertThat(f.receipts).isEmpty();
+        assertThat(f.attempts).isEqualTo(before);
+        assertThat(f.turns).isEmpty();
+        assertThat(f.parts).isEmpty();
+    }
+
     private final class QuotaFixture {
         final Write db = mock(Write.class);
         final AiConversationStore store = mock(AiConversationStore.class);
@@ -375,6 +484,8 @@ class ConversationContractTest {
         long used;
         int active;
         long limit = Long.MAX_VALUE;
+        Runnable beforeCommit = () -> {};
+        Runnable beforeRetry;
         final Map<String,Attempt> attempts = new java.util.HashMap<>();
         final Map<String,Turn> turns = new java.util.HashMap<>();
         final Map<String,String> receipts = new java.util.HashMap<>();
@@ -396,6 +507,18 @@ class ConversationContractTest {
                     Set.of(), "answer", null, 80))));
             when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
                 java.util.function.Function<Write,?> write = call.getArgument(2);
+                Runnable guard = call.getArgument(1);
+                if (beforeRetry != null) {
+                    var retry = beforeRetry;
+                    beforeRetry = null;
+                    var conflict = new IllegalStateException("transient write conflict");
+                    assertThatThrownBy(() -> store.write(access.scope(), guard, transaction -> {
+                        write.apply(transaction);
+                        throw conflict;
+                    })).isSameAs(conflict);
+                    retry.run();
+                }
+                guard.run();
                 Header previousHeader = header;
                 long previousUsed = used;
                 int previousActive = active;
@@ -403,7 +526,12 @@ class ConversationContractTest {
                 var previousTurns = new java.util.HashMap<>(turns);
                 var previousReceipts = new java.util.HashMap<>(receipts);
                 var previousParts = new java.util.ArrayList<>(parts);
-                try { return write.apply(db); }
+                try {
+                    var result = write.apply(db);
+                    beforeCommit.run();
+                    guard.run();
+                    return result;
+                }
                 catch (RuntimeException failure) {
                     header = previousHeader; used = previousUsed; active = previousActive;
                     attempts.clear(); attempts.putAll(previousAttempts);

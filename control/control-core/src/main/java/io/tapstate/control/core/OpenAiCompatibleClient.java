@@ -344,9 +344,13 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             if (JsonWriter.write(reduced).length() > 120000) {
                 throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
             }
-            return AssistantRequestBudget.select(capacity, history, latest,
+            var selected = AssistantRequestBudget.select(capacity, history, latest,
                     messages -> budgetedProposalBody(settings, messages, reduced, reducedEnabled),
                     body -> requestBytes(settings, body));
+            if (Boolean.TRUE.equals(reduced.get("scopeSelectionRequired"))) {
+                throw new AssistantContextSelection.Required();
+            }
+            return selected;
         }
     }
 

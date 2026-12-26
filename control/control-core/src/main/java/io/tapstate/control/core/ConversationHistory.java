@@ -39,15 +39,8 @@ public final class ConversationHistory {
     private <T> T readResponse(BiFunction<Read,ReadScope,T> action) {
         var scope = new ReadScope(access.visibility());
         T result = access.read(db -> action.apply(db, scope));
-        requireVisibleScopes(scope.exposed);
+        access.requireVisibleScopes(scope.exposed);
         return result;
-    }
-
-    private void requireVisibleScopes(Set<Set<String>> scopes) {
-        if (scopes.isEmpty()) return;
-        var current = access.visibility();
-        if (scopes.stream().anyMatch(dependencies -> !current.test(dependencies))) throw missing();
-        access.guard().run();
     }
 
     public ConversationHistory(ConversationAccess access) { this.access = access; }
@@ -326,7 +319,7 @@ public final class ConversationHistory {
         var exposed = Set.copyOf(scope.exposed);
         return new Batch(frames, () -> {
             access.read(db -> { access.header(db, id); return null; });
-            requireVisibleScopes(exposed);
+            access.requireVisibleScopes(exposed);
         });
     }
 

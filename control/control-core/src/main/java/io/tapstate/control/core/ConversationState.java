@@ -44,7 +44,8 @@ public final class ConversationState {
 
         Path answered(List<Reference> selected) {
             if (selected.isEmpty()) throw changed();
-            return new Path(branch, tip, depth, requirements, proposal, clarification, historyFloor, selected);
+            // A later independent selection must not be constrained by a previously answered prompt.
+            return new Path(branch, tip, depth, requirements, proposal, pendingClarification(), historyFloor, selected);
         }
         public Path advance(String id, String branchId, String replyTo) {
             if (replyTo != null && !replyTo.equals(pendingClarification())) throw changed();

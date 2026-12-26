@@ -179,15 +179,23 @@ public final class ConversationWorker {
             return null;
         });
         if (Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
-            Object origin = input.clarification().getOrDefault("originTurnId", accepted.turnId());
-            emit(Map.of("type", "data-status", "data", Map.of("state", "needs-input",
-                    "reason", "select-tables", "originTurnId", origin)));
-            emit(Map.of("type", "finish"));
+            selectTables(input);
             return;
         }
         requireActive();
         lastOwnershipCheck = System.nanoTime();
-        generator.generate(draft, groups, input.question().text(), context, a.locale(), this::checkGeneration, this::emit);
+        try {
+            generator.generate(draft, groups, input.question().text(), context, a.locale(), this::checkGeneration, this::emit);
+        } catch (AssistantContextSelection.Required selection) {
+            selectTables(input);
+        }
+    }
+
+    private void selectTables(Inputs input) {
+        Object origin = input.clarification().getOrDefault("originTurnId", accepted.turnId());
+        emit(Map.of("type", "data-status", "data", Map.of("state", "needs-input",
+                "reason", "select-tables", "originTurnId", origin)));
+        emit(Map.of("type", "finish"));
     }
 
     private void appendStage(Write db, Attempt attempt, Run run, String state) {

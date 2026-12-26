@@ -272,12 +272,16 @@ class PipelineConversationHttpTest {
             if (pages.incrementAndGet() == 2) scope.removeOrders();
             return rows;
         }).when(fixture.db).parts(eq(id), eq("t"), eq("1"), anyLong(), anyLong(), eq(64));
-        var body = controller.events("orders", new org.springframework.mock.web.MockHttpServletRequest(),
-                new org.springframework.mock.web.MockHttpServletResponse(), id, "t", "1", null).getBody();
-        var output = new java.io.ByteArrayOutputStream();
-        assertThatThrownBy(() -> body.writeTo(output)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
-        assertThat(output.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("authorized-reply-64")
-                .doesNotContain("restricted-proposal", "authorized-reply-66");
+        var client = client();
+        var start = client.perform(get(ROOT + "/" + id + "/turns/t/attempts/1/events")).andReturn();
+        var result = client.perform(asyncDispatch(start)).andReturn();
+        var response = result.getResponse();
+        assertThat(result.getResolvedException()).isNull();
+        assertThat(response.isCommitted()).isTrue();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getContentType()).startsWith("text/event-stream");
+        assertThat(response.getContentAsString()).contains("authorized-reply-64")
+                .doesNotContain("restricted-proposal", "authorized-reply-66", ControlError.AI_CONVERSATION_NOT_FOUND.code());
         assertThat(pages).hasValue(2);
         verify(scope.artifacts, atMost(4)).resourceInventory("source");
     }
@@ -402,6 +406,35 @@ class PipelineConversationHttpTest {
         assertThat(send(client, path, edit)).contains("ambiguous-table").doesNotContain("data-proposal");
         assertThat(inventories.getLast()).contains("alternate");
         assertThat(request(client, get(path + "/messages"), 200).toString()).doesNotContain("I will use the selected source.");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void aNewSelectionDoesNotAnswerTheEarlierClarificationAgain() throws Exception {
+        blankWizard("src", "alternate");
+        var orders = new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
+        var customers = new SchemaReport.Table("customers", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
+        when(schemas.find("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        enableModel();
+        var inventories = new ArrayList<String>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            Map<String, Object> context = call.getArgument(3);
+            inventories.add(json.writeValueAsString(context.get("sources")));
+            if (inventories.size() == 1) return Optional.of(candidate());
+            call.getArgument(4, AiProviderClient.Output.class).accept("Using that source.");
+            return Optional.empty();
+        });
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        assertThat(send(client, path, submission(initial, "ask"))).contains("ambiguous-table");
+        for (String table : List.of("orders", "customers")) {
+            var selection = submission(request(client, get(path), 200), table);
+            selection.put("text", "Use " + table);
+            selection.put("references", List.of(Map.of("sourceId", "src", "table", table)));
+            assertThat(send(client, path, selection)).contains("Using that ", "completed");
+        }
+        assertThat(send(client, path, submission(request(client, get(path), 200), "continue"))).contains("Using that ", "completed");
+        assertThat(inventories.getLast()).contains("customers").doesNotContain("alternate");
         verify(fixture.db, never()).replaceDraft(any());
     }
 

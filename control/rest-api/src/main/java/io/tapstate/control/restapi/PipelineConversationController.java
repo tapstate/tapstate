@@ -197,9 +197,10 @@ final class PipelineConversationController {
                     batch = history.delivery(conversation, turn, attempt, position);
                 }
             } catch (TapstateException failure) {
-                // A committed event stream cannot be converted to an authentication error body.
-                // End it cleanly. The next request must pass authentication again.
-                if (!response.isCommitted() || failure.code() != ControlError.UNAUTHENTICATED) throw failure;
+                // After the first flush, end a revoked stream without appending an HTTP error body.
+                // A subsequent connection must independently authorize its requested cursor.
+                if (!response.isCommitted() || (failure.code() != ControlError.UNAUTHENTICATED
+                        && failure.code() != ControlError.AI_CONVERSATION_NOT_FOUND)) throw failure;
             }
         });
     }
