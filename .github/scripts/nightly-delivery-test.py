@@ -1,10 +1,11 @@
 """Offline counterexamples for independent Nightly reports and readback."""
 
 from collections import Counter
+from contextlib import redirect_stdout
 import copy
 from hashlib import sha256
 from datetime import datetime, timedelta
-from http.client import HTTPResponse, IncompleteRead
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 import json
 from argparse import Namespace
 import importlib.util
@@ -316,6 +317,32 @@ class TransportTest(DeliveryFixture):
         request.assert_called_once()
         self.assertIn(marker + '-accepted', records)
 
+    def test_direct_group_send_reports_bounded_failure(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        secret = 'fixture-secret'
+        webhook = f'https://example.test/{secret}'
+        response = self.wire_reply(429, b'{"code":19024}')
+        refusal = HTTPError(webhook, 429, secret, response.headers, response)
+        records = {}
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / 'event.json'
+            output = Path(directory) / 'intent.json'
+            event.write_text('{}')
+            argv = ['nightly_notification_intent.py', '--route', 'basic', '--send-group', '--output', str(output)]
+            env = {'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_REPOSITORY': 'o/r', 'GITHUB_RUN_ID': '3',
+                   'GITHUB_EVENT_PATH': str(event), 'SOURCE_SHA': sha, 'NIGHTLY_FEISHU_WEBHOOK': webhook}
+            with patch.object(sys, 'argv', argv), patch.dict(notifier.os.environ, env), \
+                    patch.object(notifier, 'message_plan', return_value=[group]), \
+                    patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                    patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                 records.setdefault(key, (value, source))), \
+                    patch.object(notifier, 'urlopen', side_effect=refusal):
+                with self.assertRaisesRegex(SystemExit, r'HTTPError \(HTTP 429, Feishu code 19024\)') as failure:
+                    notifier.main()
+            self.assertNotIn(secret, str(failure.exception))
+            self.assertTrue(output.exists())
+
     def test_confirmed_http_rate_limit_is_retryable_but_unknown_response_is_not(self):
         group = self.planned()[0]
         sha = self.context['tested_sha']
@@ -335,11 +362,32 @@ class TransportTest(DeliveryFixture):
                         self.assertEqual(group, notifier.send_group('o/r', group, sha, webhook))
                         self.assertEqual(2, request.call_count)
                     else:
-                        with self.assertRaises(HTTPError):
+                        with self.assertRaises(notifier.GroupWebhookFailure) as refusal:
                             notifier.send_group('o/r', group, sha, webhook)
+                        self.assertIsInstance(refusal.exception.__cause__, HTTPError)
                         with self.assertRaisesRegex(ValueError, 'unresolved'):
                             notifier.send_group('o/r', group, sha, webhook)
                         request.assert_called_once()
+
+    def test_malformed_saved_rejection_cannot_authorize_retry(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        marker = f"nightly-control/delivery/{group['key']}"
+        digest = group['text_sha256']
+        for fields in ({}, {'code': 0}, {'code': True}, {'code': '11232'}, {'code': 1000000000000}):
+            with self.subTest(fields=fields):
+                records = {
+                    marker: ({'run_id': group['results']['basic']['run_id'], 'text_sha256': digest}, sha),
+                    marker + '-rejected': ({'text_sha256': digest, **fields}, sha),
+                }
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))) as publish, \
+                        patch.object(notifier, 'urlopen', return_value=io.StringIO('{"code":0}')) as request:
+                    with self.assertRaisesRegex(ValueError, 'rejection does not match'):
+                        notifier.send_group('o/r', group, sha, 'https://example.test/webhook')
+                publish.assert_not_called()
+                request.assert_not_called()
 
     def test_short_fixed_length_reply_cannot_authorize_acceptance_or_retry(self):
         group = self.planned()[0]
@@ -367,8 +415,12 @@ class TransportTest(DeliveryFixture):
                 response = self.wire_reply(status, json.dumps({'code': code}).encode())
                 error = HTTPError('https://example.test/webhook', status, 'Rate limit',
                                   response.headers, response) if status == 429 else None
+                if error is not None:
+                    error.close = Mock(side_effect=OSError('close failed after reading the reply'))
                 with patch.object(notifier, 'urlopen', return_value=response, side_effect=error):
-                    self.assertEqual(code, notifier.post_group(object()))
+                    self.assertEqual((code, status), notifier.post_group(object()))
+                if error is not None:
+                    error.close.assert_called_once_with()
 
     def test_only_the_matching_transport_claim_may_post_after_losing_a_write_response(self):
         group = self.planned()[0]
@@ -573,6 +625,211 @@ class TransportTest(DeliveryFixture):
                     notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
             self.assertIn(f'--run 3 --basic-slot {slot}', summary.read_text())
         send.assert_called_once()
+
+    def test_reconciliation_preserves_http_status_without_exposing_transport_details(self):
+        group = self.planned()[0]
+        sha = self.context['tested_sha']
+        slots = ['2026-12-04', '2026-12-03', '2026-12-02', '2026-12-01', '2026-11-30', '2026-11-29',
+                 '2026-11-28', '2026-11-27']
+        messages = [dict(group, batch_id=slot, key=f"{group['key']}-{slot}") for slot in slots]
+        records = {
+            notifier.batch.START_REF: ({'first_slot': slots[-1]}, sha),
+            f"nightly-control/delivery/{messages[0]['key']}": (
+                {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256']}, sha),
+            f"nightly-control/delivery/{messages[0]['key']}-rejected": ({'code': 11232}, sha),
+            f"nightly-control/delivery/{messages[1]['key']}": (
+                {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256'],
+                 'card': {}}, sha),
+            f"nightly-control/delivery/{messages[2]['key']}": (
+                {'run_id': group['results']['basic']['run_id'], 'text_sha256': group['text_sha256'],
+                 'card': {'header': {'title': {'content': 'Saved card'}},
+                          'body': {'elements': [{'tag': 'table',
+                                                 'columns': [{'name': 5, 'display_name': 'Result'}],
+                                                 'rows': [[]]}]}}}, sha),
+        }
+        secret = 'fixture-secret'
+        errors = [HTTPError(f'https://example.test/{secret}', status, secret,
+                            {'Authorization': secret}, io.BytesIO(secret.encode()))
+                  for status in (403, 503)]
+        errors[-1].close = Mock(side_effect=HTTPException(secret))
+        nested = b'{"code":0,"message":' + b'[' * 1000 + b'"fixture-secret"' + b']' * 1000 + b'}'
+        self.assertLess(len(nested), notifier.MAX_WEBHOOK_REPLY_BYTES)
+
+        def decode_reply(raw):
+            # JSON decoder nesting limits differ between Python runtimes.
+            if raw == nested:
+                raise RecursionError('JSON nesting limit reached')
+            return json.loads(raw)
+
+        decoder = Mock(wraps=json)
+        decoder.loads.side_effect = decode_reply
+        nested_ok = self.wire_reply(200, nested)
+        nested_error = self.wire_reply(429, nested)
+        refusal = HTTPError('https://example.test/webhook', 429, secret, nested_error.headers, nested_error)
+        responses = [*errors, nested_ok, refusal, io.StringIO('{"code":0}')]
+        now = datetime.fromisoformat('2026-12-04T08:00:00+08:00')
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'job-summary.md'
+            output = io.StringIO()
+            with patch.object(notifier, 'json', decoder), \
+                    patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                    patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                    patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                 records.setdefault(key, (value, source))), \
+                    patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                    patch.object(notifier, 'exhausted_group_message', side_effect=messages), \
+                    patch.object(notifier, 'urlopen', side_effect=responses) as send, \
+                    redirect_stdout(output):
+                with self.assertRaisesRegex(ValueError, 'attention for ' + ', '.join(slots[:-1]) + '$'):
+                    notifier.reconcile_group('o/r', {'repository': {}}, 'https://example.test/unused-webhook',
+                                             self.destinations, now)
+            for diagnostic in (output.getvalue(), summary.read_text()):
+                for slot in slots[:3]:
+                    self.assertRegex(diagnostic, rf'{slot}`?: ValueError')
+                for slot, status in zip(slots[3:], (403, 503)):
+                    self.assertRegex(diagnostic, rf'{slot}`?: HTTPError \(HTTP {status}\)')
+                for slot, status in zip(slots[5:7], (200, 429)):
+                    self.assertRegex(diagnostic, rf'{slot}`?: RecursionError \(HTTP {status}\)')
+                self.assertNotIn(secret, diagnostic)
+                self.assertNotIn('Authorization', diagnostic)
+                self.assertNotIn('unused-webhook', diagnostic)
+            errors[-1].close.assert_called_once_with()
+            self.assertEqual(len(responses), send.call_count)
+            for message in messages[5:7]:
+                marker = f"nightly-control/delivery/{message['key']}"
+                self.assertNotIn(marker + '-accepted', records)
+                self.assertNotIn(marker + '-rejected', records)
+            self.assertIn(f'{notifier.BASIC_WEBHOOK_RECEIPTS}/{slots[-1]}', records)
+
+    def test_recursive_saved_card_is_an_invalid_reservation(self):
+        group = self.planned()[0]
+        saved = ({'card': {}}, self.context['tested_sha'])
+        with patch.object(notifier.basic_card, 'readback_text', side_effect=RecursionError):
+            with self.assertRaisesRegex(ValueError, 'invalid card'):
+                notifier.reserved_group_message(group, saved)
+
+    def test_reconciliation_preserves_rate_limit_status_and_retry_authority(self):
+        group = self.planned()[0]
+        slot, sha = group['batch_id'], self.context['tested_sha']
+        marker = f"nightly-control/delivery/{group['key']}"
+        secret = 'fixture-private-transport-detail'
+        webhook = f'https://example.test/{secret}'
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+
+        for body, missing, reject_code in ((b'{"code":11232}', 0, 11232),
+                                           (b'{"code":99991400}', 0, 99991400),
+                                           (b'<html>fixture-private-transport-detail</html>', 0, None),
+                                           (b'{"code":11232}', 10, None),
+                                           (b'{"code":19024}', 0, None)):
+            with self.subTest(body=body, missing=missing), tempfile.TemporaryDirectory() as directory:
+                records = {notifier.batch.START_REF: ({'first_slot': slot}, sha)}
+                wire = self.wire_reply(429, body, missing=missing)
+                refusal = HTTPError(webhook, 429, secret, wire.headers, wire)
+                summary = Path(directory) / 'job-summary.md'
+                output = io.StringIO()
+                with patch.dict(notifier.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                        patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))), \
+                        patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                        patch.object(notifier, 'exhausted_group_message', return_value=group), \
+                        patch.object(notifier, 'urlopen',
+                                     side_effect=[refusal, io.StringIO('{"code":0}')]) as request, \
+                        redirect_stdout(output):
+                    with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
+                        notifier.reconcile_group('o/r', {'repository': {}}, webhook, self.destinations, now)
+                    request.assert_called_once()
+                    rejected = records.get(marker + '-rejected')
+                    self.assertNotIn(marker + '-accepted', records)
+                    if reject_code is None:
+                        self.assertIsNone(rejected)
+                        with self.assertRaisesRegex(ValueError, 'unresolved'):
+                            notifier.send_group('o/r', group, sha, webhook)
+                        request.assert_called_once()
+                    else:
+                        self.assertEqual(({'text_sha256': group['text_sha256'], 'code': reject_code}, sha), rejected)
+                        self.assertEqual(group, notifier.send_group('o/r', group, sha, webhook))
+                        self.assertEqual(2, request.call_count)
+                        self.assertIn(marker + '-retry-2-accepted', records)
+                for diagnostic in (output.getvalue(), summary.read_text()):
+                    self.assertIn('HTTP 429', diagnostic)
+                    if body == b'{"code":19024}':
+                        self.assertIn('Feishu code 19024', diagnostic)
+                    self.assertNotIn(secret, diagnostic)
+
+    def test_reconciliation_distinguishes_webhook_evidence_from_github_failures(self):
+        group = self.planned()[0]
+        slot, sha = group['batch_id'], self.context['tested_sha']
+        marker = f"nightly-control/delivery/{group['key']}"
+        webhook = 'https://example.test/private-fixture'
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        api_error = subprocess.CalledProcessError(1, 'gh api')
+        api_error.__cause__ = HTTPError('https://api.example.test/private-fixture', 403, 'Forbidden', {}, None)
+
+        for body, missing, github_error, close_fails, expected in (
+            (b'{"code":19024}', 0, None, False, 'Feishu code 19024'),
+            (b'{"code":-1}', 0, None, False, 'Feishu code -1'),
+            (b'{"code":1000000000000}', 0, None, False, 'AmbiguousReply (HTTP 200)'),
+            (b'not JSON', 0, None, False, 'HTTP 200'),
+            (b'not JSON', 0, None, True, 'HTTP 200'),
+            (b'{"code":0}', 10, None, False, 'IncompleteReply (HTTP 200)'),
+            (b' ' * (notifier.MAX_WEBHOOK_REPLY_BYTES + 1), 0, None, False, 'ReplyTooLarge (HTTP 200)'),
+            (b'{"code":"unknown"}', 0, None, False, 'AmbiguousReply (HTTP 200)'),
+            (b'{"code":0}', 0, api_error, False, 'CalledProcessError'),
+        ):
+            with self.subTest(expected=expected, close_fails=close_fails):
+                records = {notifier.batch.START_REF: ({'first_slot': slot}, sha)}
+
+                def read(_, key):
+                    if github_error is not None and key == marker:
+                        raise github_error
+                    return records.get(key)
+
+                output = io.StringIO()
+                response = self.wire_reply(200, body, missing=missing)
+                if close_fails:
+                    response.close = Mock(side_effect=OSError('private-fixture'))
+                with patch.object(notifier.batch, 'record', side_effect=read), \
+                        patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                                     records.setdefault(key, (value, source))), \
+                        patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                        patch.object(notifier, 'exhausted_group_message', return_value=group), \
+                        patch.object(notifier, 'urlopen', return_value=response) as request, \
+                        redirect_stdout(output):
+                    with self.assertRaisesRegex(ValueError, 'reconciliation requires attention'):
+                        notifier.reconcile_group('o/r', {'repository': {}}, webhook, self.destinations, now)
+                if close_fails:
+                    response.close.assert_called_once_with()
+                self.assertIn(expected, output.getvalue())
+                self.assertNotIn('HTTP 403', output.getvalue())
+                self.assertNotIn('private-fixture', output.getvalue())
+                self.assertNotIn(marker + '-accepted', records)
+                self.assertEqual(github_error is None, request.called)
+                self.assertEqual(body in (b'{"code":19024}', b'{"code":-1}'), marker + '-rejected' in records)
+
+    def test_exhausted_retries_report_saved_rejection_without_inventing_http_status(self):
+        group = self.planned()[0]
+        slot, sha = group['batch_id'], self.context['tested_sha']
+        records = {notifier.batch.START_REF: ({'first_slot': slot}, sha)}
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        webhook = 'https://example.test/webhook'
+        refusals = [HTTPError(webhook, 429, 'Rate limit', {}, io.BytesIO(b'{"code":11232}'))
+                    for _ in range(3)]
+        with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=lambda _, key, value, source:
+                             records.setdefault(key, (value, source))), \
+                patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                patch.object(notifier, 'exhausted_group_message', return_value=group), \
+                patch.object(notifier, 'urlopen', side_effect=refusals) as request:
+            for _ in range(3):
+                with self.assertRaisesRegex(notifier.GroupWebhookFailure, 'Feishu rejected'):
+                    notifier.send_group('o/r', group, sha, webhook)
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaisesRegex(ValueError, 'reconciliation requires attention'):
+                notifier.reconcile_group('o/r', {'repository': {}}, webhook, self.destinations, now)
+        self.assertEqual(3, request.call_count)
+        self.assertIn('GroupWebhookAttemptsExhausted (Feishu code 11232)', output.getvalue())
+        self.assertNotIn('HTTP 429', output.getvalue())
 
     def test_receipt_listing_failure_preserves_accepted_dates(self):
         slot, sha = self.context['batch_id'], self.context['tested_sha']
@@ -793,6 +1050,102 @@ class BasicGroupCardTest(DeliveryFixture):
             self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'basic', self.destinations))
         read_jobs.assert_called_once_with('o/r', 'actions/runs/3/attempts/1/jobs', 'jobs', float('inf'))
         prepare.assert_not_called()
+
+    def test_corrupt_exhaustion_record_fails_only_its_date(self):
+        first = self.planned()[0]
+        sha = self.context['tested_sha']
+        slot, older = first['batch_id'], '2026-12-03'
+        good = f'{notifier.batch.EXHAUSTED}/{older}'
+        for corrupt in (None, 123, {'basic_report_run': 3},
+                        {'basic_report_run': 3, 'last_generation': 3, 'unexecuted': None, 'aggregates': {}}):
+            with self.subTest(corrupt=corrupt):
+                records = {
+                    notifier.batch.START_REF: ({'first_slot': older}, sha),
+                    f'{notifier.batch.EXHAUSTED}/{slot}': (corrupt, sha),
+                    good: ({'last_generation': 3, 'unexecuted': ['basic'], 'aggregates': {}, 'basic_report_run': 3}, sha),
+                    notifier.batch.plan_name(older, 3): ({'scope': 'both', 'health_run': 6}, sha),
+                }
+                now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                        patch.object(notifier, 'send_group') as send, \
+                        redirect_stdout(io.StringIO()) as output:
+                    with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
+                        notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+                send.assert_called_once()
+                self.assertEqual(older, send.call_args.args[1]['batch_id'])
+                self.assertIn(f'{slot}: ValueError', output.getvalue())
+
+    def test_corrupt_dispatch_plan_fails_only_its_date(self):
+        sha, slot = self.context['tested_sha'], self.context['batch_id']
+        older = '2026-12-03'
+        exhaustion = {'last_generation': 3, 'unexecuted': ['basic'], 'aggregates': {}, 'basic_report_run': 3}
+        variants = (None, 123, {'scope': 'both'}, {'scope': 'both', 'health_run': True})
+        cases = [(exhausted, value) for exhausted in (False, True) for value in variants]
+        for exhausted, corrupt in [*cases, (False, {'health_run': 6}), (True, {'health_run': 6})]:
+            with self.subTest(exhausted=exhausted, corrupt=corrupt):
+                generation = 3 if exhausted else 1
+                records = {
+                    notifier.batch.START_REF: ({'first_slot': older}, sha),
+                    f'{notifier.batch.EXHAUSTED}/{older}': (exhaustion, sha),
+                    notifier.batch.plan_name(older, 3): ({'scope': 'both', 'health_run': 6}, sha),
+                    notifier.batch.plan_name(slot, generation): (corrupt, sha),
+                }
+                if exhausted:
+                    records[f'{notifier.batch.EXHAUSTED}/{slot}'] = (exhaustion, sha)
+                now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+                with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
+                        patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                        patch.object(notifier, 'send_group') as send, \
+                        redirect_stdout(io.StringIO()) as output:
+                    with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
+                        notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+                send.assert_called_once()
+                self.assertEqual(older, send.call_args.args[1]['batch_id'])
+                self.assertIn(f'{slot}: ValueError', output.getvalue())
+
+
+    def test_over_nested_tag_json_fails_only_its_date(self):
+        sha, slot = self.context['tested_sha'], self.context['batch_id']
+        older = '2026-12-03'
+        bad_name = f'{notifier.batch.EXHAUSTED}/{slot}'
+        raw_nested = '[' * 1000 + '0' + ']' * 1000
+        records = {
+            notifier.batch.START_REF: {'first_slot': older},
+            f'{notifier.batch.EXHAUSTED}/{older}': {
+                'last_generation': 3, 'unexecuted': ['basic'], 'aggregates': {}, 'basic_report_run': 3},
+            notifier.batch.plan_name(older, 3): {'scope': 'both', 'health_run': 6},
+        }
+
+        def api(_, path):
+            if path.startswith('git/ref/tags/'):
+                name = path.removeprefix('git/ref/tags/')
+                if name not in records and name != bad_name:
+                    raise subprocess.CalledProcessError(1, 'gh api')
+                return {'ref': f'refs/tags/{name}', 'object': {'type': 'tag', 'sha': name}}
+            name = path.removeprefix('git/tags/')
+            return {'tag': name, 'object': {'type': 'commit', 'sha': sha},
+                    'message': raw_nested if name == bad_name else json.dumps(records[name])}
+
+        def decode(raw):
+            if raw == raw_nested:
+                raise RecursionError('decoder nesting limit')
+            return json.loads(raw)
+
+        decoder = Mock(wraps=json)
+        decoder.loads.side_effect = decode
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        with patch.object(notifier.chain, 'api', side_effect=api), \
+                patch.object(notifier.chain, 'has_http_status', return_value=True), \
+                patch.object(notifier.batch, 'json', decoder), \
+                patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                patch.object(notifier, 'send_group') as send, \
+                redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
+                notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+        send.assert_called_once()
+        self.assertEqual(older, send.call_args.args[1]['batch_id'])
+        self.assertIn(f'{slot}: ValueError', output.getvalue())
 
     def test_exhausted_report_uses_its_own_reservation_and_never_backfills_legacy_tags(self):
         slot, sha = self.context['batch_id'], self.context['tested_sha']
