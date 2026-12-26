@@ -12,8 +12,8 @@ import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.common.ProductErrorModule;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -32,7 +32,6 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -45,10 +44,14 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /** Internal occurrence keys are used by the control plane's existing event-center unique index. */
 final class CloudProductOutcomes implements AutoCloseable {
+    private static final String STARTUP_SCHEMA = "startup_outcome_schema";
+    private static final String START_FAILED = "pipeline_start_failed";
+    private static final String DURATION = "duration_ms";
+    private static final String ATTEMPT_ID = "attempt_id";
+    private static final String ACTOR = "analytics_actor_id";
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(CloudProductOutcomes.class);
     private static final int CHECKPOINT_ATTEMPTS = 2;
     private static final int ONE_SHOT_ATTEMPTS = CHECKPOINT_ATTEMPTS + 1;
@@ -135,34 +138,28 @@ final class CloudProductOutcomes implements AutoCloseable {
                 if (ProductErrorModule.isRegistered(code)) parameters.put("error_code", code);
                 parameters.put("failure_stage", "connection_check");
                 parameters.put("error_category", confirmedTimeout ? "timeout" : "connection_check");
-                parameters.put("duration_ms", attempt.durationMs());
+                parameters.put(DURATION, attempt.durationMs());
                 submit("data_source_connection_failed", attempt.id, occurredAt, parameters, null);
             }
         };
     }
 
     private static Map<String, Object> connectionDimensions(String connectorId) {
-        String connector = connectorType(connectorId);
-        return Map.of("source_type", sourceType(connector), "connector_type", connector);
+        return sourceFields(PipelineRunAttempt.Dimensions.sources(java.util.stream.Stream.of(connectorId), null));
+    }
+
+    private static Map<String, Object> sourceFields(PipelineRunAttempt.Dimensions dimensions) {
+        return dimensions.sourceType() == null ? Map.of()
+                : Map.of("source_type", dimensions.sourceType(), "connector_type", dimensions.connectorType());
     }
 
     static Map<String, Object> executionSourceDimensions(ConnectorRunBindings bindings) {
-        Set<String> connectors = bindings.effective().stream()
-                .filter(binding -> binding.purpose() == PipelineNode.Purpose.CAPTURE)
-                .map(binding -> connectorType(binding.connectorId()))
-                .collect(Collectors.toUnmodifiableSet());
-        if (connectors.isEmpty()) return Map.of();
-        Set<String> sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
-        return Map.of("source_type", singleOrMixed(sources), "connector_type", singleOrMixed(connectors));
+        return sourceFields(PipelineRunAttempt.Dimensions.execution(bindings, null));
     }
 
     static PipelineRunAttempt.Dimensions plannedTaskDimensions(PipelineResource pipeline,
-            Collection<io.tapstate.core.model.SourceResource> selected) {
-        var connectors = selected.stream().map(source -> connectorType(source.connector()))
-                .collect(Collectors.toUnmodifiableSet());
-        var sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
-        return new PipelineRunAttempt.Dimensions(sources.isEmpty() ? null : singleOrMixed(sources),
-                connectors.isEmpty() ? null : singleOrMixed(connectors), pipelineType(pipeline));
+            Collection<SourceResource> selected) {
+        return PipelineRunAttempt.Dimensions.sources(selected.stream().map(SourceResource::connector), pipelineType(pipeline));
     }
 
     static Map<String, Object> taskFailureDimensions(String code) {
@@ -180,30 +177,6 @@ final class CloudProductOutcomes implements AutoCloseable {
             stage = "destination_write";
         }
         return Map.of("error_code", code, "failure_stage", stage);
-    }
-
-    private static String singleOrMixed(Set<String> values) {
-        return values.size() == 1 ? values.iterator().next() : "mixed";
-    }
-
-    private static String connectorType(String value) {
-        String connectorId = value.toLowerCase(Locale.ROOT);
-        return switch (connectorId) {
-            case "postgres", "postgresql" -> "postgresql";
-            case "mssql", "sqlserver" -> "sqlserver";
-            case "mongodb", "mongodb-atlas", "oracle", "mysql", "aws-rds-mysql", "mysql-pxc", "db2", "db2i", "dummy" -> connectorId;
-            default -> "other";
-        };
-    }
-
-    private static String sourceType(String connector) {
-        return switch (connector) {
-            case "mongodb-atlas" -> "mongodb";
-            case "aws-rds-mysql", "mysql-pxc" -> "mysql";
-            case "db2i" -> "db2";
-            case "dummy" -> "other";
-            default -> connector;
-        };
     }
 
     void created(PipelineResource pipeline) {
@@ -246,7 +219,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                 if (ProductErrorModule.isRegistered(code.code())) parameters.put("error_code", code.code());
                 parameters.put("failure_stage", phase.name().toLowerCase(Locale.ROOT));
                 parameters.put("error_category", phase == Phase.REQUEST_VALIDATION ? "configuration" : "creation");
-                parameters.put("duration_ms", attempt.durationMs());
+                parameters.put(DURATION, attempt.durationMs());
                 submit("pipeline_create_failed", attempt.id, clock.instant(), parameters, null);
             }
         };
@@ -270,9 +243,9 @@ final class CloudProductOutcomes implements AutoCloseable {
         Map<String, Object> parameters(Map<String, Object> dimensions) {
             var params = new LinkedHashMap<>(dimensions);
             params.put("operation_id", operationId);
-            params.put("attempt_id", id);
+            params.put(ATTEMPT_ID, id);
             params.put("retry_count", retryCount);
-            if (actorId != null) params.put("analytics_actor_id", actorId);
+            if (actorId != null) params.put(ACTOR, actorId);
             return params;
         }
 
@@ -284,7 +257,16 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     static Map<String, Object> taskAttempt(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant failureAt) {
-        if (attempt == null) return dimensions;
+        return attempt == null ? dimensions : attemptParameters(attempt, dimensions, failureAt, false);
+    }
+
+    static Map<String, Object> startResult(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant at) {
+        java.util.Objects.requireNonNull(attempt, "start result requires its accepted attempt");
+        return attemptParameters(attempt, dimensions, at, true);
+    }
+
+    private static Map<String, Object> attemptParameters(PipelineRunAttempt attempt, Map<String, Object> dimensions,
+            Instant at, boolean startup) {
         var params = new LinkedHashMap<String, Object>();
         var planned = attempt.dimensions();
         if (planned.sourceType() != null) params.put("source_type", planned.sourceType());
@@ -292,15 +274,18 @@ final class CloudProductOutcomes implements AutoCloseable {
         if (planned.pipelineType() != null) params.put("pipeline_type", planned.pipelineType());
         params.putAll(dimensions);
         params.put("operation_id", attempt.operationId().toString());
-        params.put("attempt_id", attempt.attemptId().toString());
+        params.put(ATTEMPT_ID, attempt.attemptId().toString());
         params.put("retry_count", attempt.retryCount());
-        if (attempt.analyticsActorId() != null) {
-            params.put("analytics_actor_id", attempt.analyticsActorId());
+        if (at != null && !at.isBefore(attempt.startedAt())) {
+            params.put(DURATION, Duration.between(attempt.startedAt(), at).toMillis());
+        } else if (at != null && !startup) {
+            params.put(DURATION, 0L);
+        } else if (startup) {
+            params.remove(DURATION);
         }
-        if (failureAt != null) {
-            params.put("duration_ms", failureAt.isBefore(attempt.startedAt()) ? 0L
-                    : Duration.between(attempt.startedAt(), failureAt).toMillis());
-        }
+        // Only the original attempt can opt into the startup schema.
+        if (startup && attempt.tracksStartup()) params.put(STARTUP_SCHEMA, "v1");
+        else params.remove(STARTUP_SCHEMA);
         return Map.copyOf(params);
     }
 
@@ -323,14 +308,25 @@ final class CloudProductOutcomes implements AutoCloseable {
     private void submit(String event, String occurrence, Instant at, Supplier<Map<String, Object>> parameters,
             Consumer<Delivery> receipt) {
         if (!transportAllowed) return;
-        String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + event + "/" + occurrence)
-                .getBytes(StandardCharsets.UTF_8)).toString();
         try {
             sender.execute(() -> {
                 Delivery delivery = Delivery.RETRYABLE;
                 try {
-                    var body = new ClusterEventRequest().type("cluster.product." + event)
-                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(parameters.get());
+                    var payload = parameters.get();
+                    // A classification change must retain the original checkpoint identity across versions.
+                    String wireEvent = "pipeline_run_failed".equals(event) && "starting".equals(payload.get("failure_phase"))
+                            ? START_FAILED : event;
+                    // Keep the opaque occurrence ID stable for unchanged events emitted by mixed runtime versions.
+                    String keyNamespace = switch (wireEvent) {
+                        case "pipeline_run_start" -> "task_run_start";
+                        case "pipeline_run_completed" -> "task_run_success";
+                        case "pipeline_run_failed", START_FAILED -> "task_run_failed";
+                        default -> wireEvent;
+                    };
+                    String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + keyNamespace + "/" + occurrence)
+                            .getBytes(StandardCharsets.UTF_8)).toString();
+                    var body = new ClusterEventRequest().type("cluster.product." + wireEvent)
+                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(payload);
                     delivery = deliver(body, receipt != null);
                     if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {
