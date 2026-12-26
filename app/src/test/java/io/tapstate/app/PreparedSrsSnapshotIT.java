@@ -120,6 +120,10 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.OPEN_FACT);
     }
 
+    @Test void selectedInputIsCheckedBeforeTheInterruptedEffect() throws Exception {
+        replicaJoin(JoinScenario.SELECTED_INPUT);
+    }
+
     @Test void retainedEventFailureReachesTheTerminalCheckpoint() throws Exception {
         replicaJoin(JoinScenario.RETAINED);
     }
@@ -208,11 +212,24 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.KEYED_DELIVERY, dir);
     }
 
+    @Test void nativeKeyReplacementValidatesReorderedDocuments(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.NATIVE_MAP, dir);
+    }
+
+    @Test void containingArrayPeersKeepTheirNestedDocumentOrder(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.ARRAY_ORDER, dir);
+    }
+
+    @Test void unreadableContributionSurvivesTakeoverWithoutDispatch(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.UNREADABLE, dir);
+    }
+
     private enum JoinScenario {
+        NATIVE_MAP, ARRAY_ORDER, UNREADABLE,
         KEYED_DELIVERY,
         OLD_DIMENSION,
         EMPTY, OVERSIZED, NATIVE_KEY,
-        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, MIXED,
+        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL;
@@ -228,17 +245,18 @@ class PreparedSrsSnapshotIT {
     }
 
     private void replicaJoin(JoinScenario scenario, Path directory) throws Exception {
+        boolean selectedInput = scenario == JoinScenario.SELECTED_INPUT;
         boolean delivery = scenario == JoinScenario.KEYED_DELIVERY;
-        boolean order = scenario == JoinScenario.MAP_ORDER;
+        boolean order = scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
         boolean unsigned = scenario == JoinScenario.UNSIGNED;
-        boolean collision = scenario == JoinScenario.COLLISION;
+        boolean collision = scenario == JoinScenario.COLLISION || scenario == JoinScenario.UNREADABLE;
         boolean full = scenario == JoinScenario.CAPACITY;
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
-        boolean nativeKey = scenario == JoinScenario.NATIVE_KEY;
+        boolean nativeKey = scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.NATIVE_MAP;
         boolean json = nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean legacyKeyed = scenario == JoinScenario.LEGACY_KEYED;
         boolean wideKey = json || legacyKeyed || scenario == JoinScenario.WIDE_KEY;
@@ -282,7 +300,7 @@ class PreparedSrsSnapshotIT {
             var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
                     delivery ? "SELECT o.code, o.amount FROM t1 o JOIN t2 c ON o.code=c.code"
                             : scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
-                            : wideKey || order ? "SELECT o.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : selectedInput || wideKey || order ? "SELECT o.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
                             : mixed || unsigned ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : "SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
@@ -309,7 +327,7 @@ class PreparedSrsSnapshotIT {
             }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
                     org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
             java.util.function.Supplier<Optional<JoinReplicaPreparation>> open = () ->
-                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, (replica, chain) -> {}, () -> {});
+                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, List.of(), (replica, chain) -> {}, () -> {});
             assertThat(open.get()).isEmpty();
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(Optional.empty());
             assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class,
@@ -431,7 +449,7 @@ class PreparedSrsSnapshotIT {
                     new io.tapstate.spi.sink.TargetField("code", "integer", true),
                     new io.tapstate.spi.sink.TargetField("amount", delivery ? "json" : "decimal", false)) : List.of(
                     keyed ? new io.tapstate.spi.sink.TargetField("stamp", "datetime", true)
-                            : new io.tapstate.spi.sink.TargetField("code", "integer", wideKey || refusal)));
+                            : new io.tapstate.spi.sink.TargetField("code", "integer", selectedInput || wideKey || refusal)));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
                     io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
@@ -534,6 +552,23 @@ class PreparedSrsSnapshotIT {
                     reversed.put("b", 1L);
                     reversed.put("a", 25L);
                     var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    if (scenario == JoinScenario.ARRAY_ORDER) {
+                        reversed.putAll(doc);
+                        java.util.function.Function<Object, Map<String, Object>> image = value ->
+                                io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                        io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                                .after(Map.of("code", 7L, "amount", value)), codecs, Map.of()).after();
+                        assertThat(load.fact("41", image.apply(List.of(doc)))).isTrue();
+                        assertThat(load.fact("42", image.apply(List.of(reversed)))).isTrue();
+                        assertThat(load.fact("43", image.apply(doc))).isTrue();
+                        assertThat(targetRows).hasSize(3);
+                        assertThat(load.fact("43", null)).isTrue();
+                        assertThat(targetRows).hasSize(2);
+                        assertThat(targetRows.stream().map(row -> ((Map<?, ?>)
+                                ((List<?>) row.get("code")).getFirst()).keySet().toString()).toList())
+                                .containsExactlyInAnyOrder("[a, b]", "[b, a]");
+                        return;
+                    }
                     for (var value : List.of(doc, reversed)) {
                         var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
                                 .after(Map.of("code", 7L, "amount", value));
@@ -558,6 +593,28 @@ class PreparedSrsSnapshotIT {
                             io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
                                     io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
                                             .after(Map.of("code", 7L, "amount", amount)), codecs, Map.of()).after();
+                    if (scenario == JoinScenario.NATIVE_MAP) {
+                        var doc = new LinkedHashMap<String, Object>();
+                        doc.put("a", 1L);
+                        doc.put("b", 2L);
+                        var reversed = new LinkedHashMap<String, Object>();
+                        reversed.put("b", 2L);
+                        reversed.put("a", 1L);
+                        assertThat(load.fact("41", projected.apply(doc))).isTrue();
+                        assertThat(targetRows).containsExactly(Map.of("code", "[a, b]"));
+                        var prefix = results.checkpoint().prefix();
+                        calls.clear();
+                        var failure = catchThrowable(() -> load.fact("41", projected.apply(reversed)));
+                        assertThat(targetRows).containsExactly(Map.of("code", "[a, b]"));
+                        assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code().code()).isEqualTo("TS0060003");
+                            assertThat(error.args()).containsEntry("detail", "target key equivalence conflict");
+                        });
+                        assertThat(calls).isEmpty();
+                        assertThat(results.pending()).isEmpty();
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                        return;
+                    }
                     assertThat(load.fact("41", projected.apply(25L))).isTrue();
                     assertThat(targetRows).containsExactly(Map.of("code", 25L));
                     calls.clear();
@@ -780,11 +837,12 @@ class PreparedSrsSnapshotIT {
                 assertThat(totals).isEmpty();
                 return;
             }
-            if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT
+            if (selectedInput || scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT
                     || collision || full || refusal || scenario.pendingNumber() || scenario == JoinScenario.OVERSIZED) {
                 var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
                 var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
-                        Map.of("id", 41L, "code", scenario.pendingNumber() || collision || full || refusal ? 7L : legacy));
+                        selectedInput ? Map.of("id", 41L, "code", 7L, "amount", legacy)
+                                : Map.of("id", 41L, "code", scenario.pendingNumber() || collision || full || refusal ? 7L : legacy));
                 var output = new LinkedHashMap<String, Object>();
                 output.put("code", 7L);
                 if (scenario.pendingNumber()) {
@@ -804,6 +862,11 @@ class PreparedSrsSnapshotIT {
                     results.settle(prior.operation());
                     results.confirmPrivate("40", true);
                 }
+                if (scenario == JoinScenario.UNREADABLE) {
+                    var variant = new Document("value", "same:a").append("active", true);
+                    assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(variant,
+                            new Document("$set", new Document("version", 9))).getModifiedCount()).isOne();
+                }
                 boolean oversized = scenario == JoinScenario.OVERSIZED;
                 if (!oversized) results.beginFact("41", image);
                 if (full) {
@@ -813,7 +876,7 @@ class PreparedSrsSnapshotIT {
                 } else if (!oversized) {
                     results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
                             "41", collision ? "same:b" : "key",
-                            io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output), 1, refusal || scenario.pendingNumber()));
+                            io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output), 1, selectedInput || refusal || scenario.pendingNumber()));
                 }
                 var beforeEffect = results.pending();
                 assertThat(beforeEffect.isPresent()).isEqualTo(!full && !oversized);
@@ -854,6 +917,10 @@ class PreparedSrsSnapshotIT {
                     if (refusal) {
                         assertThat(calls).containsExactly("lookup");
                         assertThat(targetRows).containsExactly(Map.of("code", "private-target-record"));
+                    }
+                    if (selectedInput || scenario == JoinScenario.UNREADABLE) {
+                        assertThat(targetRows).isEmpty();
+                        assertThat(calls).isEmpty();
                     }
                     assertThat(saved.recoveryInput("41")).isEqualTo(image);
                     assertThat(privateState.fact("41")).isNull();
@@ -1024,7 +1091,11 @@ class PreparedSrsSnapshotIT {
             states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
             var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
                     .get("terminalFailure", Document.class);
-            if (scenario == JoinScenario.OVERSIZED) {
+            if (scenario == JoinScenario.UNREADABLE) {
+                assertThat(terminal.getString("code")).isEqualTo("TS0480004");
+                assertThat(terminal.get("params", Document.class)).containsOnly(
+                        Map.entry("id", pipeline), Map.entry("field", "join-results"));
+            } else if (scenario == JoinScenario.OVERSIZED) {
                 assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
                 assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("id", pipeline));
             } else if (scenario.lookupFails()) {

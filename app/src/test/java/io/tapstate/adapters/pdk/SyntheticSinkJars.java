@@ -109,6 +109,8 @@ public final class SyntheticSinkJars {
         var connector = PdkConnector.open("demo", ref, Map.of("credential", "private-password"));
         if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class,
                 number -> "exact:" + number.numberValue());
+        if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapMapValue.class,
+                document -> document.getValue().keySet().toString());
         connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
                 .supportTransactionCommitFunction(ctx -> calls.add("commit"))
                 .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))

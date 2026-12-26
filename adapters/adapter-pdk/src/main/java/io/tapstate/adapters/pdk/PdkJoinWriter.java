@@ -154,7 +154,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     // A custom reverse codec can map equivalent logical keys to different native identifiers.
     // Only compare their converted forms here. No target lookup or write is permitted.
     public synchronized void requireSameKey(Map<String, Object> prior, Map<String, Object> next) {
-        if (keys.stream().allMatch(key -> Objects.deepEquals(prior.get(key), next.get(key)))) return;
+        if (keys.stream().allMatch(key -> sameDelivery(prior.get(key), next.get(key)))) return;
         try {
             connector.underLoader(() -> {
                 var previous = targetRow(prior);
@@ -193,21 +193,46 @@ public final class PdkJoinWriter implements AutoCloseable {
     }
 
     private static boolean sameLogicalValue(Object left, Object right) {
+        return sameValue(left, right, false);
+    }
+
+    // A reverse codec can observe both the field order and the carrier around a document.
+    private static boolean sameDelivery(Object left, Object right) {
+        return sameValue(left, right, true);
+    }
+
+    private static boolean sameValue(Object left, Object right, boolean delivery) {
+        if (left == right) return true;
+        if (delivery && left instanceof ConvertedValue a && right instanceof ConvertedValue b) {
+            return Objects.equals(a.originType(), b.originType()) && Objects.equals(a.valueKind(), b.valueKind())
+                    && Objects.equals(a.typeDescription(), b.typeDescription())
+                    && Objects.equals(a.temporalDescription(), b.temporalDescription())
+                    && sameDelivery(a.value(), b.value());
+        }
         if (left instanceof Map<?, ?> a && right instanceof Map<?, ?> b) {
-            return a.keySet().equals(b.keySet())
+            if (!delivery) return a.keySet().equals(b.keySet())
                     && a.entrySet().stream().allMatch(e -> sameLogicalValue(e.getValue(), b.get(e.getKey())));
+            if (a.size() != b.size()) return false;
+            var other = b.entrySet().iterator();
+            for (var entry : a.entrySet()) {
+                var peer = other.next();
+                if (!Objects.equals(entry.getKey(), peer.getKey()) || !sameDelivery(entry.getValue(), peer.getValue()))
+                    return false;
+            }
+            return true;
         }
         if (left instanceof Object[] a && right instanceof Object[] b) {
             if (a.length != b.length) return false;
-            for (int i = 0; i < a.length; i++) if (!sameLogicalValue(a[i], b[i])) return false;
+            for (int i = 0; i < a.length; i++) if (!sameValue(a[i], b[i], delivery)) return false;
             return true;
         }
         if (left instanceof List<?> a && right instanceof List<?> b) {
             if (a.size() != b.size()) return false;
             var other = b.iterator();
-            for (var value : a) if (!sameLogicalValue(value, other.next())) return false;
+            for (var value : a) if (!sameValue(value, other.next(), delivery)) return false;
             return true;
         }
+        if (delivery) return Objects.deepEquals(left, right);
         if (same(left, right)) return true;
         if (left instanceof java.time.LocalDateTime || right instanceof java.time.LocalDateTime) return false;
         return timestampValue(left) instanceof Instant instant && instant.equals(timestampValue(right));
@@ -301,7 +326,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     private boolean matchesNative(Map<String, Object> candidate, Map<String, Object> raw) {
         if (!candidate.keySet().containsAll(fields)) return false;
         var encoded = targetRow(candidate);
-        return fields.stream().allMatch(field -> Objects.deepEquals(encoded.get(field), raw.get(field)));
+        return fields.stream().allMatch(field -> sameDelivery(encoded.get(field), raw.get(field)));
     }
 
     // A lookup can also match a containing array. Keep its own shape and nested

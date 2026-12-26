@@ -77,13 +77,15 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
             BiConsumer<SrsReplicaId, String> requireHealthy, Runnable active) {
         var run = inputs.get(plan.factSource().name()).binding().run();
         var proof = cache.submittedJoinTarget(run.scope(), run.originalClaim(), step, target.contract(), publicKey, active);
-        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(), requireHealthy, active)
+        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(),
+                target.table().writeKey(), requireHealthy, active)
                 .map(prepared -> new Authorized(prepared, proof, target));
     }
 
     static Optional<JoinReplicaPreparation> prepare(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
             String step, JoinPlan plan, Map<String, Input> inputs, String destination,
-            JoinTargetAllocation authority, BiConsumer<SrsReplicaId, String> requireHealthy, Runnable active) {
+            JoinTargetAllocation authority, List<String> selected, BiConsumer<SrsReplicaId, String> requireHealthy,
+            Runnable active) {
         var fact = inputs.get(plan.factSource().name()).binding().run();
         var stores = cache.runtimeSrs(fact.cacheScope(), active);
         var controls = cache.srsReplicaControls(fact.cacheScope(), active);
@@ -135,7 +137,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
                 var scan = new SrsReplicaScan.Table(id, generation, keyVersion, floor,
-                        needsNumericProof(plan, alias.name(), associations, key.fields(), model.table().fields()));
+                        needsNumericProof(plan, alias.name(), associations, key.fields(), selected, model.table().fields()));
                 scan.requireCompatible(current);
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
                         scan, rows, run.miningChainId(),
@@ -201,11 +203,12 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
     }
 
     // A disjunction can reference more than one column on the same physical dimension.
-    // Only a known nonnumeric association rules out a rounded number in an older replica.
+    // Any numeric input to a lookup or result key needs a proven conversion version.
     private static boolean needsNumericProof(JoinPlan plan, String alias, Map<String, List<String>> associations,
-            List<String> identity, List<io.tapstate.spi.store.SourceField> fields) {
+            List<String> identity, List<String> selected, List<io.tapstate.spi.store.SourceField> fields) {
         // A collapsed physical row key can erase a row even when the lookup uses only text.
         var keys = new java.util.LinkedHashSet<>(identity);
+        keys.addAll(JoinReplicaMatches.selectedInputs(plan, selected, alias));
         for (var branch : plan.from().sources()) {
             if (branch.declared().equals(alias)) keys.addAll(associations.get(branch.name()));
         }

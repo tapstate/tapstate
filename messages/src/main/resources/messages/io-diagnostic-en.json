@@ -280,8 +280,8 @@
     "solution": "Restore the direct read mode and resume from its retained checkpoint."
   },
   "TS0480070": {
-    "message": "Pipeline {pipeline} cannot resume because its saved Join state uses an older format.",
-    "solution": "For signed targets, settle pending writes with the original version first. STOP the pipeline and verify all writes have finished. Retire any signed allocation. Prepare a compatible target, CLEAR the pipeline state and run a full load. Clearing keeps target data."
+    "message": "Pipeline {pipeline} cannot resume because its Join state uses an older format or a retained source key has uncertain numeric precision.",
+    "solution": "For signed targets, settle pending writes with the original version first. STOP the pipeline and verify all writes have finished. Retire any signed allocation. If a retained SRS event has an ambiguous key, use a fresh snapshot and capture with the upgraded version. Replaying the same event will fail again. Prepare a compatible target, CLEAR the pipeline state and run a full load. Clearing keeps target data."
   },
   "TS0480071": {
     "message": "Pipeline {pipeline} cannot verify exclusive access to the Join target or confirm that earlier writes have ended.",

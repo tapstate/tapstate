@@ -53,6 +53,16 @@ final class JoinReplicaChanges {
                 if (!input.stream().equals(event.stream())) return;
                 requireRecoveryKeys(alias, record.before());
                 requireRecoveryKeys(alias, record.after());
+                // A pending effect can run before the predecessor is reconstructed. Only
+                // attested assignments give dotted names their nested-path meaning.
+                var delta = record.rowDelta();
+                if (delta != null && !delta.completeImages() && record.after() != null) {
+                    for (var path : delta.assignments()) {
+                        int dot = path.indexOf('.');
+                        var value = record.after().get(path);
+                        if (dot > 0 && value != null) requireRecoveryKeys(alias, Map.of(path.substring(0, dot), value));
+                    }
+                }
             });
             var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
             return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
@@ -61,8 +71,11 @@ final class JoinReplicaChanges {
     }
 
     private void requireRecoveryKeys(String alias, Map<String, Object> row) {
-        if (alias.equals(factAlias)) prepared.matches().requireRecoveryFact(prepared.pipeline(), factKeys, row);
-        else prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, row);
+        if (row == null || row.isEmpty()) return;
+        if (alias.equals(factAlias)) {
+            prepared.matches().requireRecoveryFact(prepared.pipeline(), factKeys, row);
+            load.requireSelectedFact(row);
+        } else prepared.matches().requireRecoveryKeys(prepared.pipeline(), alias, row);
     }
 
     private JoinReplicaPreparation.Input source(String stream) {
@@ -138,6 +151,8 @@ final class JoinReplicaChanges {
                 row = merged;
             }
         }
+        // Check the final image before settling either side of a key move.
+        requireRecoveryKeys(factAlias, row);
         String next = row == null ? null : identity.apply(row);
         if (old == null && next == null) throw unavailable();
         if (old != null && !old.equals(next)) {

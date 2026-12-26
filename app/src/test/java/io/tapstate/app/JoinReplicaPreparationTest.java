@@ -61,12 +61,12 @@ class JoinReplicaPreparationTest {
         var health = (BiConsumer<SrsReplicaId, String>) mock(BiConsumer.class);
 
         assertThat(JoinReplicaPreparation.prepare(cache, settings, "step", plan,
-                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active)).isEmpty();
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, List.of(), health, active)).isEmpty();
         verify(health).accept(id, dimension.miningChainId());
 
         when(((SrsReplicaScan) lookup).prepare(any())).thenReturn(true);
         var prepared = JoinReplicaPreparation.prepare(cache, settings, "step", plan,
-                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active).orElseThrow();
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, List.of(), health, active).orElseThrow();
         var legacy = new SrsReplicaControl(id, ready.collection(), ready.revision(), ready.generation(), 1,
                 ready.phase(), ready.writer(), null, anchor, ready.catchUpThrough(), ready.acknowledgedThrough());
         when(controls.load(id)).thenReturn(Optional.of(legacy));
@@ -80,10 +80,27 @@ class JoinReplicaPreparationTest {
                         new SourceField("other", "bigint", TapstateType.INT64)), List.of("id"), List.of()), 0));
         var statement = "SELECT f.id FROM fact f LEFT JOIN dimension d ON f.id=d.id";
         assertThat(JoinReplicaPreparation.prepare(cache, settings, "step", SqlFrontEnd.derive(statement, tables),
-                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active)).isPresent();
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, List.of(), health, active)).isPresent();
         var alternative = SqlFrontEnd.derive(statement + " OR f.other=d.other", tables);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> JoinReplicaPreparation.prepare(cache, settings,
-                "step", alternative, Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active))
+                "step", alternative, Map.of("f", factInput, "d", dimensionInput), "output", authority, List.of(), health, active))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
+
+        var selected = SqlFrontEnd.derive("SELECT f.id, d.other AS projected FROM fact f JOIN dimension d ON f.id=d.id", tables);
+        var target = mock(JoinReplicaPreparation.Target.class);
+        when(target.contract()).thenReturn("contract");
+        var challenge = new MongoJoinResultStore.Challenge("output", "writer", null, 1, null);
+        when(cache.submittedJoinTarget(scope, fact.originalClaim(), "step", "contract", null, active))
+                .thenReturn(new MongoJoinResultStore.Submission(authority, challenge, null));
+        var output = List.of(new io.tapstate.spi.sink.TargetField("id", "varchar", false),
+                new io.tapstate.spi.sink.TargetField("projected", "bigint", false));
+        when(target.table()).thenReturn(new io.tapstate.spi.sink.TargetTable("output", output, List.of(), null, List.of("id")));
+        assertThat(JoinReplicaPreparation.submitted(cache, settings, "step", selected,
+                Map.of("f", factInput, "d", dimensionInput), target, null, health, active)).isPresent();
+        when(target.table()).thenReturn(new io.tapstate.spi.sink.TargetTable("output", output, List.of(), null, List.of("projected")));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> JoinReplicaPreparation.submitted(cache, settings,
+                "step", selected, Map.of("f", factInput, "d", dimensionInput), target, null, health, active))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
                         assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
 
@@ -93,7 +110,7 @@ class JoinReplicaPreparationTest {
                 new SrsReplicaSettingsStore.Settings(identity, true, numericIdentity, 1)));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> JoinReplicaPreparation.prepare(cache, settings,
                 "step", SqlFrontEnd.derive(statement, tables), Map.of("f", factInput, "d", dimensionInput),
-                "output", authority, health, active))
+                "output", authority, List.of(), health, active))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
                     assertThat(error.code().code()).isEqualTo("TS0480074");
                     assertThat(error.args()).containsOnly(Map.entry("source", id.sourceId()), Map.entry("table", id.table()));

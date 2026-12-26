@@ -98,6 +98,7 @@ class IoDiagnosticContractTest {
                 assertThat(text.solution()).isNotBlank();
                 if (code == IoError.JOIN_STATE_REBUILD_REQUIRED || code == IoError.JOIN_REPLICA_REBUILD_REQUIRED)
                     assertThat(text.solution()).containsSubsequence("STOP", "CLEAR");
+                if (code == IoError.JOIN_STATE_REBUILD_REQUIRED) assertThat(text.solution()).contains("SRS");
                 messages.add(text.message());
                 code.placeholders().forEach(name -> assertThat(text.message() + text.solution()).contains("value-" + name));
             }

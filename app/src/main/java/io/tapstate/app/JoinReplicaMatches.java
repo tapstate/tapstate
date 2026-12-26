@@ -90,6 +90,28 @@ final class JoinReplicaMatches {
         collect(plan.from(), dimensions);
     }
 
+    // Projection can coerce away the source marker. Check only the inputs of selected
+    // result columns, before evaluating even a nested expression.
+    static List<String> selectedInputs(JoinPlan plan, List<String> keys, String alias) {
+        var columns = new LinkedHashSet<String>();
+        for (var field : plan.outputFields()) {
+            if (keys.contains(field.name())) collectInputs(field.from(), alias, columns);
+        }
+        return List.copyOf(columns);
+    }
+
+    private static void collectInputs(Expr expression, String alias, Set<String> columns) {
+        if (expression instanceof Expr.Column column && column.ref().source().equals(alias)) {
+            columns.add(column.ref().column());
+        } else if (expression instanceof Expr.Call call) {
+            for (var argument : call.arguments()) collectInputs(argument, alias, columns);
+        }
+    }
+
+    List<String> selectedFactInputs(List<String> keys) {
+        return selectedInputs(plan, keys, plan.factSource().name());
+    }
+
     void requireRecoveryKeys(String pipeline, String alias, Map<String, Object> row) {
         io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, recoveryKeys.get(alias), row);
     }

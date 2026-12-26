@@ -25,6 +25,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final JoinReplicaMatches matches;
     private final MongoJoinResultStore store;
     private final List<String> keys;
+    private final List<String> selectedFactInputs;
     private final PdkJoinWriter writer;
     private final Executor cleanup;
     private final JoinStores privateState;
@@ -49,6 +50,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.matches = matches;
         this.store = store;
         this.keys = List.copyOf(keys);
+        this.selectedFactInputs = keys.isEmpty() ? List.of() : matches.selectedFactInputs(keys);
         if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(JoinStateEncoding.decodeRow(bytes), bytes));
         else store.checkKeyedReplacements((prior, next) ->
                 writer.requireSameKey(JoinStateEncoding.decodeRow(prior), JoinStateEncoding.decodeRow(next)));
@@ -56,9 +58,15 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.cleanup = cleanup;
     }
 
+    void requireSelectedFact(Map<String, Object> image) {
+        for (var target : targets)
+            JoinStateEncoding.requireCompatibleKeys(pipeline, target.selectedFactInputs, image);
+    }
+
     /** On recovery, finish the original open fact before the next scan. A null image requires
      * independent proof of deletion at the retained position, including any source-key reuse. */
     boolean resume(String instance, Map<String, Object> image) {
+        requireSelectedFact(image);
         for (var target : targets) {
             target.store.pending().ifPresent(target::apply);
             target.store.restartFact(instance);
@@ -93,6 +101,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
+        requireSelectedFact(image);
         store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), origin);
         return replace(instance, image);
     }
@@ -231,6 +240,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private Change keyedChange(String instance, Map<String, Object> row, byte[] payload) {
+        JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
         var selected = new LinkedHashMap<String, Object>();
         for (var key : keys) {
             if (row.get(key) == null)
@@ -250,10 +260,14 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     private void apply(Effect effect) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
+        var row = JoinStateEncoding.decodeRow(effect.row());
         Map<String, Object> previous = null;
-        if (effect.keyed()) previous = store.keyedBeforeImage(effect.operation()).map(JoinStateEncoding::decodeRow).orElse(null);
-        else store.clearPeers(effect.operation());
-        writer.reconcile(JoinStateEncoding.decodeRow(effect.row()), effect.desired(), peers(effect.operation()), () -> {
+        if (effect.keyed()) {
+            previous = store.keyedBeforeImage(effect.operation()).map(JoinStateEncoding::decodeRow).orElse(null);
+            JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
+            JoinStateEncoding.requireCompatibleKeys(pipeline, keys, previous);
+        } else store.clearPeers(effect.operation());
+        writer.reconcile(row, effect.desired(), peers(effect.operation()), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
         }, previous);

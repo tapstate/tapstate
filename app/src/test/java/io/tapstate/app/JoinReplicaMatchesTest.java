@@ -33,6 +33,47 @@ class JoinReplicaMatchesTest {
     private static final List<SourceTable> TABLES = List.of(new SourceTable("orders", COLUMNS),
             new SourceTable("customers", COLUMNS), new SourceTable("states", COLUMNS));
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void selectedOutputChecksItsInputBeforeProjectionOrRecovery(boolean recovery, boolean nested) {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("amount", nested ? TapstateType.JSON : TapstateType.DECIMAL, false));
+        var plan = SqlFrontEnd.derive("SELECT o.amount AS projected, o.label FROM orders o JOIN customers c ON o.code=c.code",
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var old = new ConvertedValue(9_007_199_254_740_992d, null, "TapNumberValue", null, null);
+        var fact = Map.<String, Object>of("id", 41L, "code", "C8", "label", "stable",
+                "amount", nested ? Map.of("qty", List.of(old)) : old);
+        var store = mock(MongoJoinResultStore.class);
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("projected"), writer, Runnable::run, state);
+        when(store.checkpoint()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 1, "41", false));
+        when(store.startScan()).thenReturn(new MongoJoinResultStore.Checkpoint(1, 2, null, false));
+        when(store.recoveryInput("41")).thenReturn(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(fact));
+        var failure = org.assertj.core.api.Assertions.catchThrowable(() -> {
+            if (recovery) load.beginScan(List.of("id"));
+            else load.fact("41", fact);
+        });
+        assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+            assertThat(error.code().code()).isEqualTo("TS0480070");
+            assertThat(error.args()).containsExactly(Map.entry("pipeline", "shop"));
+        });
+        verifyNoInteractions(writer);
+        verify(store, never()).beginFact(any(), any(), any());
+        verify(store, never()).restartFact(any());
+        verify(store, never()).stage(any());
+        verify(store, never()).confirmPrivate(any(), anyBoolean());
+        assertThat(state.fact("41")).isNull();
+
+        var other = new JoinReplicaFullLoad("shop", matches, store, List.of("label"), writer, Runnable::run, state);
+        assertThat(other.fact("41", fact)).isTrue();
+        verify(store).stage(any());
+        verify(store).confirmPrivate("41", true);
+    }
+
     @Test void aDirectIntegerRenameSeparatesDeliveryImagesWithoutChangingSelectedKeys() {
         var plan = SqlFrontEnd.derive("SELECT o.id AS renamed FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
@@ -147,7 +188,8 @@ class JoinReplicaMatchesTest {
                                 assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
             }
         }
-        verifyNoInteractions(load);
+        verify(load).requireSelectedFact(Map.of("note", old));
+        verifyNoMoreInteractions(load);
         verify(store, never()).finishEvent(any());
     }
 
@@ -667,12 +709,26 @@ class JoinReplicaMatchesTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sparseUpdatesCannotInstallAnAmbiguousNestedKey(boolean interrupted) {
+        applyFactUpdate(interrupted, true, false, true);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
             "false,false,false", "true,false,false", "false,true,false", "true,true,false",
             "false,false,true", "true,false,true"
     })
     void factCdcUsesOnlyVerifiedOriginalAssignmentsBeforeAck(boolean interrupted, boolean widerKey, boolean invalid) {
-        var plan = SqlFrontEnd.derive("SELECT o.id, o.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        applyFactUpdate(interrupted, widerKey, invalid, false);
+    }
+
+    private void applyFactUpdate(boolean interrupted, boolean widerKey, boolean invalid, boolean legacy) {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("profile", TapstateType.JSON, true));
+        var plan = SqlFrontEnd.derive("SELECT o.id, o.hub FROM orders o JOIN customers c ON "
+                        + (legacy ? "o.profile=c.profile" : "o.code=c.code"),
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", fields)));
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
         assertThat(matches.prepare()).isTrue();
@@ -690,6 +746,7 @@ class JoinReplicaMatchesTest {
         var store = mock(MongoJoinResultStore.class);
         when(prepared.results()).thenReturn(store);
         when(prepared.matches()).thenReturn(matches);
+        when(prepared.pipeline()).thenReturn("shop");
         var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
         var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
         var source = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
@@ -698,7 +755,8 @@ class JoinReplicaMatchesTest {
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
         when(store.beginEvent(event, -1)).thenReturn(true);
         Object incomingId = widerKey ? (Object) 1L : 1;
-        var row = Map.<String, Object>of("id", incomingId, "code", "C9", "profile.address.city", "Paris");
+        var row = Map.<String, Object>of("id", incomingId, "code", "C9", "profile.address.city",
+                legacy ? new ConvertedValue(25d, null, "TapNumberValue", null, null) : "Paris");
         assertThat(identity.apply(row)).isEqualTo(one);
         var delta = invalid ? new RowDelta("id", List.of("payload.nested"), List.of("hub"))
                 : new RowDelta("id", widerKey ? List.of("profile.address.city") : List.of(),
@@ -716,6 +774,22 @@ class JoinReplicaMatchesTest {
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
                 mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run, state);
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"), identity, () -> {});
+        if (legacy) {
+            var prior = state.fact(one);
+            var failure = org.assertj.core.api.Assertions.catchThrowable(() -> {
+                if (interrupted) changes.interrupted();
+                else changes.accept(Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0)));
+            });
+            assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, problem -> {
+                assertThat(problem.code().code()).isEqualTo("TS0480070");
+                assertThat(problem.args()).containsExactly(Map.entry("pipeline", "shop"));
+            });
+            assertThat(state.fact(one)).isEqualTo(prior);
+            verify(store, never()).stage(any());
+            verify(store, never()).confirmPrivate(any(), anyBoolean());
+            verify(store, never()).finishEvent(any());
+            return;
+        }
         var incoming = interrupted ? changes.interrupted().orElseThrow()
                 : Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
         if (invalid) {

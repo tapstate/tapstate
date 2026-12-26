@@ -244,9 +244,10 @@ class ApiExceptionHandlerTest {
         var response = handler.handle(new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
-        assertThat(response.getBody().message()).contains("flow", "Join", "older format");
+        assertThat(response.getBody().message()).contains("flow", "Join", "older format", "numeric precision");
         assertThat(response.getBody().solution()).containsSubsequence("settle pending writes with the original version",
-                "STOP", "Retire any signed allocation", "CLEAR", "full load", "keeps target data");
+                "STOP", "Retire any signed allocation", "SRS", "fresh snapshot", "same event will fail again",
+                "CLEAR", "full load", "keeps target data");
     }
 
     @Test void aKnownPipelineRequiringAnExplicitStateRebuildIsAStateConflict() {

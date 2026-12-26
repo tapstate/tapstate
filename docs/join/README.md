@@ -158,6 +158,12 @@ For signed targets, use the original version to settle outstanding writes before
 upgrading. Verify that every writer has stopped and obtain the retirement
 receipt described below. A pending transaction blocks retirement.
 
+The same error can identify a retained SRS event whose key may have lost
+numeric precision before capture. Clearing private state cannot restore those
+digits. In that case use a fresh snapshot and capture changes with the upgraded
+version. Replaying the same ambiguous event will fail again. Do not delete a
+shared log to resolve a private Join failure.
+
 Use **STOP** and explicitly **CLEAR** the affected pipeline state, then run a
 full load against a prepared target. Clearing leaves existing target data in
 place. Check for stale rows before reloading. Keep the shared source log and
@@ -174,7 +180,8 @@ to a binary that cannot read this field or remove it to bypass the check.
 
 An older connector value can leave two adjacent integers indistinguishable in a
 physical dimension. A restart, a Job handoff or an index rebuild cannot recover
-the lost digits. A Join checks the configured replica row key and every alternative association.
+the lost digits. A Join checks the configured replica row key, every alternative
+association and the dimension columns used to compute a selected result key.
 A rounded row key can overwrite another row even when their text labels differ.
 An older generation remains usable when all these keys exclude numbers, for
 example when they contain only text or dates. Numeric keys and keys whose
@@ -207,7 +214,7 @@ If you see `TS0480074`, take these steps.
 3. For incompatible old state (`TS0480070`), explicitly clear private state once
    while stopped. For an existing signed allocation first obtain the retirement
    receipt below. Clearing state leaves target rows intact. Handle any shared replica precision
-   failure separately as described above.
+   failure separately and check for ambiguous retained events as described above.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one
