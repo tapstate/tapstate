@@ -246,7 +246,8 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
         input.put(WIZARD, wire);
         var normalized = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());
-        var clarification = AssistantModelEvidence.ambiguity(normalized.wizard(), authorizedContext);
+        var clarification = AssistantModelEvidence.ambiguity(selectedInputScope(normalized).tables(),
+                selectedInputScope(base).tables(), authorizedContext);
         if (!clarification.isEmpty()) return Map.of(VALID, false, "clarification", clarification);
         if (!AssistantModelEvidence.supports(normalized.wizard(), authorizedContext, base.wizard())) {
             return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,

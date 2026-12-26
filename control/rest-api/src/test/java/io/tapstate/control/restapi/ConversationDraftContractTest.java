@@ -3,8 +3,10 @@ package io.tapstate.control.restapi;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.PipelineDraft;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -57,10 +59,13 @@ class ConversationDraftContractTest {
                     Map.of("sourceId","orders_mysql","tables",List.of(orders,items,unproven)))))).isFalse();
         }
         var two = List.of(input, Map.of("sourceId","other","tables",List.of(orders, customers)));
-        var first = AssistantModelEvidence.ambiguity(draft.wizard(), Map.of("sources", two));
+        Map<String,Set<String>> proposed = Map.of("orders_mysql",
+                new LinkedHashSet<>(List.of("orders", "customers", "order_items")));
+        var first = AssistantModelEvidence.ambiguity(proposed, Map.of(), Map.of("sources", two));
         assertThat((List<?>)first.get("unresolvedTables")).hasSize(2);
         var order = Map.of("sourceId", "orders_mysql", "table", "orders");
-        var next = AssistantModelEvidence.ambiguity(draft.wizard(), Map.of("sources", two, "references", List.of(order)));
+        var next = AssistantModelEvidence.ambiguity(proposed, Map.of(),
+                Map.of("sources", two, "references", List.of(order)));
         assertThat(next.get("choices")).isEqualTo(List.of(
                 Map.of("sourceId","orders_mysql","table","customers"), Map.of("sourceId","other","table","customers")));
         assertThat((List<?>)next.get("companionTables")).hasSize(2);

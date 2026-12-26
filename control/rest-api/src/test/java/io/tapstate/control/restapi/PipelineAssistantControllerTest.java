@@ -100,6 +100,57 @@ class PipelineAssistantControllerTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void ambiguousUnionRequiresASelectedOrPersistedSourceBeforeReview(boolean beforeJoin) {
+        var base = draft();
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiler.compile(base));
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenAnswer(call -> compiler.compile(call.getArgument(1)));
+        var mapper = JsonMapper.builder().build();
+        var original = AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard"));
+        var candidate = AssistantWizardJson.view(original);
+        var owner = beforeJoin
+                ? new java.util.LinkedHashMap<>(AssistantWizardJson.object(candidate.get("root"))) : candidate;
+        if (beforeJoin) candidate.put("root", owner);
+        owner.put("transforms", List.of(Map.of("id", "merge", "type", "union", "enabled", true,
+                "config", Map.of("union", Map.of("from", List.of("east.archive"))))));
+        var fields = List.of(Map.of("name", "id", "type", "int"));
+        var orders = Map.of("name", "orders", "primaryKey", List.of("id"), "fields", fields);
+        var archive = Map.of("name", "archive", "primaryKey", List.of("id"), "fields", fields);
+        var context = new java.util.LinkedHashMap<String,Object>();
+        context.put("proposalEnabled", true);
+        context.put("sources", List.of(Map.of("sourceId", "src", "tables", List.of(orders)),
+                Map.of("sourceId", "east", "tables", List.of(archive)),
+                Map.of("sourceId", "west", "tables", List.of(archive))));
+        var east = Map.of("sourceId", "east", "table", "archive");
+        var west = Map.of("sourceId", "west", "table", "archive");
+        var assistant = controller(service);
+        var locale = java.util.Locale.ENGLISH;
+        var result = assistant.validateAuthorized(base, candidate, context, locale);
+        assertThat(result).containsEntry("valid", false).doesNotContainKey("candidateWizard");
+        assertThat(AssistantWizardJson.object(result.get("clarification"))).containsEntry("choices", List.of(east, west));
+        context.put("references", List.of(west));
+        assertThat(assistant.validateAuthorized(base, candidate, context, locale)).containsKey("clarification");
+        context.put("references", List.of(east));
+        // Selecting a Source resolves the ambiguity, but a Union before a join still
+        // cannot prove an upsert key. The independent key check must remain in force.
+        assertThat(assistant.validateAuthorized(base, candidate, context, locale))
+                .doesNotContainKey("clarification").containsEntry("valid", !beforeJoin);
+        var body = new java.util.LinkedHashMap<>(PipelineDraftJson.write(mapper, base));
+        body.put("wizard", AssistantWizardJson.wire(candidate, original));
+        var saved = PipelineDraftJson.read(mapper, body, "orders", 1, "author");
+        context.remove("references");
+        context.put("currentWizard", candidate);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(saved));
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiler.compile(saved));
+        assertThat(assistant.validateAuthorized(saved, candidate, context, locale))
+                .doesNotContainKey("clarification").containsEntry("valid", !beforeJoin);
+    }
+
     @Test void durableValidatedCandidateExposesOnlyTheAuthoritativeModelQueryIdentity() {
         var base = draft();
         var service = org.mockito.Mockito.mock(PipelineDraftService.class);

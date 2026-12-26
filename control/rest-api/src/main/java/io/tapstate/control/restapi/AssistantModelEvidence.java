@@ -278,19 +278,29 @@ final class AssistantModelEvidence {
     }
 
     /** Ask only for an ambiguous table that the compiled candidate actually needs. */
-    static Map<String,Object> ambiguity(PipelineDraft.Wizard wizard, Map<String,Object> context) {
-        if (wizard.root() == null) return Map.of();
-        var inputs = new ArrayList<Name>();
-        inputs.add(new Name(wizard.root().sourceId(), wizard.root().table()));
-        wizard.related().forEach(child -> inputs.add(new Name(child.sourceId(), child.table())));
+    static Map<String,Object> ambiguity(Map<String,Set<String>> proposed, Map<String,Set<String>> saved,
+                                        Map<String,Object> context) {
+        // Use the same input inventory as schema discovery, including Union steps on every branch.
+        var inputs = names(proposed);
+        var known = new HashSet<>(names(saved));
+        for (var raw : list(context.get("references"))) {
+            var ref = object(raw);
+            known.add(new Name(text(ref.get(SOURCE_ID)), text(ref.get(TABLE))));
+        }
         var sources = tableSources(context);
         for (var input : inputs) {
             var matches = sources.get(input.table());
             if (matches == null || matches.size() < 2 || !matches.contains(input.source())
-                    || selected(context, input.source(), input.table())) continue;
-            return ambiguityFeedback(input, inputs, sources, context);
+                    || known.contains(input)) continue;
+            return ambiguityFeedback(input, inputs, sources, known, context);
         }
         return Map.of();
+    }
+
+    private static List<Name> names(Map<String,Set<String>> inputs) {
+        var names = new ArrayList<Name>();
+        inputs.forEach((source, tables) -> tables.forEach(table -> names.add(new Name(source, table))));
+        return names;
     }
 
     private static Map<String,Set<String>> tableSources(Map<String,Object> context) {
@@ -306,17 +316,18 @@ final class AssistantModelEvidence {
     }
 
     private static Map<String,Object> ambiguityFeedback(Name input, List<Name> inputs,
-                                                        Map<String,Set<String>> sources, Map<String,Object> context) {
+                                                        Map<String,Set<String>> sources, Set<Name> known,
+                                                        Map<String,Object> context) {
         var choices = sources.get(input.table()).stream()
                 .map(source -> new Name(source, input.table()).reference()).toList();
         // Keep the next ambiguous table discoverable without treating any alternative as selected.
         var companions = new ArrayList<Map<String,String>>();
         var unresolved = new ArrayList<Map<String,String>>();
-        for (var other : inputs.stream().distinct().toList()) {
+        for (var other : inputs) {
             if (other.table().equals(input.table())) continue;
             var alternatives = sources.getOrDefault(other.table(), Set.of());
             if (!alternatives.contains(other.source())) continue;
-            if (alternatives.size() == 1 || selected(context, other.source(), other.table())) {
+            if (alternatives.size() == 1 || known.contains(other)) {
                 companions.add(other.reference());
             } else {
                 for (String source : alternatives) unresolved.add(new Name(source, other.table()).reference());
