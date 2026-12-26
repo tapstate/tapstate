@@ -1764,14 +1764,15 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 readLease.drop();
                 return false;
             }
+            var confirmed = confirmedModels(checked.models());
             if (reuse && readLease.stands(before)) {
                 // Add the proved models without extending the deadline of any previously proved range.
                 var ranges = new HashMap<>(known.models());
-                ranges.putAll(checked.models());
+                ranges.putAll(confirmed);
                 provenReads.compareAndSet(known, new ProvenReads(before, run, Map.copyOf(ranges)));
             } else {
                 var published = readLease.proved(before, started, checked.remainingMillis());
-                if (published != null) provenReads.set(new ProvenReads(published, run, checked.models()));
+                if (published != null) provenReads.set(new ProvenReads(published, run, confirmed));
             }
             return true;
         } catch (RuntimeException failure) {
@@ -1801,7 +1802,13 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 && version >= 0 && version < Long.MAX_VALUE && capture != null;
         if (reuse && coordinates) {
             var proof = known.models().get(event);
-            if (proof != null && proof.range().covers(sequence)) return Optional.of(proof.model());
+            if (proof != null && proof.range().covers(sequence)) {
+                var model = SrsModelCache.node().get(scope, proof.token());
+                if (model != null && model.key().equals(event.key(run)) && readLease.stands(before)) {
+                    requireActive.run();
+                    return Optional.of(model);
+                }
+            }
         }
 
         long started = System.nanoTime();
@@ -1844,7 +1851,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             }
             var proof = checked.orElseThrow();
             var published = readLease.proved(before, started, proof.remainingMillis());
-            if (published != null) provenReads.set(new ProvenReads(published, run, proof.models()));
+            if (published != null) provenReads.set(new ProvenReads(published, run, confirmedModels(proof.models())));
             return Optional.of(proof.model());
         } catch (RuntimeException failure) {
             MongoStructureProof.invalidate(requireStructure);
@@ -1859,8 +1866,16 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         }
     }
     private record ReadProof(SrsModel model, Map<ReadModel, MongoSrsModelStore.ModelReference> models, long remainingMillis) {}
-    private record ProvenReads(MongoSrsLease.Lease lease, SrsConsumerRun run,
-                               Map<ReadModel, MongoSrsModelStore.ModelReference> models) {}
+    // Leases retain only sequence authority and a digest, never a private copy of each model body.
+    private record ConfirmedModel(MongoSrsModelStore.EventModelRange range, String token) {}
+    private record ProvenReads(MongoSrsLease.Lease lease, SrsConsumerRun run, Map<ReadModel, ConfirmedModel> models) {}
+
+    private Map<ReadModel, ConfirmedModel> confirmedModels(Map<ReadModel, MongoSrsModelStore.ModelReference> references) {
+        var result = new HashMap<ReadModel, ConfirmedModel>();
+        references.forEach((key, reference) -> result.put(key, new ConfirmedModel(
+                reference.range(), SrsModelCache.node().committed(scope, reference.model()))));
+        return Map.copyOf(result);
+    }
 
     @Override public boolean beginWriterRun(SrsConsumerContext context,long membershipRevision,String runId,
             Map<String,List<String>> expected,WorkloadClaimFence fence) {

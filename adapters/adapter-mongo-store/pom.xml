@@ -20,6 +20,18 @@
 
   <dependencies>
     <dependency>
+      <groupId>org.ehcache</groupId>
+      <artifactId>ehcache</artifactId>
+      <version>3.12.0</version>
+      <exclusions>
+        <!-- Only the programmatic configuration is used. -->
+        <exclusion>
+          <groupId>org.glassfish.jaxb</groupId>
+          <artifactId>jaxb-runtime</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
       <groupId>io.tapstate</groupId>
       <artifactId>spi-alerting</artifactId>
       <version>${revision}</version>

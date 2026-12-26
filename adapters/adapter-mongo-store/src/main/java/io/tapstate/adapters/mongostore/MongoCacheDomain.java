@@ -832,6 +832,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 () -> { businessActive(); requireActive.run(); });
     }
 
+    /** Bind the optional process-local tier only after node admission. */
+    public void bindModelCache(io.tapstate.spi.store.WorkloadClaim session) {
+        if (session.key().type() == io.tapstate.spi.store.WorkloadClaimType.NODE_SESSION
+                && session.key().resourceId().equals(session.owner().nodeId())) {
+            SrsModelCache.bind(session.key().clusterId(), session.owner().nodeId());
+        }
+    }
+
     /** Explicit position writes keep all selected native resources in the same CACHE transaction. */
     public io.tapstate.spi.store.SourcePositionEdits sourcePositions(CacheBusinessScope expected,
             io.tapstate.spi.store.WorkloadClaimFence node, Runnable requireActive) {

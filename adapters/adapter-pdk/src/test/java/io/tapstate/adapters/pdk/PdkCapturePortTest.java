@@ -1003,6 +1003,64 @@ class PdkCapturePortTest {
     }
 
     @Test
+    void metadataTimeoutIdentifiesBlockedDiscoveryBeforeHostPreparation(@TempDir Path dir) throws Exception {
+        var jar = Synthetic.blockingDiscoverySource(dir);
+        var prepared = new CountDownLatch(1);
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.BlockingDiscoverySource", null),
+                null, Duration.ofSeconds(1)).withStreamPreparation(actual -> prepared.countDown())) {
+            var streams = java.util.stream.IntStream.range(0, 40).mapToObj(i -> "t" + i).toList();
+            var request = new CaptureConfig("oracle", Map.of("schema", "SUPPORTED", "autoLog", false), streams);
+            assertThatThrownBy(() -> port.cdc(request, CaptureStart.present(), (events, position) -> { }))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                        assertThat(error.getCause()).isInstanceOf(java.util.concurrent.TimeoutException.class);
+                        assertThat(prepared.getCount()).isOne();
+                        assertThat(error.args().get("detail").toString())
+                                .contains("1000ms", "stage=discovery", "tables=40", "initializeMs=", "discoveryMs=");
+                    });
+        }
+    }
+
+    @Test void blockedStreamPreparationPreservesTimeoutAndAllowsRetry(@TempDir Path dir) throws Exception {
+        var jar = Synthetic.emittingSource(dir);
+        var detail = new AtomicReference<String>();
+        var worker = new AtomicReference<Thread>();
+        var delivered = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.EmittingSource", null), null, Duration.ofSeconds(1))
+                .withStreamPreparation(actual -> {
+                    assertThat(actual).containsOnlyKeys("t1");
+                    if (worker.compareAndSet(null, Thread.currentThread())) {
+                        try {
+                            if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("Preparation was not cancelled");
+                        } catch (InterruptedException cancelled) {
+                            interrupted.countDown();
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                })) {
+            assertThatThrownBy(() -> port.cdc(config("t1"), CaptureStart.present(), (events, position) -> delivered.countDown()))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                        assertThat(error.args()).containsEntry("connector", "demo")
+                                .containsKey("detail");
+                        detail.set(error.args().get("detail").toString());
+                        assertThat(error.getCause()).isInstanceOf(java.util.concurrent.TimeoutException.class);
+                    });
+            assertThat(interrupted.getCount()).isZero();
+            assertThat(worker.get().isAlive()).isFalse();
+            assertThat(delivered.getCount()).isOne();
+            try (var subscription = port.cdc(config("t1"), CaptureStart.present(), (events, position) -> delivered.countDown())) {
+                assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+            }
+            assertThat(detail.get()).contains("1000ms", "stage=host", "tables=1");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void aBlockedLogMinerPreflightTimesOutAndDoesNotStarveTheNextPipeline(@TempDir Path dir) throws Exception {
         Path blocked = Synthetic.blockingDiscoverySource(dir.resolve("blocked"));
         Path healthy = Synthetic.emittingSource(dir.resolve("healthy"));

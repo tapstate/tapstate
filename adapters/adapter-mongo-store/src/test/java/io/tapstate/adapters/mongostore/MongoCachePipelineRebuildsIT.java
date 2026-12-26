@@ -395,9 +395,10 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
-    @Test void aSecondTableBudgetFailureRollsBackTheFirstActualModelInsertAndBothHeads() {
+    @Test void aSecondTableStorageFailureRollsBackTheFirstActualModelInsertAndBothHeads() {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f); var inserted = new AtomicInteger();
+            var refused = new AtomicInteger();
             var requests = java.util.concurrent.ConcurrentHashMap.<Integer>newKeySet();
             var witness = new com.mongodb.event.CommandListener() {
                 @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
@@ -408,19 +409,25 @@ class MongoCachePipelineRebuildsIT {
                     }
                 }
                 @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
-                    if (requests.remove(event.getRequestId())) inserted.incrementAndGet();
+                    if (!requests.remove(event.getRequestId())) return;
+                    var response = event.getResponse();
+                    inserted.addAndGet(response.getNumber("n").intValue());
+                    if (response.containsKey("writeErrors")) refused.addAndGet(response.getArray("writeErrors").size());
                 }
             };
             try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
                     .applyConnectionString(new com.mongodb.ConnectionString(CACHE.getReplicaSetUrl())).addCommandListener(witness).build())) {
                 var store = new MongoSrsConsumerStore(observed, observed.getDatabase(f.cache.getName()), f.business);
                 var frozen = store.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
-                var huge = new SourceTable("quiet", List.of(new SourceField("id", "integer"),
-                        new SourceField("field_" + "x".repeat(1024 * 1024), "string")), List.of("id"), List.of());
+                f.cache.runCommand(new Document("collMod", "srs_models")
+                        .append("validator", new Document("$nor", List.of(new Document("_id.table", "quiet")
+                                .append("_id.captureContext.epoch", 2L)))));
                 var before = f.snapshot();
-                assertCode(() -> frozen.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", huge), AT), IoError.SRS_MODEL_CAPACITY);
+                assertCode(() -> frozen.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", table("quiet", false)), AT), IoError.STORE_UNAVAILABLE);
                 assertThat(frozen.publicationExcluded()).isTrue();
-                assertThat(inserted).hasValue(1); assertThat(f.snapshot()).isEqualTo(before);
+                assertThat(inserted).hasValue(1);
+                assertThat(refused).hasValue(1);
+                assertThat(f.snapshot()).isEqualTo(before);
             }
         });
     }
