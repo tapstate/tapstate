@@ -354,12 +354,18 @@ final class PipelineConnectorExecutions {
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
+            if (readers.size() != 1 || state.find(node, PipelineNode.Purpose.CAPTURE).isPresent()) return;
+            var reader = readers.getFirst();
             if (state.handoff() != null && state.handoff().phase() == Phase.PREPARED) {
                 var candidate = find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE);
                 if (candidate != null && candidate.chainId() != null) return;
+                var pending = pendingJoins.get(scope.pipelineId());
+                if (pending != null && scope.equals(pending.scope()) && pending.intent() == state.handoff().intentRevision()) {
+                    var join = pending.members().get(reader.context().key());
+                    if (join != null && join.member().equals(reader)) return;
+                }
             }
-            if (readers.size() == 1 && state.find(node, PipelineNode.Purpose.CAPTURE).isEmpty())
-                replacementVersion(scope, readers.getFirst(), guard).ifPresent(versions::add);
+            replacementVersion(scope, reader, guard).ifPresent(versions::add);
         });
         return versions;
     }
@@ -603,6 +609,16 @@ final class PipelineConnectorExecutions {
         finishJoins(intent.scope(), state.handoff(), claim, guard, false);
         detach(intent.scope(), state.handoff().previous(), state.effective(), claim, guard);
         bindings.complete(intent.scope(), intent.intentRevision());
+    }
+
+    void refusedBeforeRun(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {
+        clearOriginWait(intent);
+        var scope = intent.scope();
+        var joins = pendingJoins.get(scope.pipelineId());
+        if (joins == null || !joins.scope().equals(scope) || joins.intent() != intent.intentRevision()) return;
+        store(guard).load(scope).map(ConnectorRunBindings::handoff)
+                .filter(handoff -> handoff.phase() == Phase.PREPARED && handoff.intentRevision() == joins.intent())
+                .ifPresent(handoff -> finishJoins(scope, handoff, claim, guard, true));
     }
 
     void stopped(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {

@@ -1096,14 +1096,6 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         else issued = stores.configuration().issueFirstCreate(request);
         var fixed = issued instanceof CaptureCreationResult.Issued first
                 ? first.creation().preparation() : ((CaptureCreationResult.AlreadyIssued) issued).preparation();
-        if (candidate && issued instanceof CaptureCreationResult.AlreadyIssued) {
-            var notes = stores.notes().guardedBy(() -> requireSession(session));
-            var owner = PipelineConnectorExecutions.chainOwner(session.original.scope(), fixed.canonicalChainId());
-            var published = notes.originIfPresent(notes.open(owner));
-            if (published.isPresent() && !binding.sha256().equals(published.orElseThrow().artifactHash()))
-                throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
-                        "capture", fixed.captureId(), "pipelines", pipeline.id()), null);
-        }
         if (shared && binding == null && legacy == null
                 && !resolutionBeforePreparation.chainId().value().equals(fixed.canonicalChainId()))
             throw refused();
@@ -1145,6 +1137,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (shared && inputs.requireRecovery() != null)
             prepared = awaitSourceOpening(session, prepared, inputs.requireRecovery());
         source.owner = owner(session, source, prepared,true);
+        if (candidate && issued instanceof CaptureCreationResult.AlreadyIssued) {
+            var notes = stores.notes().guardedBy(() -> requireSession(session));
+            var owner = PipelineConnectorExecutions.chainOwner(session.original.scope(), fixed.canonicalChainId());
+            var published = notes.originIfPresent(notes.open(owner));
+            // Only the owner can publish the first origin. A remote reader must wait before
+            // it creates replica settings or attaches to a log opened by another artifact.
+            if (published.isEmpty() && source.owner == null) throw new RingNotOpenYet(new CaptureId(fixed.captureId()));
+            if (published.isPresent() && !binding.sha256().equals(published.orElseThrow().artifactHash()))
+                throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
+                        "capture", fixed.captureId(), "pipelines", pipeline.id()), null);
+        }
         source.preparedCache = source.owner == null ? prepared : new CaptureCacheState(prepared.preparation(),
                 source.owner.fence, prepared.chain());
         source.newSharedHistory = issued instanceof CaptureCreationResult.Issued first && first.creation().newSharedHistory();

@@ -2635,6 +2635,63 @@ class ScopedPipelineCaptureCoordinatorTest {
         openRecoveredRing(false, true, true, published);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(boolean local) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("input.orders")),
+                    new TransformBody.Aggregate(List.of("id"), null, Map.of(),
+                            Map.of("count", RollupField.of(RollupFunction.COUNT, true, null, null, null))), null);
+            f.memory.artifacts().save(new PipelineResource("flow", null, pipeline.sources(), List.of(aggregate),
+                    null, null, pipeline.settings(), null));
+            var table = new SourceTable("orders", List.of(new SourceField("id", "INTEGER")), List.of("id"), List.of());
+            f.memory.schemas().save(new DiscoveredSourceModel("input", "fixture", 1, new SourceModel(List.of(table))));
+            var chain = PipelineSourceConfig.chain(pipeline, f.source);
+            var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+            var artifact = f.connectors.resolve("fixture");
+            var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE,
+                    "fixture", "1.0", local ? artifact.contentHash() : "b".repeat(64), notes,
+                    SourceCaptureIdentity.sharedCapture(chain), chain, chain);
+            var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
+            when(f.notes.originIfPresent(notes)).thenReturn(Optional.empty());
+            var executions = mock(PipelineConnectorExecutions.class);
+            when(executions.selection(eq(SCOPE), any())).thenReturn(
+                    new PipelineConnectorExecutions.Selection(1, List.of(binding), List.of(), true));
+            var configuration = mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
+            var settings = mock(SrsReplicaSettingsStore.class);
+            when(configuration.srsReplicaSettings()).thenReturn(settings);
+            var id = NativeSrsManagement.identity(f.source, binding.captureId(), "orders");
+            var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("id"));
+            when(settings.compareAndSave(id, 0, true, key)).thenReturn(Optional.of(
+                    new SrsReplicaSettingsStore.Settings(id, true, key, 1)));
+            var replicas = new NativeSrsReplicaCoordinator(configuration, null, null, null, f.connectors, () -> {});
+            f.coordinator.withConnectorExecutions(executions).withReplicas(replicas);
+            ownedShared(f, false, run -> {
+                var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
+                when(readers.find(context.key())).thenReturn(Optional.empty());
+                when(readers.attach(eq(context), eq(0L), eq(Set.of("orders")), eq(PIPELINE), nullable(SourceBindingIdentity.class)))
+                        .thenReturn(Optional.of(new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE)));
+                if (local) {
+                    run.startCapture("flow", f.snapshot(), f.models());
+                    verify(settings).compareAndSave(id, 0, true, key);
+                    return;
+                }
+                when(f.ownership.acquire(any())).thenReturn(CaptureOwnership.Permit.denied());
+                assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+                verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+                when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+                var next = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                assertThatThrownBy(() -> next.startCapture("flow", f.snapshot(), f.models()))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+                verify(readers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+            }, () -> {}, false, null, null, chain);
+        }
+    }
+
     @Test void aPreparedReaderCannotAttachToANewerSourceArtifact() {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();

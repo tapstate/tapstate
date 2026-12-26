@@ -324,6 +324,17 @@ final class NativeSrsManagement implements SrsManagementViews {
         return replica(source, capture, table, browser);
     }
 
+    private boolean neverStarted(PipelineIntentScope scope) {
+        String id = scope.pipelineId();
+        return scope.stateGeneration() == 1 && configuration.preparations().read(id)
+                .filter(preparation -> preparation.pipelineId().equals(id)
+                        && preparation.stateGeneration() == scope.stateGeneration()
+                        && preparation.phase() == PipelinePreparation.Phase.UNASSIGNED).isPresent()
+                && port.desired().read(id).isEmpty() && port.state().read(id).isEmpty()
+                && port.workloadClaims().read(new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, id))
+                        .filter(NativeSrsManagement::liveClaim).isEmpty();
+    }
+
     private static boolean ownsVersion(CapturePreparation preparation, String base, String connector,
             ConnectorRunBindings.Binding binding) {
         return LegacySharedCapture.provesBase(binding, base) && matchesPublishedBinding(preparation, base, connector, binding);
@@ -354,14 +365,15 @@ final class NativeSrsManagement implements SrsManagementViews {
                         || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(
                                 source.connector(), PipelineSourceConfig.settings(node, source)))) continue;
                 var original = port.scope(pipeline.id());
-                var binding = configuration.intents().connectorBindings().loadCurrent(pipeline.id())
-                        .filter(current -> current.scope().equals(original))
+                var roster = configuration.intents().connectorBindings().loadCurrent(pipeline.id());
+                var binding = roster.filter(current -> current.scope().equals(original))
                         .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
                 Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
                 var member = LegacySharedCapture.published(original, node.binding(), consumers.get());
                 String base = PipelineSourceConfig.authoredChain(node, source);
                 if (base.equals(preparation.canonicalChainId())) {
-                    if (node.nodeConfig().isEmpty()) continue;
+                    if (node.nodeConfig().isEmpty()
+                            || member.isEmpty() && roster.isEmpty() && neverStarted(original)) continue;
                     if (onAnotherLog(member, preparation)) {
                         // A published handoff proves ownership of its predecessor. An independent peer does not.
                         var successor = member.orElseThrow();

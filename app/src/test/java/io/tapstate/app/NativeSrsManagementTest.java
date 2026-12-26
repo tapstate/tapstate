@@ -520,6 +520,19 @@ class NativeSrsManagementTest {
                 when(f.artifacts.list()).thenReturn(List.of(source, pipeline, peer));
                 var other = new PipelineIntentScope("cluster", 1, "cache", peer.id(), 1);
                 when(f.port.scope(peer.id())).thenReturn(other);
+                var preparations = mock(PipelineStatePreparations.class);
+                when(f.config.preparations()).thenReturn(preparations);
+                when(preparations.read(peer.id())).thenReturn(Optional.of(
+                        new PipelinePreparation(peer.id(), 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+                when(f.artifacts.list()).thenReturn(List.of(source, peer));
+                assertThat(f.management.update(SOURCE, capture, TABLE, false, null, 2L, null)).isEmpty();
+                when(f.artifacts.list()).thenReturn(List.of(source, pipeline, peer));
+                assertThat(f.management.update(SOURCE, capture, TABLE, false, null, 2L, null)).isPresent();
+                when(f.port.desired().read(peer.id())).thenReturn(Optional.of(
+                        new DesiredState(peer.id(), PipelineState.RUNNING, "next", false)));
+                assertThatThrownBy(() -> f.management.update(SOURCE, capture, TABLE, false, null, 2L, null))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(IoError.SRS_REPLICA_IN_USE));
                 var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(other, base), 1);
                 var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
                         "1.0", "a".repeat(64), token, shared, base, base);
@@ -584,6 +597,7 @@ class NativeSrsManagementTest {
 
         final MongoConfigurationDomain config = mock(MongoConfigurationDomain.class);
         Fixture() {
+            when(config.preparations()).thenReturn(mock(PipelineStatePreparations.class));
             var bound = mock(StorageRuntime.Bound.class);
             var cache = mock(MongoCacheDomain.class);
             var binding = new StorageBinding(new StorageSetupScope("cluster", "installation", "setup", 1),

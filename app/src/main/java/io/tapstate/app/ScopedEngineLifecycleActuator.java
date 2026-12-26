@@ -296,9 +296,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             waitForCapture();
             return;
         } catch (TapstateException refused) {
-            if (ports.connectorExecutions() != null) ports.connectorExecutions().clearOriginWait(pass.intent());
-            ownership.startRefusedBeforeItsRun(pass.scope(),command);
-            throw refused;
+            throw refusedBeforeRun(refused);
         }
         var prepared = startup.prepared();
         var originalBeforeStart = original;
@@ -325,8 +323,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             if (refusal.isPresent()) {
                 if (Set.of("native-view-unproven", "resume-authorization-pending")
                         .contains(refusal.orElseThrow().dimension())) return;
-                ownership.startRefusedBeforeItsRun(pass.scope(), command);
-                throw capacityRefused(refusal.orElseThrow().dimension());
+                throw refusedBeforeRun(capacityRefused(refusal.orElseThrow().dimension()));
             }
         }
         PipelineActuationOwnership.Execution execution;
@@ -443,6 +440,18 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         stop(id(), false);
         start(id());
         return true;
+    }
+
+    private TapstateException refusedBeforeRun(TapstateException refusal) {
+        ownership.startRefusedBeforeItsRun(pass.scope(), command);
+        if (ports.connectorExecutions() != null) {
+            try {
+                ports.connectorExecutions().refusedBeforeRun(pass.intent(), command, this::require);
+            } catch (RuntimeException cleanup) {
+                if (cleanup != refusal) refusal.addSuppressed(cleanup);
+            }
+        }
+        return refusal;
     }
 
     private TapstateException capacityRefused(String dimension) {
