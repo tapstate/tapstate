@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -283,11 +284,16 @@ class RealDummyPipelineIT {
     }
 
     private static List<String[]> fixedInputCohort(Path witness) {
-        var captures = rows(witness, "FIXED_INPUT_TAIL");
-        if (captures.isEmpty()) return List.of();
-        assertThat(captures).as("fixed left input stream invocations").hasSize(1);
-        String channel = captures.getFirst()[1];
-        return rows(witness, "CDC").stream().filter(row -> row[7].equals(channel)).limit(3).toList();
+        // Each channel marker precedes its CDC rows. Read those rows first so a reopened
+        // channel cannot contribute events without its marker in the selection.
+        var events = rows(witness, "CDC");
+        var fixedChannels = rows(witness, "FIXED_INPUT_TAIL").stream()
+                .map(row -> row[1]).collect(Collectors.toSet());
+        // An empty invocation can be replaced. Once the first fixed event is observed,
+        // its invocation owns the entire cohort, even if a later invocation has more rows.
+        return events.stream().map(row -> row[7]).filter(fixedChannels::contains).findFirst()
+                .map(channel -> events.stream().filter(row -> row[7].equals(channel)).limit(3).toList())
+                .orElseGet(List::of);
     }
 
     static boolean confirmedInputCohort(Path witness, int writeStart) {
