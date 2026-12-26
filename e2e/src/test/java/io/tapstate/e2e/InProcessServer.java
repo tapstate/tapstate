@@ -717,15 +717,15 @@ final class InProcessServer implements ServerHandle {
         forget.invoke(sampling, pipeline);
     }
 
-    /** Keep the first reservation with the Pipeline for the lifetime of this isolated startup test. */
+    /** Leave the first shared reservation to the Pipeline while other maintenance continues. */
     void deferSourceLogReconciliation() throws Exception {
-        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
-        var coordinator = business.getBean("pipelineCaptureCoordinator");
+        var context = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var coordinator = context.getBean("pipelineCaptureCoordinator");
         var maintenance = (java.util.concurrent.ScheduledExecutorService) field(coordinator, "maintenance");
         var next = coordinator.getClass().getDeclaredField("nextSourceReconcile");
         next.setAccessible(true);
         maintenance.submit(() -> {
-            next.setLong(coordinator, System.nanoTime() + java.time.Duration.ofMinutes(5).toNanos());
+            next.setLong(coordinator, System.nanoTime() + java.time.Duration.ofHours(1).toNanos());
             return null;
         }).get(10, java.util.concurrent.TimeUnit.SECONDS);
     }

@@ -56,6 +56,7 @@ class FirstClearingStopIT {
         try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
                 var documents = new NativeSrsDocuments(storage)) {
             var control = login(storage, server);
+            ((InProcessServer) server).deferSourceLogReconciliation();
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             var source = Workspaces.cdcSourceYaml("input", input, List.of(TABLE, "items"), Map.of());
             var target = Workspaces.targetYaml("output", output);
@@ -217,6 +218,7 @@ class FirstClearingStopIT {
         try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
                 var documents = new NativeSrsDocuments(storage)) {
             var control = login(storage, server);
+            ((InProcessServer) server).deferSourceLogReconciliation();
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             var source = Workspaces.cdcSourceYaml("input", input);
             var target = Workspaces.targetYaml("output", output);
@@ -242,7 +244,12 @@ class FirstClearingStopIT {
             assertThat(control.contentHash(PIPELINE)).isEqualTo(pipelineHash);
             assertThat(control.contentHash("input")).isEqualTo(sourceHash);
             assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
-            assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+            try (var config = openConfiguration(storage)) {
+                var cleared = config.intents().load(PIPELINE).orElseThrow();
+                assertThat(cleared.desired().revision()).isEqualTo(pipelineHash);
+                assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+                assertThat(config.intents().load(PIPELINE).orElseThrow().scope()).isEqualTo(cleared.scope());
+            }
             assertThat(documents.miningChainIds()).hasSize(1);
         }
     }
@@ -300,6 +307,7 @@ class FirstClearingStopIT {
         try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
                 var documents = new NativeSrsDocuments(storage); var mongo = MongoClients.create(storage.configurationUri())) {
             var control = login(storage, server);
+            ((InProcessServer) server).deferSourceLogReconciliation();
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             var source = Workspaces.cdcSourceYaml("input", input);
             var target = Workspaces.targetYaml("output", Files.createDirectory(directory.resolve("output")));
@@ -335,15 +343,33 @@ class FirstClearingStopIT {
 
     @Test
     void clearingDoesNotAuthorizeRemovingNodeSettingsAlongWithTheStartTime(@TempDir Path directory) throws Exception {
-        rejectAdditionalEdit(directory, true);
+        startAfterClear(directory, Edit.REMOVE_NODE_SETTING, false);
     }
 
     @Test
     void clearingDoesNotAuthorizeChangingATargetAlongWithTheStartTime(@TempDir Path directory) throws Exception {
-        rejectAdditionalEdit(directory, false);
+        startAfterClear(directory, Edit.CHANGE_TARGET, false);
     }
 
-    private static void rejectAdditionalEdit(Path directory, boolean removeNodeSetting) throws Exception {
+    @Test
+    void httpStartRebuildsAfterRemovingNodeSettingsAndChangingStartTime(@TempDir Path directory) throws Exception {
+        startAfterClear(directory, Edit.REMOVE_NODE_SETTING, true);
+    }
+
+    @Test
+    void httpStartRebuildsAfterChangingTargetAndStartTime(@TempDir Path directory) throws Exception {
+        startAfterClear(directory, Edit.CHANGE_TARGET, true);
+    }
+
+    @Test
+    void clearingAllowsOnlyTheStartTimeToChangeInTheSameGeneration(@TempDir Path directory) throws Exception {
+        startAfterClear(directory, Edit.START_ONLY, false);
+    }
+
+    private enum Edit { START_ONLY, REMOVE_NODE_SETTING, CHANGE_TARGET }
+
+    private static void startAfterClear(Path directory, Edit edit, boolean httpStart) throws Exception {
+        boolean removeNodeSetting = edit == Edit.REMOVE_NODE_SETTING;
         DockerGate.require();
         var input = Files.createDirectory(directory.resolve("input"));
         var output = Files.createDirectory(directory.resolve("output"));
@@ -351,7 +377,6 @@ class FirstClearingStopIT {
         try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
                 var documents = new NativeSrsDocuments(storage)) {
             var control = login(storage, server);
-            // This proof concerns a first reservation. An existing Source log already has history.
             ((InProcessServer) server).deferSourceLogReconciliation();
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             var source = Workspaces.cdcSourceYaml("input", input);
@@ -372,13 +397,34 @@ class FirstClearingStopIT {
                     () -> control.pipelineStatus(PIPELINE).toString());
             assertCleared(control);
             // Change the dependency hash while retaining the connection required by the target's own notes.
-            if (!removeNodeSetting) target += "metadata: {description: edited-after-clear}\n";
+            if (edit == Edit.CHANGE_TARGET) target += "metadata: {description: edited-after-clear}\n";
             control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
                     PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
             var edited = (PipelineResource) parser.parse(control.artifact(PIPELINE).orElseThrow().canonicalForm());
             assertThat(edited.sourceReference("input").nodeConfig()).isEmpty();
             assertThat(control.contentHash("input")).isEqualTo(sourceHash);
-            if (!removeNodeSetting) assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
+            if (edit == Edit.CHANGE_TARGET) assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
+            else assertThat(control.contentHash("output")).isEqualTo(targetHash);
+            assertNoSharedReservation(storage, documents);
+            if (httpStart) {
+                // HTTP Start rebuilds an edited cleared definition against the new inputs.
+                try (var config = openConfiguration(storage)) {
+                    var cleared = config.intents().load(PIPELINE).orElseThrow();
+                    assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+                    var started = config.intents().load(PIPELINE).orElseThrow();
+                    assertThat(started.scope().stateGeneration()).isEqualTo(cleared.scope().stateGeneration() + 1);
+                    assertThat(started.desired().revision()).isEqualTo(control.contentHash(PIPELINE));
+                    assertThat(config.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration())
+                            .isEqualTo(started.scope().stateGeneration());
+                    assertThat(documents.miningChainIds()).hasSize(1);
+                }
+                return;
+            }
+            if (edit == Edit.START_ONLY) {
+                assertThat(startInClearedGeneration(storage, control)).isEqualTo("CDC_READY");
+                assertThat(documents.miningChainIds()).hasSize(1);
+                return;
+            }
             assertThat(startInClearedGeneration(storage, control)).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
             assertNoSharedReservation(storage, documents);
             if (removeNodeSetting) {
