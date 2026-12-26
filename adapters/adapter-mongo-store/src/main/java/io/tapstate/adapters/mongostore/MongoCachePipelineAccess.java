@@ -125,14 +125,24 @@ final class MongoCachePipelineAccess {
             if (checkpoint.epoch() != expected.epoch() || !checkpoint.touchTime().equals(expected.touchTime())
                     || !checkpoint.stateJson().equals(expected.stateJson())) return Optional.empty();
             var claim = requirePreparedClaim(session, true);
-            var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
-            var failure = actual == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
-            return attempt == null && failure == null ? Optional.empty()
-                    : Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure == null ? null : failure.code()));
+            var evidence = terminalAnalytics(state, claim, expected);
+            return evidence.attempt() == null && evidence.errorCode() == null ? Optional.empty() : Optional.of(evidence);
         });
     }
 
+    static MongoCacheDomain.PipelineTerminalAnalytics terminalAnalytics(Document state, Document claim, CheckpointDoc expected) {
+        var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
+        var failure = StateJson.parse(expected.stateJson()) == PipelineState.FAILED
+                ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
+        var terminal = attempt == null ? null : state.get(MongoPipelineRunAttempt.TERMINAL_FIELD, Document.class);
+        return MongoPipelineRunAttempt.terminalEvidence(attempt, failure == null ? null : failure.code(), terminal);
+    }
+
     <T> T readCheckpoint(MongoStructureProof structures, boolean resume, Function<Document, T> decode) {
+        return readCheckpoint(structures, resume, (state, claim) -> decode.apply(state));
+    }
+
+    <T> T readCheckpoint(MongoStructureProof structures, boolean resume, java.util.function.BiFunction<Document, Document, T> decode) {
         try {
             if (!unpreparedModels && authoringModels == null && StoreIo.call(() -> MongoReadBudget.supportsSnapshotReads(client))) {
                 var facts = MongoStructureFailureScope.inspectOnFailure(client, () -> StoreIo.call(() -> {
@@ -144,15 +154,14 @@ final class MongoCachePipelineAccess {
                     requireActive.run();
                     return captured;
                 }));
-                if (facts != null) return decode.apply(facts.checkpoint());
+                if (facts != null) return decode.apply(facts.checkpoint(), facts.claim());
             }
             return transaction(session -> {
-                if (!resume) return decode.apply(state(session, true));
+                if (!resume) return decode.apply(state(session, true), null);
                 var state = SystemCollections.CACHE_PIPELINE_STATE.on(database).aggregate(session, java.util.List.of(
                         new Document("$match", new Document("_id", scope.pipelineId())), MongoResumeWindow.lookup("$$ROOT"))).first();
                 validateState(state);
-                requirePreparedClaim(session, true);
-                return decode.apply(state);
+                return decode.apply(state, requirePreparedClaim(session, true));
             });
         }
         catch (RuntimeException failure) {
@@ -220,10 +229,10 @@ final class MongoCachePipelineAccess {
     private record PreparedRows(Document state, Document claim) {}
 
     /** Read all three admission checks at one transaction snapshot. Its caller still performs the original write CAS. */
-    private <T> T withPreparedRows(java.util.function.BiFunction<ClientSession, PreparedRows, T> action) {
+    private <T> T withPreparedRows(boolean recoverStartup, java.util.function.BiFunction<ClientSession, PreparedRows, T> action) {
         return transaction(TRANSACTION, false, session -> {
             var key = new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
-            var facts = MongoBindingReadFacts.supported(client) ? MongoPipelineProofFacts.readAuthority(session, database, scope, key) : null;
+            var facts = MongoBindingReadFacts.supported(client) ? MongoPipelineProofFacts.readAuthority(session, database, scope, key, recoverStartup) : null;
             if (facts != null) {
                 validateAuthority(facts);
                 return action.apply(session, new PreparedRows(facts.checkpoint(), facts.claim()));
@@ -231,17 +240,22 @@ final class MongoCachePipelineAccess {
             new MongoCacheBusinessIdentity(database, new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(),
                     scope.cacheIncarnation())).requireAdmissionState(session);
             var state = stateRow(session);
+            if (recoverStartup) MongoCachePipelineRunProgressStore.recoverStartup(session, database, scope, state);
             return action.apply(session, new PreparedRows(state, requirePreparedClaim(session, true)));
         });
     }
 
     <T> T checkpointWithPreparedState(java.util.function.BiFunction<ClientSession, Document, T> action) {
+        return checkpointWithPreparedState(false, action);
+    }
+
+    <T> T checkpointWithPreparedState(boolean recoverStartup, java.util.function.BiFunction<ClientSession, Document, T> action) {
         return MongoCachePipelineStateStore.writeTransaction(client, scope.pipelineId(),
-                () -> withPreparedRows((session, rows) -> action.apply(session, rows.state())));
+                () -> withPreparedRows(recoverStartup, (session, rows) -> action.apply(session, rows.state())));
     }
 
     <T> T stateTransaction(boolean mutation, Function<ClientSession, T> action) {
-        java.util.function.Supplier<T> change = () -> withPreparedRows((session, rows) -> {
+        java.util.function.Supplier<T> change = () -> withPreparedRows(false, (session, rows) -> {
             if (mutation) {
                 proveClaim(session, true);
                 updateState(session, rows.state(), new Document(), false);
@@ -396,7 +410,7 @@ final class MongoCachePipelineAccess {
 
     /** Returns the full prepared claim only to this retained startup snapshot. */
     <T> T retainedStartRead(java.util.function.BiFunction<ClientSession, Document, T> action) {
-        T result = withPreparedRows((session, rows) -> action.apply(session, rows.claim()));
+        T result = withPreparedRows(false, (session, rows) -> action.apply(session, rows.claim()));
         requireActive.run();
         return result;
     }
@@ -468,7 +482,7 @@ final class MongoCachePipelineAccess {
                 return action.apply(session);
             }
             Document current = batch
-                    ? preparedState(session, MongoPipelineProofFacts.readAuthority(session, database, scope, original.key()))
+                    ? preparedState(session, MongoPipelineProofFacts.readAuthority(session, database, scope, original.key(), false))
                     : state(session, true);
             if (!database.getName().equals(target.getName())) {
                 var inventory = MongoOperatorInventory.require(session, database, scope);

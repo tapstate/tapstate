@@ -1197,7 +1197,22 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return pipelineTerminalAnalytics(scope, expected, active).map(PipelineTerminalAnalytics::errorCode);
     }
 
-    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) {}
+    private final MongoPipelineRunAttempt.Observations observedStarts = new MongoPipelineRunAttempt.Observations();
+
+    /** Preserve the first engine observation while its fenced progress projection is queued. */
+    public java.time.Instant observePipelineRunning(PipelineIntentScope scope, WorkloadClaimFence fence,
+            PipelineRunAttempt attempt, java.time.Instant at) {
+        return observedStarts.observe(scope, fence, attempt, at);
+    }
+
+    public void retainPipelineObservations(Set<String> activePipelines) {
+        observedStarts.retain(activePipelines);
+    }
+
+    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode, String failurePhase, java.time.Instant startedRunningAt)
+            implements PipelineRunAttempt.Terminal {
+        public PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) { this(attempt, errorCode, "unknown", null); }
+    }
 
     public Optional<PipelineTerminalAnalytics> pipelineTerminalAnalytics(PipelineIntentScope scope,
             CheckpointDoc expected, Runnable active) {
@@ -1320,7 +1335,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     @Override public io.tapstate.spi.store.StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original,
             Runnable requireActive, PipelineRunAttempt attempt) {
         return new MongoCachePipelineStateStore(pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive),
-                claimOperations.structures, attempt);
+                claimOperations.structures, attempt, observedStarts);
     }
 
     /** Read observations and their existing checkpoint and claim fences in one CACHE snapshot. */
