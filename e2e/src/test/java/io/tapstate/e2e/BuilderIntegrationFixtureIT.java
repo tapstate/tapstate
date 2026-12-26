@@ -39,7 +39,8 @@ class BuilderIntegrationFixtureIT {
         var firstProposal = proposal(first.body());
         var firstCandidate = BuilderFixtureWizard.candidate(fixture.original(), object(firstProposal.get("candidateWizard")));
         var before = preview(control, firstCandidate, "original");
-        assertThat(before).hasSize(2);
+        assertThat(before).hasSize(3);
+        assertThat(byId(before, 30000)).doesNotContainKey("customer");
         var order = byId(before, 10086);
         assertThat(object(order.get("customer"))).containsKeys("id", "name", "phone", "city", "level", "future_field");
         assertThat((List<?>) order.get("items")).hasSize(2);
@@ -52,7 +53,10 @@ class BuilderIntegrationFixtureIT {
         var secondProposal = proposal(second.body());
         var secondCandidate = BuilderFixtureWizard.candidate(fixture.original(), object(secondProposal.get("candidateWizard")));
         var after = preview(control, secondCandidate, "projected");
-        assertThat(after).hasSize(2);
+        assertThat(after).hasSize(3);
+        var unmatched = new java.util.LinkedHashMap<>(byId(before, 30000));
+        unmatched.put("customer", null);
+        assertThat(byId(after, 30000)).isEqualTo(unmatched);
         for (long id : new long[]{10086, 20000}) {
             var original = byId(before, id);
             var projected = byId(after, id);
@@ -150,14 +154,17 @@ class BuilderIntegrationFixtureIT {
             var admission = control.start(id, List.of(), hash);
             assertThat(admission.status()).as("explicit start admission: %s", admission.body()).isEqualTo(200);
             assertThat(admission.body()).containsEntry("revision", hash).containsEntry("targetState", "RUNNING");
-            Await.until("the current explicit start to run and write its own two orders", Duration.ofSeconds(60),
+            Await.until("the current explicit start to run and write its own three orders", Duration.ofSeconds(60),
                     () -> control.state(id).filter(state -> state == io.tapstate.core.lifecycle.PipelineState.RUNNING).isPresent()
-                            && target.countDocuments() == 2,
+                            && target.countDocuments() == 3,
                     () -> "state=" + control.state(id) + ", rows=" + target.countDocuments());
             var order = target.find(new org.bson.Document("id", 10086)).first();
             assertThat(order).isNotNull();
             assertThat(order.get("customer", org.bson.Document.class)).containsOnlyKeys("name", "phone");
             assertThat(order.getList("items", org.bson.Document.class)).hasSize(2);
+            var unmatched = target.find(new org.bson.Document("id", 30000)).first();
+            assertThat(unmatched).isNotNull().containsEntry("customer", null);
+            assertThat(unmatched.getList("items", org.bson.Document.class)).isEmpty();
             assertThat(fixture.provider().calls()).isEqualTo(calls);
             control.stop(id, false);
             Await.until("stop the verified run before closing storage", Duration.ofSeconds(40),
@@ -170,7 +177,7 @@ class BuilderIntegrationFixtureIT {
         var compiled = control.sourceRequest("POST", "/api/pipelines/" + BuilderIntegrationFixture.PIPELINE + "/draft:preview",
                 Map.of("revision", 1, "candidate", candidate), null, 200);
         String dsl = (String) object(JsonReader.parse(compiled.body())).get("dsl");
-        var events = control.preview(BuilderIntegrationFixture.PIPELINE, BuilderIntegrationFixture.OUTPUT, 2,
+        var events = control.preview(BuilderIntegrationFixture.PIPELINE, BuilderIntegrationFixture.OUTPUT, 3,
                 "builder-" + sample + "-" + UUID.randomUUID(), List.of(new ControlPlane.PreviewDraft("pipeline.tap.yml", dsl)));
         assertThat(events).extracting(event -> event.get("kind")).endsWith("result.completed", "run.completed");
         var result = events.stream().filter(event -> "result.completed".equals(event.get("kind"))).findFirst().orElseThrow();

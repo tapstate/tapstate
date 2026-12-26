@@ -92,19 +92,27 @@ public final class ConversationAccess {
 
     // Keep each dependency group independent. A table on one row cannot authorize a different row.
     void requireVisibleScopes(Set<Set<String>> scopes) {
+        requireVisibleScopes(scopes, null);
+    }
+
+    private void requireVisibleScopes(Set<Set<String>> scopes, ConversationDependencies.Snapshot validated) {
         if (!scopes.isEmpty()) {
-            var current = visibility();
+            var current = visibility(validated);
             if (scopes.stream().anyMatch(dependencies -> !current.test(dependencies))) throw missing();
         }
         guard.run();
     }
 
     <T> T writeVisible(BiFunction<Write, Predicate<Set<String>>, T> action) {
+        return writeVisible(null, action);
+    }
+
+    <T> T writeVisible(ConversationDependencies.Snapshot validated, BiFunction<Write, Predicate<Set<String>>, T> action) {
         var scopes = new java.util.LinkedHashSet<Set<String>>();
         // The store guards every transaction attempt and guards it again before commit.
-        return write(() -> requireVisibleScopes(scopes), db -> {
+        return write(() -> requireVisibleScopes(scopes, validated), db -> {
             scopes.clear();
-            var current = visibility();
+            var current = visibility(validated);
             return action.apply(db, dependencies -> {
                 if (dependencies.isEmpty()) return true;
                 if (!current.test(dependencies)) return false;
@@ -172,6 +180,9 @@ public final class ConversationAccess {
         return next;
     }
     Predicate<Set<String>> visibility() { return assistant.dependencyVisibility(); }
+    private Predicate<Set<String>> visibility(ConversationDependencies.Snapshot validated) {
+        return validated == null ? visibility() : assistant.sourceSnapshot().checkedAgainst(validated);
+    }
     boolean visible(Set<String> ids) { return ids.isEmpty() || assistant.dependenciesVisible(ids); }
     static void version(Header h, long expected) { if (h.version() != expected) throw changed(); }
     static void idle(Head h) {

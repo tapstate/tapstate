@@ -24,6 +24,34 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.*;
 
 class OpenAiCompatibleClientTest {
+    @SuppressWarnings("unchecked")
+    @Test void outputModelGuidanceGuardsAnUnmatchedNestedObject() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "Keep customer name and phone."), "stop")
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var out = exchange.getResponseBody()) { out.write(response); }
+        });
+        server.start();
+        try {
+            var client = new OpenAiCompatibleClient(base -> URI.create(base + "/chat/completions"),
+                    Duration.ofSeconds(5), null, 0, ManagedAiProvider.DEFAULT_REASONING_EFFORT,
+                    ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS,
+                    ignored -> new AssistantRequestBudget.Capacity(60000, 8192, 2048, 524288));
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            client.proposeBudgeted(settings, List.of(), "Keep only customer name and phone.",
+                    Map.of("proposalEnabled", true), ignored -> { });
+            var messages = (List<Map<String, Object>>) captured.get().get("messages");
+            assertThat((String) messages.getFirst().get("content"))
+                    .contains("has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)");
+        } finally { server.stop(0); }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2})
     void optionalCatalogWireOverflowRequiresSelectionWithoutDispatch(int scenario) throws Exception {

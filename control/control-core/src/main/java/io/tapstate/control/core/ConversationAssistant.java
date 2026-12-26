@@ -11,8 +11,9 @@ import java.util.Set;
 public interface ConversationAssistant {
     void checkReferences(PipelineDraft base, List<Reference> refs);
     boolean dependenciesVisible(Set<String> ids);
+    ConversationDependencies.Snapshot sourceSnapshot();
     default java.util.function.Predicate<Set<String>> dependencyVisibility() {
-        return this::dependenciesVisible;
+        return sourceSnapshot();
     }
     Set<String> dependencies(PipelineDraft base, Map<String,Object> context);
     Map<String,Object> authorizedContext(PipelineDraft draft, List<Map<String,Object>> requirements,

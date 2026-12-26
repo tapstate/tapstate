@@ -76,6 +76,44 @@ class MapTransformTest {
                 .containsEntry("customer", Map.of("name", "Ada", "phone", "555-0100"));
     }
 
+    @Test
+    void unguardedNestedProjectionDiagnosesAnUnmatchedCustomer() {
+        var transform = map(fields("customer", FieldRule.computed(
+                "{'name': after.customer.name, 'phone': after.customer.phone}")));
+        var unmatched = Envelope.insert(1L, "orders", Map.of("id", 10086, "customer_id", 2048), null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> transform.transform(unmatched))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED);
+                    assertThat(failure.getCause()).isNotNull();
+                });
+    }
+
+    @Test
+    void guardedNestedProjectionHandlesUnmatchedRowsAndCustomerArrivalAndDeletion() {
+        var transform = map(fields("customer", FieldRule.computed(
+                "has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")));
+        var items = List.of(Map.of("product", "keyboard", "quantity", 2));
+        var unmatched = Map.<String, Object>of("id", 10086, "customer_id", 2048, "items", items);
+        var matched = new LinkedHashMap<>(unmatched);
+        matched.put("customer", Map.of("id", 2048, "name", "Ada", "phone", "555-0100",
+                "future_field", "must-not-escape"));
+        var absentOutput = new LinkedHashMap<>(unmatched);
+        absentOutput.put("customer", null);
+        var presentOutput = new LinkedHashMap<>(unmatched);
+        presentOutput.put("customer", Map.of("name", "Ada", "phone", "555-0100"));
+
+        assertThat(transform.transform(Envelope.insert(1L, "orders", unmatched, null)).getFirst().after())
+                .isEqualTo(absentOutput);
+        var arrival = transform.transform(new Envelope(Op.UPDATE, 2L, "orders", unmatched, matched, null)).getFirst();
+        assertThat(arrival.before()).isEqualTo(absentOutput);
+        assertThat(arrival.after()).isEqualTo(presentOutput);
+        var deletion = transform.transform(new Envelope(Op.UPDATE, 3L, "orders", matched, unmatched, null)
+                .withRemoved(Set.of("customer"))).getFirst();
+        assertThat(deletion.before()).isEqualTo(presentOutput);
+        assertThat(deletion.after()).isEqualTo(absentOutput);
+        assertThat(deletion.removed()).isEmpty();
+    }
+
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
     }

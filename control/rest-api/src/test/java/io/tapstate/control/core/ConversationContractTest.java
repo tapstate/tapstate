@@ -614,8 +614,9 @@ class ConversationContractTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"before-attempt", "retry", "before-commit", "unrelated-table"})
-    void reviewedSaveRollsBackWhenTableAccessNarrows(String boundary) {
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"before-attempt", "retry", "before-commit", "unrelated-table",
+            "replace-on-retry", "replace-before-commit"})
+    void reviewedSaveRollsBackWhenTableAccessNarrowsOrConnectionChanges(String boundary) {
         var db = mock(Write.class);
         var store = mock(AiConversationStore.class);
         var drafts = mock(PipelineDraftService.class);
@@ -639,10 +640,13 @@ class ConversationContractTest {
         var full = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
                 List.of(io.tapstate.core.model.TableRef.literal("orders"),
                         io.tapstate.core.model.TableRef.literal("customers")), null, null);
-        var narrowed = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
-                List.of(io.tapstate.core.model.TableRef.literal("unrelated-table".equals(boundary) ? "customers" : "orders")), null, null);
+        boolean replaced = boundary.startsWith("replace-");
+        var updated = new io.tapstate.core.model.SourceResource("sales", null, "mongodb",
+                replaced ? Map.of("host", "new-host") : Map.of(), null,
+                replaced ? full.tables() : List.of(io.tapstate.core.model.TableRef.literal(
+                        "unrelated-table".equals(boundary) ? "customers" : "orders")), null, null);
         var inventory = new java.util.concurrent.atomic.AtomicReference<>(full);
-        when(assistant.dependencyVisibility()).thenAnswer(call ->
+        when(assistant.sourceSnapshot()).thenAnswer(call ->
                 ConversationDependencies.visibility(Map.of("sales", inventory.get())));
         when(assistant.dependenciesVisible(anySet())).thenAnswer(call ->
                 ConversationDependencies.visibility(Map.of("sales", inventory.get())).test(call.getArgument(0)));
@@ -681,17 +685,17 @@ class ConversationContractTest {
         when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
             Runnable guard = call.getArgument(1);
             java.util.function.Function<Write,?> write = call.getArgument(2);
-            if ("before-attempt".equals(boundary)) inventory.set(narrowed);
+            if ("before-attempt".equals(boundary)) inventory.set(updated);
             guard.run();
             Object result = write.apply(db);
-            if ("retry".equals(boundary)) {
+            if ("retry".equals(boundary) || "replace-on-retry".equals(boundary)) {
                 // Discard the first transaction's writes before replaying its callback.
                 System.arraycopy(committed, 0, staged, 0, staged.length);
-                inventory.set(narrowed);
+                inventory.set(updated);
                 guard.run();
                 result = write.apply(db);
             }
-            if ("before-commit".equals(boundary) || "unrelated-table".equals(boundary)) inventory.set(narrowed);
+            if (boundary.endsWith("before-commit") || "unrelated-table".equals(boundary)) inventory.set(updated);
             guard.run();
             System.arraycopy(staged, 0, committed, 0, staged.length);
             return result;
@@ -705,7 +709,7 @@ class ConversationContractTest {
         } else {
             assertThatThrownBy(() -> new ConversationReview(scoped).apply(basis.tag(), "token", "action", body, replacement))
                     .isInstanceOfSatisfying(TapstateException.class,
-                            ex -> assertThat(ex.code()).isEqualTo(missing().code()));
+                            ex -> assertThat(ex.code()).isEqualTo(replaced ? changed().code() : missing().code()));
             assertThat(committed).containsExactly(original, header, attempt, null);
         }
         assertThat(ConversationDependencies.visibility(Map.of("sales", inventory.get()))

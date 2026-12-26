@@ -42,7 +42,12 @@ class PipelineConversationHttpTest {
         when(drafts.get("orders")).thenReturn(Optional.of(draft));
         var beans = new DefaultListableBeanFactory();
         beans.registerSingleton("drafts", new PipelineDraftService(drafts));
-        when(sources.conversationVisibility()).thenReturn(ids -> true);
+        var available = new HashMap<String, io.tapstate.core.model.SourceResource>();
+        for (String id : List.of("src", "dst", "alternate")) {
+            available.put(id, new io.tapstate.core.model.SourceResource(id, null, id.equals("dst") ? "mongodb" : "mysql",
+                    Map.of(), null, null, null, null));
+        }
+        when(sources.conversationVisibility()).thenReturn(ConversationDependencies.visibility(available));
         beans.registerSingleton("sources", sources);
         beans.registerSingleton("schemas", schemas);
         for (String source : List.of("src", "alternate")) {
@@ -332,6 +337,47 @@ class PipelineConversationHttpTest {
         verify(fixture.db).replaceDraft(argThat(saved -> saved.revision() == 2
                 && "order_documents".equals(saved.wizard().output().config().get("table"))));
         verify(model).proposeBudgeted(any(), anyList(), anyString(), anyMap(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"src", "dst", "unrelated"})
+    void reviewedSaveBindsOnlyTheSourcesWhoseSchemaWasValidated(String replaced) throws Exception {
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        var proposal = propose(client, path, initial);
+        var fresh = request(client, get(path), 200);
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
+        mutation.put("wizard", AssistantWizardJson.wire(candidate(), AssistantWizardJson.object(mutation.get("wizard"))));
+        var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
+        var proof = request(client, body(post(proposal + ":review"), review), 200);
+        var scope = new DeliveryScope();
+        var connections = new HashMap<String, String>();
+        when(scope.artifacts.resourceInventory("source")).thenAnswer(call -> {
+            var resources = List.of("src", "dst", "unrelated").stream().map(id -> {
+                var resource = new io.tapstate.core.model.SourceResource(id, null, id.equals("dst") ? "mongodb" : "mysql",
+                        Map.of("host", connections.getOrDefault(id, "original")), null, scope.tables, null, null);
+                return new StoredResource(resource, io.tapstate.core.model.canonical.CanonicalHash.of(resource));
+            }).toList();
+            return new ArtifactQueryService.ResourceInventory(resources, Optional.empty(), Optional.empty(), Set.of());
+        });
+        when(sources.conversationVisibility()).thenAnswer(call -> scope.projection.conversationVisibility());
+        var orders = schemas.find("src");
+        when(schemas.find("src")).thenAnswer(call -> {
+            // The read returns the old schema while an independent write keeps the same ID and table.
+            connections.put(replaced, "other-database");
+            return orders;
+        });
+        when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
+        var put = reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
+        if (replaced.equals("unrelated")) {
+            assertThat(request(client, put, 200)).containsEntry("revision", 2);
+        } else {
+            assertThat(request(client, put, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+            verify(fixture.db, never()).replaceDraft(any());
+            request(client, get(path + "/actions/apply-model"), 404);
+        }
+        assertThat(connections).containsKey(replaced);
     }
 
     private MockHttpServletRequestBuilder reviewedPut(String tag, String token, Map<String, Object> document) {

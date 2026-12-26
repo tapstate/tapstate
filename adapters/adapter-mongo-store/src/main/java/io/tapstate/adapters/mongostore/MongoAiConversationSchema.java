@@ -82,8 +82,8 @@ final class MongoAiConversationSchema {
             if (!original.containsKey(FIELD)) return;
             var marker = original.get(FIELD, Document.class);
             var key = marker.getString("keyId");
-            if (ready(original, cluster, key)) return;
             if (!operation.equals(marker.get("operationId"))) throw refused();
+            if (ready(original, cluster, key)) return;
             var next = prepareNextMarker(db, marker);
             persistProgress(connection, cluster, key, original, next);
         }
@@ -95,7 +95,13 @@ final class MongoAiConversationSchema {
         if (cursor < TABLES.size()) {
             var table = TABLES.get(cursor);
             var existing = db.listCollectionNames().into(new java.util.HashSet<>());
-            if (!existing.contains(table.collectionName())) table.prepareCollectionOn(db);
+            if (!existing.contains(table.collectionName())) {
+                try { table.prepareCollectionOn(db); }
+                catch (com.mongodb.MongoCommandException concurrent) {
+                    if (concurrent.getErrorCode() != 48) throw concurrent;
+                    // A peer may have created the same namespace after the inventory read.
+                }
+            }
             var handle = table.on(db);
             if (handle.find().limit(1).first() != null) throw refused();
             for (var index : table.indexes()) IndexEnsure.createIfAbsent(handle, index);
@@ -122,9 +128,23 @@ final class MongoAiConversationSchema {
                 throw refused();
             ConfigurationVersion.requireWritable(session, SystemCollections.CONFIGURATION_VERSION.on(db), connection.client());
             if (schemas.updateOne(session, original, new Document("$set", new Document(FIELD, next)))
-                    .getMatchedCount() != 1) throw refused();
+                    .getMatchedCount() != 1) {
+                var current = schemas.find(session, new Document("_id", "config")).first();
+                if (!sameOperationAdvanced(original, current, cluster, key)) throw refused();
+            }
             return true;
         });
+    }
+
+    private static boolean sameOperationAdvanced(Document original, Document current, String cluster, String key) {
+        if (current == null || !current.containsKey(FIELD)) return false;
+        boolean completed = ready(current, cluster, key);
+        var before = original.get(FIELD, Document.class);
+        var after = current.get(FIELD, Document.class);
+        var advanced = new Document(before).append("phase", after.get("phase")).append("cursor", after.get("cursor"));
+        if (!new Document(original).append(FIELD, advanced).equals(current)) return false;
+        return after.getInteger("cursor") > before.getInteger("cursor")
+                || completed && PREPARING.equals(before.getString("phase"));
     }
 
     static TapstateException refused() {

@@ -20,7 +20,7 @@ class AssistantWizardJsonTest {
         candidate.put("transforms", List.of(Map.of("id", "customer-fields", "type", "map", "config", Map.of(
                 "map", Map.of("passthroughUnlisted", true, "fields", List.of(Map.of("id", "customer-rule",
                         "outputField", "customer", "ruleType", "compute", "value",
-                        "={'name': after.customer.name, 'phone': after.customer.phone}")))))));
+                        "=has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")))))));
         AssistantWizardJson.validateViewShape(candidate);
         var wire = AssistantWizardJson.wire(candidate, Map.of());
         var returned = AssistantWizardJson.candidateView(wire);
@@ -35,7 +35,7 @@ class AssistantWizardJsonTest {
         var projection = (io.tapstate.core.model.TransformBody.MapProjection)
                 ((io.tapstate.core.model.Step.Inline) compiled.transforms().getLast()).body();
         assertThat(projection.fields()).containsExactlyEntriesOf(Map.of("customer",
-                io.tapstate.core.model.FieldRule.computed("{'name': after.customer.name, 'phone': after.customer.phone}")));
+                io.tapstate.core.model.FieldRule.computed("has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")));
         var canonical = new io.tapstate.core.model.canonical.CanonicalWriter().write(compiled);
         assertThat(new io.tapstate.core.model.canonical.CanonicalWriter().write(
                 new io.tapstate.core.dsl.DslParser().parse(canonical))).isEqualTo(canonical);

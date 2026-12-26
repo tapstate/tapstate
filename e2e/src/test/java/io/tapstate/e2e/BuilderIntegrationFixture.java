@@ -184,7 +184,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
             sql.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL, status VARCHAR(32), total DECIMAL(12,2))");
             sql.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(64), phone VARCHAR(32), city VARCHAR(64), level VARCHAR(32), future_field VARCHAR(64))");
             sql.execute("CREATE TABLE order_items (id INT PRIMARY KEY, order_id INT NOT NULL, product VARCHAR(64), quantity INT, price DECIMAL(12,2))");
-            sql.execute("INSERT INTO orders VALUES (10086,2048,'paid',727),(20000,4096,'paid',50)");
+            sql.execute("INSERT INTO orders VALUES (10086,2048,'paid',727),(20000,4096,'paid',50),(30000,8192,'paid',0)");
             sql.execute("INSERT INTO customers VALUES (2048,'Ada','555-0100','London','gold','future-private-value'),(4096,'Grace','555-0200','Boston','silver','other-private-value')");
             sql.execute("INSERT INTO order_items VALUES (1,10086,'keyboard',2,299),(2,10086,'mouse',1,129),(3,20000,'notebook',1,50)");
         }
@@ -209,7 +209,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
         value.put("transforms", projected ? List.of(Map.of("id", "customer-only", "type", "map", "enabled", true,
                 "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(Map.of("id", "customer-rule",
                         "outputField", "customer", "ruleType", "compute", "value",
-                        "={'name': after.customer.name, 'phone': after.customer.phone}")))))) : List.of());
+                        "=has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")))))) : List.of());
         value.put("destinationSourceId", "destination");
         value.put("destinationTable", "order_documents");
         value.put("destinationWriteMode", "upsert");

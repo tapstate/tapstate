@@ -43,12 +43,12 @@ public final class SourceProjectionService {
     }
 
     /** Captures authorized table scopes once without rendering Source configuration or discovering schemas. */
-    public java.util.function.Predicate<java.util.Set<String>> conversationVisibility() {
+    public ConversationDependencies.Snapshot conversationVisibility() {
         var scopes = new java.util.HashMap<String, SourceResource>();
         for (var stored : artifacts.resourceInventory("source").resources()) {
             if (stored.resource() instanceof SourceResource source) scopes.put(source.id(), source);
         }
-        return ConversationDependencies.visibility(Map.copyOf(scopes));
+        return ConversationDependencies.visibility(scopes);
     }
 
     /** Returns a Source typed view or the stable Source not-found diagnostic. */

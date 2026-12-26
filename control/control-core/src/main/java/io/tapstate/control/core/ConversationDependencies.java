@@ -30,8 +30,32 @@ public final class ConversationDependencies {
         return PREFIX + source + '\u0000' + table;
     }
 
-    static Predicate<Set<String>> visibility(Map<String, SourceResource> sources) {
-        return dependencies -> dependencies.stream().allMatch(value -> visible(value, dependencies, sources));
+    public static Snapshot visibility(Map<String, SourceResource> sources) {
+        return new Snapshot(Map.copyOf(sources));
+    }
+
+    /** In-memory only. A table grant can survive replacement of the connection behind its ID. */
+    public static final class Snapshot implements Predicate<Set<String>> {
+        private final Map<String, SourceResource> sources;
+
+        private Snapshot(Map<String, SourceResource> sources) { this.sources = sources; }
+
+        @Override public boolean test(Set<String> dependencies) {
+            return dependencies.stream().allMatch(value -> visible(value, dependencies, sources));
+        }
+
+        Predicate<Set<String>> checkedAgainst(Snapshot validated) {
+            return dependencies -> {
+                if (!test(dependencies)) return false;
+                for (String id : sourceIds(dependencies)) {
+                    var expected = validated.sources.get(id);
+                    var actual = sources.get(id);
+                    if (expected == null || !expected.connector().equals(actual.connector())
+                            || !expected.config().equals(actual.config())) throw ConversationState.changed();
+                }
+                return true;
+            };
+        }
     }
 
     private static boolean visible(String value, Set<String> dependencies, Map<String, SourceResource> sources) {

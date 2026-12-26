@@ -354,7 +354,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
     }
 
-    /** Continues only a retained, original Validation preparation before ordinary CONFIG opening. */
+    /** Resumes only retained initial preparations before ordinary CONFIG opening. */
     public static MongoConfigurationDomain openForBusinessStartup(MongoConnectionSettings settings, String expectedClusterId) {
         var connection = MongoConnection.forConfiguration(settings);
         try {
@@ -363,6 +363,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (facts.identity() == null || !(facts.identity().get("clusterId") instanceof String cluster)
                     || cluster.isBlank() || expectedClusterId != null && !expectedClusterId.equals(cluster)
                     || !LAYOUT.equals(facts.identity().get(LAYOUT_ID_FIELD))) throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
+            resumeInitialBuilderConversations(connection, facts, cluster);
             if (MongoValidationSchema.configurationDeclaresValidation(facts.schema())) {
                 var marker = MongoValidationSchema.configurationMarker(facts.schema());
                 if ("PREPARING".equals(marker.get("phase"))) {
@@ -382,6 +383,25 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             connection.close(); throw failure;
         }
+    }
+
+    private static void resumeInitialBuilderConversations(MongoConnection connection, OpeningFacts facts, String cluster) {
+        var schema = facts.schema();
+        if (schema == null || !schema.containsKey(MongoAiConversationSchema.FIELD)) return;
+        if (facts.key() == null || !(facts.key().get("keyId") instanceof String key))
+            throw MongoAiConversationSchema.refused();
+        if (MongoAiConversationSchema.ready(schema, cluster, key)) return;
+        // Only the original unbound installation may continue here. Offline opt-in has its own operation.
+        if (!Long.valueOf(0).equals(facts.identity().get(BINDING_VERSION_FIELD))) return;
+        var marker = schema.get(MongoAiConversationSchema.FIELD, Document.class);
+        var setup = StoreIo.call(() -> SystemCollections.STORAGE_SETUP.on(connection.database())
+                .find(new Document("_id", CLUSTER_ROW_ID)).first());
+        if (setup == null || !cluster.equals(setup.get("clusterId"))
+                || !MongoConfigurationBootstrap.PREPARED.equals(setup.get("phase"))
+                || !(setup.get("installationId") instanceof String installation) || installation.isBlank()
+                || !(setup.get("generation") instanceof Long generation) || generation < 1
+                || !marker.get("operationId").equals(setup.get("operationId"))) return;
+        MongoAiConversationSchema.prepare(connection, cluster, marker.getString("operationId"));
     }
 
     public String clusterId() { requireOpen(); return clusterId; }

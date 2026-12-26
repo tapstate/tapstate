@@ -17,6 +17,24 @@ import java.util.Map;
  * time is the same one that evaluates at runtime — the two can never drift.
  */
 class RowExpressionsTest {
+    @Test
+    void directObjectProjectionRecognizesOnlyTheMatchingPresenceGuardAndNullFallback() {
+        String projection = "{'name': after.customer.name, 'phone': after.customer.phone}";
+        assertThat(RowExpressions.directObjectProjection("has(after.customer) ? " + projection + " : dyn(null)", "customer"))
+                .hasValue(java.util.List.of("name", "phone"));
+        for (String uncertain : java.util.List.of(
+                "has(after.other) ? " + projection + " : dyn(null)",
+                "has(before.customer) ? " + projection + " : dyn(null)",
+                "has(after.customer.name) ? " + projection + " : dyn(null)",
+                "has(after.customer) ? " + projection + " : dyn({})",
+                "has(after.customer) ? dyn(null) : " + projection,
+                "true ? " + projection + " : dyn(null)",
+                "has(after.customer) ? {'name': after.other.name} : dyn(null)")) {
+            assertThat(RowExpressions.directObjectProjection(uncertain, "customer"))
+                    .as("unproven projection: %s", uncertain).isEmpty();
+        }
+    }
+
 
     @Test
     void imageReplayRequiresNamedFieldsAndAnEventDefinedClock() {

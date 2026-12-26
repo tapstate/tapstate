@@ -595,11 +595,15 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
-    /** Recognizes a literal object that retains named members of one nested after-image field. */
+    /** Recognizes a direct object projection, optionally guarded by that object's presence with a null fallback. */
     public static Optional<List<String>> directObjectProjection(String expr, String field) {
         var result = VALUE.compile(expr);
         if (result.hasError()) return Optional.empty();
         var root = checked(result).getExpr();
+        if (root.getKind() == CelExpr.ExprKind.Kind.CALL) {
+            if (!guardsObjectProjection(root.call(), field)) return Optional.empty();
+            root = root.call().args().get(1);
+        }
         if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return Optional.empty();
         var keys = new LinkedHashSet<String>();
         for (var entry : root.map().entries()) {
@@ -611,6 +615,26 @@ public final class RowExpressions {
                     || !keys.add(read.field())) return Optional.empty();
         }
         return Optional.of(List.copyOf(keys));
+    }
+
+    private static boolean guardsObjectProjection(CelExpr.CelCall call, String field) {
+        if (call.target().isPresent() || !Operator.CONDITIONAL.getFunction().equals(call.function())
+                || call.args().size() != 3) return false;
+        var test = call.args().getFirst();
+        return test.getKind() == CelExpr.ExprKind.Kind.SELECT && test.select().testOnly()
+                && field.equals(test.select().field())
+                && test.select().operand().getKind() == CelExpr.ExprKind.Kind.IDENT
+                && AFTER.equals(test.select().operand().ident().name())
+                && isDynamicNull(call.args().getLast());
+    }
+
+    private static boolean isDynamicNull(CelExpr fallback) {
+        if (fallback.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
+        var call = fallback.call();
+        if (call.target().isPresent() || !"dyn".equals(call.function()) || call.args().size() != 1) return false;
+        var value = call.args().getFirst();
+        return value.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && value.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.NULL_VALUE;
     }
 
     /** A pure read of the current image, suitable for tracking row identity. */

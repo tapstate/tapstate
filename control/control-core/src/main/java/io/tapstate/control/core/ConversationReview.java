@@ -43,8 +43,8 @@ public final class ConversationReview {
     public Map<String,String> review(String id, String proposal, Review input) {
         if (input.draft() == null) throw invalid();
         PipelineDraft base = a.current(input.draftETag());
-        validate(id, proposal, input, base);
-        var visible = a.visibility();
+        var validated = validate(id, proposal, input, base);
+        var visible = a.assistant().sourceSnapshot().checkedAgainst(validated);
         return a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
@@ -54,8 +54,8 @@ public final class ConversationReview {
         });
     }
 
-    private void validate(String id, String proposal, Review input, PipelineDraft base) {
-        var visible = a.visibility();
+    private ConversationDependencies.Snapshot validate(String id, String proposal, Review input, PipelineDraft base) {
+        var visible = a.assistant().sourceSnapshot();
         var view = a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();
@@ -65,6 +65,7 @@ public final class ConversationReview {
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();
         a.json().checkMutation(base, ConversationCodec.object(result.get("candidateWizard")), input.draft(), a.actor());
+        return visible;
     }
 
     private void dispose(Write db, Header h, Head head, String disposition) {
@@ -142,8 +143,8 @@ public final class ConversationReview {
         if (proof.expires() <= System.currentTimeMillis()) throw changed();
         PipelineDraft current = a.current(tag);
         if (!tag.equals(proof.basis().tag()) || !proof.bodyDigest().equals(a.digest(body))) throw changed();
-        validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
-        return a.writeVisible((db, visible) -> {
+        var validated = validate(id, proof.proposal(), new Review(proof.version(), tag, body), current);
+        return a.writeVisible(validated, (db, visible) -> {
             Header h = a.header(db, id);
             var previous = db.receipt(id, action);
             if (previous.isPresent()) {

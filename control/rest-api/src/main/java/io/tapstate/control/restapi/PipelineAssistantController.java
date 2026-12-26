@@ -233,9 +233,10 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return io.tapstate.control.core.ConversationDependencies.capture(ids, tables);
     }
 
-    @Override public java.util.function.Predicate<Set<String>> dependencyVisibility() {
+    @Override public io.tapstate.control.core.ConversationDependencies.Snapshot sourceSnapshot() {
         SourceProjectionService projection = sources.getIfAvailable();
-        return projection == null ? Set::isEmpty : projection.conversationVisibility();
+        return projection == null ? io.tapstate.control.core.ConversationDependencies.visibility(Map.of())
+                : projection.conversationVisibility();
     }
 
     @Override public boolean dependenciesVisible(Set<String> ids) {

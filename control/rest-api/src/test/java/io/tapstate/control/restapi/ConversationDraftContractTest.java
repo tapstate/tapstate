@@ -85,8 +85,12 @@ class ConversationDraftContractTest {
         assertThat(AssistantModelEvidence.outputFields(wizard, valid, context))
                 .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
         assertThat(AssistantModelEvidence.outputFields(wizard, valid, Map.of())).isEmpty();
+        var guarded = mapped.apply("=has(after.customer) ? {'name': after.customer.name} : dyn(null)");
+        assertThat(AssistantModelEvidence.outputFields(wizard, guarded, context))
+                .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
         for (String uncertain : List.of("={'name': after.customer.id}", "={'phone': after.customer.phone}",
-                "={'name': before.customer.name}", "={'name': after.other.name}", "=after.customer", "={'name': 1}")) {
+                "={'name': before.customer.name}", "={'name': after.other.name}", "=after.customer", "={'name': 1}",
+                "=has(after.other) ? {'name': after.customer.name} : dyn(null)")) {
             assertThat(AssistantModelEvidence.outputFields(wizard, mapped.apply(uncertain), context)).isEmpty();
         }
     }
