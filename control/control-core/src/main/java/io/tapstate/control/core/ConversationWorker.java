@@ -120,14 +120,8 @@ public final class ConversationWorker {
         var question = a.question(db.turn(id, accepted.turnId()).orElseThrow(ConversationState::missing));
         var dependencies = new java.util.HashSet<String>();
         var requirements = new ConversationHistory(a).requirements(db, id, head.path(), visible, dependencies::addAll);
-        Map<String,Object> candidate = Map.of();
         var proposal = head.path().proposal();
         String status = a.status(db, id, head);
-        if ("pending".equals(status)) {
-            if (!visible.test(proposal.dependencies())) throw changed();
-            dependencies.addAll(proposal.dependencies());
-            candidate = ConversationReview.candidate(a, db, id, proposal);
-        }
         Map<String,Object> clarification = Map.of();
         var scope = question.references();
         String request = question.replyToTurnId();
@@ -146,10 +140,16 @@ public final class ConversationWorker {
             scope = prior.scope(scope);
         }
         var selected = new java.util.LinkedHashSet<>(scope);
-        // Adding an input keeps the author's choices used by the working Wizard.
-        // Discovery alone cannot confirm a same-named table.
-        if (!candidate.isEmpty() && request == null) {
-            selected.addAll(a.assistant().selectedInputs(candidate, proposal.selections()));
+        Map<String,Object> candidate = Map.of();
+        if (proposal != null && "pending".equals(status)) {
+            if (!visible.test(proposal.dependencies())) throw changed();
+            dependencies.addAll(proposal.dependencies());
+            candidate = ConversationReview.candidate(a, db, id, proposal);
+            // Keep explicit choices used by the working Wizard. Discovery alone
+            // cannot confirm a same-named table.
+            if (request == null && !candidate.isEmpty()) {
+                selected.addAll(a.assistant().selectedInputs(candidate, proposal.selections()));
+            }
         }
         for (var requirement : requirements) selected.addAll(requirement.references());
         return new Inputs(question, head.lastSeq(), run.basis(),
