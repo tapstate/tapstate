@@ -133,11 +133,13 @@ final class PipelineRecoveryInspector {
                 var prior = attached ? notes.origin(bound.notes()) : null;
                 if (attached && !hash.equals(bound.sha256()))
                     throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
-                boolean compatible = attached || ref.nodeConfig().isEmpty() || equivalent;
+                // A previous binding proves ownership, but only the requested origin can reopen an override.
+                boolean compatible = ref.nodeConfig().isEmpty() || equivalent
+                        || attached && origin != null && normalized == ref;
                 for (var proof : new RequiredNoteOrigin[]{prior, origin}) {
                     if (proof == null) continue;
                     if (!ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, ref.nodeConfig())
-                            && !(equivalent && ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, Map.of())))
+                            && !(normalized != ref && ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, Map.of())))
                         throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
                     compatible &= ConnectorNoteOrigin.sourcePreImageMatches(proof, connector, effective, ref.nodeConfig());
                 }

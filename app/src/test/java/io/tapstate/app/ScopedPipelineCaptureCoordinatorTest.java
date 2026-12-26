@@ -2366,8 +2366,8 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @ParameterizedTest @ValueSource(booleans = {false, true})
-    void aPreviousDirectBindingCanOnlyJoinAMatchingReplacement(boolean compatible) {
+    @ParameterizedTest @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void aPreviousDirectBindingCanOnlyJoinAMatchingReplacement(boolean compatible, boolean legacy) {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var token = new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
                     PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1);
@@ -2377,7 +2377,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(executions.selection(eq(SCOPE), any())).thenReturn(new PipelineConnectorExecutions.Selection(
                     2, List.of(), List.of(direct)));
             f.coordinator.withConnectorExecutions(executions);
-            var owner = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, SHARED_CHAIN), 1);
+            var owner = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, legacy ? BOUNDED_CHAIN : SHARED_CHAIN), 1);
             when(f.sources.supportsAdmittedCaptureStartup()).thenReturn(true);
             var origin = ConnectorNoteOrigin.capture("fixture", compatible ? direct.sha256() : "b".repeat(64), f.source.config());
             when(f.notes.origin(owner)).thenReturn(origin);
@@ -2386,12 +2386,20 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
             var artifact = f.connectors.resolve("fixture");
             when(f.connectors.resolveRetained(f.notes, owner, origin)).thenReturn(artifact);
+            var prior = legacy ? new WorkloadClaimFence(PIPELINE.key(), PIPELINE.owner(), PIPELINE.claimGeneration() - 1,
+                    PIPELINE.executionGeneration(), PIPELINE.topologyRevision()) : null;
             if (!compatible) {
-                assertThatThrownBy(() -> ownedShared(f)).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
+                        () -> {}, false, prior)).isInstanceOf(TapstateException.class);
                 verifyNoInteractions(f.cache);
                 return;
             }
-            var held = ownedShared(f);
+            var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
+                    () -> {}, false, prior);
+            if (legacy) {
+                var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                verify(readers, never()).attach(any(), eq(1L), anySet(), any(), nullable(SourceBindingIdentity.class));
+            }
             verify(f.cache).commitRoutes(eq(SCOPE), any(), eq(PIPELINE),
                     argThat(values -> values.get("input").preparation().chainId().equals(held.chain())), eq(false));
             var logged = held.run().captureBindings().logged().get("input");

@@ -195,11 +195,10 @@ final class NativeSrsManagement implements SrsManagementViews {
                     readBinding = true;
                 }
                 var capture = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
-                var authored = PipelineSourceConfig.authoredChain(node, source);
+                var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
+                        .orElseThrow().forNativeScope(pipeline, source);
+                Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
                 if (capture == null) {
-                    var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
-                            .orElseThrow().forNativeScope(pipeline, source);
-                    Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
                     java.util.function.Function<String, Optional<CapturePreparation>> read =
                             id -> configuration.capturePreparations().read(scope(), id);
                     var held = LegacySharedCapture.find(() -> port.scope(pipeline.id()), selected, read, consumers)
@@ -208,10 +207,14 @@ final class NativeSrsManagement implements SrsManagementViews {
                                     .flatMap(summary -> LegacySharedCapture.recovered(summary.targetScope(), selected,
                                             read, consumers, configuration.requiredNotes())));
                     if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
+                } else if (preparation.canonicalChainId().equals(selected.config().directCoordinate())) {
+                    if (!retained.scope().equals(port.scope(pipeline.id()))
+                            || LegacySharedCapture.find(retained.scope(), selected, preparation, consumers).isEmpty()) continue;
+                    chain = preparation.canonicalChainId();
                 }
                 if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)
                         && !(capture != null && matchesPublishedBinding(preparation,
-                                authored, source.connector(), capture))) continue;
+                                PipelineSourceConfig.authoredChain(node, source), source.connector(), capture))) continue;
                 proved = true;
                 if (dependencyNodes.contains(node.binding())) dependents.add(pipeline.id());
                 if (!withDependents) return new Binding(preparation, override, Set.of());

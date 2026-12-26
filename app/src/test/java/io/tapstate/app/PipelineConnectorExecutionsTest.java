@@ -920,6 +920,44 @@ class PipelineConnectorExecutionsTest {
         verifyNoInteractions(f.consumers);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"mcn-requested,true", "mc-legacy,true", "mck-legacy,true", "mcn-requested,false"})
+    void returningFromDirectKeepsTheRetainedReaderOnItsOwnChain(String chain, boolean sameVersion) {
+        var f = new Fixture();
+        var requested = preImageSource(Map.of("preImage", true));
+        var node = new PipelineConnectorExecutions.Node(requested.id(), requested.purpose(), CONNECTOR,
+                requested.settings(), requested.canonicalSharedChain(), requested.nodeConfig(), "mck-legacy".equals(chain)
+                ? chain : "mc-legacy", CHAIN, requested.id(), Set.of("orders"), CHAIN);
+        var artifact = sameVersion ? preImageRef()
+                : new ConnectorRef(List.of(), "unused", "2.0.11", null, preImageRef().spec(), OLD_HASH, false);
+        var direct = privateBinding(node, artifact.contentHash());
+        var retained = shared(node, chain, NEW_HASH);
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        var prepared = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, chain,
+                retained.captureId(), SourceCaptureIdentity.physical(CONNECTOR, node.settings()), UUID.randomUUID().toString());
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), node.nodeConfig());
+        var directOrigin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, node.settings(), node.nodeConfig());
+        when(f.notes.origin(direct.notes())).thenReturn(directOrigin);
+        when(f.notes.origin(retained.notes())).thenReturn(chain.equals(node.legacySharedChain()) ? origin(node, NEW_HASH) : origin);
+        when(f.connectors.resolveRetained(eq(f.notes), any(), any())).thenReturn(preImageRef());
+        when(f.connectors.resolveRetained(f.notes, direct.notes(), directOrigin)).thenReturn(artifact);
+        when(f.capture.read(scope, retained.captureId())).thenReturn(Optional.of(prepared));
+        f.member(chain);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(direct),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        if (sameVersion) {
+            f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
+            verify(f.bindings).prepare(START, List.of(retained));
+        } else {
+            assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+            verify(f.bindings, never()).prepare(any(), any());
+        }
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
     @Test
     void enteringSharedModeChecksTheEffectivePreImageOfTheRetainedLog() {
         var f = new Fixture();

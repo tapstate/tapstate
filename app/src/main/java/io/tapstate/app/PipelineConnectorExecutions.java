@@ -742,7 +742,10 @@ final class PipelineConnectorExecutions {
     private Binding select(PipelineIntentScope scope, long revision, Node authored, Binding old,
             RequiredNoteStore fixed, Runnable guard) {
         var node = authored.forBinding(old);
-        if ((old == null || old.chainId() == null) && node.sourceSharedChain() != null
+        // A direct interval retains the shared member and its checkpoint in this generation.
+        var returning = old != null && old.chainId() == null && node.canonicalSharedChain() != null
+                ? retainedCapture(scope, authored, fixed, guard) : null;
+        if (returning == null && (old == null || old.chainId() == null) && node.sourceSharedChain() != null
                 && !node.sourceSharedChain().equals(node.canonicalSharedChain())) {
             throw settingsConflict(scope, node);
         }
@@ -751,11 +754,15 @@ final class PipelineConnectorExecutions {
             var ref = connectors.resolveRetained(fixed, old.notes(), origin);
             boolean inherited = authored.nodeConfig() != null && !authored.nodeConfig().isEmpty()
                     && ConnectorNoteOrigin.inheritsNodeSettings(node.connectorId(), ref, node.settings(), authored.nodeConfig());
-            if (node != authored && !inherited) throw settingsConflict(scope, authored);
+            if (returning == null && node != authored && !inherited) throw settingsConflict(scope, authored);
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), authored.nodeConfig())
                     && !(old.chainId() != null && inherited && ConnectorNoteOrigin.matches(
                             origin, node.connectorId(), old.sha256(), node.settings(), Map.of())))
                 throw rebuildRequired(scope);
+            if (returning != null) {
+                if (!old.sha256().equals(returning.origin().artifactHash())) throw settingsConflict(scope, authored);
+                return returning.binding();
+            }
             if (node.canonicalSharedChain() != null && node.sourceSharedChain() != null && node.nodeConfig() != null)
                 requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
             return selectArtifactBinding(scope, revision, node, null, old.sha256(), fixed, guard);

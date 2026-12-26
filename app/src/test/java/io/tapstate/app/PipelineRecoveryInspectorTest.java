@@ -267,6 +267,29 @@ class PipelineRecoveryInspectorTest {
         verifyNoInteractionsExceptReads();
     }
 
+    @Test void unsupportedRepeatedSettingIsAConflictWithOrWithoutSourceNotes() {
+        var settings = Map.<String,Object>of("preImage", true);
+        var source = new SourceResource("src", null, "mysql", settings, SourceMode.CDC, List.of(TableRef.literal("orders")), null, null);
+        store.artifacts().save(source);
+        sharedReader(settings);
+        ConnectorProvisioner unsupported = id -> new ConnectorRef(List.of(), "fixture.Connector", "2.0.8", null, null, hashes.get(id), false);
+        var planning = new PipelineRecoveryInspector(configuration, store, unsupported,
+                (id, hash) -> new ConnectorCapabilities(functions.get(id)),
+                (item, hash) -> store.schemas().get(item.id()).orElseThrow().model(), () -> {});
+        var saved = ConnectorNoteOrigin.capturePipeline("mysql", unsupported.resolve("mysql"), settings, Map.of());
+        for (var origin : List.of(Optional.<RequiredNoteOrigin>empty(), Optional.of(saved))) {
+            when(configuration.capturePreparations().inspectSharedOrigin(any(), anyString(), anyString(), anyString(), anyString()))
+                    .thenReturn(origin);
+            assertThatThrownBy(() -> planning.inspect(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        }
+        when(configuration.capturePreparations().inspectSharedOrigin(any(), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(Optional.of(new RequiredNoteOrigin("mysql", "c".repeat(64), saved.settings())));
+        assertThatThrownBy(() -> planning.inspect(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_ORIGIN_MISMATCH));
+        verifyNoInteractionsExceptReads();
+    }
+
     @Test void recoveryUsesLocalSettingsButBindsChecksToAuthoredArtifacts() {
         var original = pipeline(OnFullLoad.CLEAR, null);
         var pipeline = new PipelineResource(original.id(), original.metadata(),
@@ -287,6 +310,37 @@ class PipelineRecoveryInspectorTest {
         when(notes.guardedBy(any())).thenReturn(notes);
         when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture("mysql", hashes.get("mysql"), effective));
         stopped();
+        var inherited = ConnectorNoteOrigin.capture("mysql", hashes.get("mysql"), effective);
+        var legacy = PipelineSourceConfig.directCoordinate(pipeline.sourceReference("src"), source);
+        var legacyToken = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(previous, legacy), 1);
+        var prior = new ConnectorRunBindings.Binding("src", PipelineNode.Purpose.CAPTURE, "mysql", "1.0",
+                hashes.get("mysql"), legacyToken, io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(legacy), legacy, legacy);
+        when(notes.origin(legacyToken)).thenReturn(inherited);
+        when(intents.connectorBindings().previousForRecovery(SCOPE))
+                .thenReturn(Optional.of(new ConnectorRunBindings(previous, 1, List.of(prior), null)));
+        var artifacts = mock(LocalConnectorArtifacts.class);
+        var captures = configuration.capturePreparations();
+        when(captures.guardedBy(any())).thenReturn(captures);
+        var start = new PipelineConnectorExecutions(intents, captures, notes, mock(SrsStoreViews.class), artifacts,
+                scope -> true, java.time.Duration.ofSeconds(30));
+        var ref = pipeline.sourceReference("src");
+        var node = new PipelineConnectorExecutions.Node("src", PipelineNode.Purpose.CAPTURE, source.connector(), effective,
+                chain, ref.nodeConfig(), legacy, PipelineSourceConfig.chain(SourceRef.bare(source.id()), source), source.id());
+        var pin = new RequiredNoteScope(node.privateOwner(SCOPE), 1);
+        var required = ConnectorNoteOrigin.capturePipeline("mysql", connectors.resolve("mysql"), effective, ref.nodeConfig());
+        when(notes.open(pin.owner())).thenReturn(pin);
+        when(notes.origin(pin)).thenReturn(required);
+        when(artifacts.resolveRetained(notes, pin, required)).thenReturn(connectors.resolve("mysql"));
+        assertThatThrownBy(() -> start.recoveryBinding(SCOPE, node, CanonicalHash.of(source), CanonicalHash.of(pipeline), () -> {}))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        assertThatThrownBy(() -> inspector.inspectCurrent(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        when(intents.connectorBindings().previousForRecovery(SCOPE))
+                .thenReturn(Optional.of(new ConnectorRunBindings(previous, 1, List.of(bound), null)));
+        when(configuration.capturePreparations().inspectSharedOrigin(any(), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(Optional.of(inherited));
+        assertThat(start.recoveryBinding(SCOPE, node, CanonicalHash.of(source), CanonicalHash.of(pipeline), () -> {})).isNull();
         var result = inspector.inspect(AUTH, SELECT);
         assertThat(probedSources).singleElement().satisfies(probed -> {
             assertThat(probed.settings()).containsEntry("host", "source.invalid").doesNotContainKey("preImage");

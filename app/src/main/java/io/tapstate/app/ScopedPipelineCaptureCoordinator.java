@@ -1023,22 +1023,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
         var opportunity = binding == null || binding.captureId() == null ? null
                 : MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(), stores.scope(), binding.captureId()).orElse(null);
-        if (shared && previous != null && binding == null) {
-            // Only an existing replacement can omit the shared candidate on a direct route change.
-            // commitRoutes still has to prove the exact committed boundary before attachment.
-            var resolution = selected.orElseThrow();
-            String canonical = resolution.chainId().value();
-            if (previous.chainId() != null) throw refused();
-            opportunity = MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(),
-                    stores.scope(), SourceCaptureIdentity.sharedCapture(canonical))
-                    .filter(value -> value.replacement() && canonical.equals(value.canonicalChainId())).orElseThrow(
-                            ScopedPipelineCaptureCoordinator::refused);
-            requirePlanningPreparation(opportunity, canonical, PipelineSourceConfig.effective(reference, definition));
-            var notes = stores.notes().guardedBy(() -> requireSession(session));
-            var token = notes.open(PipelineConnectorExecutions.chainOwner(session.original.scope(), canonical));
-            if (!io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(notes.origin(token), definition.connector(),
-                    previous.sha256(), resolution.config().settings(), resolution.config().nodeConfig())) throw refused();
-        }
+        if (shared && previous != null && previous.chainId() != null && binding == null) throw refused();
         boolean switching = previous != null && previous.chainId() != null && shared && !binding.chainId().equals(previous.chainId());
         var resolutionBeforePreparation = selected.orElseThrow();
         if (shared && binding != null && !reference.nodeConfig().isEmpty()
@@ -1064,6 +1049,22 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 legacy = LegacySharedCapture.attached(session.original.scope(), resolutionBeforePreparation,
                         opportunity, consumers).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             }
+        }
+        if (shared && previous != null && binding == null) {
+            // Only an existing replacement can omit the shared candidate on a direct route change.
+            // commitRoutes still has to prove the exact committed boundary before attachment.
+            var resolution = selected.orElseThrow();
+            String canonical = legacy == null ? resolution.chainId().value() : legacy.preparation().canonicalChainId();
+            if (opportunity == null)
+                opportunity = MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(),
+                        stores.scope(), SourceCaptureIdentity.sharedCapture(canonical)).orElseThrow(
+                                ScopedPipelineCaptureCoordinator::refused);
+            if (!opportunity.replacement() || !canonical.equals(opportunity.canonicalChainId())) throw refused();
+            requirePlanningPreparation(opportunity, canonical, PipelineSourceConfig.effective(reference, definition));
+            var notes = stores.notes().guardedBy(() -> requireSession(session));
+            var token = notes.open(PipelineConnectorExecutions.chainOwner(session.original.scope(), canonical));
+            if (!io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(notes.origin(token), definition.connector(),
+                    previous.sha256(), resolution.config().settings(), resolution.config().nodeConfig())) throw refused();
         }
         var artifact = binding == null || !shared || !binding.notes().owner().ownerId().startsWith("mcv-")
                 || opportunity != null && !switching ? null
@@ -1178,8 +1179,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var sourceIdentity = source.identity == null ? null : source.identity.identity();
         Optional<SrsConsumerMembership> attached;
         if (source.legacyMember != null) {
-            var member = source.legacyMember;
-            if (!member.context().equals(context) || !member.tables().equals(tables)) throw refused();
+            // A committed direct handoff has already advanced this member and its cursor.
+            var member = session.changedRoutes.contains(source.id)
+                    ? consumers.find(key).orElseThrow(ScopedPipelineCaptureCoordinator::refused) : source.legacyMember;
+            if (member.detached() || !member.context().equals(context) || !member.tables().equals(tables)) throw refused();
             var resumed = member.commandFence().equals(fence) && (sourceIdentity == null || member.sourceIdentity() != null)
                     ? consumers.find(key).filter(member::equals)
                     : consumers.attach(context, member.revision(), tables, fence, sourceIdentity);

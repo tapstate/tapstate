@@ -295,11 +295,12 @@ class NativeSrsManagementTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"authored,true", "versioned,true", "legacy,true", "legacy,false", "unkeyed,true", "unkeyed,false"})
+    @org.junit.jupiter.params.provider.CsvSource({"authored,true", "versioned,true", "legacy,true", "legacy,false", "unkeyed,true", "unkeyed,false", "published,true", "published,false",
+            "published-unkeyed,true", "published-unkeyed,false"})
     void unboundReplicaFollowsOnlyThisReadersCurrentMembership(String coordinate, boolean repeated) {
         var f = new Fixture();
         var source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
-                SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs(coordinate.equals("unkeyed") ? null : "orders", "3d", null, null, true), null);
+                SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs(coordinate.endsWith("unkeyed") ? null : "orders", "3d", null, null, true), null);
         var ref = new SourceRef.Spec(SOURCE, true, repeated ? Map.of("preImage", true) : Map.of(), "history");
         var step = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
                 new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
@@ -328,7 +329,7 @@ class NativeSrsManagementTest {
             when(notes.originIfPresent(retained)).thenReturn(Optional.of(origin));
         }
         boolean legacy = coordinate.equals("legacy") || coordinate.equals("unkeyed");
-        if (legacy) chain = PipelineSourceConfig.directCoordinate(ref, source);
+        if (legacy || coordinate.startsWith("published")) chain = PipelineSourceConfig.directCoordinate(ref, source);
         String capture = SourceCaptureIdentity.sharedCapture(chain);
         String base = PipelineSourceConfig.chain(ref, source);
         var shared = SourceCaptureIdentity.sharedCapture(base);
@@ -354,6 +355,19 @@ class NativeSrsManagementTest {
         assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isPresent();
         assertThat(f.management.dependents(SOURCE, capture, TABLE)).containsExactly(pipeline.id());
         assertThat(f.management.dependents(SOURCE, shared, TABLE)).isEmpty();
+        if (coordinate.startsWith("published")) {
+            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
+            var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
+                    "1.0", "a".repeat(64), token, capture, chain, chain);
+            when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(new ConnectorRunBindings(scope, 2, List.of(binding), null)));
+            assertThat(f.management.tableLogPreparation(SOURCE, capture, TABLE)).contains(old);
+            assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isPresent();
+            assertThat(f.management.dependents(SOURCE, capture, TABLE)).containsExactly(pipeline.id());
+            assertThat(f.management.dependents(SOURCE, shared, TABLE)).isEmpty();
+            when(f.consumers.findMembership(key)).thenReturn(Optional.empty());
+            assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isEmpty();
+            when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.empty());
+        }
         when(f.port.scope(pipeline.id())).thenReturn(new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 3));
         assertThat(f.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
         assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isEmpty();
