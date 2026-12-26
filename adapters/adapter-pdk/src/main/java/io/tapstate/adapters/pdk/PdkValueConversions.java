@@ -336,6 +336,9 @@ final class PdkValueConversions {
                     carrier.valueKind(), carrier.typeDescription(), carrier.temporalDescription());
         }
         if (carrier.valueKind() == null) {
+            var payload = carrier.value();
+            if (payload instanceof Map<?, ?> || payload instanceof Collection<?> || payload instanceof Object[]
+                    || payload instanceof ConvertedValue) return restore(payload, legacy);
             return legacy.apply(carrier);
         }
         boolean exact = EXACT_NUMBER.equals(carrier.valueKind());

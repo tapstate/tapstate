@@ -1,6 +1,8 @@
 package io.tapstate.adapters.pdk;
 
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Hands the assembly module's tests a synthetic sink connector, which is otherwise reachable only from
@@ -93,5 +95,36 @@ public final class SyntheticSinkJars {
                 """.formatted(file, acceptedPrefix);
         return SyntheticJar.compileToJar(workDir, "synthetic.StorageProbe", code,
                 java.util.Map.of("mongodb-spec.json", "{\"properties\":{\"id\":\"" + connectorId + "\"}}"), java.util.Map.of());
+    }
+
+    /** Read and write actual target images through the transactional Join callback. */
+    public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
+            List<String> calls, boolean lookupFails) {
+        var spec = """
+                {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
+                "credential":{"type":"string","x-component":"Password"}}}}}
+                """;
+        var ref = new ConnectorRef(List.of(Synthetic.countingSink(directory)), "synthetic.CountingSink", "2.0.8", null, spec);
+        var connector = PdkConnector.open("demo", ref, Map.of("credential", "private-password"));
+        connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                    calls.add("lookup");
+                    if (lookupFails) throw new IllegalStateException("query refused for private-password");
+                    var result = new io.tapdata.pdk.apis.entity.FilterResults();
+                    result.setResults(List.copyOf(rows));
+                    consumer.accept(result);
+                }).supportWriteRecord((ctx, events, table, consumer) -> {
+                    for (var event : events) {
+                        if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent) rows.clear();
+                        else if (event instanceof io.tapdata.entity.event.dml.TapInsertRecordEvent insert)
+                            rows.add(new java.util.LinkedHashMap<>(insert.getAfter()));
+                        else throw new AssertionError("unexpected Join operation");
+                    }
+                    consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L));
+                });
+        return new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("physical"),
+                List.of("code"), keys, connector::close);
     }
 }

@@ -4,9 +4,11 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.codec.filter.EntryFilter;
 import io.tapdata.entity.codec.filter.StopFilterException;
 import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
+import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapdata.entity.schema.value.TapValue;
 import java.util.Collection;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -38,7 +40,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         boolean customContainer = retainContainerClass(value);
         Object traversed = children(value, path, filter, customContainer, originals);
         Object converted = filter.filter(path, traversed, nested);
-        if (originals != null && converted instanceof io.tapdata.entity.schema.value.TapValue<?, ?> tap) {
+        if (originals != null && converted instanceof TapValue<?, ?> tap) {
             originals.converted(tap, value);
         }
         return converted == null ? traversed : converted;
@@ -51,7 +53,8 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (value instanceof Object[] array && codecsRegistry.getCustomToTapValueCodec(array.getClass()) == null) {
             return PdkContainerValues.array(array, child);
         }
-        if (value instanceof TapRawValue raw) {
+        if (value instanceof TapMapValue || value instanceof TapArrayValue || value instanceof TapRawValue) {
+            var raw = (TapValue<?, ?>) value;
             var converted = switch (raw.getValue()) {
                 case Object[] array -> PdkContainerValues.array(array, child);
                 case Map<?, ?> map -> PdkContainerValues.map(map, child);
@@ -59,10 +62,9 @@ final class PdkConversionManager extends TapCodecsFilterManager {
                 case null, default -> raw.getValue();
             };
             if (converted == raw.getValue()) return raw;
-            var copy = new TapRawValue(converted);
-            copy.setOriginType(raw.getOriginType());
-            copy.setTapType(raw.getTapType());
-            return copy;
+            if (value instanceof TapArrayValue array) return copyContainer(array, new TapArrayValue(), converted);
+            if (value instanceof TapMapValue map) return copyContainer(map, new TapMapValue(), converted);
+            return copyContainer((TapRawValue) value, new TapRawValue(), converted);
         }
         if (value instanceof Map<?, ?> map) {
             if (customContainer) {
@@ -93,6 +95,16 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             return converted;
         }
         return value;
+    }
+
+    // The PDK skips preconverted containers. Visit their children without mutating the source box.
+    @SuppressWarnings("unchecked")
+    private static <V, T extends TapType> TapValue<V, T> copyContainer(
+            TapValue<V, T> source, TapValue<V, T> copy, Object converted) {
+        copy.setValue((V) converted);
+        copy.setOriginType(source.getOriginType());
+        copy.setTapType(source.getTapType());
+        return copy;
     }
 
     private boolean retainContainerClass(Object value) {

@@ -235,7 +235,8 @@ class ApiExceptionHandlerTest {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
         assertThat(response.getBody().message()).contains("flow", "Join", "older format");
-        assertThat(response.getBody().solution()).contains("Stop", "clear", "full load", "keeps target data");
+        assertThat(response.getBody().solution()).containsSubsequence("settle pending writes with the original version",
+                "STOP", "Retire any signed allocation", "CLEAR", "full load", "keeps target data");
     }
 
     @Test void aKnownPipelineRequiringAnExplicitStateRebuildIsAStateConflict() {

@@ -8,6 +8,7 @@ import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
+import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
@@ -19,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /** One exclusive prepared handle. Never share its transaction context with another sink lane. */
@@ -29,6 +31,12 @@ public final class PdkJoinWriter implements AutoCloseable {
     private final List<String> keys;
     private final Runnable close;
     private boolean stopped;
+    private Consumer<FailureFact> failureObserver;
+
+    /** Capture the failing target's redacted parameters before releasing its connector. */
+    public void onFailure(Consumer<FailureFact> observer) {
+        failureObserver = observer;
+    }
 
     PdkJoinWriter(PdkConnector connector, TapTable table, List<String> fields, List<String> keys, Runnable close) {
         this.connector = connector;
@@ -87,9 +95,9 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     /** The dispatch fence is checked inside the serialized interval, including on replay. */
     public synchronized void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence) {
-        if (stopped || desired < 0 || !keys.isEmpty() && desired > 1 || !projection.keySet().containsAll(fields))
-            throw refused("invalid Join dispatch");
         try {
+            if (stopped || desired < 0 || !keys.isEmpty() && desired > 1 || !projection.keySet().containsAll(fields))
+                throw refused("invalid Join dispatch");
             connector.underLoader(() -> {
                 fence.run();
                 var encoded = targetRow(projection);
@@ -132,7 +140,10 @@ public final class PdkJoinWriter implements AutoCloseable {
             });
         } catch (Throwable failure) {
             stopped = true;
-            throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
+            var reported = failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
+            if (failureObserver != null && reported.code() instanceof ConnectorError)
+                failureObserver.accept(connector.failureFact(reported));
+            throw reported;
         }
     }
 
@@ -143,22 +154,27 @@ public final class PdkJoinWriter implements AutoCloseable {
         long count = 0;
         for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
             var nativeRow = targetRow(variant.image());
-            if (!fields.stream().allMatch(field -> sameCountedValue(encoded.get(field), nativeRow.get(field)))) continue;
+            if (!fields.stream().allMatch(field -> sameLogicalValue(encoded.get(field), nativeRow.get(field)))) continue;
             count = Math.addExact(count, variant.count());
             if (write) insert(variant.image(), variant.count());
         }
         return count;
     }
 
-    private static boolean sameCountedValue(Object left, Object right) {
+    private static boolean sameLogicalValue(Object left, Object right) {
         if (left instanceof Map<?, ?> a && right instanceof Map<?, ?> b) {
             return a.keySet().equals(b.keySet())
-                    && a.entrySet().stream().allMatch(e -> sameCountedValue(e.getValue(), b.get(e.getKey())));
+                    && a.entrySet().stream().allMatch(e -> sameLogicalValue(e.getValue(), b.get(e.getKey())));
+        }
+        if (left instanceof Object[] a && right instanceof Object[] b) {
+            if (a.length != b.length) return false;
+            for (int i = 0; i < a.length; i++) if (!sameLogicalValue(a[i], b[i])) return false;
+            return true;
         }
         if (left instanceof List<?> a && right instanceof List<?> b) {
             if (a.size() != b.size()) return false;
             var other = b.iterator();
-            for (var value : a) if (!sameCountedValue(value, other.next())) return false;
+            for (var value : a) if (!sameLogicalValue(value, other.next())) return false;
             return true;
         }
         if (same(left, right)) return true;
@@ -193,15 +209,18 @@ public final class PdkJoinWriter implements AutoCloseable {
                     var value = raw.get(field);
                     var expected = projection.get(field);
                     if (expected instanceof ConvertedValue || expected instanceof Map<?, ?> || expected instanceof List<?>
-                            || keys.isEmpty() && (value instanceof Map<?, ?> || value instanceof List<?>)) {
+                            || expected instanceof Object[] || keys.isEmpty()
+                            && (value instanceof Map<?, ?> || value instanceof List<?> || value instanceof Object[])) {
                         // Decoding without the source schema can collapse a native identifier and
                         // its text. Compare the actual driver values before retaining a preimage.
-                        boolean matches = keys.isEmpty() && peers instanceof CountedPeers
-                                ? sameCountedValue(encoded.get(field), value) : same(encoded.get(field), value);
+                        boolean matches = !keys.isEmpty() || peers instanceof CountedPeers
+                                ? sameLogicalValue(encoded.get(field), value) : same(encoded.get(field), value);
                         if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
                             stored.put(field, expected);
                             continue;
                         }
+                        // An unmatched native key must not get a second chance as decoded text.
+                        if (keys.contains(field)) throw refused("target key equivalence conflict");
                         structuresMatch = false;
                         if (keys.isEmpty() && value != null) {
                             stored.put(field, peerValue(field, value, expected, encoded.get(field)));

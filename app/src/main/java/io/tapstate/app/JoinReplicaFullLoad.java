@@ -30,6 +30,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final JoinStores privateState;
     private List<JoinReplicaFullLoad> targets = List.of(this);
 
+    void onFailure(java.util.function.Consumer<io.tapstate.core.common.FailureFact> observer) {
+        targets.forEach(target -> target.writer.onFailure(observer));
+    }
+
     void coordinate(List<JoinReplicaFullLoad> peers) {
         var all = new java.util.ArrayList<>(peers);
         all.add(this);
@@ -202,10 +206,12 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         }
         if (raw instanceof java.time.Instant) return raw;
         if (raw instanceof Map<?, ?> map) {
-            var result = new LinkedHashMap<Object, Object>();
-            map.forEach((key, child) -> result.put(key, logicalValue(child)));
+            // Target readback compares JSON objects by field name, independently of insertion order.
+            var result = new java.util.TreeMap<String, Object>();
+            map.forEach((key, child) -> result.put((String) key, logicalValue(child)));
             return result;
         }
+        if (raw instanceof Object[] array) return java.util.Arrays.stream(array).map(JoinReplicaFullLoad::logicalValue).toArray();
         if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::logicalValue).toList();
         // The target compares all finite numbers by value, including bare BSON
         // dimension leaves and their carried counterparts in a fact.

@@ -295,7 +295,11 @@ class JoinReplicaMatchesTest {
         var decimal = new java.math.BigDecimal(integer);
         for (var x : List.of(carried, decimal)) {
             for (var y : List.of(carried, decimal, decimal.add(java.math.BigDecimal.ONE))) {
-                assertThat(load.fact("41", Map.of("code", "C8", "x", x, "y", List.of(Map.of("qty", y))))).isTrue();
+                var inner = new LinkedHashMap<String, Object>();
+                inner.put("qty", y);
+                inner.put("same", List.of(x, 1L));
+                var ordered = x == carried ? inner : new LinkedHashMap<>(inner.reversed());
+                assertThat(load.fact("41", Map.of("code", "C8", "x", x, "y", List.of(ordered)))).isTrue();
             }
         }
         var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);

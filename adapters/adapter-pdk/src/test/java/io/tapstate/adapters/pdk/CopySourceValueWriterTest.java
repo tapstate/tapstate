@@ -7,6 +7,8 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.schema.value.TapArrayValue;
+import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapdata.pdk.apis.entity.WriteListResult;
@@ -176,6 +178,7 @@ class CopySourceValueWriterTest {
             var expected = number instanceof BigInteger ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
             var nested = new Object[] {new DriverNumber[] {new DriverNumber(number)}};
             for (Object value : List.of(nested, new TapRawValue(nested), new TapRawValue(List.of(new DriverNumber(number))),
+                    new TapArrayValue(List.of(new DriverNumber(number))), new TapMapValue(Map.of("n", new DriverNumber(number))),
                     new TapRawValue(Map.of("n", new DriverNumber(number))), new TapRawValue(List.of(Map.of("n", nested))))) {
                 var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", value));
                 assertThatThrownBy(() -> TapEventCodec.decodeChange(input, source, Map.of()))
@@ -269,6 +272,8 @@ class CopySourceValueWriterTest {
         try (var writer = writer(directory)) {
             for (var number : List.of(integer, retainedRaw(integer),
                     new io.tapstate.core.event.ConvertedValue(integer, "numeric"),
+                    new io.tapstate.core.event.ConvertedValue(List.of(integer), "array"),
+                    new io.tapstate.core.event.ConvertedValue(Map.of("n", integer), "map"),
                     new io.tapstate.core.event.ConvertedValue(integer, "numeric", "TapNumberValue", null, null),
                     new io.tapstate.core.event.ConvertedValue(integer, null, "ExactNumber", null, null),
                     new io.tapstate.core.event.ConvertedValue(integer, null, "RawNumber", null, null))) {
@@ -289,12 +294,15 @@ class CopySourceValueWriterTest {
         var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
         var invalid = new BigDecimal("12345678901234567890123456789012345.67");
         try (var writer = writer(directory)) {
-            for (Object value : List.of(invalid, new io.tapstate.core.event.ConvertedValue(invalid, null,
+            for (Object value : List.of(invalid, new io.tapstate.core.event.ConvertedValue(List.of(invalid), "array"),
+                    new io.tapstate.core.event.ConvertedValue(Map.of("n", invalid), "map"),
+                    new io.tapstate.core.event.ConvertedValue(invalid, null,
                     "ExactNumber", null, null))) {
                 var last = Envelope.insert(2L, "orders", Map.of("nested", List.of(value)), null);
                 assertThatThrownBy(() -> writer.write(List.of(ordinary, last)).toCompletableFuture().get(5, TimeUnit.SECONDS))
                         .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT);
+                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
                             assertThat(failure.getMessage()).doesNotContain(invalid.toString());
                         });
             }
@@ -311,12 +319,14 @@ class CopySourceValueWriterTest {
         var wide = BigInteger.TEN.pow(38);
         var legacy = new io.tapstate.core.event.ConvertedValue(wide, "numeric");
         var row = Map.<String, Object>of("n", retainedRaw(wide), "legacy", legacy,
+                "array", new io.tapstate.core.event.ConvertedValue(List.of(Map.of("n", wide)), "array"),
                 "nested", List.of(retainedRaw(wide), legacy));
         try (var writer = writer(directory)) {
             writer.write(List.of(Envelope.insert(1L, "orders", row, null))).toCompletableFuture().get(5, TimeUnit.SECONDS);
         }
         assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter())
                 .containsEntry("n", new BigDecimal(wide)).containsEntry("legacy", new BigDecimal(wide))
+                .containsEntry("array", List.of(Map.of("n", new BigDecimal(wide))))
                 .containsEntry("nested", List.of(new BigDecimal(wide), new BigDecimal(wide)));
     }
 
@@ -328,8 +338,13 @@ class CopySourceValueWriterTest {
         var value = new DriverNumber(wide);
         var map = new TapRawValue(Map.of("n", value));
         map.setOriginType("driver");
+        var typedMap = new TapMapValue(Map.of("n", value));
+        typedMap.setOriginType("typed-map");
+        var typedList = new TapArrayValue(List.of(value));
+        typedList.setOriginType("typed-list");
         var input = TapInsertRecordEvent.create().table("orders").after(Map.of(
                 "map", map, "list", new TapRawValue(List.of(value)),
+                "typedMap", typedMap, "typedList", typedList,
                 "mixed", new TapRawValue(List.of(Map.of("array", new DriverNumber[] {value})))));
         var event = TapEventCodec.decodeChange(input, source, Map.of());
         try (var writer = writer(directory)) {
@@ -337,7 +352,11 @@ class CopySourceValueWriterTest {
         }
         var output = ((TapInsertRecordEvent) writes.getFirst()).getAfter();
         assertThat(output).containsEntry("map", Map.of("n", new BigDecimal(wide)))
-                .containsEntry("list", List.of(new BigDecimal(wide)));
+                .containsEntry("list", List.of(new BigDecimal(wide)))
+                .containsEntry("typedMap", Map.of("n", new BigDecimal(wide)))
+                .containsEntry("typedList", List.of(new BigDecimal(wide)));
+        assertThat(((io.tapstate.core.event.ConvertedValue) event.after().get("typedMap")).originType()).isEqualTo("typed-map");
+        assertThat(((io.tapstate.core.event.ConvertedValue) event.after().get("typedList")).originType()).isEqualTo("typed-list");
         var nested = (Map<?, ?>) ((List<?>) output.get("mixed")).getFirst();
         assertThat((Object[]) nested.get("array")).containsExactly(new BigDecimal(wide));
         assertThat(((io.tapstate.core.event.ConvertedValue) event.after().get("map")).originType()).isEqualTo("driver");

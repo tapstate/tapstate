@@ -35,6 +35,9 @@ class SinkLaneClaimsTest {
         var qty = new ConvertedValue(25L, null, "Int32", null, null);
         assertThat(admit(Map.of("sub", qty), Map.of("sub", 25L))).isTrue();
         assertThat(admit(Map.of("sub", List.of(qty)), Map.of("sub", List.of(25L)))).isTrue();
+        assertThat(admit(new Object[] {qty, new byte[] {1}}, new Object[] {25L, new byte[] {1}})).isTrue();
+        assertThatThrownBy(() -> admit(new Object[] {qty}, new Object[] {26L})).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> admit(new Object[] {qty}, new Object[] {25L, 1L})).isInstanceOf(TapstateException.class);
         var left = new ConvertedValue(Map.of("sub", List.of(qty)), "DOCUMENT", "TapMapValue", "a", null);
         var right = new ConvertedValue(Map.of("sub", List.of(25L)), "DOCUMENT", "TapMapValue", "a", null);
         assertThat(admit(left, right)).isTrue();

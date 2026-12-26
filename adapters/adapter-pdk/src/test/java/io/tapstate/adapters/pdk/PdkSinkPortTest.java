@@ -111,6 +111,40 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void selectedJsonKeyRecognizesNestedNumbersAcrossWidthsOnReplay(@TempDir Path dir) throws Exception {
+        var stored = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(new Object[] {25L}, 2L)));
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("id", 7L, "value", Map.of("qty", List.of(new Object[] {25}, 2)))), new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of("value"))) {
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+            target.readback = row -> Map.of("id", 7L, "value", Map.of("qty", List.of(new Object[] {"25"}, 2L)));
+            assertThatThrownBy(() -> writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+        }
+    }
+
+    @Test
+    void selectedJsonKeyCannotReplaceANativeIdWithItsText(@TempDir Path dir) throws Exception {
+        var id = new org.bson.types.ObjectId();
+        var stored = Map.<String, Object>of("id", 7L, "value", Map.of("id", id));
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of("value"))) {
+            target.connector.codecs().registerToTapValue(org.bson.types.ObjectId.class, (value, type) ->
+                    new io.tapdata.entity.schema.value.TapStringValue(((org.bson.types.ObjectId) value).toHexString()));
+            assertThatThrownBy(() -> writer.reconcile(Map.of("id", 7L, "value", Map.of("id", id.toHexString())),
+                    1, new RetainedJoinPeers(), () -> {})).isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+        }
+    }
+
+    @Test
     void widenedNestedReadbackCannotEraseTheNarrowContribution(@TempDir Path dir) throws Exception {
         var wide = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25L)));
         var narrow = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25)));

@@ -31,6 +31,11 @@ public final class DocumentIdentity {
             }
             return true;
         }
+        if (before instanceof Object[] left && after instanceof Object[] right) {
+            if (left.length != right.length) return false;
+            for (int i = 0; i < left.length; i++) if (!same(left[i], right[i])) return false;
+            return true;
+        }
         if (before instanceof Collection<?> left && after instanceof Collection<?> right) {
             if (left.size() != right.size()) return false;
             var next = right.iterator();
