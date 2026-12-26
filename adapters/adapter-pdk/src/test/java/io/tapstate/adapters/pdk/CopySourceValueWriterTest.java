@@ -146,6 +146,47 @@ class CopySourceValueWriterTest {
     }
 
     @Test
+    void registeredNumbersInReferenceArraysFollowTheSourceCodec(@TempDir Path directory) throws Exception {
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var integer = BigInteger.TEN.pow(38);
+        var original = new DriverNumber[] {new DriverNumber(integer)};
+        var values = new Object[] {original, new byte[] {1, 2}};
+        try (var writer = writer(directory)) {
+            var input = TapInsertRecordEvent.create().table("orders")
+                    .after(Map.of("plain", values, "raw", new TapRawValue(values)));
+            writer.write(List.of(TapEventCodec.decodeChange(input, source, Map.of())))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        var output = ((TapInsertRecordEvent) writes.getFirst()).getAfter();
+        for (String key : List.of("plain", "raw")) {
+            var array = (Object[]) output.get(key);
+            assertThat((Object[]) array[0]).containsExactly(new BigDecimal(integer));
+            assertThat(array[1]).isEqualTo(new byte[] {1, 2});
+        }
+        assertThat(original[0].value()).isSameAs(integer);
+    }
+
+    @Test
+    void registeredNumbersCannotBypassDecimalChecksInsideReferenceArrays() {
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        for (Number number : List.of(invalid, new BigDecimal(invalid))) {
+            var expected = number instanceof BigInteger ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
+            var nested = new Object[] {new DriverNumber[] {new DriverNumber(number)}};
+            for (Object value : List.of(nested, new TapRawValue(nested))) {
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", value));
+                assertThatThrownBy(() -> TapEventCodec.decodeChange(input, source, Map.of()))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(expected);
+                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                        });
+            }
+        }
+    }
+
+    @Test
     void rawReferenceArraysDeliverExactValuesAndKeepBinaryLeaves(@TempDir Path directory) throws Exception {
         var wide = BigInteger.TEN.pow(38);
         var clock = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");

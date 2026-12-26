@@ -47,6 +47,20 @@ class JoinProjectionTest {
     }
 
     @Test
+    void anUnsignedSourceIntegerCannotWrapWhenRenamed() {
+        var amount = new Expr.Column(new JoinTree.ColumnRef("o", "amount"));
+        var selected = new JoinPlan(List.of(new OutputField("renamed", TapstateType.INT64, false, amount)),
+                plan.from(), Map.of("o", List.of("id", "customer_id", "amount"), "c", List.of("id")));
+        var driver = new JoinDriver(selected, List.of("id"), "joined", stores);
+        for (var integer : List.of(java.math.BigInteger.ONE.shiftLeft(63),
+                java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE))) {
+            var wide = new ConvertedValue(integer, null, "WideInteger", null, null);
+            var row = driver.rowEvent(Map.of("id", 1L, "amount", wide), 1L, false).after();
+            assertThat(row).containsEntry("renamed", wide);
+        }
+    }
+
+    @Test
     void evaluateCarriedNumbersButKeepTheOriginalProjectedColumn() {
         var qty = new ConvertedValue(2L, null, "Int32", null, null);
         var price = new ConvertedValue(10L, null, "Int16", null, null);

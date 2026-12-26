@@ -690,12 +690,20 @@ class SrsReplicaRuntimeQualificationIT {
                     () -> String.valueOf(events.countDocuments(updates)));
             List<Document> stored = events.find(updates).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
             assertThat(stored).hasSize(4);
-            assertThat(stored.get(0).get("after", Document.class)).containsOnly(
-                    Map.entry("_id", 1L), Map.entry("name", "same"));
-            assertThat(stored.get(1).get("after", Document.class)).containsOnly(
-                    Map.entry("_id", 2L), Map.entry("name", "same"));
-            assertThat(stored.get(3).get("after", Document.class)).containsOnly(
-                    Map.entry("_id", 4L), Map.entry("name", "same"));
+            var log = new io.tapstate.adapters.mongostore.MongoSrsLogStore(events);
+            var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+            for (int id : List.of(1, 2, 4)) {
+                var event = stored.get(id - 1);
+                var carried = new Document("__tapstate_carried", (long) id).append("__tapstate_valueKind", "Int32");
+                assertThat(event.get("after", Document.class)).containsOnly(
+                        Map.entry("_id", carried), Map.entry("name", "same"));
+                long sequence = event.get("_id", Document.class).getLong("seq");
+                var saved = log.load(ring, sequence).orElseThrow();
+                var image = io.tapstate.core.event.Envelope.update(saved.ts(), ORDERS, saved.before(), saved.after(), null);
+                var replay = (io.tapdata.entity.event.dml.TapUpdateRecordEvent)
+                        io.tapstate.adapters.pdk.TapEventCodec.encode(image, codecs);
+                assertThat(replay.getAfter()).containsOnly(Map.entry("_id", id), Map.entry("name", "same"));
+            }
             assertThat(stored.get(0).get("before")).isEqualTo(stored.get(1).get("before"));
             assertThat(stored.get(0).get("before")).isEqualTo(stored.get(3).get("before"));
             assertThat(stored.get(2).get("after", Document.class)).containsEntry("optional", null);

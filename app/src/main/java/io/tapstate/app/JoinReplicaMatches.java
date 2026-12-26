@@ -376,6 +376,7 @@ final class JoinReplicaMatches {
         var raw = carrier.value();
         // Peel the scalar wrappers without discarding the origins of document members.
         while (raw instanceof ConvertedValue inner) raw = inner.value();
+        if (type == TapstateType.INT64 && raw instanceof java.math.BigInteger) return carrier;
         var projected = Expressions.coerce(raw, type);
         // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
         if (raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))

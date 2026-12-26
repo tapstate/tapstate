@@ -4,6 +4,8 @@ import com.hazelcast.internal.metrics.DynamicMetricsProvider;
 import com.hazelcast.internal.metrics.MetricDescriptor;
 import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.Processor;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.runtime.engine.JobFailureRegistry;
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
@@ -105,11 +107,13 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
      * meantime - the substrate refills only once it has been emptied - so the two cannot interleave.
      */
     // Times each drain of arrivals, which is this stage's unit of work.
+    private JobFailureRegistry.Recorder failures;
     private StageTimer timer = StageTimer.none(Stage.JOIN);
 
     @Override
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
+        failures = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
         observation.set(NodeFlowObservation.forJoin(context));
     }
 
@@ -124,6 +128,9 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
         long started = timer.begin();
         try {
             processTimed(ordinal, inbox);
+        } catch (TapstateException failure) {
+            if (failures != null) failures.record(failure);
+            throw failure;
         } finally {
             timer.end(started);
         }

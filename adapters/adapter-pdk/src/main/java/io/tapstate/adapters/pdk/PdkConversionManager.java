@@ -48,6 +48,17 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             PdkSourceRow originals) {
         PdkContainerValues.Child child = (key, index, item) ->
                 to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
+        if (value instanceof Object[] array && codecsRegistry.getCustomToTapValueCodec(array.getClass()) == null) {
+            return PdkContainerValues.array(array, child);
+        }
+        if (value instanceof TapRawValue raw && raw.getValue() instanceof Object[] array) {
+            var converted = PdkContainerValues.array(array, child);
+            if (converted == array) return raw;
+            var copy = new TapRawValue(converted);
+            copy.setOriginType(raw.getOriginType());
+            copy.setTapType(raw.getTapType());
+            return copy;
+        }
         if (value instanceof Map<?, ?> map) {
             if (customContainer) {
                 // PDK codecs receive their registered driver class, with its original mutation

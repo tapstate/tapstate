@@ -239,7 +239,7 @@ public final class JoinDriver {
         this.factReadColumns = List.copyOf(plan.readColumns().getOrDefault(this.factSource, List.of()));
         this.dimensions = compile(plan,
                 Objects.requireNonNull(dimensionRowKeyColumns, "dimensionRowKeyColumns"));
-        this.retainedKeys = JoinDag.retainedKeyColumns(plan, this.factKeyColumns, dimensionRowKeyColumns);
+        this.retainedKeys = JoinDag.inputKeyColumns(plan, this.factKeyColumns, dimensionRowKeyColumns);
     }
 
     /** Which source the rows are driven from: the one a change to any other source reaches through. */
@@ -1142,7 +1142,9 @@ public final class JoinDriver {
             // A direct column keeps its source metadata only while coercion leaves its value intact.
             if (field.from() instanceof Expr.Column && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
                 var raw = ConvertedValue.unwrap(value);
-                var projected = Expressions.coerce(raw, field.type());
+                // An unsigned source column can exceed the signed range of its INT64 declaration.
+                var projected = field.type() == io.tapstate.core.common.TapstateType.INT64
+                        && raw instanceof java.math.BigInteger ? raw : Expressions.coerce(raw, field.type());
                 row.put(field.name(), Objects.equals(raw, projected) ? value : projected);
             } else {
                 row.put(field.name(), Expressions.coerce(value, field.type()));

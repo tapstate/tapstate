@@ -97,7 +97,7 @@ public final class JoinDag {
             keyColumns.put(source.name(), dimensionKeyColumns(plan.from(), source.name()));
         }
 
-        var retained = retainedKeyColumns(plan, factKeyColumns, dimensionRowKeyColumns);
+        var retained = inputKeyColumns(plan, factKeyColumns, dimensionRowKeyColumns);
         Map<Integer, List<String>> chainsByOrdinal = new LinkedHashMap<>();
         if (axes != null) {
             sourceByOrdinal.forEach((edge, source) -> chainsByOrdinal.put(edge, chainsOfSource.apply(declared.get(source))));
@@ -185,6 +185,24 @@ public final class JoinDag {
                     .distributed().allToOne(name));
         }
         return merge;
+    }
+
+    // Disjunctive joins fan one physical input out to several alternatives. Validate them
+    // together before the first edge can change a mirror or route a recomputation.
+    static Map<String, List<String>> inputKeyColumns(JoinPlan plan, List<String> factKey,
+            Map<String, List<String>> dimensionKeys) {
+        var retained = retainedKeyColumns(plan, factKey, dimensionKeys);
+        var grouped = new LinkedHashMap<String, java.util.LinkedHashSet<String>>();
+        for (var source : plan.from().sources()) {
+            grouped.computeIfAbsent(source.declared(), ignored -> new java.util.LinkedHashSet<>())
+                    .addAll(retained.get(source.name()));
+        }
+        if (grouped.size() == retained.size()) return retained;
+        var result = new LinkedHashMap<String, List<String>>();
+        for (var source : plan.from().sources()) {
+            result.put(source.name(), List.copyOf(grouped.get(source.declared())));
+        }
+        return Map.copyOf(result);
     }
 
     /** Identity and lookup columns whose historical value must be known before retaining a mirror. */

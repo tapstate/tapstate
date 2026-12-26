@@ -44,16 +44,21 @@ class JoinReplicaMatchesTest {
                     mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
                     new io.tapstate.runtime.engine.join.MapJoinStores());
             var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
-            for (Object id : List.of(25L, 25, io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L))) {
+            var min = java.math.BigInteger.ONE.shiftLeft(63);
+            var max = java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE);
+            for (Object id : List.of(25L, 25, io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L), min, max)) {
                 var input = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
                         .after(Map.of("code", "C8", "id", id));
                 var row = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(input, codecs, Map.of()).after();
                 assertThat(load.fact("42", row)).isTrue();
             }
             var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
-            verify(store, times(3)).stage(changes.capture());
-            assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity)
-                    .containsOnly(changes.getValue().identity());
+            verify(store, times(5)).stage(changes.capture());
+            var staged = changes.getAllValues();
+            assertThat(staged.subList(0, 3)).extracting(MongoJoinResultStore.Change::identity)
+                    .containsOnly(staged.getFirst().identity());
+            assertThat(staged.subList(2, 5)).extracting(MongoJoinResultStore.Change::identity)
+                    .doesNotHaveDuplicates();
             var target = new io.tapdata.entity.codec.TapCodecsRegistry()
                     .registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class, n -> "exact:" + n.numberValue());
             assertThat(changes.getAllValues()).extracting(change -> {
@@ -61,7 +66,7 @@ class JoinReplicaMatchesTest {
                 var event = Envelope.insert(1, "wide", projection, null);
                 return ((io.tapdata.entity.event.dml.TapInsertRecordEvent)
                         io.tapstate.adapters.pdk.TapEventCodec.encode(event, target)).getAfter().get("renamed");
-            }).containsExactly(25L, 25, "exact:25");
+            }).containsExactly(25L, 25, "exact:25", new java.math.BigDecimal(min), new java.math.BigDecimal(max));
         }
     }
 

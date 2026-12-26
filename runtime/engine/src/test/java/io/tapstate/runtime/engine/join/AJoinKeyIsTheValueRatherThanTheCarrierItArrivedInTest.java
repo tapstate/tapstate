@@ -13,6 +13,9 @@ import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.core.sql.OutputField;
+import io.tapstate.core.sql.SourceColumn;
+import io.tapstate.core.sql.SourceTable;
+import io.tapstate.core.sql.SqlFrontEnd;
 import io.tapstate.runtime.engine.NodeWidth;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -235,4 +238,34 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
                             new JoinTree.ColumnRef("c", "id"))),
                     false),
             Map.of("o", List.of("cust_id", "id"), "c", List.of("id", "name")));
+
+    @Test
+    void bothAlternativesAreCheckedBeforeEitherCanChangeAMirror() {
+        var columns = List.of(new SourceColumn("id", TapstateType.INT64, false),
+                new SourceColumn("alternate", TapstateType.INT64, false),
+                new SourceColumn("customer", TapstateType.INT64, false));
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.id AS counterpart FROM orders o LEFT JOIN customers c "
+                + "ON o.customer=c.id OR o.customer=c.alternate",
+                List.of(new SourceTable("orders", columns), new SourceTable("customers", columns)));
+        var legacy = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+        var event = Envelope.insert(2L, "customers", Map.of("id", 25L, "alternate", legacy), null);
+        var key = io.tapstate.core.sql.JoinKey.of(List.of(25L)).name();
+        for (var source : plan.from().sources()) {
+            if (source.equals(plan.factSource())) continue;
+            var stores = new MapJoinStores();
+            var driver = new JoinDriver(plan, List.of("id"), STREAM, stores);
+            driver.absorb(List.of(new SourceChange("o",
+                    Envelope.insert(1L, "orders", Map.of("id", 1L, "customer", 25L), null))));
+            var updates = new ArrayList<JoinUpdate>();
+            driver.drainUpdates(updates::add);
+            updates.clear();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    driver.absorb(List.of(new SourceChange(source.name(), event))))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            ex -> assertThat(ex.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
+            driver.drainUpdates(updates::add);
+            assertThat(updates).isEmpty();
+            for (var alias : driver.dimensionSources()) assertThat(stores.dimensionRow(alias, key)).isNull();
+        }
+    }
 }

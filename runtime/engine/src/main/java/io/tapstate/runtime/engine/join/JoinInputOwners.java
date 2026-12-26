@@ -9,6 +9,8 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.sql.JoinKey;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.runtime.engine.JobFailureRegistry;
 import io.tapstate.runtime.engine.StageTimer;
 
 import java.util.List;
@@ -16,6 +18,7 @@ import java.util.Objects;
 
 /** Addresses a join input to each state owner it mutates before the distributed partition edge. */
 final class JoinInputOwners extends AbstractProcessor implements Staged {
+    private JobFailureRegistry.Recorder failures;
     private StageTimer timer = StageTimer.none(Stage.JOIN);
     private final List<String> columns;
     private final boolean fact;
@@ -35,6 +38,7 @@ final class JoinInputOwners extends AbstractProcessor implements Staged {
     @Override
     protected void init(Processor.Context context) {
         timer = StageTimer.of(stage(), context);
+        failures = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
     }
 
     @Override
@@ -42,6 +46,9 @@ final class JoinInputOwners extends AbstractProcessor implements Staged {
         long started = timer.begin();
         try {
             super.process(ordinal, inbox);
+        } catch (TapstateException failure) {
+            if (failures != null) failures.record(failure);
+            throw failure;
         } finally {
             timer.end(started);
         }

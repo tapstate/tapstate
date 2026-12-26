@@ -122,7 +122,15 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.RETAINED);
     }
 
-    private enum JoinScenario { REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED }
+    @Test void ordinaryJoinPreservesTheRetainedKeyFailureAtTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.ORDINARY);
+    }
+
+    @Test void partitionedJoinPreservesTheRetainedKeyFailureAtTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.PARTITIONED);
+    }
+
+    private enum JoinScenario { REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED }
 
     private void replicaJoin(JoinScenario scenario) throws Exception {
         boolean keyed = scenario == JoinScenario.ZONE;
@@ -270,7 +278,8 @@ class PreparedSrsSnapshotIT {
                 load.close();
                 return;
             }
-            if (scenario == JoinScenario.RETAINED) {
+            if (scenario == JoinScenario.RETAINED || scenario == JoinScenario.ORDINARY
+                    || scenario == JoinScenario.PARTITIONED) {
                 var old = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
                 var ring = SrsRingbuffer.ringName(f.chain(), "t1");
                 var log = f.stores.log();
@@ -279,7 +288,7 @@ class PreparedSrsSnapshotIT {
                 var saved = log.load(ring, 0).orElseThrow();
                 var event = Envelope.insert(1L, "t1", saved.after(), null).withOrder(new SourceOrder(1, 0)).withSrcPos("old");
                 var checkpoint = results.checkpoint();
-                verifyTerminal(f, plan, admission, sinks, privateState, event);
+                verifyTerminal(f, plan, admission, sinks, privateState, event, scenario);
                 assertThat(results.checkpoint()).isEqualTo(checkpoint);
                 assertThat(totals).isEmpty();
                 assertThat(consumers.progress(run.context())).contains(pinned);
@@ -303,7 +312,7 @@ class PreparedSrsSnapshotIT {
                 if (scenario == JoinScenario.OPEN_FACT) {
                     var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
                             .withOrder(SourceOrder.snapshotRow(1));
-                    verifyTerminal(f, plan, takeover, sinks, privateState, event);
+                    verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
                     var saved = takeover.prepared().results();
                     assertThat(saved.checkpoint()).isEqualTo(beforeTakeover);
                     assertThat(saved.pending().orElseThrow().operation()).isEqualTo(effect.operation());
@@ -412,7 +421,7 @@ class PreparedSrsSnapshotIT {
 
     private static void verifyTerminal(Fixture f, io.tapstate.core.sql.JoinPlan plan,
             JoinReplicaPreparation.Authorized admission, io.tapstate.adapters.pdk.PdkSinkPort sinks,
-            io.tapstate.runtime.engine.join.JoinStores state, Envelope event) throws Exception {
+            io.tapstate.runtime.engine.join.JoinStores state, Envelope event, JoinScenario scenario) throws Exception {
         var run = f.run;
         var pipeline = run.scope().pipelineId();
         var destination = admission.target();
@@ -445,12 +454,19 @@ class PreparedSrsSnapshotIT {
             var facts = dag.newVertex("facts", () -> new JoinEvent()).localParallelism(1);
             var dimensions = dag.newVertex("dimensions", () -> new com.hazelcast.jet.core.AbstractProcessor() {})
                     .localParallelism(1);
-            var snapshot = new io.tapstate.runtime.engine.join.ReplicaSnapshotInputs(
-                    io.tapstate.runtime.engine.join.JoinStoresBinding.onTheCluster(), Map.of("t1", 1L, "t2", 1L));
+            member.getUserContext().put("join.stores", state);
+            io.tapstate.runtime.engine.join.JoinStoresBinding snapshot =
+                    scenario == JoinScenario.ORDINARY || scenario == JoinScenario.PARTITIONED
+                    ? (server, name, step) -> (io.tapstate.runtime.engine.join.JoinStores)
+                            server.getUserContext().get("join.stores")
+                    : new io.tapstate.runtime.engine.join.ReplicaSnapshotInputs(
+                            io.tapstate.runtime.engine.join.JoinStoresBinding.onTheCluster(),
+                            Map.of("t1", 1L, "t2", 1L));
             var gather = io.tapstate.runtime.engine.join.JoinDag.attach(dag, plan, pipeline, "join",
                     List.of("id"), Map.of("c", List.of("id")), name -> List.of(name.equals("o") ? facts : dimensions),
                     vertex -> 0, snapshot, io.tapstate.runtime.engine.join.DimensionRowDisplacedAlert.NONE,
-                    io.tapstate.runtime.engine.NodeWidth.totalOne("join", null), ChainAxes.assign(List.of("t1", "t2")),
+                    new io.tapstate.runtime.engine.NodeWidth("join", scenario == JoinScenario.PARTITIONED ? 2 : 0, 1, null),
+                    ChainAxes.assign(List.of("t1", "t2")),
                     name -> List.of(name.equals("o") ? "t1" : "t2"));
             var writer = dag.newVertex("serve.test", new JoinWriterSupplier()).localParallelism(1);
             dag.edge(com.hazelcast.jet.core.Edge.between(gather, writer));
