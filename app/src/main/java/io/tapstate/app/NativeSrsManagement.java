@@ -292,12 +292,15 @@ final class NativeSrsManagement implements SrsManagementViews {
         var store = configuration.srsReplicaSettings();
         long revision = store.configurationRevision();
         var saved = saved(source).orElse(null);
-        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
+        if (saved == null) return Optional.empty();
+        boolean override = preparation(saved, capture).isEmpty();
+        if (override && (enabled || key != null || expectedKeyVersion == null)) return Optional.empty();
         var schema = discovered(saved);
         var model = schema == null ? null : schema.tables().stream().filter(value -> value.name().equals(table)).findFirst().orElse(null);
         if (model == null) return Optional.empty();
         var id = identity(saved, capture, table);
         var previous = store.get(id).orElse(null);
+        if (override) return disableHistoricalReplica(saved, id, previous, expectedKeyVersion, revision);
         Long keyVersion = previous == null ? null : previous.keyVersion();
         if (!Objects.equals(expectedKeyVersion, keyVersion)) throw ThreeLayerStorePort.refused();
         var desiredKey = key == null && previous != null ? previous.rowKey() : key;
@@ -313,6 +316,54 @@ final class NativeSrsManagement implements SrsManagementViews {
             throw new TapstateException(IoError.SRS_REPLICA_IN_USE, Map.of("source", source, "table", table, "pipelines", linked), null);
         if (store.compareAndSave(id, revision, enabled, desiredKey).isEmpty()) throw ThreeLayerStorePort.refused();
         return replica(source, capture, table, browser);
+    }
+
+    /** A cleared reader loses its published binding. Require the original Aggregate definition
+     * and the same CONFIG and CACHE identities before retiring its existing replica. */
+    private Optional<Replica> disableHistoricalReplica(SourceResource source, SrsReplicaSettingsStore.Identity id,
+            SrsReplicaSettingsStore.Settings previous, long expectedVersion, long revision) {
+        if (previous == null || !previous.enabled() || !id.equals(previous.identity())) return Optional.empty();
+        var preparation = configuration.capturePreparations().read(scope(), id.binding()).orElse(null);
+        if (preparation == null || !scope().equals(preparation.scope()) || preparation.mode() != CapturePreparation.Mode.SHARED_SRS
+                || !id.binding().equals(preparation.captureId())
+                || !id.binding().equals(SourceCaptureIdentity.sharedCapture(preparation.canonicalChainId()))) return Optional.empty();
+        var control = loadControl(source, id.binding(), id.table());
+        if (control == null || !control.id().equals(physical(id))) return Optional.empty();
+        var resources = new LinkedHashMap<String, Resource>();
+        port.artifacts().list().forEach(value -> resources.put(value.id(), value));
+        if (!source.equals(resources.get(source.id()))) return Optional.empty();
+        var readers = new TreeSet<String>();
+        for (var resource : resources.values()) {
+            if (!(resource instanceof PipelineResource pipeline)
+                    || pipeline.sources().stream().noneMatch(node -> node.id().equals(source.id()))) continue;
+            for (var input : SharedReplicaInputs.resolve(pipeline, resources)) {
+                if (!"aggregate".equals(input.operator()) || input.table() != null && !id.table().equals(input.table())) continue;
+                var node = pipeline.sourceReference(input.node());
+                if (source.id().equals(node.id()) && !node.nodeConfig().isEmpty()
+                        && preparation.canonicalChainId().equals(PipelineSourceConfig.authoredChain(node, source))
+                        && preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(
+                                source.connector(), PipelineSourceConfig.settings(node, source)))) readers.add(pipeline.id());
+            }
+        }
+        if (readers.isEmpty()) return Optional.empty();
+        var stores = srs.get();
+        var attached = stores.consumers().attachedWithChain(preparation.chainId(), stores.chains());
+        if (!id.binding().equals(attached.chain().captureId()) || !scope().equals(attached.topology().scope())
+                || !preparation.chainId().equals(attached.chain().miningChainId())) return Optional.empty();
+        for (var member : attached.topology().consumers())
+            if (member.tables().contains(id.table())) readers.add(member.context().key().pipelineId());
+        if (previous.keyVersion() != expectedVersion || control.keyVersion() != expectedVersion) throw ThreeLayerStorePort.refused();
+        for (String reader : readers) {
+            if (port.state().read(reader).filter(state -> StateJson.parse(state.stateJson()) == PipelineState.STOPPED).isEmpty()
+                    || port.desired().read(reader).filter(intent -> intent.targetState() != PipelineState.STOPPED).isPresent())
+                throw new TapstateException(IoError.SRS_REPLICA_IN_USE,
+                        Map.of("source", source.id(), "table", id.table(), "pipelines", readers), null);
+        }
+        var store = configuration.srsReplicaSettings();
+        store.compareAndSave(id, revision, false, previous.rowKey()).orElseThrow(ThreeLayerStorePort::refused);
+        return Optional.of(new Replica(id.table(), id.binding(), ReplicaState.DISABLED, previous.rowKey(), expectedVersion,
+                acknowledged(control), control.catchUpThrough(), false, control.collection(), null, readers.size(),
+                List.of(), null, control.generation(), store.configurationRevision()));
     }
 
     @Override public Optional<Replica> rebuild(String source, String capture, String table, long expectedKeyVersion,

@@ -1109,12 +1109,27 @@ class PipelineConnectorExecutionsTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void stoppedInspectionUsesTheAttachedAuthoredChainWithoutRunBindings(boolean versioned) {
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"original", "versioned", "handoff", "partial"})
+    void stoppedInspectionUsesTheAttachedAuthoredChainWithoutRunBindings(String route) {
         var f = new Fixture();
         var node = preImageSource(Map.of("preImage", true));
-        var chain = versioned ? SourceCaptureIdentity.versionedSharedChain(node.canonicalSharedChain(), NEW_HASH, null)
-                : node.canonicalSharedChain();
+        boolean handoff = route.equals("handoff") || route.equals("partial");
+        var chain = route.equals("original") ? node.canonicalSharedChain()
+                : SourceCaptureIdentity.versionedSharedChain(node.canonicalSharedChain(), NEW_HASH,
+                        handoff ? PipelineConnectorExecutions.discriminator(SCOPE, 1) : null);
+        if (handoff) {
+            var business = PipelineConnectorExecutions.business(SCOPE);
+            String capture = SourceCaptureIdentity.sharedCapture(chain);
+            var preparation = new CapturePreparation(business, CapturePreparation.Mode.SHARED_SRS,
+                    chain, capture, SourceCaptureIdentity.physical(CONNECTOR, node.settings()), UUID.randomUUID().toString());
+            when(f.capture.read(business, capture)).thenReturn(Optional.of(preparation));
+            f.sourceIdentity = new io.tapstate.spi.store.SourceBindingIdentity("input", UUID.randomUUID().toString(), 1);
+            var member = new SrsConsumerMembership(f.member(chain).context(), 4, false, Set.of("orders"), CLAIM, f.sourceIdentity);
+            when(f.consumers.findMembership(member.context().key())).thenReturn(Optional.of(member));
+            when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+            if (route.equals("partial"))
+                when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(2, List.of(privateBinding(TARGET, OLD_HASH)), null)));
+        }
         var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
         when(f.notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(
                 CONNECTOR, preImageRef(), node.settings(), node.nodeConfig()));
@@ -1318,7 +1333,7 @@ class PipelineConnectorExecutionsTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"key", "direct", "usage", "key-usage", "settings-usage", "connector-usage",
-            "narrow", "canonical-narrow", "direct-narrow", "expand"})
+            "narrow", "canonical-narrow", "direct-narrow", "expand", "canonical-usage", "versioned-usage"})
     void aReplacementWithoutACaptureBindingStillOwnsThePublishedReader(String edit) {
         boolean narrow = edit.endsWith("narrow");
         boolean changeKey = edit.startsWith("key");
@@ -1334,10 +1349,12 @@ class PipelineConnectorExecutionsTest {
         var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, resource, List.of("orders")).orElseThrow();
         var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, resource, resolution, false);
         var chain = SourceCaptureIdentity.pipelineShared(CONNECTOR, settings, null, Map.of());
+        if (edit.equals("versioned-usage"))
+            chain = SourceCaptureIdentity.versionedSharedChain(chain, OLD_HASH, PipelineConnectorExecutions.discriminator(SCOPE, 1));
         var capture = SourceCaptureIdentity.sharedCapture(chain);
         var business = PipelineConnectorExecutions.business(SCOPE);
         var identity = SourceCaptureIdentity.physical(CONNECTOR, settings);
-        var previous = edit.equals("canonical-narrow")
+        var previous = edit.equals("canonical-narrow") || edit.equals("canonical-usage") || edit.equals("versioned-usage")
                 ? new CapturePreparation(business, CapturePreparation.Mode.SHARED_SRS, chain, capture, identity, UUID.randomUUID().toString())
                 : new CapturePreparation(business, CapturePreparation.Mode.SHARED_SRS,
                         "srs-recovery-" + "c".repeat(64), capture, identity,
@@ -1364,6 +1381,11 @@ class PipelineConnectorExecutionsTest {
                                 assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
                 verify(f.bindings, never()).prepare(any(), any());
                 verify(f.consumers, never()).detach(any(), anyLong(), any());
+            }
+            if (!previous.replacement()) {
+                var prepared = new Handoff(2, Phase.PREPARED, List.of(shared(node, chain, OLD_HASH)), List.of());
+                var pending = state(1, List.of(privateBinding(TARGET, NEW_HASH)), prepared);
+                assertThat(f.executions.replacementVersions(pending, ACTIVE)).isEmpty();
             }
             var published = state(1, List.of(privateBinding(TARGET, NEW_HASH)), null);
             when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(published));

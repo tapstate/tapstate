@@ -92,6 +92,29 @@ class LegacySharedCaptureTest {
     }
 
     @Test
+    void coldReassemblyCannotTreatAnExistingReplacementAsANewReaderAfterAKeyEdit() {
+        var current = resolution(Map.of());
+        var member = membership(ORIGINAL.stateGeneration(), false);
+        var consumers = mock(SrsConsumerStore.class);
+        when(consumers.forPipeline(ORIGINAL)).thenReturn(List.of(member));
+        when(consumers.findMembership(KEY)).thenReturn(Optional.of(member));
+        String owner = current.chainId().value();
+        String capture = SourceCaptureIdentity.sharedCapture(owner);
+        var replacement = new CapturePreparation(RETAINED.scope(), RETAINED.mode(), RETAINED.chainId(), capture,
+                RETAINED.sourceIdentityHash(), RETAINED.preparationId(), owner, RETAINED.birthPreparationId());
+        var changed = new SourceCaptureResolution("input", current.config(), current.tables(), "other",
+                new MiningChainId(SourceCaptureIdentity.pipelineShared(CONNECTOR, SETTINGS, "other", Map.of())));
+        java.util.function.Function<String, Optional<CapturePreparation>> read =
+                id -> capture.equals(id) ? Optional.of(replacement) : Optional.empty();
+
+        assertThat(LegacySharedCapture.retained(ORIGINAL, current, read, () -> consumers,
+                () -> null, () -> false, Optional::empty)).contains(new LegacySharedCapture.Retained(replacement, member));
+        assertThatThrownBy(() -> LegacySharedCapture.retained(ORIGINAL, changed, read, () -> consumers,
+                () -> null, () -> false, Optional::empty)).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+    }
+
+    @Test
     void detachedMembersAndLaterGenerationsCannotJoinTheOldChain() {
         var consumers = mock(SrsConsumerStore.class);
         var current = resolution(Map.of());

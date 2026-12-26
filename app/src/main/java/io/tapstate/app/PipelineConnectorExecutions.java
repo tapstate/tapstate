@@ -273,8 +273,8 @@ final class PipelineConnectorExecutions {
             String chain = capture ? sharedChains.get(node.id()) : null;
             // Stopped writer coverage supplies the physical chain of this generation's member.
             var replacement = binding == null && chain != null && node.canonicalSharedChain() != null
-                    && !chain.equals(node.canonicalSharedChain()) && !chain.equals(node.subscriptionChain())
-                    ? replacement(scope, node, chain, guard) : null;
+                    && (!selection.current().isEmpty() || !chain.equals(node.canonicalSharedChain()) && !chain.equals(node.subscriptionChain()))
+                    ? stoppedPreparation(scope, node, chain, guard) : null;
             if (replacement != null) {
                 replacements.put(node.id(), replacement);
                 chain = replacement.canonicalChainId();
@@ -293,8 +293,15 @@ final class PipelineConnectorExecutions {
             String hash = binding == null ? origin.artifactHash() : binding.sha256();
             if (binding != null) node = node.forBinding(binding);
             else if (chain != null && !chain.equals(node.legacySharedChain())
-                    && !LegacySharedCapture.matchesBase(chain, node.canonicalSharedChain(), hash))
-                node = node.subscription();
+                    && !LegacySharedCapture.matchesBase(chain, node.canonicalSharedChain(), hash)) {
+                if (versionedChain(chain) && !LegacySharedCapture.matchesBase(chain, node.subscriptionChain(), hash)) {
+                    if (replacement == null) throw rebuildRequired(scope);
+                    var member = LegacySharedCapture.member(scope, node.id(), replacement, srs.srs(business(scope), guard).consumers())
+                            .orElseThrow(() -> rebuildRequired(scope));
+                    String resource = node.sourceResourceId();
+                    LegacySharedCapture.requireBase(scope, member, node.canonicalSharedChain(), hash, () -> sourceIdentity.apply(resource));
+                } else node = node.subscription();
+            }
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())) {
                 throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
             }
@@ -317,14 +324,15 @@ final class PipelineConnectorExecutions {
         });
     }
 
-    private CapturePreparation replacement(PipelineIntentScope scope, Node node, String physical, Runnable guard) {
+    private CapturePreparation stoppedPreparation(PipelineIntentScope scope, Node node, String physical, Runnable guard) {
         var coordinates = new ArrayList<>(LegacySharedCapture.previousChains(
                 node.canonicalSharedChain(), node.legacySharedChain(), node.subscriptionChain()));
         coordinates.add(node.subscriptionChain());
+        if (versionedChain(physical)) coordinates.add(physical);
         for (var canonical : coordinates) {
             var capture = SourceCaptureIdentity.sharedCapture(canonical);
             var preparation = captures.guardedBy(guard).read(business(scope), capture)
-                    .filter(value -> value.replacement() && (physical == null || physical.equals(value.chainId()))
+                    .filter(value -> value.mode() == CapturePreparation.Mode.SHARED_SRS && physical.equals(value.chainId())
                             && canonical.equals(value.canonicalChainId()) && capture.equals(value.captureId())
                             && business(scope).equals(value.scope()) && value.sourceIdentityHash().equals(
                                     SourceCaptureIdentity.physical(node.connectorId(), node.settings())));
@@ -346,6 +354,8 @@ final class PipelineConnectorExecutions {
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
+            if (state.handoff() != null && state.handoff().phase() == Phase.PREPARED
+                    && find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE) != null) return;
             if (readers.size() == 1 && state.find(node, PipelineNode.Purpose.CAPTURE).isEmpty())
                 replacementVersion(scope, readers.getFirst(), guard).ifPresent(versions::add);
         });
@@ -360,7 +370,7 @@ final class PipelineConnectorExecutions {
         var prepared = stores.chains().load(physical).filter(chain -> physical.equals(chain.miningChainId()))
                 .flatMap(chain -> captures.guardedBy(guard).read(business(scope), chain.captureId())
                         .filter(value -> chain.captureId().equals(value.captureId())))
-                .filter(value -> value.replacement() && value.mode() == CapturePreparation.Mode.SHARED_SRS
+                .filter(value -> value.mode() == CapturePreparation.Mode.SHARED_SRS
                         && physical.equals(value.chainId()) && business(scope).equals(value.scope())
                         && value.captureId().equals(SourceCaptureIdentity.sharedCapture(value.canonicalChainId())))
                 .filter(value -> LegacySharedCapture.member(scope, node, value, stores.consumers())

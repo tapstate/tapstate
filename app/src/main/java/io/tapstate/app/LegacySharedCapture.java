@@ -72,11 +72,19 @@ final class LegacySharedCapture {
         if (legacy.isPresent()) return legacy;
         if (recovery.getAsBoolean()) return recovered(scope, canonical, read, consumers, required.get());
         // A handoff discriminator cannot be reconstructed from a later intent. Follow the actual reader.
-        var versioned = published(scope, canonical.sourceId(), consumers.get())
-                .filter(member -> member.context().key().miningChainId().startsWith("mcv-"));
-        if (versioned.isEmpty()) return Optional.empty();
-        var member = versioned.orElseThrow();
+        var current = published(scope, canonical.sourceId(), consumers.get());
+        if (current.isEmpty()) return Optional.empty();
+        var member = current.orElseThrow();
         var chain = member.context().key().miningChainId();
+        if (!chain.startsWith("mcv-")) {
+            // A replacement keeps its canonical note owner but has a different physical chain.
+            String selected = canonical.chainId().value();
+            return Optional.of(read.apply(SourceCaptureIdentity.sharedCapture(selected))
+                    .filter(prepared -> selected.equals(prepared.canonicalChainId()) && chain.equals(prepared.chainId()))
+                    .flatMap(prepared -> attached(scope, canonical, prepared, consumers))
+                    .filter(value -> value.member().equals(member))
+                    .orElseThrow(() -> PipelineConnectorExecutions.rebuildRequired(scope)));
+        }
         var retained = read.apply(SourceCaptureIdentity.sharedCapture(chain))
                 .filter(prepared -> chain.equals(prepared.canonicalChainId()) && chain.equals(prepared.chainId()))
                 .flatMap(prepared -> attached(scope, canonical, prepared, consumers))

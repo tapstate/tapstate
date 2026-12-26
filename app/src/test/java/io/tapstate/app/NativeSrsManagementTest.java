@@ -212,6 +212,68 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"stopped", "running", "paused", "pending", "unknown",
+            "foreign", "wrong-table", "stale", "rekey", "enable", "missing-control", "missing-setting"})
+    void onlyTheOriginalStoppedAggregateCanRetireItsHistoricalReplica(String scenario) {
+        var f = new Fixture();
+        f.schema(List.of("_id"));
+        var ref = new SourceRef.Spec(SOURCE, true, Map.of("preImage", true), "history");
+        var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
+                new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
+        var pipeline = new PipelineResource("published", null, List.of(ref), List.of(aggregate), null, null, null, null);
+        when(f.artifacts.list()).thenReturn(List.of(f.source, pipeline));
+        var chain = PipelineSourceConfig.authoredChain(ref, f.source);
+        var capture = SourceCaptureIdentity.sharedCapture(chain);
+        var preparation = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
+                chain, capture, SourceCaptureIdentity.physical(f.source.connector(),
+                        scenario.equals("foreign") ? Map.of("database", "other") : PipelineSourceConfig.settings(ref, f.source)),
+                java.util.UUID.randomUUID().toString());
+        when(f.preparations.read(CACHE.businessScope(), capture)).thenReturn(Optional.of(preparation));
+        var id = NativeSrsManagement.identity(f.source, capture, TABLE);
+        var physical = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
+        var control = mock(SrsReplicaControl.class);
+        when(control.id()).thenReturn(physical);
+        when(control.keyVersion()).thenReturn(2L);
+        if (!scenario.equals("missing-control")) when(f.controls.load(physical)).thenReturn(Optional.of(control));
+        if (!scenario.equals("missing-setting")) when(f.settings.get(id)).thenReturn(Optional.of(
+                new SrsReplicaSettingsStore.Settings(id, true, DISCOVERED_KEY, 2)));
+        var root = mock(SrsChainState.class);
+        when(root.captureId()).thenReturn(capture);
+        when(root.miningChainId()).thenReturn(chain);
+        var topology = new SrsConsumerTopology(CACHE.businessScope(), chain, 1, List.of());
+        when(f.consumers.attachedWithChain(chain, f.chains)).thenReturn(new SrsConsumerStore.AttachedChain(topology, root));
+        var state = mock(StateStore.class);
+        var desired = mock(DesiredStore.class);
+        when(f.port.state()).thenReturn(state);
+        when(f.port.desired()).thenReturn(desired);
+        var checkpoint = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
+        when(checkpoint.stateJson()).thenReturn(switch (scenario) {
+            case "paused" -> "PAUSED";
+            case "running" -> "RUNNING";
+            default -> "STOPPED";
+        });
+        if (!scenario.equals("unknown")) when(state.read(pipeline.id())).thenReturn(Optional.of(checkpoint));
+        if (scenario.equals("pending")) when(desired.read(pipeline.id())).thenReturn(Optional.of(
+                new DesiredState(pipeline.id(), PipelineState.RUNNING, "next", false)));
+        var disabled = new SrsReplicaSettingsStore.Settings(id, false, DISCOVERED_KEY, 2);
+        when(f.settings.compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY)).thenReturn(Optional.of(disabled));
+        java.util.function.Supplier<Optional<SrsManagementViews.Replica>> edit = () -> f.management.update(SOURCE, capture,
+                scenario.equals("wrong-table") ? "other" : TABLE, scenario.equals("enable"),
+                scenario.equals("rekey") ? DISCOVERED_KEY : null, scenario.equals("stale") ? 1L : 2L, null);
+        if (scenario.equals("stopped")) {
+            assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
+            verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
+            return;
+        }
+        if (Set.of("running", "paused", "pending", "unknown", "stale").contains(scenario))
+            assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(scenario.equals("stale")
+                            ? IoError.WORKLOAD_CLAIM_FENCED : IoError.SRS_REPLICA_IN_USE));
+        else assertThat(edit.get()).isEmpty();
+        verify(f.settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+    }
+
     @Test
     void onlyAnActiveDependentOfTheCurrentCaptureCanBlockDisable() {
         var fixture = new Fixture();

@@ -226,15 +226,25 @@ To replace a log, have the deployment administrator coordinate a maintenance
 window. This requires a full reload. Check the destination clear, append or
 fail policy and arrange target cleanup or a new destination before proceeding.
 
-1. Stop all affected readers. Clear their state only when ready to discard
-   checkpoints and operator state. Include any readers whose startup failed.
+1. Stop all affected readers, including readers whose startup failed.
+   Keep their definitions, Source settings and reader state until you
+   have recorded the capture IDs and disabled the replicas. Pausing a
+   reader does not release its replica.
 2. Disable all enabled table replicas on the affected Sources. Aggregate
-   enables its input replica automatically. Stopping the reader and clearing
-   its state leave that replica enabled. If disabling sharing returns
-   `TS0220008`, check the tables listed in the error. Read each replica with
+   enables its input replica automatically. Stopping or clearing a reader
+   leaves the replica enabled. If disabling sharing returns `TS0220008`,
+   check the tables in the error. Read each replica with
    `GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`, then
-   send a `PUT` to the same URL with `enabled` set to `false` and
-   `expectedKeyVersion` set to the returned `keyVersion`.
+   send a `PUT` to that URL with `enabled` set to `false` and
+   `expectedKeyVersion` set to the returned `keyVersion`. Omit `rowKey`.
+
+   For a retained Aggregate with its own capture, use its original capture
+   ID, not the Source default. After a state clear the replica may no longer
+   appear in GET. The same disable request can still succeed with the saved
+   ID and version if the original Aggregate definition, Source, chain and
+   table still match the stored replica. Missing proof or a stale version
+   blocks the operation. Do not guess an ID or edit stored metadata.
+   Retire every affected replica before changing definitions.
 3. Disable sharing on every Source owning the old log and verify that the
    log has stopped. Other owners can keep the old log running.
 4. Apply a fresh `srs.key` and re-enable sharing with the intended connector.
