@@ -66,17 +66,8 @@ final class BuilderIntegrationFixture implements AutoCloseable {
             }
             control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-            var mysqlConfig = Map.<String, Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
-                    "database", mysql.getDatabaseName(), "username", mysql.getUsername(), "password", mysql.getPassword());
-            control.apply(Map.of("orders_src.tap.yml", """
-                    version: tapstate/v1
-                    kind: source
-                    id: orders_src
-                    connector: mysql
-                    mode: cdc
-                    tables: [ orders, customers, order_items ]
-                    config: %s
-                    """.formatted(JsonWriter.write(mysqlConfig)), "destination.tap.yml", """
+            var mysqlConfig = ordersConfig(mysql.getDatabaseName());
+            control.apply(Map.of("orders_src.tap.yml", ordersSource(mysqlConfig), "destination.tap.yml", """
                     version: tapstate/v1
                     kind: source
                     id: destination
@@ -122,6 +113,27 @@ final class BuilderIntegrationFixture implements AutoCloseable {
                 usage.replaceOne(key, originalUsage);
             }
         }
+    }
+
+    private Map<String, Object> ordersConfig(String database) {
+        return Map.of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
+                "database", database, "username", mysql.getUsername(), "password", mysql.getPassword());
+    }
+
+    private static String ordersSource(Map<String, Object> settings) {
+        return """
+                version: tapstate/v1
+                kind: source
+                id: orders_src
+                connector: mysql
+                mode: cdc
+                tables: [ orders, customers, order_items ]
+                config: %s
+                """.formatted(JsonWriter.write(settings));
+    }
+
+    void pointOrdersAt(String database) {
+        control.apply(Map.of("orders_src.tap.yml", ordersSource(ordersConfig(database))));
     }
 
     void addSecondCustomerSource() throws Exception {

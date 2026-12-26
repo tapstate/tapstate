@@ -36,6 +36,12 @@ public interface SchemaStore {
     /** Returns the stored discovery envelope for the connection id, or empty if none has been discovered. */
     Optional<DiscoveredSourceModel> get(String connectionId);
 
+    /** Only evidence from the same published generation and saved Source can authorize a design. */
+    default Optional<DiscoveredSourceModel> getForConfiguration(String connectionId, String configurationHash) {
+        // A store without discovery provenance cannot establish this match.
+        return Optional.empty();
+    }
+
     /** Returns stored discovery envelopes for the requested connection ids, batched where supported. */
     default Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
         Objects.requireNonNull(connectionIds, "connectionIds");

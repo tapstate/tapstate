@@ -217,6 +217,14 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public Optional<DiscoveredSourceModel> get(String id) {
+        return readDiscovery(id, null);
+    }
+
+    @Override public Optional<DiscoveredSourceModel> getForConfiguration(String id, String configurationHash) {
+        return readDiscovery(id, Objects.requireNonNull(configurationHash));
+    }
+
+    private Optional<DiscoveredSourceModel> readDiscovery(String id, String configurationHash) {
         Objects.requireNonNull(id, CONNECTION_ID); ownedKeys(id);
         // The envelope and its complete generation are read in one original CACHE snapshot.
         return access.read(session -> {
@@ -228,6 +236,12 @@ final class MongoCacheSchemaStore implements SchemaStore {
             }
             if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
             String generation = envelope.getString(GENERATION);
+            if (configurationHash != null) {
+                var witness = scoped(new Document("_id", provenanceKey(id)).append(GENERATION, generation)
+                        .append("configurationHash", configurationHash));
+                if (rows.find(session, witness).projection(new Document("_id", 1)).first() == null)
+                    return Optional.empty();
+            }
             if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
             try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
                     .sort(generationOrder()).iterator()) {

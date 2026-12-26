@@ -2,6 +2,7 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.SchemaStore;
 
@@ -29,12 +30,24 @@ public final class SourceSchemaQueryService {
      * A missing Source is a coded Source-not-found error rather than an indistinguishable empty read.
      */
     public Optional<SchemaReport> find(String sourceId) {
+        return find(sourceId, false);
+    }
+
+    /** Builder evidence must belong to the current Source, even across a same-connector replacement. */
+    public Optional<SchemaReport> findForCurrentConfiguration(String sourceId) {
+        return find(sourceId, true);
+    }
+
+    private Optional<SchemaReport> find(String sourceId, boolean requireCurrent) {
         Objects.requireNonNull(sourceId, "sourceId");
         SourceResource source = artifacts.readableInventory("source", sourceId).resources().stream().findFirst()
                 .filter(SourceResource.class::isInstance)
                 .map(SourceResource.class::cast)
                 .orElseThrow(() -> new TapstateException(SourceError.NOT_FOUND, Map.of("id", sourceId), null));
-        return schemas.get(source.id())
+        var discovery = requireCurrent
+                ? schemas.getForConfiguration(source.id(), CanonicalHash.of(source))
+                : schemas.get(source.id());
+        return discovery
                 .filter(discovered -> discovered.connectorId().equals(source.connector()))
                 .map(discovered -> new SchemaReport(
                         discovered.connectionId(),

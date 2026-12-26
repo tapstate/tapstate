@@ -99,7 +99,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         this.database = Objects.requireNonNull(database, "database");
         this.ciphers = Objects.requireNonNull(ciphers, "ciphers");
         Map<String, MongoCollection<Document>> tables = new LinkedHashMap<>();
-        tables.put("source", durable(SystemCollections.SOURCES.on(database)));
+        tables.put(SOURCE_KIND, durable(SystemCollections.SOURCES.on(database)));
         tables.put("pipeline", durable(SystemCollections.PIPELINES.on(database)));
         tables.put("transform", durable(SystemCollections.TRANSFORM_DEFINITIONS.on(database)));
         tables.put("view", durable(SystemCollections.VIEW_DEFINITIONS.on(database)));
@@ -152,7 +152,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 throw new Refused(id, ArtifactMutation.VERSION_CONFLICT);
             }
             requireUnmanaged(stored);
-            if ("source".equals(stored.get("kind"))) requireSourceRemoval(session, stored, id);
+            if (SOURCE_KIND.equals(stored.get("kind"))) requireSourceRemoval(session, stored, id);
             requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id), "pipeline".equals(stored.get("kind")));
             if ("pipeline".equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
@@ -710,9 +710,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         write(session, write, find(session, write.resource().id()));
     }
 
-    private Document write(ClientSession session, ArtifactWrite write, Document observed) {
+    private static void requireWriteIntent(ArtifactWrite write, Document observed) {
         Resource resource = write.resource();
-        Document pipelineMapping = null;
         if (write.intent() == ArtifactWrite.Intent.CREATE_ONLY && observed != null) {
             throw new Refused(resource.id(), ArtifactMutation.ALREADY_EXISTS);
         }
@@ -722,32 +721,47 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 throw new Refused(resource.id(), ArtifactMutation.VERSION_CONFLICT);
             }
         }
+    }
+
+    private Document preparePipelineMapping(ClientSession session, Resource resource, Document observed) {
+        if (observed != null && "pipeline".equals(observed.getString("kind"))) {
+            var mapping = stateMappings.requireActiveRow(session, resource.id());
+            if (!"pipeline".equals(resource.kind())) stateMappings.refuseRemoval(session, resource.id());
+            else requireSourceRouteEditStillAllowed(session, (PipelineResource) decode(observed), (PipelineResource) resource);
+            return mapping;
+        }
+        if (!"pipeline".equals(resource.kind())) return null;
+        return stateMappings.createRow(session, resource.id(), () -> bindings.cachePreparationForTransaction(session)
+                .orElseThrow(MongoPipelineRetirementFacts::fenced).businessScope());
+    }
+
+    private MongoSourceIdentitySchema.State prepareSourceIdentity(ClientSession session, Resource resource, Document observed) {
+        if (SOURCE_KIND.equals(resource.kind())) {
+            var state = MongoSourceIdentitySchema.read(session, database, ciphers.current().activeKeyId());
+            MongoSourceIdentity.requireWritable(state, observed, resource.id());
+            return state;
+        }
+        if (observed != null && SOURCE_KIND.equals(observed.get("kind"))) {
+            requireSourceRemoval(session, observed, resource.id());
+        }
+        return null;
+    }
+
+    private Document write(ClientSession session, ArtifactWrite write, Document observed) {
+        Resource resource = write.resource();
+        requireWriteIntent(write, observed);
         if (!"pipeline".equals(resource.kind())) stateMappings.requireNoRetainedIdentity(session, resource.id());
         if (observed != null) {
             requireUnmanaged(observed);
-            if ("source".equals(observed.getString("kind")) && resource instanceof SourceResource replacement
+            if (SOURCE_KIND.equals(observed.getString("kind")) && resource instanceof SourceResource replacement
                     && (!replacement.srsEnabled() || replacement.mode() == io.tapstate.core.model.SourceMode.SNAPSHOT)
                     && decode(observed) instanceof SourceResource before && before.srsEnabled()) {
                 MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, resource.id());
                 refuseLiveSharedReaders(session, resource.id());
             }
-            if ("pipeline".equals(observed.getString("kind"))) {
-                pipelineMapping = stateMappings.requireActiveRow(session, resource.id());
-                if (!"pipeline".equals(resource.kind())) stateMappings.refuseRemoval(session, resource.id());
-                else requireSourceRouteEditStillAllowed(session, (PipelineResource) decode(observed), (PipelineResource) resource);
-            }
         }
-        if ("pipeline".equals(resource.kind()) && (observed == null || !"pipeline".equals(observed.getString("kind")))) {
-            pipelineMapping = stateMappings.createRow(session,resource.id(),() -> bindings.cachePreparationForTransaction(session)
-                    .orElseThrow(MongoPipelineRetirementFacts::fenced).businessScope());
-        }
-        MongoSourceIdentitySchema.State sourceState = null;
-        if ("source".equals(resource.kind())) {
-            sourceState = MongoSourceIdentitySchema.read(session, database, ciphers.current().activeKeyId());
-            MongoSourceIdentity.requireWritable(sourceState, observed, resource.id());
-        } else if (observed != null && "source".equals(observed.get("kind"))) {
-            requireSourceRemoval(session, observed, resource.id());
-        }
+        Document pipelineMapping = preparePipelineMapping(session, resource, observed);
+        var sourceState = prepareSourceIdentity(session, resource, observed);
         // Unconditional apply may replace a kind, but must never leave the same id in both tables.
         if (observed != null && !resource.kind().equals(observed.getString("kind"))) {
             collection(observed.getString("kind")).deleteOne(session, new Document("_id", resource.id()));

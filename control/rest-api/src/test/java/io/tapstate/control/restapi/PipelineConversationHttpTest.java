@@ -51,7 +51,7 @@ class PipelineConversationHttpTest {
         beans.registerSingleton("sources", sources);
         beans.registerSingleton("schemas", schemas);
         for (String source : List.of("src", "alternate")) {
-            when(schemas.find(source)).thenReturn(Optional.of(new SchemaReport(source, "mysql",
+            when(schemas.findForCurrentConfiguration(source)).thenReturn(Optional.of(new SchemaReport(source, "mysql",
                     List.of(new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")),
                             List.of("id"), List.of())), 1)));
         }
@@ -368,8 +368,8 @@ class PipelineConversationHttpTest {
         if ("beforePut".equals(phase)) {
             connections.put(replaced, "other-database");
         } else {
-            var orders = schemas.find("src");
-            when(schemas.find("src")).thenAnswer(call -> {
+            var orders = schemas.findForCurrentConfiguration("src");
+            when(schemas.findForCurrentConfiguration("src")).thenAnswer(call -> {
                 // The read returns the old schema while an independent write keeps the same ID and table.
                 connections.put(replaced, "other-database");
                 return orders;
@@ -466,7 +466,7 @@ class PipelineConversationHttpTest {
         blankWizard("src", "alternate");
         var orders = new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
         var customers = new SchemaReport.Table("customers", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
-        when(schemas.find("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         enableModel();
         var inventories = new ArrayList<String>();
         when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
@@ -578,7 +578,7 @@ class PipelineConversationHttpTest {
         blankWizard("src", "alternate", "other", "last");
         var tables = List.of("orders", "customers").stream()
                 .map(table -> new SchemaReport.Table(table, List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
-        when(schemas.find("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
+        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
         enableModel();
         var contexts = new ArrayList<Map<String, Object>>();
         when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
@@ -778,7 +778,7 @@ class PipelineConversationHttpTest {
         var original = submission(initial, "original");
         original.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
         var accepted = request(first, body(post(path + "/turns"), original), 202);
-        verify(schemas).find("src");
+        verify(schemas).findForCurrentConfiguration("src");
         var head = request(first, get(path), 200);
         var edit = submission(head, "edit");
         edit.put("editedTurnId", accepted.get("turnId"));

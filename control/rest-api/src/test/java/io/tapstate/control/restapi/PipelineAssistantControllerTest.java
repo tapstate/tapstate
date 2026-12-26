@@ -1538,10 +1538,7 @@ class PipelineAssistantControllerTest {
                 List.of("item_id"), List.of());
         var schema = new DiscoveredSourceModel("src", "mysql", 1,
                 new io.tapstate.spi.store.SourceModel(List.of(ordersTable, itemsTable)));
-        SchemaStore schemaStore = new SchemaStore() {
-            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
-            public Optional<DiscoveredSourceModel> get(String id) { return "src".equals(id) ? Optional.of(schema) : Optional.empty(); }
-        };
+        SchemaStore schemaStore = discoveredSchema(schema);
         var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
         var services = new PipelineApiTest.TestApp();
         var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
@@ -1709,16 +1706,25 @@ class PipelineAssistantControllerTest {
         assertThat(store.get("orders")).contains(unfinished);
     }
 
+    private static SchemaStore discoveredSchema(DiscoveredSourceModel schema) {
+        return new SchemaStore() {
+            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
+            public Optional<DiscoveredSourceModel> get(String id) {
+                return schema.connectionId().equals(id) ? Optional.of(schema) : Optional.empty();
+            }
+            public Optional<DiscoveredSourceModel> getForConfiguration(String id, String configurationHash) {
+                return get(id);
+            }
+        };
+    }
+
     private static PipelineAssistantController schemaController(PipelineApiTest.FakePipelineDraftStore store,
             List<io.tapstate.spi.store.SourceTable> tables, AiProviderClient fake) {
         var artifacts = new PipelineApiTest.FakeArtifactStore();
         artifacts.seed("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\nconfig: {}\n");
         artifacts.seed("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\nconfig: {}\n");
         var schema = new DiscoveredSourceModel("src", "mysql", 1, new io.tapstate.spi.store.SourceModel(tables));
-        SchemaStore schemaStore = new SchemaStore() {
-            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
-            public Optional<DiscoveredSourceModel> get(String id) { return Optional.of(schema); }
-        };
+        SchemaStore schemaStore = discoveredSchema(schema);
         var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
         var services = new PipelineApiTest.TestApp();
         var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
@@ -2231,10 +2237,7 @@ class PipelineAssistantControllerTest {
                 List.of("item_id"), List.of());
         var schema = new DiscoveredSourceModel("mysql", "mysql", 1,
                 new io.tapstate.spi.store.SourceModel(List.of(ordersTable, itemsTable)));
-        SchemaStore schemaStore = new SchemaStore() {
-            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
-            public Optional<DiscoveredSourceModel> get(String id) { return "mysql".equals(id) ? Optional.of(schema) : Optional.empty(); }
-        };
+        SchemaStore schemaStore = discoveredSchema(schema);
         var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
         var services = new PipelineApiTest.TestApp();
         var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,

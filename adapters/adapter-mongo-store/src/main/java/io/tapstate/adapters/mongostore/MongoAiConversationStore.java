@@ -317,18 +317,22 @@ final class MongoAiConversationStore implements AiConversationStore {
         return true;
     }
 
+    private void expireTombstone(ClientSession session, Document row, long now) {
+        // Only the compact marker written after child cleanup and quota settlement may expire.
+        if (!row.keySet().equals(Set.of(ID, SCOPE, FORMAT, CREATE_KEY, ACTIVITY, DELETED, CLEANED)))
+            throw unreadable(row, CLEANED);
+        text(row, ID);
+        text(row, SCOPE);
+        text(row, CREATE_KEY);
+        if (!Integer.valueOf(1).equals(row.get(FORMAT))) throw unreadable(row, FORMAT);
+        if (!deleted(row)) throw unreadable(row, DELETED);
+        if (number(row, ACTIVITY) < now - TOMBSTONE_RETENTION_MILLIS) AI_CONVERSATIONS.on(db).deleteOne(session, row);
+    }
+
     private void cleanHeader(ClientSession session, SourceConfigCipher key, Document row, long now) {
         try {
             if (Boolean.TRUE.equals(row.get(CLEANED))) {
-                // Only the compact marker written after child cleanup and quota settlement may expire.
-                if (!row.keySet().equals(Set.of(ID, SCOPE, FORMAT, CREATE_KEY, ACTIVITY, DELETED, CLEANED)))
-                    throw unreadable(row, CLEANED);
-                text(row, ID);
-                text(row, SCOPE);
-                text(row, CREATE_KEY);
-                if (!Integer.valueOf(1).equals(row.get(FORMAT))) throw unreadable(row, FORMAT);
-                if (!deleted(row)) throw unreadable(row, DELETED);
-                if (number(row, ACTIVITY) < now - TOMBSTONE_RETENTION_MILLIS) AI_CONVERSATIONS.on(db).deleteOne(session, row);
+                expireTombstone(session, row, now);
                 return;
             }
             var snapshot = maintenance(session, key, row);

@@ -93,6 +93,14 @@ class BuilderConversationIT {
             var head = get(author, path);
             assertThat(head).containsEntry("title", "My order model").containsEntry("titleSource", "manual");
             var body = draft(fixture, snapshot);
+            // Same Source id, connector and table selectors, but discovery still describes the original database.
+            fixture.pointOrdersAt("information_schema");
+            var reviewPath = path + "/proposals/" + object(head.get("proposal")).get("id") + ":review";
+            var rejected = author.sourceRequest("POST", reviewPath, Map.of("draft", body,
+                    "draftETag", head.get("draftETag"), "expectedVersion", head.get("version")), null, 412);
+            assertThat(rejected.body()).contains("TS0210045").doesNotContain("reviewToken");
+            assertThat(author.pipelineDraft(BuilderIntegrationFixture.PIPELINE)).hasValue(fixture.original());
+            fixture.pointOrdersAt("builder_fixture");
             var proof = review(author, path, head, body);
             var changed = new LinkedHashMap<>(body);
             changed.put("name", "unreviewed");

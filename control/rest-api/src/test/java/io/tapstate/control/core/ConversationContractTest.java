@@ -827,9 +827,20 @@ class ConversationContractTest {
         assertThat(sensitive("https://host:8080 and https://name@host")).isFalse();
     }
 
+    @Test void nonWhitespaceSentencesAreDeliveredBeforeTextEnds() {
+        var boundary = new ConversationWorker.TextBoundary();
+        String first = "\u9009\u62e9\u8ba2\u5355\u3002";
+        String second = "\u4fdd\u7559\u5ba2\u6237\uff01";
+        assertThat(boundary.accept(first + "\u518d", false)).isEqualTo(first);
+        assertThat(boundary.accept(second, false)).isEqualTo("\u518d" + second);
+        assertThat(boundary.accept("\u5b8c\u6210\uff1f", false)).isEqualTo("\u5b8c\u6210\uff1f");
+        assertThat(boundary.accept("", true)).isEmpty();
+    }
+
     @Test void credentialsSplitAtAnyFlushNeverCrossThePersistenceBoundary() {
         for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
                 "https://user:private:other@host", "redis://:private@host/0",
+                "https://user:private\u3002value@host", "redis://:\u79d8\uff01private@host/0",
                 "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
                 "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private",
                 "API key = private", "Private key: private")) {
@@ -838,7 +849,7 @@ class ConversationContractTest {
                 int split = i;
                 assertThatThrownBy(() -> {
                     String visible = boundary.accept(value.substring(0, split), false);
-                    assertThat(visible).doesNotContain("user:", "private", "sk-");
+                    assertThat(visible).doesNotContain("user:", "private", "sk-", "\u79d8");
                     boundary.accept(value.substring(split), true);
                 }).isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED));

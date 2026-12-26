@@ -37,11 +37,19 @@ public final class ConversationWorker {
                 throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
             visible.append(delta);
             if (sensitive(visible.toString())) throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
-            // A split URI can expose the password before the terminating @ arrives.
-            // Publish only complete tokens until the provider closes this text.
-            int limit = visible.length();
-            if (!end) {
-                while (limit > published && !Character.isWhitespace(visible.charAt(limit - 1))) limit--;
+            // Keep URI tokens intact: Unicode punctuation may belong to an unfinished authority.
+            int limit = end ? visible.length() : published;
+            boolean uri = false;
+            for (int i = published; !end && i < visible.length(); i++) {
+                char c = visible.charAt(i);
+                if (Character.isWhitespace(c)) {
+                    uri = false;
+                    limit = i + 1;
+                } else if (i >= 2 && c == '/' && visible.charAt(i - 1) == '/' && visible.charAt(i - 2) == ':') {
+                    uri = true;
+                } else if (!uri && (c == '\u3002' || c == '\uff01' || c == '\uff1f')) {
+                    limit = i + 1;
+                }
             }
             String safe = visible.substring(published, limit);
             published = limit;

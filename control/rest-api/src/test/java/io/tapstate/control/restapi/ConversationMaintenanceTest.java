@@ -3,7 +3,8 @@ package io.tapstate.control.restapi;
 import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.core.common.TapstateException;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.ObjectProvider;
 import tools.jackson.databind.ObjectMapper;
 
@@ -20,12 +21,13 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 
 class ConversationMaintenanceTest {
-    @Test
-    void scheduledFailureRetainsSafeFieldAndStableRecordIdentityWithoutPrivateMaterial() {
+    @ParameterizedTest
+    @ValueSource(strings = {"scope", "cleaned", "formatVersion"})
+    void scheduledFailureRetainsSafeFieldAndStableRecordIdentityWithoutPrivateMaterial(String field) {
         @SuppressWarnings("unchecked")
         var drafts = (ObjectProvider<PipelineDraftService>) mock(ObjectProvider.class);
         var failure = new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                Map.of("id", "private-record-name", "field", "scope", "detail", "private-payload"),
+                Map.of("id", "private-record-name", "field", field, "detail", "private-payload"),
                 new IllegalArgumentException("private-cause"));
         when(drafts.getIfAvailable()).thenThrow(failure);
         var maintenance = new ConversationMaintenance(drafts, new ObjectMapper());
@@ -44,7 +46,7 @@ class ConversationMaintenanceTest {
             maintenance.sweep();
             maintenance.sweep();
             assertThat(messages).hasSize(2);
-            assertThat(messages.getFirst()).contains(IoError.DOCUMENT_UNREADABLE.code(), "field=scope", "record=");
+            assertThat(messages.getFirst()).contains(IoError.DOCUMENT_UNREADABLE.code(), "field=" + field, "record=");
             assertThat(messages.getLast()).isEqualTo(messages.getFirst());
             assertThat(messages.getFirst()).doesNotContain("private-record-name", "private-payload", "private-cause");
             doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE,
