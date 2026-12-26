@@ -1,8 +1,10 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClients;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,6 +15,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -56,6 +59,9 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
 
     @TempDir
     private Path targetDirectory;
+
+    @TempDir
+    private Path peerDirectory;
 
     private Path connectorJar;
     private String previousConnectorsDir;
@@ -111,14 +117,80 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
         }
     }
 
-    private ControlPlane startAndClearTwoColumnPipeline(PreparedNativeStore storage, ServerHandle server) {
+    @Test
+    void aClearedReaderCanReplaceAnIdleSourceOwnedLogAfterRediscovery() throws IOException {
+        writeOrders("id,amount\n1,12\n");
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = InProcessServer.startPrepared(storage)) {
+            ControlPlane control = configure(storage, server, Map.of());
+            // Wait for the Source to own the log before there is any Pipeline demand.
+            Await.until("Source-owned log checkpoint",
+                    () -> "RUNNING".equals(control.srsDetails(SOURCE_ID, "").get("logState")),
+                    () -> control.srsDetails(SOURCE_ID, "").toString());
+            try (var client = MongoClients.create(storage.cacheUri())) {
+                var chains = client.getDatabase(storage.cacheDatabase()).getCollection("srs_chains");
+                var key = new Document("captureId", control.srsDetails(SOURCE_ID, "").get("capture"));
+                var original = chains.find(key).first();
+                assertThat(original).isNotNull();
+                var epoch = original.getLong("epoch");
+                key.append("_id", original.get("_id"));
+                runOnce(control, "1,12");
+                assertThat(targetHeader()).containsExactly("id", "amount");
+                assertThat(control.srsDetails(SOURCE_ID, "")).containsEntry("logState", "RUNNING");
+                assertThat(chains.find(key).first()).containsEntry("epoch", epoch);
+                writeOrders("id,amount,note\n1,12,hello\n");
+                discover(control);
+                runOnce(control, "1,12,hello");
+                assertThat(Files.readAllLines(targetFile())).containsExactly("id,amount,note", "1,12,hello");
+                assertThat(chains.find(key).first()).containsEntry("epoch", epoch + 1);
+            }
+        }
+    }
+
+    @Test
+    void rediscoveryKeepsTheLogOfARunningPeer() throws IOException {
+        writeOrders("id,amount\n1,12\n");
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = InProcessServer.startPrepared(storage);
+                var client = MongoClients.create(storage.cacheUri())) {
+            ControlPlane control = configure(storage, server, Map.of(
+                    "peer_target.tap.yml", target("peer_target", peerDirectory),
+                    "peer.tap.yml", pipeline("peer", "peer_target")));
+            control.lifecycle("peer", LifecycleVerb.START);
+            Await.until("peer has confirmed its snapshot",
+                    () -> control.durablePosition("peer", TABLE).isPresent(),
+                    () -> control.state("peer").toString());
+            var chains = client.getDatabase(storage.cacheDatabase()).getCollection("srs_chains");
+            var key = new Document("captureId", control.srsDetails(SOURCE_ID, "").get("capture"));
+            var original = chains.find(key).first();
+            assertThat(original).isNotNull();
+            runOnce(control, "1,12");
+            writeOrders("id,amount,note\n1,12,hello\n");
+            discover(control);
+            removeTargetFile();
+            control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
+            Await.until("only the incompatible reader fails",
+                    () -> control.state(PIPELINE_ID).filter(PipelineState.FAILED::equals).isPresent(),
+                    () -> control.state(PIPELINE_ID).toString());
+            assertThat(control.failureCode(PIPELINE_ID))
+                    .contains(io.tapstate.spi.store.IoError.SRS_FULL_PREPARATION_UNPROVEN.code());
+            assertThat(targetFile()).doesNotExist();
+            assertThat(control.state("peer")).contains(PipelineState.RUNNING);
+            assertThat(chains.find(key).first()).containsEntry("_id", original.get("_id"))
+                    .containsEntry("epoch", original.get("epoch")).containsEntry("captureFence", original.get("captureFence"));
+            assertThat(Files.readAllLines(peerDirectory.resolve("orders.csv"))).containsExactly("id,amount", "1,12");
+        }
+    }
+
+    private ControlPlane configure(PreparedNativeStore storage, ServerHandle server, Map<String, String> peers) {
         ControlPlane control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
         control.registerConnector(E2eConnectorJar.CONNECTOR_ID, read(connectorJar));
-        control.apply(Map.of(
-                "src_file.tap.yml", source(),
-                "tgt_file.tap.yml", target(),
-                "pipeline.tap.yml", pipeline()));
+        var resources = new LinkedHashMap<>(peers);
+        resources.put("src_file.tap.yml", source());
+        resources.put("tgt_file.tap.yml", target("tgt_file", targetDirectory));
+        resources.put("pipeline.tap.yml", pipeline(PIPELINE_ID, "tgt_file"));
+        control.apply(resources);
         discover(control);
 
         // Applied is not running: the display projection must distinguish the
@@ -128,6 +200,11 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                 .containsEntry("hasArtifact", true)
                 .doesNotContainKey("observedState");
 
+        return control;
+    }
+
+    private ControlPlane startAndClearTwoColumnPipeline(PreparedNativeStore storage, ServerHandle server) {
+        ControlPlane control = configure(storage, server, Map.of());
         // Establish the two-column target before clearing the first run's state.
         runOnce(control, "1,12");
         assertThat(targetHeader()).containsExactly("id", "amount");
@@ -195,17 +272,17 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                 """.formatted(sourceDirectory);
     }
 
-    private String target() {
+    private String target(String id, Path directory) {
         return """
                 version: tapstate/v1
                 kind: source
-                id: tgt_file
+                id: %s
                 connector: e2e_file
                 config: { uri: "%s" }
-                """.formatted(targetDirectory);
+                """.formatted(id, directory);
     }
 
-    private String pipeline() {
+    private String pipeline(String id, String target) {
         return """
                 version: tapstate/v1
                 kind: pipeline
@@ -215,8 +292,8 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                 serve:
                   from: orders
                   sync:
-                    - source: tgt_file
-                """.formatted(PIPELINE_ID);
+                    - source: %s
+                """.formatted(id, target);
     }
 
     private void writeOrders(String rows) {
