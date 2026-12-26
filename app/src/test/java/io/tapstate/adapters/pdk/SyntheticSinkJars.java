@@ -99,7 +99,7 @@ public final class SyntheticSinkJars {
 
     /** Read and write actual target images through the transactional Join callback. */
     public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
-            List<String> calls, boolean lookupFails, boolean nativeKey, List<String> fields,
+            List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, List<String> fields,
             List<Map<String, Object>> withdrawals) {
         var spec = """
                 {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
@@ -118,14 +118,17 @@ public final class SyntheticSinkJars {
                     calls.add("lookup");
                     if (lookupFails) throw new IllegalStateException("query refused for private-password");
                     var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                    result.setResults(nativeKey ? rows.stream()
+                    result.setResults(ordered ? rows.stream()
+                            .filter(row -> sameDocument(row.get("code"), filter.getMatch().get("code"))).toList()
+                            : nativeKey ? rows.stream()
                             .filter(row -> row.get("code").equals(filter.getMatch().get("code"))).toList() : List.copyOf(rows));
                     consumer.accept(result);
                 }).supportWriteRecord((ctx, events, table, consumer) -> {
                     for (var event : events) {
                         if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent delete) {
                             withdrawals.add(new java.util.LinkedHashMap<>(delete.getBefore()));
-                            rows.clear();
+                            if (ordered) rows.removeIf(row -> sameDocument(row.get("code"), delete.getBefore().get("code")));
+                            else rows.clear();
                         } else if (event instanceof io.tapdata.entity.event.dml.TapInsertRecordEvent insert)
                             rows.add(new java.util.LinkedHashMap<>(insert.getAfter()));
                         else throw new AssertionError("unexpected Join operation");
@@ -134,5 +137,10 @@ public final class SyntheticSinkJars {
                 });
         return new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("physical"),
                 fields, keys, connector::close);
+    }
+
+    private static boolean sameDocument(Object left, Object right) {
+        return new java.util.ArrayList<>(((Map<?, ?>) left).entrySet())
+                .equals(new java.util.ArrayList<>(((Map<?, ?>) right).entrySet()));
     }
 }

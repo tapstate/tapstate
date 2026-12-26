@@ -52,7 +52,7 @@ final class JoinReplicaMatches {
         boolean matches(Map<String, Object> fact, Map<String, Object> row) {
             for (var pair : pairs) {
                 Object left = logical(fact.get(pair.left().column()));
-                if (left == null || !left.equals(logical(row.get(pair.right().column())))) return false;
+                if (left == null || !sameAssociation(left, logical(row.get(pair.right().column())))) return false;
             }
             return true;
         }
@@ -416,6 +416,15 @@ final class JoinReplicaMatches {
 
     private static boolean nonFinite(Number value) {
         return value instanceof Double d && !Double.isFinite(d) || value instanceof Float f && !Float.isFinite(f);
+    }
+
+    private static boolean sameAssociation(Object left, Object right) {
+        if (left.equals(right)) return true;
+        if (right == null || !(left instanceof Map<?, ?> || left instanceof List<?> || left instanceof Object[]))
+            return false;
+        // Use the reverse reference encoding for nested values too. Physical BSON
+        // integers and carried integers can have different Java widths.
+        return java.util.Arrays.equals(RowKeyV1.encode(Map.of("key", left)), RowKeyV1.encode(Map.of("key", right)));
     }
 
     private static Object logical(Object raw) {

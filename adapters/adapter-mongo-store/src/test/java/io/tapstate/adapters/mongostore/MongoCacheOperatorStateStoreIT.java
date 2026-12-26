@@ -1014,11 +1014,10 @@ class MongoCacheOperatorStateStoreIT {
                 for (Object invalid : List.of(4L, 4.0, List.of(4))) {
                     rows.updateOne(old, new Document("$set", new Document("formatVersion", invalid)));
                     var invalidSnapshot = f.snapshot();
-                    code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
-                    code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE,
+                    unreadableJoinVersion(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE));
+                    unreadableJoinVersion(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE,
                             ignored -> { throw new AssertionError("unexpected schema lookup"); },
-                            (columns, row) -> { throw new AssertionError("unexpected row decode"); }),
-                            IoError.DOCUMENT_UNREADABLE);
+                            (columns, row) -> { throw new AssertionError("unexpected row decode"); }));
                     assertThat(f.snapshot()).isEqualTo(invalidSnapshot);
                     assertThat(rows.find(old).first()).containsEntry("formatVersion", invalid);
                 }
@@ -1624,6 +1623,14 @@ class MongoCacheOperatorStateStoreIT {
         .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(listener).build()); }
     private static void await(CountDownLatch latch) { try { if (!latch.await(15,TimeUnit.SECONDS)) throw new AssertionError("test barrier did not open"); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AssertionError(e); } }
+    private static void unreadableJoinVersion(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+            assertThat(error.getCause()).isNull();
+            assertThat(error.args()).containsOnly(Map.entry("id", SCOPE.pipelineId()), Map.entry("field", "join-state-version"));
+        });
+    }
+
     private static void code(org.assertj.core.api.ThrowableAssert.ThrowingCallable action, IoError code) {
         assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,e -> {
             assertThat(e.code()).isEqualTo(code); assertThat(e.getCause()).isNull(); assertThat(e.args().toString()).doesNotContain("private-sentinel");

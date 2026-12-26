@@ -258,6 +258,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 var refused = control.startExpectingRefusal(PIPELINE_ID);
                 assertThat(refused.status()).isEqualTo(409);
                 assertThat(refused.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                assertThat(refused.params()).containsExactly(Map.entry("pipeline", PIPELINE_ID));
                 assertThat(NativePipelineScopes.intent(storage, PIPELINE_ID)).isEqualTo(before);
                 assertThat(checkpoint.find(identity).first()).isEqualTo(position);
                 assertThat(facts.countDocuments(new Document(filter).append("formatVersion", 1))).isEqualTo(2);

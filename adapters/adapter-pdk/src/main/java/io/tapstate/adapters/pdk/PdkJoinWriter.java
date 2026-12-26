@@ -160,7 +160,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                 var previous = targetRow(prior);
                 var replacement = targetRow(next);
                 for (var key : keys) {
-                    if (previous.get(key) == null || !sameLogicalValue(previous.get(key), replacement.get(key)))
+                    if (previous.get(key) == null || !samePredicateValue(previous.get(key), replacement.get(key)))
                         throw refused("target key equivalence conflict");
                 }
                 return null;
@@ -185,14 +185,16 @@ public final class PdkJoinWriter implements AutoCloseable {
         long count = 0;
         for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
             var nativeRow = targetRow(variant.image());
-            if (!fields.stream().allMatch(field -> sameLogicalValue(encoded.get(field), nativeRow.get(field)))) continue;
+            if (!fields.stream().allMatch(field -> samePredicateValue(encoded.get(field), nativeRow.get(field)))) continue;
             count = Math.addExact(count, variant.count());
             if (write) insert(variant.image(), variant.count());
         }
         return count;
     }
 
-    private static boolean sameLogicalValue(Object left, Object right) {
+    // A narrower document predicate may not find reordered variants. A broader
+    // lookup returns them as peers, whose images are verified before deletion.
+    private static boolean samePredicateValue(Object left, Object right) {
         return sameValue(left, right, false);
     }
 
@@ -210,13 +212,11 @@ public final class PdkJoinWriter implements AutoCloseable {
                     && sameDelivery(a.value(), b.value());
         }
         if (left instanceof Map<?, ?> a && right instanceof Map<?, ?> b) {
-            if (!delivery) return a.keySet().equals(b.keySet())
-                    && a.entrySet().stream().allMatch(e -> sameLogicalValue(e.getValue(), b.get(e.getKey())));
             if (a.size() != b.size()) return false;
             var other = b.entrySet().iterator();
             for (var entry : a.entrySet()) {
                 var peer = other.next();
-                if (!Objects.equals(entry.getKey(), peer.getKey()) || !sameDelivery(entry.getValue(), peer.getValue()))
+                if (!Objects.equals(entry.getKey(), peer.getKey()) || !sameValue(entry.getValue(), peer.getValue(), delivery))
                     return false;
             }
             return true;
@@ -270,7 +270,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                         // Decoding without the source schema can collapse a native identifier and
                         // its text. Compare the actual driver values before retaining a preimage.
                         boolean matches = !keys.isEmpty() || peers instanceof CountedPeers
-                                ? sameLogicalValue(encoded.get(field), value) : same(encoded.get(field), value);
+                                ? samePredicateValue(encoded.get(field), value) : same(encoded.get(field), value);
                         if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
                             stored.put(field, expected);
                             continue;

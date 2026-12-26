@@ -192,10 +192,12 @@ class AJoinResumesAfterItsTargetConfirmsIT {
         assertThat(current).isEqualTo(position);
     }
 
+    enum RetainedState { OLD_FORMAT, AMBIGUOUS_KEY, INVALID_VERSION }
+
     // Keep a RUNNING intent across process death. The old writer has exited before state is replaced.
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void takeoverRefusesLegacyJoinStateBeforeAdvancingTheConsumer(boolean ambiguousKey, @TempDir Path directory) throws Exception {
+    @EnumSource(RetainedState.class)
+    void takeoverRefusesLegacyJoinStateBeforeAdvancingTheConsumer(RetainedState retained, @TempDir Path directory) throws Exception {
         Path source = Files.createDirectory(directory.resolve("source"));
         Path target = Files.createDirectory(directory.resolve("target"));
         Path plugins = Files.createDirectory(directory.resolve("plugins"));
@@ -224,11 +226,14 @@ class AJoinResumesAfterItsTargetConfirmsIT {
             String consumer = key.getString("consumer");
             var before = documents.consumerOffset(chain, consumer);
             assertThat(before).isNotNull();
+            boolean ambiguousKey = retained == RetainedState.AMBIGUOUS_KEY;
             var resource = ambiguousKey ? SystemCollections.CACHE_JOIN_DIMENSIONS : SystemCollections.CACHE_JOIN_WRITERS;
             var table = resource.on(client.getDatabase(storage.cacheDatabase()));
             var filter = new Document("_id.placement.scope", NativePipelineScopes.document(scope));
             Document legacy;
-            if (ambiguousKey) {
+            if (retained == RetainedState.INVALID_VERSION) {
+                legacy = new Document("formatVersion", 4L);
+            } else if (ambiguousKey) {
                 legacy = new Document("state.payload.fields", List.of(List.of("id", legacyNumber()), List.of("seq", 7L)));
             } else {
                 var stream = new java.io.ByteArrayOutputStream();
@@ -243,7 +248,14 @@ class AJoinResumesAfterItsTargetConfirmsIT {
                 storage.loginAndAwaitBusiness(control);
                 Await.until("the replacement to report the retained format", BOUND,
                         () -> control.failure(PIPELINE).isPresent(), () -> control.state(PIPELINE).toString());
-                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                var failure = control.failure(PIPELINE).orElseThrow();
+                if (retained == RetainedState.INVALID_VERSION) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE.code());
+                    assertThat(failure.params()).containsOnly(Map.entry("id", PIPELINE), Map.entry("field", "join-state-version"));
+                } else {
+                    assertThat(failure.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                    assertThat(failure.params()).containsExactly(Map.entry("pipeline", PIPELINE));
+                }
                 assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(before);
                 var unchanged = new Document(filter);
                 unchanged.putAll(legacy);
