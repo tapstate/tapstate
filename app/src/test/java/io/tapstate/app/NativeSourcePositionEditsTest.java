@@ -58,6 +58,45 @@ class NativeSourcePositionEditsTest {
         verify(f.port, never()).scope("unmaterialized");
     }
 
+    @Test void aRunningReaderWithASeparateRetainedLogDoesNotOwnTheNormalizedPosition() {
+        var f = new Fixture();
+        var artifacts = f.configuration.artifacts();
+        var source = new SourceResource("peer", null, "fixture", Map.of("database", "a", "preImage", true),
+                null, null, new Srs("shared-key", null, null, null, null), null);
+        var ref = new SourceRef.Spec("peer", true, Map.of("preImage", true), "alias");
+        var reader = new PipelineResource("other", null, List.of(ref), null, null, null, null, null);
+        var inventory = new ArrayList<>(artifacts.list());
+        inventory.add(source);
+        inventory.add(reader);
+        when(artifacts.list()).thenReturn(inventory);
+        when(artifacts.get("peer")).thenReturn(Optional.of(source));
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "other", 1);
+        when(f.port.scope("other")).thenReturn(scope);
+        when(f.configuration.preparations().read("other")).thenReturn(Optional.of(
+                new PipelinePreparation("other", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+        when(f.port.desired().read("other")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.DesiredState(
+                "other", io.tapstate.core.lifecycle.PipelineState.RUNNING, "hash")));
+        var key = new SrsConsumerKey(PipelineSourceConfig.authoredChain(ref, source), "other", ref.binding());
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "other"),
+                new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var member = new SrsConsumerMembership(new SrsConsumerContext(key, 1), 1, false, Set.of("orders"), fence);
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of(member));
+        when(f.port.sharedCaptureForTopology(eq(reader), eq(source), any()))
+                .thenReturn(Optional.of(SourceCaptureIdentity.sharedCapture(key.miningChainId())));
+        assertThatCode(() -> f.edits.prepare("flow", f.current, f.moves)).doesNotThrowAnyException();
+        var same = new SrsConsumerKey(PipelineSourceConfig.chain(ref, source), "other", ref.binding());
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of(new SrsConsumerMembership(
+                new SrsConsumerContext(same, 1), 1, false, Set.of("orders"), fence)));
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PositionError.WRITE_BACK_WHILE_LIVE));
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of());
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PositionError.WRITE_BACK_WHILE_LIVE));
+        verifyNoInteractions(f.owners, f.writes, f.captures);
+    }
+
     @Test void aSharedPositionCannotDiscardAnotherReadersPendingMove() {
         var f = new Fixture();
         var inventory = new ArrayList<>(f.configuration.artifacts().list());
@@ -126,6 +165,7 @@ class NativeSourcePositionEditsTest {
             when(windows.read(pipeline)).thenReturn(Optional.of(window));
         }
         final MongoConfigurationDomain configuration = mock(MongoConfigurationDomain.class);
+        final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
         final ThreeLayerStorePort port = mock(ThreeLayerStorePort.class);
         final PipelineActuationOwnership owners = mock(PipelineActuationOwnership.class);
         final PipelineActuationOwnership.Control control = mock(PipelineActuationOwnership.Control.class);
@@ -160,7 +200,7 @@ class NativeSourcePositionEditsTest {
             when(preparations.read("flow")).thenReturn(Optional.of(new PipelinePreparation("flow", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
             when(port.scope("flow")).thenReturn(scope); when(port.state()).thenReturn(mock(StateStore.class)); when(port.desired()).thenReturn(mock(DesiredStore.class));
             when(reading.read("flow")).thenReturn(current); when(owners.controlAfterPass(eq(scope), eq(true), any())).thenReturn(control);
-            var chains = mock(SrsChainStore.class); var consumers = mock(SrsConsumerStore.class);
+            var chains = mock(SrsChainStore.class);
             when(cache.srs(any(), any())).thenReturn(new SrsStores(chains, mock(SrsModelStore.class), mock(SrsLogStore.class), consumers));
             for (String chain : List.of(a, b)) {
                 var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(SourceOrder.snapshotRow(1), "old"),

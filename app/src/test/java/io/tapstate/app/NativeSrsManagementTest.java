@@ -214,10 +214,15 @@ class NativeSrsManagementTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"stopped", "nest", "join", "nest-running", "join-paused",
-            "versioned", "versioned-default", "foreign-base", "unpublished", "running", "paused", "pending", "unknown",
+            "versioned", "versioned-default", "repeat-default", "predecessor", "foreign-base", "unpublished", "running", "paused", "pending", "unknown",
             "foreign", "wrong-table", "stale", "concurrent-edit", "rekey", "enable", "missing-control", "missing-setting"})
     void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario) {
         var f = new Fixture();
+        var source = scenario.equals("repeat-default") || scenario.equals("predecessor")
+                ? new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
+                        SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs("orders", "3d", null, null, true), null)
+                : f.source;
+        when(f.artifacts.get(SOURCE)).thenReturn(Optional.of(source));
         f.schema(List.of("_id"));
         var ref = new SourceRef.Spec(SOURCE, true,
                 scenario.equals("versioned-default") ? Map.of() : Map.of("preImage", true), "history");
@@ -231,19 +236,26 @@ class NativeSrsManagementTest {
         var step = Step.inline("counts", body instanceof TransformBody.Aggregate ? FromClause.list(input)
                 : FromClause.aliases(Map.of("orders", input)), body, null);
         var pipeline = new PipelineResource("published", null, List.of(ref), List.of(step), null, null, null, null);
-        when(f.artifacts.list()).thenReturn(List.of(f.source, pipeline));
-        String base = PipelineSourceConfig.authoredChain(ref, f.source);
+        when(f.artifacts.list()).thenReturn(List.of(source, pipeline));
+        String base = scenario.equals("repeat-default") ? PipelineSourceConfig.chain(ref, source)
+                : PipelineSourceConfig.authoredChain(ref, source);
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String hash = "a".repeat(64);
-        boolean versioned = Set.of("versioned-default", "versioned", "foreign-base", "unpublished").contains(scenario);
-        var chain = versioned ? SourceCaptureIdentity.versionedSharedChain(base, hash,
+        boolean versioned = Set.of("versioned-default", "versioned", "repeat-default", "predecessor", "foreign-base", "unpublished").contains(scenario);
+        var successor = versioned ? SourceCaptureIdentity.versionedSharedChain(base, hash,
                 PipelineConnectorExecutions.discriminator(scope, 1)) : base;
+        var chain = scenario.equals("predecessor") ? base : successor;
         var capture = SourceCaptureIdentity.sharedCapture(chain);
         if (versioned) {
-            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
-            var held = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, f.source.connector(),
-                    "1", hash, token, capture, chain, scenario.equals("foreign-base") ? "other" : base);
+            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, successor), 1);
+            var held = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
+                    "1", hash, token, SourceCaptureIdentity.sharedCapture(successor), successor, scenario.equals("foreign-base") ? "other" : base);
+            var key = new SrsConsumerKey(successor, pipeline.id(), ref.binding());
+            var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                    pipeline.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
+            var member = new SrsConsumerMembership(new SrsConsumerContext(key, 2), 1, false, Set.of(TABLE), fence);
+            if (!scenario.equals("unpublished")) when(f.consumers.forPipeline(scope)).thenReturn(List.of(member));
             var bindings = scenario.equals("unpublished")
                     ? new ConnectorRunBindings(scope, 0, List.of(), new ConnectorRunBindings.Handoff(
                             1, ConnectorRunBindings.Phase.PREPARED, List.of(held), List.of()))
@@ -251,11 +263,11 @@ class NativeSrsManagementTest {
             when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(bindings));
         }
         var preparation = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
-                chain, capture, SourceCaptureIdentity.physical(f.source.connector(),
-                        scenario.equals("foreign") ? Map.of("database", "other") : PipelineSourceConfig.settings(ref, f.source)),
+                chain, capture, SourceCaptureIdentity.physical(source.connector(),
+                        scenario.equals("foreign") ? Map.of("database", "other") : PipelineSourceConfig.settings(ref, source)),
                 java.util.UUID.randomUUID().toString());
         when(f.preparations.read(CACHE.businessScope(), capture)).thenReturn(Optional.of(preparation));
-        var id = NativeSrsManagement.identity(f.source, capture, TABLE);
+        var id = NativeSrsManagement.identity(source, capture, TABLE);
         var physical = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
         var control = mock(SrsReplicaControl.class);
         when(control.id()).thenReturn(physical);
@@ -293,7 +305,7 @@ class NativeSrsManagementTest {
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (Set.of("stopped", "nest", "join", "versioned", "versioned-default").contains(scenario)) {
+        if (Set.of("stopped", "nest", "join", "versioned", "versioned-default", "repeat-default", "predecessor").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;

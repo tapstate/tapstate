@@ -316,6 +316,20 @@ class SharedSrsObservationRoutingTest {
             assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.BLOCK);
             assertThat(finding.params()).containsEntry("first", 10L);
         });
+        if (version.equals("recovery")) {
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+            var changed = new SourceResource("input", null, saved.connector(), saved.config(), SourceMode.CDC,
+                    List.of(TableRef.literal("orders")), new Srs("changed", null, null, null, true), null);
+            var moved = SourceCaptureResolution.forPipeline(flow, changed, model).orElseThrow().forNativeScope(flow, changed);
+            var next = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, moved.chainId().value(),
+                    SourceCaptureIdentity.sharedCapture(moved.chainId().value()), old.sourceIdentityHash(), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, next.captureId())).thenReturn(Optional.of(next));
+            assertThatThrownBy(() -> port.startPlanningDescriptor(scope, flow, changed, moved))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+            assertThat(port.startPlanningDescriptor(scope, flow, saved, selection)).contains(selected);
+            when(consumers.forPipeline(scope)).thenReturn(List.of());
+        }
         if (authored && !versioned) {
             var canonical = selection.chainId().value();
             var other = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, canonical,

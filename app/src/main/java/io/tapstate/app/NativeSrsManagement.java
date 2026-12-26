@@ -324,6 +324,11 @@ final class NativeSrsManagement implements SrsManagementViews {
         return replica(source, capture, table, browser);
     }
 
+    private static boolean ownsVersion(CapturePreparation preparation, String base, String connector,
+            ConnectorRunBindings.Binding binding) {
+        return LegacySharedCapture.provesBase(binding, base) && matchesPublishedBinding(preparation, base, connector, binding);
+    }
+
     /** A cleared reader loses its published binding. Require the original shared input
      * and the same CONFIG and CACHE identities before retiring its existing replica. */
     private Optional<Replica> disableHistoricalReplica(SourceResource source, SrsReplicaSettingsStore.Identity id,
@@ -354,20 +359,26 @@ final class NativeSrsManagement implements SrsManagementViews {
                         .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
                 Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
                 var member = LegacySharedCapture.published(original, node.binding(), consumers.get());
-                if (onAnotherLog(member, preparation) && (binding == null
-                        || member.orElseThrow().context().key().miningChainId().equals(binding.chainId()))) continue;
                 String base = PipelineSourceConfig.authoredChain(node, source);
                 if (base.equals(preparation.canonicalChainId())) {
                     if (node.nodeConfig().isEmpty()) continue;
-                } else if (preparation.canonicalChainId().equals(PipelineSourceConfig.directCoordinate(node, source))) {
+                    if (onAnotherLog(member, preparation)) {
+                        // A published handoff proves ownership of its predecessor. An independent peer does not.
+                        var successor = member.orElseThrow();
+                        if (!LegacySharedCapture.provesBase(binding, base) || !source.connector().equals(binding.connectorId())
+                                || !successor.context().key().miningChainId().equals(binding.chainId())
+                                || !successor.tables().contains(id.table())) continue;
+                    }
+                } else if (onAnotherLog(member, preparation)) continue;
+                else if (preparation.canonicalChainId().equals(PipelineSourceConfig.directCoordinate(node, source))) {
                     var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(id.table()))
                             .orElseThrow().forNativeScope(pipeline, source);
                     if (LegacySharedCapture.find(original, selected, preparation, consumers)
                             .filter(value -> value.member().tables().contains(id.table())).isEmpty()
                             || !matchesPublishedBinding(preparation, preparation.canonicalChainId(), source.connector(), binding))
                         continue;
-                } else if (!LegacySharedCapture.provesBase(binding, base)
-                        || !matchesPublishedBinding(preparation, base, source.connector(), binding)) continue;
+                } else if (!ownsVersion(preparation, base, source.connector(), binding)
+                        && !ownsVersion(preparation, PipelineSourceConfig.chain(node, source), source.connector(), binding)) continue;
                 readers.add(pipeline.id());
             }
         }
