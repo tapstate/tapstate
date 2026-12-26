@@ -215,7 +215,7 @@ class NativeSrsManagementTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"stopped", "nest", "join", "nest-running", "join-paused",
             "versioned", "versioned-default", "foreign-base", "unpublished", "running", "paused", "pending", "unknown",
-            "foreign", "wrong-table", "stale", "rekey", "enable", "missing-control", "missing-setting"})
+            "foreign", "wrong-table", "stale", "concurrent-edit", "rekey", "enable", "missing-control", "missing-setting"})
     void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario) {
         var f = new Fixture();
         f.schema(List.of("_id"));
@@ -286,6 +286,13 @@ class NativeSrsManagementTest {
         java.util.function.Supplier<Optional<SrsManagementViews.Replica>> edit = () -> f.management.update(SOURCE, capture,
                 scenario.equals("wrong-table") ? "other" : TABLE, scenario.equals("enable"),
                 scenario.equals("rekey") ? DISCOVERED_KEY : null, scenario.equals("stale") ? 1L : 2L, null);
+        if (scenario.equals("concurrent-edit")) {
+            when(f.settings.compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY)).thenReturn(Optional.empty());
+            assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+            verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
+            return;
+        }
         if (Set.of("stopped", "nest", "join", "versioned", "versioned-default").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
