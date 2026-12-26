@@ -2,6 +2,7 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.Metadata;
+import io.tapstate.core.model.SourceMode;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -83,8 +84,11 @@ public final class SampleSourceService {
                     present.experimental(), List.of());
             sources.replace(principal, id, present.contentHash(), refreshed);
         } else {
+            // Guided demonstrations require an incremental tail. Preserve non-guided profiles'
+            // snapshot default and never override the mode of an already installed Source.
+            String mode = (definition.guidedDemo() ? SourceMode.CDC : SourceMode.SNAPSHOT).yaml();
             SourceInput input = new SourceInput(id, new Metadata(Map.of("sample", "true"), definition.name()),
-                    definition.connector(), config, "snapshot", null, null, null, null, null);
+                    definition.connector(), config, mode, null, null, null, null, null);
             created = sources.create(principal, input);
         }
         progress.accept(id, "DISCOVERING");
@@ -139,7 +143,7 @@ public final class SampleSourceService {
             }
             SourceInput input = new SourceInput(descriptor.id(),
                     new Metadata(Map.of("sample", "true"), descriptor.name()),
-                    descriptor.connector(), config, "snapshot", null, null, null, null, null);
+                    descriptor.connector(), config, SourceMode.CDC.yaml(), null, null, null, null, null);
             SourceView created = sources.create(principal, input);
             added.add(created);
             discovery.discover(descriptor.id(), descriptor.connector(), config, principal);
