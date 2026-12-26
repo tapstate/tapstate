@@ -217,23 +217,26 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public Optional<DiscoveredSourceModel> get(String id) {
-        Objects.requireNonNull(id, CONNECTION_ID); ownedKeys(id);
-        // The envelope and its complete generation are read in one original CACHE snapshot.
-        return access.read(session -> {
-            Document captured = startPlanning ? startRows(session, id) : null;
-            Document envelope = captured == null ? current(session, id) : captured.get("envelope", Document.class);
-            if (captured != null && envelope != null) {
-                if (!access.inScope(envelope, id)) return Optional.empty();
-                validate(envelope, id);
-            }
-            if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
-            String generation = envelope.getString(GENERATION);
-            if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
-            try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
-                    .sort(generationOrder()).iterator()) {
-                return decodeDiscovered(id, envelope, cursor);
-            }
-        });
+        return access.read(session -> getInTransaction(session, id));
+    }
+
+    Optional<DiscoveredSourceModel> getInTransaction(ClientSession session, String id) {
+        Objects.requireNonNull(id, CONNECTION_ID);
+        ownedKeys(id);
+        // Read the envelope and its complete generation from the caller's CACHE snapshot.
+        Document captured = startPlanning ? startRows(session, id) : null;
+        Document envelope = captured == null ? current(session, id) : captured.get("envelope", Document.class);
+        if (captured != null && envelope != null) {
+            if (!access.inScope(envelope, id)) return Optional.empty();
+            validate(envelope, id);
+        }
+        if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
+        String generation = envelope.getString(GENERATION);
+        if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
+        try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
+                .sort(generationOrder()).iterator()) {
+            return decodeDiscovered(id, envelope, cursor);
+        }
     }
 
     @Override public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
