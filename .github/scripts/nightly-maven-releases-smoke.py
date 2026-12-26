@@ -1,8 +1,10 @@
 """Exercise the pinned Oracle compiler transfer without contacting a repository."""
 import hashlib
 import importlib.util
+import io
 import platform
 import runpy
+from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
@@ -39,21 +41,32 @@ def run_transfer(args, **kwargs):
     return SimpleNamespace(returncode=0, stdout='200', stderr='')
 
 
-def failed_transfer(mode, args, **kwargs):
-    output = run_transfer(args, **kwargs)
+def simulated_response(mode, args):
+    filename = args[-1].rsplit('/', 1)[1]
     if mode == 'timeout':
         raise subprocess.TimeoutExpired(transfer_stderr, 25, stderr=transfer_stderr)
-    body = b'corrupt' if mode == 'corrupt' else response_body.encode()
+    body = response_body.encode()
+    if mode == '200':
+        body = payloads[filename]
+    elif mode == 'corrupt':
+        body = b'corrupt'
     Path(args[args.index('--output') + 1]).write_bytes(body)
-    if mode == 'corrupt':
-        return output
+    if mode in ('200', 'corrupt'):
+        return SimpleNamespace(returncode=0, stdout='200', stderr=transfer_stderr)
     if mode == 'curl-timeout':
         return SimpleNamespace(returncode=28, stdout='000', stderr=transfer_stderr)
     if mode == 'tls':
         return SimpleNamespace(returncode=60, stdout='000', stderr=transfer_stderr)
     if mode == 'incomplete-404':
         return SimpleNamespace(returncode=18, stdout='404', stderr=transfer_stderr)
+    if mode == 'incomplete-200':
+        return SimpleNamespace(returncode=18, stdout='200', stderr=transfer_stderr)
     return SimpleNamespace(returncode=0, stdout=mode, stderr=transfer_stderr)
+
+
+def failed_transfer(mode, args, **kwargs):
+    run_transfer(args, **kwargs)
+    return simulated_response(mode, args)
 
 
 def run_cli_fixture(mode, source, target):
@@ -99,10 +112,20 @@ def check_executable_fallback(source, root):
     mirror_executable = releases.URL + (paths / executable).as_posix()
     central_executable = 'https://repo.maven.apache.org/maven2/' + (paths / executable).as_posix()
 
+    fallback_failures = {
+        '404': ('404', 0),
+        'tls': ('000', 60),
+        'incomplete-200': ('200', 18),
+        '429': ('429', 0),
+        '503': ('503', 0),
+    }
     for mode, expected in (
         ('200', None),
-        ('corrupt', f'SHA-256 mismatch for {executable}'),
-        ('404', f'Maven Central transfer failed for {executable} (HTTP 404, curl exit 0)'),
+        ('corrupt', f'SHA-256 mismatch for {executable} from Maven Central fallback'),
+        ('timeout', 'Maven Central fallback transfer timed out'),
+        ('curl-timeout', 'Maven Central fallback transfer timed out'),
+        *((mode, f'Maven Central fallback transfer failed for {executable} (HTTP {status}, curl exit {code})')
+          for mode, (status, code) in fallback_failures.items()),
     ):
         def transfer(args, **kwargs):
             if args[-1] != central_executable:
@@ -112,24 +135,29 @@ def check_executable_fallback(source, root):
             assert args[args.index('--proto') + 1] == '=https'
             assert '--location' not in args and '--insecure' not in args and '-k' not in args
             assert kwargs['timeout'] == 25
-            body = {'200': payloads[executable], 'corrupt': b'corrupt', '404': response_body.encode()}
-            Path(args[args.index('--output') + 1]).write_bytes(body[mode])
-            return SimpleNamespace(returncode=0, stdout='404' if mode == '404' else '200', stderr=transfer_stderr)
+            return simulated_response(mode, args)
 
         target = root / ('fallback-' + mode)
         with patch.object(releases.subprocess, 'run', side_effect=transfer) as curl:
             if expected is None:
-                releases.prepare_oracle_protoc(source, target)
+                with redirect_stdout(io.StringIO()) as stdout:
+                    releases.prepare_oracle_protoc(source, target)
+                assert stdout.getvalue() == (
+                    f'Prepared {coordinate} using the SHA-256 verified Maven Central fallback.\n'
+                )
                 assert (target / paths / executable).read_bytes() == payloads[executable]
                 assert (target / paths / compiler_pom).read_bytes() == payloads[compiler_pom]
                 origins = (target / paths / '_remote.repositories').read_text().splitlines()
                 assert set(origins) == {f'{filename}>central=' for filename in payloads}
                 assert {file.name for file in releases.releases(target, 'central')} == {compiler_pom}
+                with redirect_stdout(io.StringIO()) as stdout:
+                    releases.prepare_oracle_protoc(source, target)
+                assert stdout.getvalue() == f'Prepared {coordinate} with SHA-256 verified inputs.\n'
             else:
                 try:
                     releases.prepare_oracle_protoc(source, target)
                 except releases.ProtocPreparationError as error:
-                    assert str(error) == f'{coordinate}: {expected}'
+                    assert str(error) == f'{coordinate}: {expected} after Central mirror HTTP 404', mode
                     assert not list((target / paths).iterdir())
                 else:
                     raise AssertionError('Compiler fallback incorrectly passed: ' + mode)

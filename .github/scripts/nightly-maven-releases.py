@@ -155,8 +155,8 @@ class ProtocPreparationError(ValueError):
     pass
 
 
-def transfer_oracle_protoc(url, destination, origin):
-    timeout_message = f'{ORACLE_PROTOC}: {origin} transfer timed out'
+def transfer_oracle_protoc(url, destination, origin, fallback_context=''):
+    timeout_message = f'{ORACLE_PROTOC}: {origin} transfer timed out{fallback_context}'
     try:
         result = subprocess.run(
             ['curl', '--disable', '--silent', '--proto', '=https',
@@ -177,16 +177,16 @@ def download_oracle_protoc(relative, destination):
     origin = 'Central mirror'
     exit_code, status = transfer_oracle_protoc(URL + relative.as_posix(), destination, origin)
     # Only a completed 404 for the pinned Linux executable can use the upstream origin.
-    use_central = (exit_code == 0 and status == '404'
-                   and relative == ORACLE_PROTOC_PATH / ORACLE_PROTOC_EXECUTABLE)
-    if use_central:
-        origin = 'Maven Central'
+    fallback_context = ''
+    if exit_code == 0 and status == '404' and relative == ORACLE_PROTOC_PATH / ORACLE_PROTOC_EXECUTABLE:
+        origin = 'Maven Central fallback'
+        fallback_context = ' after Central mirror HTTP 404'
         upstream = 'https://repo.maven.apache.org/maven2/' + relative.as_posix()
-        exit_code, status = transfer_oracle_protoc(upstream, destination, origin)
+        exit_code, status = transfer_oracle_protoc(upstream, destination, origin, fallback_context)
     if exit_code or status != '200':
         raise ProtocPreparationError(f'{ORACLE_PROTOC}: {origin} transfer failed for {relative.name} '
-                                     f'(HTTP {status}, curl exit {exit_code})')
-    return use_central
+                                     f'(HTTP {status}, curl exit {exit_code}){fallback_context}')
+    return fallback_context
 
 
 def prepare_oracle_protoc(pom, repository):
@@ -218,12 +218,15 @@ def prepare_oracle_protoc(pom, repository):
         for name, expected in ORACLE_PROTOC_FILES.items():
             file = target / name
             source = file
+            fallback_context = ''
             if not file.exists():
                 source = staging / name
-                if download_oracle_protoc(relative / name, source):
+                fallback_context = download_oracle_protoc(relative / name, source)
+                if fallback_context:
                     used_central = True
             if fingerprint(source) != expected:
-                raise ProtocPreparationError(f'{ORACLE_PROTOC}: SHA-256 mismatch for {name}')
+                origin = f' from Maven Central fallback{fallback_context}' if fallback_context else ''
+                raise ProtocPreparationError(f'{ORACLE_PROTOC}: SHA-256 mismatch for {name}{origin}')
         for name in ORACLE_PROTOC_FILES:
             source = staging / name
             if source.exists():
@@ -237,7 +240,7 @@ def prepare_oracle_protoc(pom, repository):
     if used_central:
         print(f'Prepared {ORACLE_PROTOC} using the SHA-256 verified Maven Central fallback.')
     else:
-        print(f'Prepared {ORACLE_PROTOC} from the verified Central mirror.')
+        print(f'Prepared {ORACLE_PROTOC} with SHA-256 verified inputs.')
 
 
 if __name__ == '__main__':
