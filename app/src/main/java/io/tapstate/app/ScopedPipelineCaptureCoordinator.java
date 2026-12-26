@@ -968,9 +968,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (binding == null) {
             var resolution = SourceCaptureResolution.forPipeline(inputs.pipeline(), reference, source,
                     inputs.models().modelForBinding(reference.binding(), source)).orElseThrow().forNativeScope(inputs.pipeline(), source);
-            if (LegacySharedCapture.find(session.original.scope(), resolution,
-                    id -> stores.configuration().read(stores.scope(), id),
-                    () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers()).isPresent()) return false;
+            Runnable guard = () -> requireSession(session);
+            if (retainedReader(session.original.scope(), source.id(), resolution,
+                    () -> stores.sources().srs(stores.scope(), guard).consumers(), guard).isPresent()) return false;
         } else {
             if (previous != null || !chain.equals(binding.chainId())) {
                 if (!chain.equals(binding.baseSharedChain())) return false;
@@ -1201,6 +1201,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var consumers = source.srs.consumers();
         var sourceIdentity = source.identity == null ? null : source.identity.identity();
         Optional<SrsConsumerMembership> attached;
+        boolean provisional = session.selection.intentRevision() > 0
+                && source.prepared.replacement() && source.artifact == null && !session.changedRoutes.contains(source.id);
         if (source.legacyMember != null) {
             // A committed direct handoff has already advanced this member and its cursor.
             var member = session.changedRoutes.contains(source.id)
@@ -1212,13 +1214,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var resumed = unchanged && member.commandFence().equals(fence) && (sourceIdentity == null || member.sourceIdentity() != null)
                     ? consumers.find(key).filter(member::equals)
                     : consumers.attach(context, member.revision(), tables, fence, sourceIdentity);
-            source.consumer = SrsConsumerRun.of(session.original.scope(),
-                    resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused));
+            var relation = resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            if (provisional && session.selection.prepared()) connectorExecutions.joinedReplacement(session.original.scope(),
+                    session.selection.intentRevision(), source.prepared.captureId(), member, relation);
+            source.consumer = SrsConsumerRun.of(session.original.scope(), relation);
             return;
         }
         // Only a first attachment is provisional. Committed route changes and resumed readers own their positions.
-        boolean provisional = session.selection.intentRevision() > 0 && source.prepared.replacement() && source.artifact == null
-                && !session.changedRoutes.contains(source.id);
         source.admittedStartup = !provisional && (retained || newHistory) && source.owner != null && !source.positionEditsRestricted
                 && stores.sources().supportsAdmittedCaptureStartup();
         if (newHistory && !source.admittedStartup && !provisional) {

@@ -136,7 +136,8 @@ final class PipelineRecoveryInspector {
                     throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
                 // A previous binding proves ownership, but only the requested origin can reopen an override.
                 boolean compatible = ref.nodeConfig().isEmpty() || equivalent
-                        || attached && origin != null && normalized == ref;
+                        || attached && origin != null && normalized == ref
+                                && LegacySharedCapture.provesBase(bound, PipelineSourceConfig.authoredChain(ref, source));
                 for (var proof : new RequiredNoteOrigin[]{prior, origin}) {
                     if (proof == null) continue;
                     if (!ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, ref.nodeConfig())

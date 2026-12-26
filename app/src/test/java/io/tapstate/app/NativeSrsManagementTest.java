@@ -213,18 +213,43 @@ class NativeSrsManagementTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"stopped", "running", "paused", "pending", "unknown",
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"stopped", "nest", "join", "nest-running", "join-paused",
+            "versioned", "versioned-default", "foreign-base", "unpublished", "running", "paused", "pending", "unknown",
             "foreign", "wrong-table", "stale", "rekey", "enable", "missing-control", "missing-setting"})
-    void onlyTheOriginalStoppedAggregateCanRetireItsHistoricalReplica(String scenario) {
+    void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario) {
         var f = new Fixture();
         f.schema(List.of("_id"));
-        var ref = new SourceRef.Spec(SOURCE, true, Map.of("preImage", true), "history");
-        var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
-                new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
-        var pipeline = new PipelineResource("published", null, List.of(ref), List.of(aggregate), null, null, null, null);
+        var ref = new SourceRef.Spec(SOURCE, true,
+                scenario.equals("versioned-default") ? Map.of() : Map.of("preImage", true), "history");
+        TransformBody body = switch (scenario) {
+            case "join", "join-paused" -> new TransformBody.Join(io.tapstate.core.model.JoinEngine.BUILTIN, "SELECT * FROM orders");
+            case "nest", "nest-running" -> new TransformBody.Nest(null, null, null, null,
+                    new io.tapstate.core.model.NestRoot("orders", List.of("_id"), null, null, List.of()));
+            default -> new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of());
+        };
+        var input = FromRef.literal("history.orders");
+        var step = Step.inline("counts", body instanceof TransformBody.Aggregate ? FromClause.list(input)
+                : FromClause.aliases(Map.of("orders", input)), body, null);
+        var pipeline = new PipelineResource("published", null, List.of(ref), List.of(step), null, null, null, null);
         when(f.artifacts.list()).thenReturn(List.of(f.source, pipeline));
-        var chain = PipelineSourceConfig.authoredChain(ref, f.source);
+        String base = PipelineSourceConfig.authoredChain(ref, f.source);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        when(f.port.scope(pipeline.id())).thenReturn(scope);
+        String hash = "a".repeat(64);
+        boolean versioned = Set.of("versioned-default", "versioned", "foreign-base", "unpublished").contains(scenario);
+        var chain = versioned ? SourceCaptureIdentity.versionedSharedChain(base, hash,
+                PipelineConnectorExecutions.discriminator(scope, 1)) : base;
         var capture = SourceCaptureIdentity.sharedCapture(chain);
+        if (versioned) {
+            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
+            var held = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, f.source.connector(),
+                    "1", hash, token, capture, chain, scenario.equals("foreign-base") ? "other" : base);
+            var bindings = scenario.equals("unpublished")
+                    ? new ConnectorRunBindings(scope, 0, List.of(), new ConnectorRunBindings.Handoff(
+                            1, ConnectorRunBindings.Phase.PREPARED, List.of(held), List.of()))
+                    : new ConnectorRunBindings(scope, 1, List.of(held), null);
+            when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(bindings));
+        }
         var preparation = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
                 chain, capture, SourceCaptureIdentity.physical(f.source.connector(),
                         scenario.equals("foreign") ? Map.of("database", "other") : PipelineSourceConfig.settings(ref, f.source)),
@@ -249,8 +274,8 @@ class NativeSrsManagementTest {
         when(f.port.desired()).thenReturn(desired);
         var checkpoint = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
         when(checkpoint.stateJson()).thenReturn(switch (scenario) {
-            case "paused" -> "PAUSED";
-            case "running" -> "RUNNING";
+            case "paused", "join-paused" -> "PAUSED";
+            case "running", "nest-running" -> "RUNNING";
             default -> "STOPPED";
         });
         if (!scenario.equals("unknown")) when(state.read(pipeline.id())).thenReturn(Optional.of(checkpoint));
@@ -261,12 +286,12 @@ class NativeSrsManagementTest {
         java.util.function.Supplier<Optional<SrsManagementViews.Replica>> edit = () -> f.management.update(SOURCE, capture,
                 scenario.equals("wrong-table") ? "other" : TABLE, scenario.equals("enable"),
                 scenario.equals("rekey") ? DISCOVERED_KEY : null, scenario.equals("stale") ? 1L : 2L, null);
-        if (scenario.equals("stopped")) {
+        if (Set.of("stopped", "nest", "join", "versioned", "versioned-default").contains(scenario)) {
             assertThat(edit.get()).hasValueSatisfying(view -> assertThat(view.state()).isEqualTo(DISABLED));
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (Set.of("running", "paused", "pending", "unknown", "stale").contains(scenario))
+        if (Set.of("running", "paused", "nest-running", "join-paused", "pending", "unknown", "stale").contains(scenario))
             assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(scenario.equals("stale")
                             ? IoError.WORKLOAD_CLAIM_FENCED : IoError.SRS_REPLICA_IN_USE));

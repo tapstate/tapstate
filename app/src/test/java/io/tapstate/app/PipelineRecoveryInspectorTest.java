@@ -360,6 +360,16 @@ class PipelineRecoveryInspectorTest {
         assertThatThrownBy(() -> inspector.inspect(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_ORIGIN_MISMATCH));
         hashes.put("mysql", originalHash);
+        var other = io.tapstate.core.model.canonical.SourceCaptureIdentity.pipelineShared(
+                "mysql", effective, "former", ref.nodeConfig());
+        var otherToken = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(previous, other), 1);
+        var foreign = new ConnectorRunBindings.Binding("src", PipelineNode.Purpose.CAPTURE, "mysql", "1.0",
+                hashes.get("mysql"), otherToken, io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(other), other);
+        when(notes.origin(otherToken)).thenReturn(inherited);
+        when(intents.connectorBindings().previousForRecovery(SCOPE))
+                .thenReturn(Optional.of(new ConnectorRunBindings(previous, 1, List.of(foreign), null)));
+        assertThatThrownBy(() -> inspector.inspect(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         when(intents.connectorBindings().previousForRecovery(SCOPE)).thenReturn(Optional.empty());
         when(configuration.capturePreparations().inspectSharedOrigin(any(), eq("src"), eq(CanonicalHash.of(source)),
                 eq("flow"), eq(CanonicalHash.of(pipeline))))

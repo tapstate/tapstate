@@ -9,6 +9,7 @@ import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.spi.store.RequiredNoteStore;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CapturePreparation;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.SourceBindingIdentity;
 import io.tapstate.spi.store.SrsConsumerKey;
@@ -34,6 +35,13 @@ final class LegacySharedCapture {
 
     static boolean matchesBase(String chain, String base, String hash) {
         return base != null && (chain.equals(base) || chain.equals(SourceCaptureIdentity.versionedSharedChain(base, hash, null)));
+    }
+
+    static boolean provesBase(ConnectorRunBindings.Binding binding, String base) {
+        return binding != null && binding.chainId() != null && base != null
+                && SourceCaptureIdentity.sharedCapture(binding.chainId()).equals(binding.captureId())
+                && (binding.baseSharedChain() == null ? matchesBase(binding.chainId(), base, binding.sha256())
+                        : base.equals(binding.baseSharedChain()));
     }
 
     static List<SrsConsumerMembership> active(PipelineIntentScope scope, SrsConsumerStore consumers) {

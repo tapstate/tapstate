@@ -354,8 +354,10 @@ final class PipelineConnectorExecutions {
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
-            if (state.handoff() != null && state.handoff().phase() == Phase.PREPARED
-                    && find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE) != null) return;
+            if (state.handoff() != null && state.handoff().phase() == Phase.PREPARED) {
+                var candidate = find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE);
+                if (candidate != null && candidate.chainId() != null) return;
+            }
             if (readers.size() == 1 && state.find(node, PipelineNode.Purpose.CAPTURE).isEmpty())
                 replacementVersion(scope, readers.getFirst(), guard).ifPresent(versions::add);
         });

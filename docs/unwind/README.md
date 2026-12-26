@@ -230,19 +230,22 @@ fail policy and arrange target cleanup or a new destination before proceeding.
    Keep their definitions, Source settings and reader state until you
    have recorded the capture IDs and disabled the replicas. Pausing a
    reader does not release its replica.
-2. Disable all enabled table replicas on the affected Sources. Aggregate
-   enables its input replica automatically. Stopping or clearing a reader
+2. Disable all enabled table replicas on the affected Sources. Aggregate,
+   Join and Nest can enable their input replicas automatically. Stopping or clearing a reader
    leaves the replica enabled. If disabling sharing returns `TS0220008`,
    check the tables in the error. Read each replica with
    `GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`, then
    send a `PUT` to that URL with `enabled` set to `false` and
    `expectedKeyVersion` set to the returned `keyVersion`. Omit `rowKey`.
 
-   For a retained Aggregate with its own capture, use its original capture
-   ID, not the Source default. After a state clear the replica may no longer
-   appear in GET. The same disable request can still succeed with the saved
-   ID and version if the original Aggregate definition, Source, chain and
-   table still match the stored replica. Missing proof or a stale version
+   Use the original capture ID for each retained Pipeline replica. An
+   earlier connector upgrade can leave both the old and the versioned
+   replica enabled. Disable the versioned replica while the original
+   published connector binding is still available, then retire the old
+   replica. After a state clear the replica may no longer appear in GET.
+   The same disable request can still succeed with the saved ID and version
+   if the original input definition, Source, chain and table still match the
+   stored replica. Missing proof or a stale version
    blocks the operation. Do not guess an ID or edit stored metadata.
    Retire every affected replica before changing definitions.
 3. Disable sharing on every Source owning the old log and verify that the

@@ -1201,6 +1201,12 @@ class PipelineConnectorExecutionsTest {
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(2, List.of(sink), null)));
         assertThat(f.executions.replacementVersions(state(2, List.of(sink), null), ACTIVE)).isEmpty();
         f.publishedReplacement(node.id(), recovery);
+        var direct = privateBinding(node, NEW_HASH);
+        var pending = new Handoff(3, Phase.PREPARED, List.of(direct, sink), List.of());
+        var published = new Handoff(3, Phase.PUBLISHED, List.of(direct, sink), List.of(sink));
+        assertThat(f.executions.replacementVersions(state(2, List.of(sink), pending), ACTIVE))
+                .extracting(version -> version.chainId()).containsExactly(recovery.chainId());
+        assertThat(f.executions.replacementVersions(state(3, List.of(direct, sink), published), ACTIVE)).isEmpty();
         var stopped = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
                 Map.of("input", recovery.chainId()), ACTIVE);
         assertThat(stopped.source("input").contentHash()).isEqualTo(OLD_HASH);

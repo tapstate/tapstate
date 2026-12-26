@@ -318,7 +318,7 @@ final class NativeSrsManagement implements SrsManagementViews {
         return replica(source, capture, table, browser);
     }
 
-    /** A cleared reader loses its published binding. Require the original Aggregate definition
+    /** A cleared reader loses its published binding. Require the original shared input
      * and the same CONFIG and CACHE identities before retiring its existing replica. */
     private Optional<Replica> disableHistoricalReplica(SourceResource source, SrsReplicaSettingsStore.Identity id,
             SrsReplicaSettingsStore.Settings previous, long expectedVersion, long revision) {
@@ -337,12 +337,22 @@ final class NativeSrsManagement implements SrsManagementViews {
             if (!(resource instanceof PipelineResource pipeline)
                     || pipeline.sources().stream().noneMatch(node -> node.id().equals(source.id()))) continue;
             for (var input : SharedReplicaInputs.resolve(pipeline, resources)) {
-                if (!"aggregate".equals(input.operator()) || input.table() != null && !id.table().equals(input.table())) continue;
+                if (input.table() != null && !id.table().equals(input.table())) continue;
                 var node = pipeline.sourceReference(input.node());
-                if (source.id().equals(node.id()) && !node.nodeConfig().isEmpty()
-                        && preparation.canonicalChainId().equals(PipelineSourceConfig.authoredChain(node, source))
-                        && preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(
-                                source.connector(), PipelineSourceConfig.settings(node, source)))) readers.add(pipeline.id());
+                if (!source.id().equals(node.id())
+                        || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(
+                                source.connector(), PipelineSourceConfig.settings(node, source)))) continue;
+                String base = PipelineSourceConfig.authoredChain(node, source);
+                if (base.equals(preparation.canonicalChainId())) {
+                    if (node.nodeConfig().isEmpty()) continue;
+                } else {
+                    var binding = configuration.intents().connectorBindings().loadCurrent(pipeline.id())
+                            .filter(current -> current.scope().equals(port.scope(pipeline.id())))
+                            .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
+                    if (!LegacySharedCapture.provesBase(binding, base)
+                            || !matchesPublishedBinding(preparation, base, source.connector(), binding)) continue;
+                }
+                readers.add(pipeline.id());
             }
         }
         if (readers.isEmpty()) return Optional.empty();
