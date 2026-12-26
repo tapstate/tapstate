@@ -76,11 +76,18 @@ final class LegacySharedCapture {
             Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers,
             Supplier<RequiredNoteStore> required, java.util.function.BooleanSupplier recovery,
             Supplier<Optional<SourceBindingIdentity>> identity) {
+        return retained(scope, canonical, read, consumers, required, recovery, identity,
+                published(scope, canonical.sourceId(), consumers.get()));
+    }
+
+    static Optional<Retained> retained(PipelineIntentScope scope, SourceCaptureResolution canonical,
+            Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers,
+            Supplier<RequiredNoteStore> required, java.util.function.BooleanSupplier recovery,
+            Supplier<Optional<SourceBindingIdentity>> identity, Optional<SrsConsumerMembership> current) {
         var legacy = find(scope, canonical, read, consumers);
         if (legacy.isPresent()) return legacy;
         if (recovery.getAsBoolean()) return recovered(scope, canonical, read, consumers, required.get());
         // A handoff discriminator cannot be reconstructed from a later intent. Follow the actual reader.
-        var current = published(scope, canonical.sourceId(), consumers.get());
         if (current.isEmpty()) return Optional.empty();
         var member = current.orElseThrow();
         var chain = member.context().key().miningChainId();

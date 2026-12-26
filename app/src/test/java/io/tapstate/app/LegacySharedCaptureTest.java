@@ -67,6 +67,13 @@ class LegacySharedCaptureTest {
                 id -> previous.captureId().equals(id) ? Optional.of(previous) : Optional.empty();
         assertThat(LegacySharedCapture.find(ORIGINAL, current, read, () -> consumers))
                 .contains(new LegacySharedCapture.Retained(previous, member));
+        var normalized = new SrsConsumerKey(current.chainId().value(), "flow", "input");
+        var other = new SrsConsumerMembership(new SrsConsumerContext(normalized, ORIGINAL.stateGeneration()),
+                1, false, Set.of("orders"), member.commandFence());
+        when(consumers.forPipeline(ORIGINAL)).thenReturn(List.of(member, other));
+        assertThatThrownBy(() -> LegacySharedCapture.retained(ORIGINAL, current, read, () -> consumers,
+                () -> null, () -> false, Optional::empty)).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.PIPELINE_STATE_REBUILD_REQUIRED));
         var next = new PipelineIntentScope("cluster", 1, "cache", "flow", ORIGINAL.stateGeneration() + 1);
         assertThat(LegacySharedCapture.find(next, current, read, () -> consumers)).isEmpty();
         when(consumers.findMembership(key)).thenReturn(Optional.of(

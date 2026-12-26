@@ -289,8 +289,9 @@ class SharedSrsObservationRoutingTest {
         when(local.resolve("mongo")).thenReturn(upgrade ? new io.tapstate.adapters.pdk.ConnectorRef(
                 List.of(), "unused", "2.0", null, null, "b".repeat(64), false) : artifact);
         when(local.resolve("mongo", artifact.contentHash())).thenReturn(artifact);
-        var cursor = new ConsumerOffset(key.consumerId(), Map.of("orders", 9L), null, List.of(),
-                null, 0, Map.of(), ConsumerProgressKind.SRS);
+        var position = new ChainPosition(new SourceOrder(1, 9), "confirmed");
+        var cursor = new ConsumerOffset(key.consumerId(), Map.of("orders", 9L), position, List.of(),
+                null, 0, Map.of("orders", position), ConsumerProgressKind.SRS);
         var progress = new SrsConsumerProgress(member.context(), 1, 1, cursor, null, null, Map.of("orders", 9L));
         var state = new SrsChainState(chain, old.captureId(), null, 1, Set.of("orders"), Set.of("orders"), 0, null, null, 1, 1);
         when(consumers.planningProgress(scope, chain, Set.of("input")))
@@ -315,6 +316,26 @@ class SharedSrsObservationRoutingTest {
             assertThat(finding.behavior()).isEqualTo(io.tapstate.control.core.StartFinding.Behavior.BLOCK);
             assertThat(finding.params()).containsEntry("first", 10L);
         });
+        if (authored && !versioned) {
+            var canonical = selection.chainId().value();
+            var other = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, canonical,
+                    SourceCaptureIdentity.sharedCapture(canonical), old.sourceIdentityHash(), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, other.captureId())).thenReturn(Optional.of(other));
+            var second = legacyMember(other);
+            when(consumers.findMembership(second.context().key())).thenReturn(Optional.of(second));
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member, second));
+            var ack = new ChainPosition(new SourceOrder(1, 3), "normalized");
+            var offset = new ConsumerOffset(key.consumerId(), Map.of("orders", 3L), ack, List.of(),
+                    null, 0, Map.of("orders", ack), ConsumerProgressKind.SRS);
+            var alternate = new SrsConsumerProgress(second.context(), 1, 1, offset, null, null, Map.of("orders", 3L));
+            var root = new SrsChainState(canonical, other.captureId(), null, 1, Set.of("orders"), Set.of("orders"), 0, null, null, 1, 1);
+            when(consumers.planningProgress(scope, canonical, Set.of("input")))
+                    .thenReturn(Optional.of(new SrsConsumerStore.PlanningProgress(root, List.of(alternate))));
+            assertThat(assessment.evaluate(clock, clock.instant().plusSeconds(3), false)).singleElement().satisfies(finding ->
+                    assertThat(finding.params()).containsEntry("reasonCode", "TS0480016").doesNotContainKey("first"));
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+            when(consumers.findMembership(second.context().key())).thenReturn(Optional.empty());
+        }
         var pending = log.cdcCapabilityRanges(ring, 10, 10);
         when(log.cdcCapabilityRanges(ring, 10, 10)).thenAnswer(call -> {
             when(consumers.findMembership(key)).thenReturn(Optional.empty());

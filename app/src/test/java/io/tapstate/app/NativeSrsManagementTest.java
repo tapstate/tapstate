@@ -381,6 +381,32 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
     }
 
+    @Test
+    void aReplacementRetainedUnderAnotherKeyCannotBlockTheCurrentReplica() {
+        var f = new Fixture();
+        var ref = new SourceRef.Spec(SOURCE, true, Map.of(), "history");
+        var step = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
+                new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
+        var pipeline = new PipelineResource("published", null, List.of(ref), List.of(step), null, null, null, null);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        when(f.port.scope(pipeline.id())).thenReturn(scope);
+        when(f.artifacts.list()).thenReturn(List.of(f.source, pipeline));
+        var base = PipelineSourceConfig.chain(ref, f.source);
+        var id = SourceCaptureIdentity.sharedCapture(base);
+        var current = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
+                base, id, SourceCaptureIdentity.physical(f.source.connector(), f.source.config()), java.util.UUID.randomUUID().toString());
+        when(f.preparations.readForSource(CACHE.businessScope(), SOURCE, id)).thenReturn(Optional.of(current));
+        when(f.preparations.read(CACHE.businessScope(), id)).thenReturn(Optional.of(current));
+        var key = new SrsConsumerKey("srs-recovery-" + "a".repeat(64), pipeline.id(), ref.binding());
+        var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                pipeline.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var member = new SrsConsumerMembership(new SrsConsumerContext(key, 2), 1, false, Set.of(TABLE), fence);
+        when(f.consumers.forPipeline(scope)).thenReturn(List.of(member));
+        when(f.consumers.findMembership(key)).thenReturn(Optional.of(member));
+        assertThat(f.management.replica(SOURCE, id, TABLE, null)).isPresent();
+        assertThat(f.management.dependents(SOURCE, id, TABLE)).isEmpty();
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"authored,true", "versioned,true", "handoff,true", "legacy,true", "legacy,false", "unkeyed,true", "unkeyed,false", "published,true", "published,false",
             "published-unkeyed,true", "published-unkeyed,false"})
@@ -451,6 +477,48 @@ class NativeSrsManagementTest {
         assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isPresent();
         assertThat(f.management.dependents(SOURCE, capture, TABLE)).containsExactly(pipeline.id());
         assertThat(f.management.dependents(SOURCE, shared, TABLE)).isEmpty();
+        if (legacy || coordinate.startsWith("published") || coordinate.equals("authored")) {
+            f.schema(List.of("_id"));
+            var settings = NativeSrsManagement.identity(source, capture, TABLE);
+            when(f.settings.get(settings)).thenReturn(Optional.of(new SrsReplicaSettingsStore.Settings(settings, true, DISCOVERED_KEY, 2)));
+            when(control.id()).thenReturn(replica);
+            when(control.keyVersion()).thenReturn(2L);
+            var root = mock(SrsChainState.class);
+            when(root.captureId()).thenReturn(capture);
+            when(root.miningChainId()).thenReturn(old.chainId());
+            var topology = new SrsConsumerTopology(CACHE.businessScope(), old.chainId(), 1, List.of(attached));
+            when(f.consumers.attachedWithChain(old.chainId(), f.chains)).thenReturn(new SrsConsumerStore.AttachedChain(topology, root));
+            var state = mock(StateStore.class);
+            when(f.port.state()).thenReturn(state);
+            when(f.port.desired()).thenReturn(mock(DesiredStore.class));
+            var stopped = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
+            when(stopped.stateJson()).thenReturn("STOPPED");
+            when(state.read(pipeline.id())).thenReturn(Optional.of(stopped));
+            var disabled = new SrsReplicaSettingsStore.Settings(settings, false, DISCOVERED_KEY, 2);
+            when(f.settings.compareAndSave(settings, CONFIG_REVISION, false, DISCOVERED_KEY)).thenReturn(Optional.of(disabled));
+            if (coordinate.equals("authored")) {
+                var peer = new PipelineResource("peer", null, List.of(ref), List.of(step), null, null, null, null);
+                when(f.artifacts.list()).thenReturn(List.of(source, pipeline, peer));
+                var other = new PipelineIntentScope("cluster", 1, "cache", peer.id(), 1);
+                when(f.port.scope(peer.id())).thenReturn(other);
+                var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(other, base), 1);
+                var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
+                        "1.0", "a".repeat(64), token, shared, base, base);
+                when(f.bindings.loadCurrent(peer.id())).thenReturn(Optional.of(new ConnectorRunBindings(other, 1, List.of(binding), null)));
+                var running = mock(io.tapstate.core.lifecycle.CheckpointDoc.class);
+                when(running.stateJson()).thenReturn("RUNNING");
+                when(state.read(peer.id())).thenReturn(Optional.of(running));
+                var peerFence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                        peer.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
+                var peerKey = new SrsConsumerKey(base, peer.id(), ref.binding());
+                var peerMember = new SrsConsumerMembership(new SrsConsumerContext(peerKey, 1), 1, false, Set.of(TABLE), peerFence);
+                when(f.consumers.forPipeline(other)).thenReturn(List.of(peerMember));
+                when(f.consumers.findMembership(peerKey)).thenReturn(Optional.of(peerMember));
+                assertThat(f.management.update(SOURCE, capture, TABLE, false, null, 2L, null)).isPresent();
+                when(f.artifacts.list()).thenReturn(List.of(source, pipeline));
+            }
+            if (legacy) assertThat(f.management.update(SOURCE, capture, TABLE, false, null, 2L, null)).isPresent();
+        }
         if (coordinate.startsWith("published")) {
             var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
             var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
@@ -460,7 +528,9 @@ class NativeSrsManagementTest {
             assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isPresent();
             assertThat(f.management.dependents(SOURCE, capture, TABLE)).containsExactly(pipeline.id());
             assertThat(f.management.dependents(SOURCE, shared, TABLE)).isEmpty();
+            assertThat(f.management.update(SOURCE, capture, TABLE, false, null, 2L, null)).isPresent();
             when(f.consumers.findMembership(key)).thenReturn(Optional.empty());
+            assertThat(f.management.update(SOURCE, capture, TABLE, false, null, 2L, null)).isEmpty();
             assertThat(f.management.replica(SOURCE, capture, TABLE, null)).isEmpty();
             when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.empty());
         }

@@ -202,11 +202,13 @@ final class NativeSrsManagement implements SrsManagementViews {
                     java.util.function.Function<String, Optional<CapturePreparation>> read =
                             id -> configuration.capturePreparations().read(scope(), id);
                     var original = port.scope(pipeline.id());
+                    var member = LegacySharedCapture.published(original, selected.sourceId(), consumers.get());
+                    if (onAnotherLog(member, preparation)) continue;
                     var held = LegacySharedCapture.retained(original, selected, read, consumers, configuration::requiredNotes,
                             () -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
                                     .filter(summary -> summary.targetScope().equals(original)).isPresent(),
                             () -> configuration.retainedCaptureSourceBinding(source.id())
-                                    .map(io.tapstate.spi.store.SourceBindingSnapshot::identity));
+                                    .map(SourceBindingSnapshot::identity), member);
                     if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
                 } else if (preparation.canonicalChainId().equals(selected.config().directCoordinate())) {
                     if (!retained.scope().equals(port.scope(pipeline.id()))
@@ -222,6 +224,10 @@ final class NativeSrsManagement implements SrsManagementViews {
             }
         }
         return proved ? new Binding(preparation, override, Set.copyOf(dependents)) : null;
+    }
+
+    private static boolean onAnotherLog(Optional<SrsConsumerMembership> member, CapturePreparation preparation) {
+        return member.isPresent() && !member.get().context().key().miningChainId().equals(preparation.chainId());
     }
 
     private static boolean matchesPublishedBinding(CapturePreparation preparation, String baseChain, String connector,
@@ -342,16 +348,26 @@ final class NativeSrsManagement implements SrsManagementViews {
                 if (!source.id().equals(node.id())
                         || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(
                                 source.connector(), PipelineSourceConfig.settings(node, source)))) continue;
+                var original = port.scope(pipeline.id());
+                var binding = configuration.intents().connectorBindings().loadCurrent(pipeline.id())
+                        .filter(current -> current.scope().equals(original))
+                        .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
+                Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
+                var member = LegacySharedCapture.published(original, node.binding(), consumers.get());
+                if (onAnotherLog(member, preparation) && (binding == null
+                        || member.orElseThrow().context().key().miningChainId().equals(binding.chainId()))) continue;
                 String base = PipelineSourceConfig.authoredChain(node, source);
                 if (base.equals(preparation.canonicalChainId())) {
                     if (node.nodeConfig().isEmpty()) continue;
-                } else {
-                    var binding = configuration.intents().connectorBindings().loadCurrent(pipeline.id())
-                            .filter(current -> current.scope().equals(port.scope(pipeline.id())))
-                            .flatMap(current -> current.find(node.binding(), PipelineNode.Purpose.CAPTURE)).orElse(null);
-                    if (!LegacySharedCapture.provesBase(binding, base)
-                            || !matchesPublishedBinding(preparation, base, source.connector(), binding)) continue;
-                }
+                } else if (preparation.canonicalChainId().equals(PipelineSourceConfig.directCoordinate(node, source))) {
+                    var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(id.table()))
+                            .orElseThrow().forNativeScope(pipeline, source);
+                    if (LegacySharedCapture.find(original, selected, preparation, consumers)
+                            .filter(value -> value.member().tables().contains(id.table())).isEmpty()
+                            || !matchesPublishedBinding(preparation, preparation.canonicalChainId(), source.connector(), binding))
+                        continue;
+                } else if (!LegacySharedCapture.provesBase(binding, base)
+                        || !matchesPublishedBinding(preparation, base, source.connector(), binding)) continue;
                 readers.add(pipeline.id());
             }
         }
