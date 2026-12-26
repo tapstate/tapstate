@@ -221,7 +221,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
         value.put("transforms", projected ? List.of(Map.of("id", "customer-only", "type", "map", "enabled", true,
                 "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(Map.of("id", "customer-rule",
                         "outputField", "customer", "ruleType", "compute", "value",
-                        "=has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")))))) : List.of());
+                        "=has(after.customer) && after.customer != null ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")))))) : List.of());
         value.put("destinationSourceId", "destination");
         value.put("destinationTable", "order_documents");
         value.put("destinationWriteMode", "upsert");

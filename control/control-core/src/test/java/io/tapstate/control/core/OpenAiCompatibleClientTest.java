@@ -48,7 +48,7 @@ class OpenAiCompatibleClientTest {
                     Map.of("proposalEnabled", true), ignored -> { });
             var messages = (List<Map<String, Object>>) captured.get().get("messages");
             assertThat((String) messages.getFirst().get("content"))
-                    .contains("has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)");
+                    .contains("has(after.customer) && after.customer != null ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)");
         } finally { server.stop(0); }
     }
 

@@ -32,7 +32,8 @@ class BuilderConversationIT {
             var author = fixture.control();
             var device = new ControlPlane(fixture.server().baseUrl());
             device.login("e2e", "e2e-password");
-            var create = Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID());
+            verifyCreateReplayAfterReplacement(author, device);
+            var create = creation(draftTag(author));
             var first = post(author, COLLECTION, create, 201);
             String path = COLLECTION + "/" + first.get("id");
             assertThat(post(device, COLLECTION, create, 201).get("id")).isEqualTo(first.get("id"));
@@ -40,7 +41,7 @@ class BuilderConversationIT {
             measurements.verifyRead(device.sourceRequest("GET", COLLECTION, null, null, 200),
                     "pipeline_bindings", "conversations");
             var sibling = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
-                    "title", "Second conversation"), 201);
+                    "draftETag", first.get("draftETag"), "title", "Second conversation"), 201);
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
             int beforeInvalid = fixture.provider().calls();
             for (String mixed : List.of("refresh_token=private-sample", "client_secret: private-sample",
@@ -166,7 +167,7 @@ class BuilderConversationIT {
             verifyContestedDeletionAndPageBudget(fixture, device);
             verifyRefinementBeforeApplicationAndAmbiguity(fixture, device, reader);
             var inputs = fixture.addUndiscoveredInputTables();
-            var budget = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+            var budget = post(author, COLLECTION, creation(draftTag(author)), 201);
             String budgetPath = COLLECTION + "/" + budget.get("id");
             var beforeBudget = get(device, budgetPath);
             var oversized = submit(beforeBudget, "Add these inputs.");
@@ -204,6 +205,25 @@ class BuilderConversationIT {
         }
     }
 
+    private static void verifyCreateReplayAfterReplacement(ControlPlane author, ControlPlane device) {
+        String id = "builder_recreated";
+        String root = "/api/pipelines/" + id;
+        String collection = root + "/ai/conversations";
+        var draft = BuilderIntegrationFixture.blankDraft(id, "replaced_output");
+        author.createPipelineDraft(id, draft);
+        var request = Map.of("createKey", System.currentTimeMillis() + ":" + key(),
+                "draftETag", "\"1\"", "title", "Original only");
+        var created = post(author, collection, request, 201);
+        String tag = (String) created.get("draftETag");
+        author.sourceRequest("PUT", root + "/draft", draft, tag, 200);
+        var replayed = post(device, collection, request, 201);
+        assertThat(replayed).containsEntry("id", created.get("id")).containsEntry("draftRevision", 2L);
+        author.sourceRequest("DELETE", root + "/draft", null, (String) replayed.get("draftETag"), 204);
+        author.createPipelineDraft(id, draft);
+        assertThat(device.sourceRequest("POST", collection, request, null, 412).body()).contains("TS0210045");
+        assertThat((List<?>) get(device, collection).get("items")).isEmpty();
+    }
+
     private static void verifyRefinementBeforeApplicationAndAmbiguity(BuilderIntegrationFixture fixture,
             ControlPlane device, EventReader reader) throws Exception {
         var author = fixture.control();
@@ -212,7 +232,7 @@ class BuilderConversationIT {
         String root = "/api/pipelines/" + pipeline;
         String collection = root + "/ai/conversations";
         var original = author.createPipelineDraft(pipeline, BuilderIntegrationFixture.blankDraft(pipeline, "unsaved_output"));
-        var head = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var head = post(author, collection, creation("\"1\""), 201);
         String path = collection + "/" + head.get("id");
         provider.reset();
         var first = post(author, path + "/turns", submit(head, "Build an order with customer and line items."), 202);
@@ -241,7 +261,7 @@ class BuilderConversationIT {
         assertThat(stored.get("parts").toString()).contains("needs-input",
                 io.tapstate.control.core.ControlError.AI_INVALID_PROPOSAL.code()).doesNotContain("data-proposal");
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
-        var deletion = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var deletion = post(author, collection, creation("\"1\""), 201);
         String removal = collection + "/" + deletion.get("id");
         provider.deleteFieldNext();
         var drop = post(author, removal + "/turns", submit(deletion, "Remove the refresh_token field."), 202);
@@ -262,7 +282,7 @@ class BuilderConversationIT {
         assertThat(provider.requests().getLast()).contains("workingWizard", "alternate", "orders_src");
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
         provider.reset();
-        var blank = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var blank = post(author, collection, creation("\"1\""), 201);
         String other = collection + "/" + blank.get("id");
         var asked = post(author, other + "/turns", submit(blank, "Build an order with customer and line items."), 202);
         var events = reader.read(device, attempt(other, asked));
@@ -353,7 +373,7 @@ class BuilderConversationIT {
         assertThat(provider.requests().getLast()).contains("effectiveRequirements", "Use the selected customer table.",
                 "\\\"references\\\":", "orders_src", "customers").doesNotContain("alternate", "\\\"workingWizard\\\":");
 
-        var eventHead = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var eventHead = post(author, collection, creation("\"1\""), 201);
         String eventPath = collection + "/" + eventHead.get("id");
         provider.appendEventsNext();
         var append = submit(eventHead, "Append each event to the destination as it arrives.");
@@ -370,7 +390,7 @@ class BuilderConversationIT {
         review(device, eventPath, get(device, eventPath), BuilderFixtureWizard.candidate(original, view));
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
 
-        var joinHead = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var joinHead = post(author, collection, creation("\"1\""), 201);
         String joinPath = collection + "/" + joinHead.get("id");
         var initial = submit(joinHead, "Build an order with customer and line items.");
         initial.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders"),
@@ -391,7 +411,7 @@ class BuilderConversationIT {
         assertThat(provider.calls()).isEqualTo(beforeRepair + 2);
 
         // Invalid model output must not resolve either of the remaining customer alternatives.
-        var retryHead = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var retryHead = post(author, collection, creation("\"1\""), 201);
         String retryPath = collection + "/" + retryHead.get("id");
         var query = post(author, retryPath + "/turns",
                 submit(retryHead, "Build an order with customer and line items."), 202);
@@ -411,7 +431,7 @@ class BuilderConversationIT {
         assertThat(reader.read(author, attempt(retryPath, resolved))).contains("data-proposal");
 
         fixture.addOtherInputs();
-        var fresh = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var fresh = post(author, collection, creation("\"1\""), 201);
         String many = collection + "/" + fresh.get("id");
         int prior = provider.calls();
         for (String text : List.of("One shipment per customer.", "Which table should I select?")) {
@@ -463,13 +483,14 @@ class BuilderConversationIT {
         var author = fixture.control();
         var provider = fixture.provider();
         int before = provider.calls();
+        var current = draftTag(author);
         for (int index = 0; index < 21; index++) {
-            post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+            post(author, COLLECTION, creation(current), 201);
         }
         var page = device.sourceRequest("GET", COLLECTION + "?limit=20", null, null, 200);
         assertThat((List<?>)object(JsonReader.parse(page.body())).get("items")).hasSize(20);
         fixture.server().builderMeasurements().verifyRead(page, "pipeline_bindings", "conversations");
-        var head = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var head = post(author, COLLECTION, creation(current), 201);
         String path = COLLECTION + "/" + head.get("id");
         provider.holdNext();
         try {
@@ -495,7 +516,7 @@ class BuilderConversationIT {
     private static void verifyRejectionRace(BuilderIntegrationFixture fixture, ControlPlane device, HttpClient http)
             throws Exception {
         var author = fixture.control();
-        var first = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var first = post(author, COLLECTION, creation(draftTag(author)), 201);
         String path = COLLECTION + "/" + first.get("id");
         fixture.provider().reset();
         var accepted = post(author, path + "/turns", submit(first, "Restore the full customer."), 202);
@@ -534,7 +555,7 @@ class BuilderConversationIT {
     private static void verifyWindowAndReplay(BuilderIntegrationFixture fixture, ControlPlane device) throws Exception {
         var author = fixture.control();
         var provider = fixture.provider();
-        var head = post(author, COLLECTION, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        var head = post(author, COLLECTION, creation(draftTag(author)), 201);
         String path = COLLECTION + "/" + head.get("id");
         int baseline = provider.calls();
         var first = answer(fixture, path, "Always retain the item quantity.");
@@ -673,6 +694,12 @@ class BuilderConversationIT {
     }
 
     private static String tag(Map<String,Object> head) { return "\"" + head.get("version") + "\""; }
+    private static String draftTag(ControlPlane api) {
+        return api.sourceRequest("GET", ROOT + "/draft", null, null, 200).headers().firstValue("ETag").orElseThrow();
+    }
+    private static Map<String, String> creation(String draftETag) {
+        return Map.of("createKey", System.currentTimeMillis() + ":" + key(), "draftETag", draftETag);
+    }
     private static String key() { return UUID.randomUUID().toString(); }
 
     private static Map<String,Object> submit(Map<String,Object> head, String text) {

@@ -24,17 +24,20 @@ class ConversationHistoryTest {
     @Test void creationReplaysTheOriginalConversationAndRejectsConflictingOrExpiredKeys() {
         var f = new Fixture();
         String key = System.currentTimeMillis() + ":history-create-key";
-        var request = new ConversationHistory.Create(key, " Orders ");
+        String tag = DraftVersionTag.format(f.db.draft());
+        var request = new ConversationHistory.Create(key, " Orders ", tag);
         var first = view(f.history.create(request));
         String id = (String) first.get("id");
         assertThat(first).containsEntry("title", "Orders").containsEntry("version", 1L);
         assertThat(f.history.create(request)).isEqualTo(first);
-        assertError(() -> f.history.create(new ConversationHistory.Create(key, "Customers")),
+        assertError(() -> f.history.create(new ConversationHistory.Create(key, " Orders ", "\"2\"")),
+                ControlError.AI_CONVERSATION_CONFLICT);
+        assertError(() -> f.history.create(new ConversationHistory.Create(key, "Customers", tag)),
                 ControlError.AI_CONVERSATION_CONFLICT);
         verify(f.db, times(1)).create(any());
-        assertError(() -> f.history.create(new ConversationHistory.Create("invalid", null)), ControlError.MALFORMED_REQUEST);
+        assertError(() -> f.history.create(new ConversationHistory.Create("invalid", null, tag)), ControlError.MALFORMED_REQUEST);
         assertError(() -> f.history.create(new ConversationHistory.Create(
-                (System.currentTimeMillis() - 172_800_000) + ":history-expired-key", null)),
+                (System.currentTimeMillis() - 172_800_000) + ":history-expired-key", null, tag)),
                 ControlError.AI_CONVERSATION_CONFLICT);
         f.history.delete(id, 1);
         assertError(() -> f.history.create(request), ControlError.AI_CONVERSATION_CONFLICT);
@@ -108,12 +111,14 @@ class ConversationHistoryTest {
         var next = view(f.history.list(1, cursor));
         assertThat(items(next)).extracting(row -> row.get("id")).containsExactly("second");
         assertThat(next).containsEntry("nextCursor", null);
+        verify(f.db).attempts(List.of(new Ref("first", "t", "1")));
         f.revoked.add("sales");
         var restricted = items(view(f.history.list(1, null))).getFirst();
         assertThat(restricted).containsEntry("title", "Tapstate AI").containsEntry("version", 4L)
                 .doesNotContainKeys("titleSource", "generation", "nextAction", "proposal");
         assertThat(f.headers.get("first")).isEqualTo(first);
-        verify(f.db, times(2)).attempts(List.of(new Ref("first", "t", "1")));
+        // Only the authorized page may request any attempt records.
+        verify(f.db).attempts(argThat(refs -> !refs.isEmpty()));
         verify(f.db, never()).attempt(anyString(), anyString(), anyString());
         verify(f.db, never()).byIds(anyString(), anyList());
         assertError(() -> f.history.list(0, null), ControlError.MALFORMED_REQUEST);

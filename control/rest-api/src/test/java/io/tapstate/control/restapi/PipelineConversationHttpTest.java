@@ -91,8 +91,25 @@ class PipelineConversationHttpTest {
         return request.contentType("application/json").content(json.writeValueAsString(body));
     }
     private Map<String, Object> create(MockMvc client) throws Exception {
-        return request(client, body(post(ROOT), Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID())), 201);
+        return request(client, body(post(ROOT), Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
+                "draftETag", DraftVersionTag.format(fixture.db.draft()))), 201);
     }
+
+    @Test void firstCreationRequiresTheOriginalDraftEvenWhenTimestampsMatch() throws Exception {
+        var client = client();
+        String key = System.currentTimeMillis() + ":" + UUID.randomUUID();
+        var request = Map.of("createKey", key, "title", "Original title", "draftETag", "\"1\"");
+        request(client, body(post(ROOT), Map.of("createKey", key)), 400);
+        var head = request(client, body(post(ROOT), request), 201);
+        when(fixture.db.draft()).thenReturn(new PipelineDraftSummary("orders", PipelineDraft.Mode.WIZARD,
+                "Orders", null, 2, null, null, null, draft.createdAt(), draft.updatedAt(), "author"));
+        assertThat(request(client, body(post(ROOT), request), 201)).containsEntry("id", head.get("id"));
+        var stale = Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", request.get("draftETag"));
+        assertThat(request(client, body(post(ROOT), stale), 412))
+                .containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+        verify(fixture.db, times(1)).create(any());
+    }
+
     private Map<String, Object> submission(Map<String, Object> head, String key) {
         var result = new LinkedHashMap<String, Object>();
         result.put("clientTurnId", key); result.put("expectedVersion", head.get("version"));

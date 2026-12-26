@@ -45,7 +45,7 @@ public final class ConversationHistory {
 
     public ConversationHistory(ConversationAccess access) { this.access = access; }
 
-    public record Create(String createKey, String title) {}
+    public record Create(String createKey, String title, String draftETag) {}
     record Position(long activity, String id) {}
     record Previous(String tip, String branch, long before) {}
     record Offset(long seq, long through, String state) {}
@@ -53,6 +53,7 @@ public final class ConversationHistory {
     public record Batch(Frames frames, Runnable requireActive) {}
 
     public Object create(Create input) {
+        if (input.draftETag() == null || input.draftETag().isBlank()) throw invalid();
         String key = key(input.createKey());
         int sep = key.indexOf(':');
         if (sep != 13 || !key.substring(0, sep).matches("[0-9]+") || key.length() < 30) throw invalid();
@@ -69,6 +70,9 @@ public final class ConversationHistory {
                 if (old.data() == null || !access.head(old).creationDigest().equals(digest)) throw conflict();
                 return old.id();
             }
+            // Recover an acknowledged write in this epoch even after an edit. A new write
+            // must still refer to the exact saved draft the caller started from.
+            if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
             var h = new Header(uuid(), code, 1, System.currentTimeMillis(), access.encode(initial));
             db.create(h);
             return h.id();

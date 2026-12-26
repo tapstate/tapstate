@@ -112,6 +112,13 @@ class MapTransformTest {
         assertThat(deletion.before()).isEqualTo(presentOutput);
         assertThat(deletion.after()).isEqualTo(absentOutput);
         assertThat(deletion.removed()).isEmpty();
+
+        var refine = map(fields("customer", FieldRule.computed(
+                "has(after.customer) && after.customer != null ? {'name': after.customer.name} : dyn(null)")));
+        var refined = refine.transform(arrival).getFirst();
+        assertThat(refined.before()).isEqualTo(absentOutput);
+        assertThat(refined.after()).containsEntry("customer", Map.of("name", "Ada")).containsEntry("items", items);
+        assertThat(refine.transform(deletion).getFirst().after()).isEqualTo(absentOutput);
     }
 
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {

@@ -595,14 +595,16 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
-    /** Recognizes a direct object projection, optionally guarded by that object's presence with a null fallback. */
-    public static Optional<List<String>> directObjectProjection(String expr, String field) {
+    /** Proves a direct projection. A nullable input also needs a guard against an explicit null. */
+    public static Optional<List<String>> directObjectProjection(String expr, String field, boolean nullable) {
         var result = VALUE.compile(expr);
         if (result.hasError()) return Optional.empty();
         var root = checked(result).getExpr();
         if (root.getKind() == CelExpr.ExprKind.Kind.CALL) {
-            if (!guardsObjectProjection(root.call(), field)) return Optional.empty();
+            if (!guardsObjectProjection(root.call(), field, nullable)) return Optional.empty();
             root = root.call().args().get(1);
+        } else if (nullable) {
+            return Optional.empty();
         }
         if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return Optional.empty();
         var keys = new LinkedHashSet<String>();
@@ -617,22 +619,38 @@ public final class RowExpressions {
         return Optional.of(List.copyOf(keys));
     }
 
-    private static boolean guardsObjectProjection(CelExpr.CelCall call, String field) {
+    private static boolean guardsObjectProjection(CelExpr.CelCall call, String field, boolean nullable) {
         if (call.target().isPresent() || !Operator.CONDITIONAL.getFunction().equals(call.function())
-                || call.args().size() != 3) return false;
+                || call.args().size() != 3 || !isDynamicNull(call.args().getLast())) return false;
         var test = call.args().getFirst();
+        if (presenceTest(test, field)) return !nullable;
+        if (!binary(test, Operator.LOGICAL_AND)) return false;
+        var check = test.call().args().getLast();
+        return presenceTest(test.call().args().getFirst(), field) && binary(check, Operator.NOT_EQUALS)
+                && field.equals(directAfterColumn(check.call().args().getFirst()))
+                && nullLiteral(check.call().args().getLast());
+    }
+
+    private static boolean binary(CelExpr expr, Operator operator) {
+        return expr.getKind() == CelExpr.ExprKind.Kind.CALL && expr.call().target().isEmpty()
+                && operator.getFunction().equals(expr.call().function()) && expr.call().args().size() == 2;
+    }
+
+    private static boolean presenceTest(CelExpr test, String field) {
         return test.getKind() == CelExpr.ExprKind.Kind.SELECT && test.select().testOnly()
                 && field.equals(test.select().field())
                 && test.select().operand().getKind() == CelExpr.ExprKind.Kind.IDENT
-                && AFTER.equals(test.select().operand().ident().name())
-                && isDynamicNull(call.args().getLast());
+                && AFTER.equals(test.select().operand().ident().name());
     }
 
     private static boolean isDynamicNull(CelExpr fallback) {
         if (fallback.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
         var call = fallback.call();
         if (call.target().isPresent() || !"dyn".equals(call.function()) || call.args().size() != 1) return false;
-        var value = call.args().getFirst();
+        return nullLiteral(call.args().getFirst());
+    }
+
+    private static boolean nullLiteral(CelExpr value) {
         return value.getKind() == CelExpr.ExprKind.Kind.CONSTANT
                 && value.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.NULL_VALUE;
     }

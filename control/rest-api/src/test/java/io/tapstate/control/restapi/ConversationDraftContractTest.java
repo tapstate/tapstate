@@ -88,6 +88,17 @@ class ConversationDraftContractTest {
         var guarded = mapped.apply("=has(after.customer) ? {'name': after.customer.name} : dyn(null)");
         assertThat(AssistantModelEvidence.outputFields(wizard, guarded, context))
                 .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
+        var refinement = new PipelineDraft.Transform("refine", "map",
+                Map.of("customer", "=has(after.customer) ? {'name': after.customer.name} : dyn(null)"));
+        var repeated = new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(guarded.transforms().getFirst(), refinement), wizard.output());
+        assertThat(AssistantModelEvidence.outputFields(guarded, repeated, context)).isEmpty();
+        var narrow = new PipelineDraft.Transform("refine", "map", Map.of("customer",
+                "=has(after.customer) && after.customer != null ? {'name': after.customer.name} : dyn(null)"));
+        var safe = new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(guarded.transforms().getFirst(), narrow), wizard.output());
+        assertThat(AssistantModelEvidence.outputFields(guarded, safe, context))
+                .containsExactly(Map.of("path", "customer", "before", List.of("name"), "after", List.of("name")));
         for (String uncertain : List.of("={'name': after.customer.id}", "={'phone': after.customer.phone}",
                 "={'name': before.customer.name}", "={'name': after.other.name}", "=after.customer", "={'name': 1}",
                 "=has(after.other) ? {'name': after.customer.name} : dyn(null)")) {

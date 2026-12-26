@@ -101,7 +101,7 @@ class BuilderIntegrationFixtureIT {
         var control = fixture.control();
         fixture.provider().reset();
         String root = "/api/pipelines/" + BuilderIntegrationFixture.PIPELINE + "/ai/conversations";
-        var created = control.sourceRequest("POST", root, Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
+        var created = control.sourceRequest("POST", root, Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", "\"1\"",
                 "title", "Backend integration smoke"), null, 201);
         var head = object(JsonReader.parse(created.body()));
         String path = root + "/" + head.get("id");

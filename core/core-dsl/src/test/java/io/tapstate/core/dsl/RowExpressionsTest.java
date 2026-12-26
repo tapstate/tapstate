@@ -20,8 +20,16 @@ class RowExpressionsTest {
     @Test
     void directObjectProjectionRecognizesOnlyTheMatchingPresenceGuardAndNullFallback() {
         String projection = "{'name': after.customer.name, 'phone': after.customer.phone}";
-        assertThat(RowExpressions.directObjectProjection("has(after.customer) ? " + projection + " : dyn(null)", "customer"))
+        String guarded = "has(after.customer) ? " + projection + " : dyn(null)";
+        String nullable = "has(after.customer) && after.customer != null ? " + projection + " : dyn(null)";
+        assertThat(RowExpressions.directObjectProjection(guarded, "customer", false))
                 .hasValue(java.util.List.of("name", "phone"));
+        assertThat(RowExpressions.directObjectProjection(nullable, "customer", true))
+                .hasValue(java.util.List.of("name", "phone"));
+        for (String unsafe : java.util.List.of(guarded, projection, nullable.replace("!= null", "!= 0"),
+                nullable.replace("after.customer !=", "after.other !="), nullable.replace("&&", "||"))) {
+            assertThat(RowExpressions.directObjectProjection(unsafe, "customer", true)).as(unsafe).isEmpty();
+        }
         for (String uncertain : java.util.List.of(
                 "has(after.other) ? " + projection + " : dyn(null)",
                 "has(before.customer) ? " + projection + " : dyn(null)",
@@ -30,7 +38,7 @@ class RowExpressionsTest {
                 "has(after.customer) ? dyn(null) : " + projection,
                 "true ? " + projection + " : dyn(null)",
                 "has(after.customer) ? {'name': after.other.name} : dyn(null)")) {
-            assertThat(RowExpressions.directObjectProjection(uncertain, "customer"))
+            assertThat(RowExpressions.directObjectProjection(uncertain, "customer", false))
                     .as("unproven projection: %s", uncertain).isEmpty();
         }
     }

@@ -354,7 +354,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         var system = original.getFirst();
         prompt.set(0, Map.of("role", "system", JSON_CONTENT, system.get(JSON_CONTENT)
                 + " Output-model design rules: "
-                + "Keep relationship keys until assembly. To keep only specific nested fields, rebuild the entire object in a global map compute after nesting, for example customer = has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null). An unmatched object relation has no customer field, so guard its presence and emit null when absent. Deleting known unwanted fields does not exclude future fields. Preserve untouched arrays and settings. "
+                + "Keep relationship keys until assembly. To keep only specific nested fields, rebuild the entire object in a global map compute after nesting, for example customer = has(after.customer) && after.customer != null ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null). An unmatched relation can be absent or already projected to null. Check both before reading any nested field, and keep null for unmatched rows. Deleting known unwanted fields does not exclude future fields. Preserve untouched arrays and settings. "
                 + "Use primary keys, compatible types and confirmed relationship choices to establish the main table, direction and cardinality. Same-named columns alone prove no relationship or uniqueness. Ask a business clarification when evidence is absent. JSON placeholders describe intent, never database types or cardinality."));
         body.put(JSON_MESSAGES, List.copyOf(prompt));
         if (settings.model().startsWith("gpt-4o-")) body.remove(JSON_REASONING);

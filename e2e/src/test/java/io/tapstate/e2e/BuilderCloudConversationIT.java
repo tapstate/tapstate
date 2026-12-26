@@ -71,12 +71,12 @@ class BuilderCloudConversationIT {
                 author.sourceRequest("PUT", "/api/ai-provider-settings", Map.of("providerId", "openai-compatible",
                         "model", "e2e-model", "apiKey", TEST_KEY), null, 204);
                 String collection = "/api/pipelines/blank_auto/ai/conversations";
-                var create = Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
+                var create = Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", "\"1\"",
                         "title", "Private first conversation");
                 var first = conversationPost(author, collection, create, 201);
                 assertThat(conversationPost(device, collection, create, 201)).isEqualTo(first);
                 var sibling = conversationPost(device, collection, Map.of(
-                        "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(),
+                        "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", "\"1\"",
                         "title", "Private second conversation"), 201);
                 firstPath = collection + "/" + first.get("id");
                 siblingPath = collection + "/" + sibling.get("id");
@@ -197,7 +197,7 @@ class BuilderCloudConversationIT {
             author.sourceRequest("PUT", "/api/ai-provider-settings", Map.of("providerId", "openai-compatible",
                     "model", "e2e-model", "apiKey", TEST_KEY), null, 204);
             var head = conversationPost(author, "/api/pipelines/blank_auto/ai/conversations", Map.of(
-                    "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID()), 201);
+                    "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", "\"1\""), 201);
             String path = "/api/pipelines/blank_auto/ai/conversations/" + head.get("id");
             var accepted = conversationPost(author, path + "/turns", conversationInput(head, "Explain my draft."), 202);
             assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
@@ -291,7 +291,7 @@ class BuilderCloudConversationIT {
             author.sourceRequest("PUT", "/api/ai-provider-settings", Map.of("providerId", "openai-compatible",
                     "model", "e2e-model", "apiKey", TEST_KEY), null, 204);
             var head = conversationPost(author, "/api/pipelines/blank_auto/ai/conversations", Map.of(
-                    "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID()), 201);
+                    "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", "\"1\""), 201);
             String path = "/api/pipelines/blank_auto/ai/conversations/" + head.get("id");
             var accepted = conversationPost(author, path + "/turns", conversationInput(head, "Select orders."), 202);
             device.sourceRequest("GET", path + "/turns/" + accepted.get("turnId") + "/attempts/"
@@ -349,7 +349,7 @@ class BuilderCloudConversationIT {
                 var author = cloudDevice(runtime, server);
                 String title = "PrivateSyncRevocationSentinel";
                 var head = conversationPost(author, "/api/pipelines/blank_auto/ai/conversations", Map.of(
-                        "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "title", title), 201);
+                        "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "draftETag", "\"1\"", "title", title), 201);
                 String path = "/api/pipelines/blank_auto/ai/conversations/" + head.get("id");
                 var entered = new java.util.concurrent.CountDownLatch(1);
                 var release = new java.util.concurrent.CountDownLatch(1);

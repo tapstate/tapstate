@@ -231,7 +231,7 @@ final class AssistantModelEvidence {
         return List.copyOf(rows);
     }
 
-    private record OutputFields(List<String> names, PipelineDraft.Shape shape) {}
+    private record OutputFields(List<String> names, PipelineDraft.Shape shape, boolean nullable) {}
 
     private static Map<String,List<String>> directFields(PipelineDraft.Wizard wizard, Map<Name,Table> catalog) {
         if (wizard == null || wizard.root() == null) return Map.of();
@@ -243,7 +243,7 @@ final class AssistantModelEvidence {
                     || !child.relation().shape().hasPath() || path == null || path.contains(".")
                     || !child.parentId().equals(wizard.root().id()) || !child.preTransforms().isEmpty()
                     || wizard.related().stream().anyMatch(row -> row.parentId().equals(child.id()))) continue;
-            fields.put(path, new OutputFields(List.copyOf(table.types().keySet()), child.relation().shape()));
+            fields.put(path, new OutputFields(List.copyOf(table.types().keySet()), child.relation().shape(), false));
         }
         for (var step : wizard.transforms()) {
             if ("filter".equals(step.type())) continue;
@@ -269,9 +269,10 @@ final class AssistantModelEvidence {
             var current = beforeStep.get(path);
             if (path.equals(step.softDelete()) || current == null || current.shape() != PipelineDraft.Shape.OBJECT
                     || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
-            RowExpressions.directObjectProjection(value.substring(1), path)
+            // Projecting an absent child can turn it into an explicit null for the next map.
+            RowExpressions.directObjectProjection(value.substring(1), path, current.nullable())
                     .filter(current.names()::containsAll)
-                    .ifPresent(names -> fields.put(path, new OutputFields(names, current.shape())));
+                    .ifPresent(names -> fields.put(path, new OutputFields(names, current.shape(), true)));
         }
         return true;
     }
