@@ -448,7 +448,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var revision = facts.version() == null ? java.util.OptionalLong.empty()
                 : java.util.OptionalLong.of(ConfigurationVersion.revision(facts.version()));
         var attempt = new ActuationAttempt(
-                new ActuationReading(MongoPipelineRunAttempt.attach(mapping, snapshot), revision), false,
+                new ActuationReading(MongoPipelineRunAttempt.forActuation(mapping, snapshot), revision), false,
                 row.containsKey(MongoStopReservation.PERMIT));
         if (shared.isPresent()) {
             if (snapshot.desired().targetState() == PipelineState.STOPPED && !snapshot.desired().purgeState()) return attempt;
@@ -951,7 +951,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             if (includeTrackedRejection) {
                 var mapping = mappings.find(session, new Document("_id", pipelineId)).first();
                 var analytics = MongoPipelineRunAttempt.mappingFor(mapping, snapshot);
-                snapshot = MongoPipelineRunAttempt.attach(mapping, snapshot);
+                snapshot = MongoPipelineRunAttempt.forActuation(mapping, snapshot);
                 if (row.containsKey(FAILURE) && analytics != null && snapshot.runAttempt() != null
                         && analytics.get("rejectedAt") instanceof Long rejected) {
                     rejection = new StartRejection(startFailure(row).orElseThrow(), java.time.Instant.ofEpochMilli(rejected));
