@@ -3594,8 +3594,15 @@ class MongoSrsConsumerStoreIT {
     }
     private static String ring(String table) { return "srs." + CHAIN + "." + table; }
 
-    @ParameterizedTest @ValueSource(booleans = {false, true})
-    void incrementalBatchKeepsSchemaBoundariesAndOriginalProgressFences(boolean leased) {
+    @Test void incrementalBatchKeepsSchemaBoundariesAndOriginalProgressFences() {
+        assertIncrementalBatchProof(true);
+    }
+
+    @Test void incrementalBatchWithoutLeaseKeepsSchemaBoundariesAndOriginalProgressFences() {
+        assertIncrementalBatchProof(false);
+    }
+
+    private void assertIncrementalBatchProof(boolean leased) {
         withBusiness(f -> {
             var refs = publishSnapshotModels(f, Set.of("orders"));
             var member = f.consumers().attach(A, 0, Set.of("orders"), f.fenceA()).orElseThrow();

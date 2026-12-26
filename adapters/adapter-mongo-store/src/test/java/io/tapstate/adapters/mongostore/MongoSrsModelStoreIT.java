@@ -394,9 +394,15 @@ class MongoSrsModelStoreIT {
         return java.util.Set.copyOf(all.subList(0, 6));
     }
 
-    @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1})
-    void smallTableCanJoinAChainAcrossTheFormerByteBoundary(int extra) {
+    @Test void smallTableCanJoinAChainAcrossTheFormerByteBoundary() {
+        assertSmallTablePublication(1);
+    }
+
+    @Test void smallTableCanJoinAChainExactlyAtTheFormerByteBoundary() {
+        assertSmallTablePublication(0);
+    }
+
+    private void assertSmallTablePublication(int extra) {
         var crm = new SourceTable("crm", List.of(new SourceField("id", "integer")), List.of("id"), List.of());
         var crmKey = new SrsModelKey(CHAIN, "crm", SCOPE.cacheIncarnation(), 7, 0);
         var crmRing = "srs.chain-a.crm";
