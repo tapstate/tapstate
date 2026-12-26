@@ -279,7 +279,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     return PipelineConnectorExecutions.noteScopeUnavailable();
                 }) : notes.origin(token);
         if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
-        authored |= LegacySharedCapture.authored(resolution, original.canonicalChainId(), origin.artifactHash());
+        // An ordinary handoff has a discriminator that cannot be inferred from its hash.
+        if (held == null) authored |= LegacySharedCapture.authored(resolution, original.canonicalChainId(), origin.artifactHash());
         var artifact = connectors.resolveRetained(notes, token, origin);
         if (!origin.artifactHash().equals(artifact.contentHash())
                 || !io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(),
@@ -1143,7 +1144,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var published = notes.originIfPresent(notes.open(owner));
             // Only the owner can publish the first origin. A remote reader must wait before
             // it creates replica settings or attaches to a log opened by another artifact.
-            if (published.isEmpty() && source.owner == null) throw new RingNotOpenYet(new CaptureId(fixed.captureId()));
+            if (published.isEmpty() && source.owner == null)
+                throw awaiting(new SrsConsumerKey(fixed.chainId(), pipeline.id(), reference.binding()), fixed.captureId());
             if (published.isPresent() && !binding.sha256().equals(published.orElseThrow().artifactHash()))
                 throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
                         "capture", fixed.captureId(), "pipelines", pipeline.id()), null);
@@ -3047,10 +3049,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
     private RingNotOpenYet awaiting(Source source) {
-        var key=source.consumer.context().key();long now=System.nanoTime();long began=waiting.computeIfAbsent(key,ignored -> now);
-        var ttl=execution.ownership().ttl();if(now-began>=ttl.toNanos())throw new TapstateException(CaptureError.NO_RING_TO_ATTACH,
-                Map.of("captureId",source.prepared.captureId(),"seconds",ttl.toSeconds()),null);
-        return new RingNotOpenYet(new CaptureId(source.prepared.captureId()));
+        return awaiting(source.consumer.context().key(), source.prepared.captureId());
+    }
+
+    private RingNotOpenYet awaiting(SrsConsumerKey key, String capture) {
+        long now = System.nanoTime();
+        long began = waiting.computeIfAbsent(key, ignored -> now);
+        var ttl = execution.ownership().ttl();
+        if (now - began >= ttl.toNanos()) throw new TapstateException(CaptureError.NO_RING_TO_ATTACH,
+                Map.of("captureId", capture, "seconds", ttl.toSeconds()), null);
+        return new RingNotOpenYet(new CaptureId(capture));
     }
     private record DemandCheck(Owner owner, long revision) {}
 

@@ -2636,8 +2636,9 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(boolean local) {
+    @ValueSource(strings = {"local", "conflict", "timeout"})
+    void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(String outcome) {
+        boolean local = outcome.equals("local");
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("input.orders")),
@@ -2678,14 +2679,17 @@ class ScopedPipelineCaptureCoordinatorTest {
                     verify(settings).compareAndSave(id, 0, true, key);
                     return;
                 }
+                boolean timeout = outcome.equals("timeout");
+                if (timeout) when(f.ownership.ttl()).thenReturn(Duration.ofNanos(1));
                 when(f.ownership.acquire(any())).thenReturn(CaptureOwnership.Permit.denied());
                 assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
                 verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
-                when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+                if (!timeout) when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
                 var next = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
                 assertThatThrownBy(() -> next.startCapture("flow", f.snapshot(), f.models()))
                         .isInstanceOfSatisfying(TapstateException.class, error ->
-                                assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                                assertThat(error.code()).isEqualTo(timeout ? CaptureError.NO_RING_TO_ATTACH
+                                        : IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
                 verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
                 verify(readers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
             }, () -> {}, false, null, null, chain);
@@ -3760,7 +3764,9 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember() {
+    @ParameterizedTest
+    @ValueSource(strings = {"recovery", "default", "authored"})
+    void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember(String scenario) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb", stores, true)) {
@@ -3769,9 +3775,22 @@ class ScopedPipelineCaptureCoordinatorTest {
             f.memory.schemas().save(new DiscoveredSourceModel("input", "mongodb", 1, new SourceModel(List.of(sample))));
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             var ref = pipeline.sourceReference("input");
-            var origin = ConnectorNoteOrigin.capturePipeline("mongodb", f.connectors.resolve("mongodb"), f.source.config(), ref.nodeConfig());
-            var chain = SourceCaptureIdentity.versionedSharedChain(PipelineSourceConfig.authoredChain(ref, f.source), origin.artifactHash(), null);
+            boolean bound = !scenario.equals("recovery");
+            boolean normalized = scenario.equals("default");
+            var origin = ConnectorNoteOrigin.capturePipeline("mongodb", f.connectors.resolve("mongodb"), f.source.config(),
+                    normalized ? Map.of() : ref.nodeConfig());
+            var base = normalized ? PipelineSourceConfig.chain(ref, f.source) : PipelineSourceConfig.authoredChain(ref, f.source);
+            var chain = SourceCaptureIdentity.versionedSharedChain(base, origin.artifactHash(),
+                    bound ? PipelineConnectorExecutions.discriminator(SCOPE, 2) : null);
             var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+            if (bound) {
+                var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE,
+                        "mongodb", "1.0", origin.artifactHash(), token, SourceCaptureIdentity.sharedCapture(chain), chain, base);
+                var executions = mock(PipelineConnectorExecutions.class);
+                when(executions.effective(eq(SCOPE), any())).thenReturn(
+                        new PipelineConnectorExecutions.Selection(2, List.of(binding), List.of()));
+                f.coordinator.withConnectorExecutions(executions);
+            }
             var privateNotes = new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
                     PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1);
             when(f.notes.originIfPresent(privateNotes)).thenReturn(Optional.of(origin));
@@ -3795,6 +3814,13 @@ class ScopedPipelineCaptureCoordinatorTest {
             var pass = mock(PipelineConvergencePass.class);
             when(pass.scope()).thenReturn(SCOPE);
             when(pass.claim()).thenReturn(PIPELINE);
+            if (bound) {
+                var planned = f.coordinator.retainedPlanningModels(pass, f.snapshot(), f.models(), guard -> false);
+                assertThat(planned.modelForBinding("input", f.source).tables()).containsExactly(pinned);
+                assertThat(stores.consumers().progress(context)).contains(progress);
+                verify(stores.consumers(), never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                return;
+            }
             var configuration = mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
             var recoveries = mock(CacheRecoveryStore.class);
             when(configuration.cacheRecoveries()).thenReturn(recoveries);

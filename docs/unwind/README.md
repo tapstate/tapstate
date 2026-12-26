@@ -239,6 +239,15 @@ To replace a log, have the deployment administrator coordinate a maintenance
 window. This requires a full reload. Check the destination clear, append or
 fail policy and arrange target cleanup or a new destination before proceeding.
 
+**Before a connector handoff**, record each replica while its reader still
+uses it. Read `GET /api/pipelines/{pipeline}/status` and find the matching
+`CAPTURE` entry in `connectorVersions`. Use its `captureId` in
+`GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`. Save the
+Source, table, capture ID and returned `keyVersion` together. Repeat for the
+successor after the handoff. A handoff can make the predecessor return 404
+even before you clear reader state. The successor's version cannot establish
+the predecessor's version.
+
 1. Stop all affected readers, including readers whose startup failed.
    Keep their definitions, Source settings and reader state until you
    have recorded the capture IDs and disabled the replicas. Pausing a
@@ -246,16 +255,19 @@ fail policy and arrange target cleanup or a new destination before proceeding.
 2. Disable all enabled table replicas on the affected Sources. Aggregate,
    Join and Nest can enable their input replicas automatically. Stopping
    or clearing a reader leaves the replica enabled. If disabling sharing
-   returns `TS0220008`, check the tables in the error. Read each replica with
-   `GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`, then
-   send a `PUT` to that URL with `enabled` set to `false` and
-   `expectedKeyVersion` set to the returned `keyVersion`. Omit `rowKey`.
+   returns `TS0220008`, check the tables in the error. Refresh each readable
+   replica with the GET above. Send a `PUT` to each replica URL with `enabled`
+   set to `false` and `expectedKeyVersion` set to that replica's returned
+   `keyVersion`. Omit `rowKey`.
 
    Use the original capture ID for each retained Pipeline replica. An
    earlier connector upgrade can leave both the old and the versioned
    replica enabled. Disable the versioned replica while the original
    published connector binding is still available, then retire the old
-   replica. **Disable before clearing state.** A clear can remove the only
+   replica using its recorded pair. If the old replica already returns 404
+   and its ID or version was never recorded, stop the upgrade. The current
+   reader and the Source table list cannot recover that pair.
+   **Disable before clearing state.** A clear can remove the only
    proof that a versioned replica belongs to this Source. A saved capture ID
    and key version cannot replace that proof.
 
