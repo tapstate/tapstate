@@ -286,10 +286,9 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     @Override public Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
             List<List<Map<String, String>>> history, String latestInput,
             Map<String, Object> context, AiProviderClient.Output output) {
-        var capacity = capacityResolver == null ? modelCapacity(settings) : capacityResolver.apply(settings);
-        if (capacity == null) throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+        var capacity = capacity(settings);
         boolean enabled = !Boolean.FALSE.equals(context.get("proposalEnabled"));
-        var selected = budgetedBody(settings, capacity, history, latestInput, context, enabled);
+        var selected = budgetedBody(settings, capacity, history, latestInput, context);
         LOG.log(System.Logger.Level.DEBUG, "AI request budget bytes={0} historyGroups={1} window={2} output={3}",
                 selected.bytes(), selected.historyGroups(), capacity.window(), capacity.output());
         if (signer != null && !managedConcurrency.tryAcquire()) {
@@ -314,31 +313,36 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         }
     }
 
-    private AssistantRequestBudget.Selected budgetedBody(AiProviderSettings settings,
-            AssistantRequestBudget.Capacity capacity, List<List<Map<String, String>>> history,
-            String latest, Map<String, Object> context, boolean enabled) {
+    private AssistantRequestBudget.Capacity capacity(AiProviderSettings settings) {
+        var capacity = capacityResolver == null ? modelCapacity(settings) : capacityResolver.apply(settings);
+        if (capacity == null) throw AiProviderService.error(ControlError.AI_MODEL_UNSUPPORTED);
+        return capacity;
+    }
+
+    @Override public Optional<Map<String, Object>> reducedContext(AiProviderSettings settings,
+            String latestInput, Map<String, Object> context) {
+        var capacity = capacity(settings);
         try {
-            if (JsonWriter.write(context).length() > 120000) {
-                throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
-            }
-            return AssistantRequestBudget.select(capacity, history, latest,
-                    messages -> budgetedProposalBody(settings, messages, context, enabled),
-                    body -> requestBytes(settings, body));
+            budgetedBody(settings, capacity, List.of(), latestInput, context);
+            return Optional.empty();
         } catch (TapstateException failure) {
             if (failure.code() != ControlError.AI_CONTEXT_TOO_LARGE) throw failure;
-            Map<String, Object> reduced = AssistantContextSelection.mandatory(context);
-            boolean reducedEnabled = !Boolean.FALSE.equals(reduced.get("proposalEnabled"));
-            if (JsonWriter.write(reduced).length() > 120000) {
-                throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
-            }
-            var selected = AssistantRequestBudget.select(capacity, history, latest,
-                    messages -> budgetedProposalBody(settings, messages, reduced, reducedEnabled),
-                    body -> requestBytes(settings, body));
-            if (Boolean.TRUE.equals(reduced.get("scopeSelectionRequired"))) {
-                throw new AssistantContextSelection.Required();
-            }
-            return selected;
+            var required = AssistantContextSelection.mandatory(context);
+            budgetedBody(settings, capacity, List.of(), latestInput, required);
+            return Optional.of(required);
         }
+    }
+
+    private AssistantRequestBudget.Selected budgetedBody(AiProviderSettings settings,
+            AssistantRequestBudget.Capacity capacity, List<List<Map<String, String>>> history,
+            String latest, Map<String, Object> context) {
+        if (JsonWriter.write(context).length() > 120000) {
+            throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+        }
+        boolean enabled = !Boolean.FALSE.equals(context.get("proposalEnabled"));
+        return AssistantRequestBudget.select(capacity, history, latest,
+                messages -> budgetedProposalBody(settings, messages, context, enabled),
+                body -> requestBytes(settings, body));
     }
 
     private Map<String, Object> budgetedProposalBody(AiProviderSettings settings,

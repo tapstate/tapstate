@@ -612,6 +612,54 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
+    @Test void reducedCatalogControlsHistoryAndContinuationAfterAnOmittedTableIsRemoved() throws Exception {
+        try (var provider = new ConversationProviderFixture()) {
+            var settings = new AiProviderSettings("openai-compatible", "https://api.example.test/v1", "test", "test");
+            doReturn(new AiProviderController.Route(settings, provider.client)).when(providers).assistantRoute("local", model);
+            var orders = new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
+            var audit = new SchemaReport.Table("optional_audit", List.of(new SchemaReport.Field("event", "int")), List.of(), List.of());
+            when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                    new SchemaReport("src", "mysql", List.of(orders, audit), 1)));
+            var browser = client();
+            var head = create(browser);
+            String path = ROOT + "/" + head.get("id");
+            assertThat(send(browser, path, submission(head, "broad"))).contains("OrderAnswer1.");
+            assertThat(provider.requests.getFirst()).contains("optional_audit");
+
+            var wide = new SchemaReport.Table("optional_audit", List.of(
+                    new SchemaReport.Field("event", "\u4e2d".repeat(30000))), List.of(), List.of());
+            when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                    new SchemaReport("src", "mysql", List.of(orders, wide), 2)));
+            assertThat(send(browser, path, submission(request(browser, get(path), 200), "narrow")))
+                    .contains("OrderAnswer2.", "completed");
+            assertThat(provider.requests).hasSize(2);
+            assertThat(provider.requests.getLast()).contains("orders").doesNotContain("optional_audit");
+
+            when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                    new SchemaReport("src", "mysql", List.of(orders), 3)));
+            restrictOrdersSource(List.of(io.tapstate.core.model.TableRef.literal("orders")));
+            var resumed = request(client(), get(path), 200);
+            assertThat(request(browser, get(path + "/messages"), 200).toString())
+                    .contains("OrderAnswer2.").doesNotContain("OrderAnswer1.");
+            assertThat(send(browser, path, submission(resumed, "continue"))).contains("OrderAnswer3.");
+            assertThat(provider.requests.get(1)).doesNotContain("OrderAnswer1.");
+            assertThat(provider.requests.getLast()).contains("OrderAnswer2.").doesNotContain("OrderAnswer1.");
+
+            var ready = request(browser, get(path), 200);
+            restrictOrdersSource(List.of());
+            assertThat(request(browser, body(post(path + "/turns"), submission(ready, "blocked")), 404))
+                    .containsEntry("code", ControlError.AI_CONVERSATION_NOT_FOUND.code());
+            assertThat(provider.requests).hasSize(3);
+            verify(fixture.db, never()).replaceDraft(any());
+        }
+    }
+
+    private void restrictOrdersSource(List<io.tapstate.core.model.TableRef> tables) {
+        var source = new io.tapstate.core.model.SourceResource("src", null, "mysql", Map.of(), null, tables, null, null);
+        var target = new io.tapstate.core.model.SourceResource("dst", null, "mongodb", Map.of(), null, null, null, null);
+        when(sources.conversationVisibility()).thenReturn(ConversationDependencies.visibility(Map.of("src", source, "dst", target)));
+    }
+
     @Test void tableSelectionIgnoresRemovedOptionalSourcesButRejectsARevokedSelectedTable() throws Exception {
         blankWizard("src", "alternate", "other", "last");
         enableModel();

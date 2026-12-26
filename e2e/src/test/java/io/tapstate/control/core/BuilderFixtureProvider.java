@@ -196,6 +196,10 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
             List<Map<String, String>> messages, Map<String, Object> context, Consumer<String> output) {
         return delegate.propose(settings, messages, context, output);
     }
+    @Override public Optional<Map<String, Object>> reducedContext(AiProviderSettings settings,
+            String text, Map<String, Object> context) {
+        return delegate.reducedContext(settings, text, context);
+    }
     @Override public Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
             List<List<Map<String, String>>> history, String latest, Map<String, Object> context, Output output) {
         return delegate.proposeBudgeted(settings, history, latest, context, output);

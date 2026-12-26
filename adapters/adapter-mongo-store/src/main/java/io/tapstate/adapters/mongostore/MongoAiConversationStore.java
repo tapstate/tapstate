@@ -541,9 +541,15 @@ final class MongoAiConversationStore implements AiConversationStore {
             }
         }
         private String readPayload(Document d, String purpose) {
-            if (!Integer.valueOf(1).equals(d.get(FORMAT)) || !owner.scope().equals(d.get(SCOPE))) throw invalid();
+            if (!Integer.valueOf(1).equals(d.get(FORMAT))) throw unreadable(d, FORMAT);
+            if (!owner.scope().equals(d.get(SCOPE))) throw unreadable(d, SCOPE);
             if (!(d.get(DATA) instanceof String data)) throw unreadable(d, DATA);
-            return unseal(purpose, data);
+            try {
+                return unseal(purpose, data);
+            } catch (TapstateException failure) {
+                if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+                throw unreadable(d, DATA, failure);
+            }
         }
         private Document payload(Document d, String purpose, String data) {
             requireWrite();

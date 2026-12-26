@@ -22,7 +22,7 @@ import static org.mockito.Mockito.when;
 
 class ConversationMaintenanceTest {
     @ParameterizedTest
-    @ValueSource(strings = {"scope", "cleaned", "formatVersion"})
+    @ValueSource(strings = {"scope", "cleaned", "formatVersion", "data"})
     void scheduledFailureRetainsSafeFieldAndStableRecordIdentityWithoutPrivateMaterial(String field) {
         @SuppressWarnings("unchecked")
         var drafts = (ObjectProvider<PipelineDraftService>) mock(ObjectProvider.class);
@@ -49,6 +49,12 @@ class ConversationMaintenanceTest {
             assertThat(messages.getFirst()).contains(IoError.DOCUMENT_UNREADABLE.code(), "field=" + field, "record=");
             assertThat(messages.getLast()).isEqualTo(messages.getFirst());
             assertThat(messages.getFirst()).doesNotContain("private-record-name", "private-payload", "private-cause");
+            doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", "another-private-record", "field", field), null))
+                    .when(drafts).getIfAvailable();
+            maintenance.sweep();
+            assertThat(messages.getLast()).contains("field=" + field).doesNotContain("another-private-record")
+                    .isNotEqualTo(messages.getFirst());
             doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", "another-private-record", "field", "private-field-name"), null))
                     .when(drafts).getIfAvailable();

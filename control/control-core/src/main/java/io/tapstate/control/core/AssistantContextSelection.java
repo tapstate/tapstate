@@ -11,11 +11,6 @@ import java.util.Set;
 final class AssistantContextSelection {
     private AssistantContextSelection() { }
 
-    /** The mandatory request fits, but an optional catalog cannot be sent without a table choice. */
-    static final class Required extends io.tapstate.core.common.TapstateException {
-        Required() { super(ControlError.AI_CONTEXT_TOO_LARGE, Map.of(), null); }
-    }
-
     static Map<String, Object> mandatory(Map<String, Object> context) {
         Map<String, Set<String>> tables = new LinkedHashMap<>();
         collectWizard(object(context.get("currentWizard")), tables);

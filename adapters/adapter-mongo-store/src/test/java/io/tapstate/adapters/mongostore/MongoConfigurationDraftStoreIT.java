@@ -1225,7 +1225,8 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @ParameterizedTest
-    @CsvSource({"data,missing", "data,bson", "data,envelope", "turn,missing", "turn,bson", "attempt,missing",
+    @CsvSource({"data,missing", "data,bson", "data,envelope", "data,header-envelope",
+            "formatVersion,bson", "formatVersion,header-missing", "turn,missing", "turn,bson", "attempt,missing",
             "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson", "scope,text", "conversation,text", "conversation,foreign",
             "deleted,header-missing", "deleted,header-bson", "deleted,header-flipped", "ownerProof,header-missing"})
     void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried(String field, String damage) {
@@ -1266,7 +1267,7 @@ class MongoConfigurationDraftStoreIT {
             var original = attempts.find(new Document("conversation", "poison").append("turn", "turn")).first();
             var poisonKey = new Document("_id", original.get("_id"));
             Object corrupt = damage.equals("foreign") ? "foreign" : damage.equals("text") ? "private-wrong-binding"
-                    : damage.equals("envelope") ? "unreadable-envelope" : field.equals("leaseUntil") ? 10.5 : 42;
+                    : damage.endsWith("envelope") ? "unreadable-envelope" : field.equals("leaseUntil") ? 10.5 : 42;
             var update = damage.endsWith("missing") ? new Document("$unset", new Document(field, ""))
                     : new Document("$set", new Document(field, corrupt));
             var heads = SystemCollections.AI_CONVERSATIONS.on(database);
@@ -1285,10 +1286,15 @@ class MongoConfigurationDraftStoreIT {
                         new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
                         new AiConversationStore.Part("turn", "1", 1, "finish"), 4096);
             };
-            String diagnosticField = damage.equals("foreign") ? "scope" : damage.equals("envelope") ? "secret" : field;
+            String diagnosticField = damage.equals("foreign") ? "scope" : field;
             assertThatThrownBy(() -> store.maintain(now, interrupt)).isInstanceOfSatisfying(TapstateException.class, error -> {
                 assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                 assertThat(error.args()).containsEntry("field", diagnosticField);
+                if (field.equals("data") || field.equals("formatVersion")) {
+                    String id = damage.startsWith("header-") ? "poison" : original.getObjectId("_id").toHexString();
+                    assertThat(error.args()).containsEntry("id", id);
+                    if (damage.endsWith("envelope")) assertThat(error.getCause()).isInstanceOf(TapstateException.class);
+                }
                 assertThat(error.getMessage()).doesNotContain("unreadable-envelope", "running");
             });
             assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "retired-chat")).first())

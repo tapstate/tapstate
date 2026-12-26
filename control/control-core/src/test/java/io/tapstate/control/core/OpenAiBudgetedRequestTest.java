@@ -78,11 +78,25 @@ class OpenAiBudgetedRequestTest {
                 assertThat(parsed.containsKey("input")).isTrue();
                 assertThat(parsed.containsKey("messages")).isFalse();
             }
+            var broad = new java.util.LinkedHashMap<>(context);
+            broad.put("sources", List.of(Map.of("sourceId", "src", "tables", List.of(
+                    Map.of("name", "orders", "primaryKey", List.of("association_id_at_end"), "fields", fields),
+                    Map.of("name", "optional_catalog", "fields", "\u4e2d".repeat(30000))))));
+            assertThat(client.reducedContext(settings, latest, context)).isEmpty();
+            var selected = client.reducedContext(settings, latest, broad).orElseThrow();
+            assertThat(payloads).hasSize(2);
+            assertThatThrownBy(() -> client.proposeBudgeted(settings, history, latest, broad, sink))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+            assertThat(client.proposeBudgeted(settings, history, latest, selected, sink)).isEmpty();
+            assertThat(new String(payloads.getLast(), StandardCharsets.UTF_8))
+                    .contains("association_id_at_end", "confirmed-1", "LATEST_SENTINEL")
+                    .doesNotContain("optional_catalog", "OLD_SENTINEL");
             window.set(100);
             assertThatThrownBy(() -> client.proposeBudgeted(settings, history, latest, context, sink))
                     .isInstanceOfSatisfying(TapstateException.class,
                             failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
-            assertThat(payloads).hasSize(2);
+            assertThat(payloads).hasSize(3);
             assertThat(history).hasSize(2);
         } finally { server.stop(0); }
     }

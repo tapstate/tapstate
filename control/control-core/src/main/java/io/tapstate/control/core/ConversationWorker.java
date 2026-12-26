@@ -164,6 +164,10 @@ public final class ConversationWorker {
             return null;
         });
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.scope());
+        // Select the catalog once, before authorizing history or publishing any model output.
+        if (!Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
+            context = generator.reducedContext(input.question().text(), context).orElse(context);
+        }
         sources = dependencies(input, draft, context);
         selections = input.scope();
         Object reason = input.clarification().get("reason");
@@ -193,14 +197,7 @@ public final class ConversationWorker {
         }
         requireActive();
         lastOwnershipCheck = System.nanoTime();
-        try {
-            generator.generate(draft, groups, input.question().text(), context, a.locale(), this::checkGeneration, this::emit);
-        } catch (AssistantContextSelection.Required selection) {
-            // The provider did not receive the optional inventory. Keep only the scope of
-            // the selection prompt, including the saved Wizard and confirmed requirements.
-            sources = dependencies(input, draft, AssistantContextSelection.mandatory(context));
-            selectTables(input);
-        }
+        generator.generate(draft, groups, input.question().text(), context, a.locale(), this::checkGeneration, this::emit);
     }
 
     private Set<String> dependencies(Inputs input, PipelineDraft draft, Map<String, Object> context) {

@@ -78,13 +78,13 @@ class OpenAiCompatibleClientTest {
                     ignored -> new AssistantRequestBudget.Capacity(60000, 8192, 2048, 524288));
             var settings = new AiProviderSettings("openai-compatible",
                     "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
-            assertThatThrownBy(() -> client.proposeBudgeted(settings, List.of(), latest, context, ignored -> { }))
+            assertThat(client.reducedContext(settings, latest, context).orElseThrow())
                     .as("wire overflow scenario %s", scenario)
-                    .isInstanceOf(AssistantContextSelection.Required.class);
+                    .containsEntry("scopeSelectionRequired", true)
+                    .containsEntry("proposalEnabled", false);
             var mandatory = new LinkedHashMap<>(context);
             mandatory.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
-            assertThatThrownBy(() -> client.proposeBudgeted(settings, List.of(), latest, mandatory, ignored -> { }))
-                    .isNotInstanceOf(AssistantContextSelection.Required.class)
+            assertThatThrownBy(() -> client.reducedContext(settings, latest, mandatory))
                     .isInstanceOfSatisfying(TapstateException.class,
                             failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
             assertThat(dispatched).hasValue(0);

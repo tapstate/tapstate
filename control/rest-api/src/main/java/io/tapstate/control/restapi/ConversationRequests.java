@@ -6,8 +6,13 @@ import io.tapstate.control.core.ConversationAccess;
 import io.tapstate.control.core.ConversationAssistant;
 import io.tapstate.control.core.CredentialType;
 import io.tapstate.control.core.PipelineDraftService;
+import io.tapstate.spi.store.PipelineDraft;
 import jakarta.servlet.http.HttpServletRequest;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.springframework.beans.factory.ObjectProvider;
 import tools.jackson.databind.ObjectMapper;
 
@@ -47,7 +52,15 @@ final class ConversationRequests {
 
     ConversationAssistant.Generator generator(HttpServletRequest request) {
         var route = assistant.captureRoute(request);
-        return (draft, history, text, context, locale, guard, events) ->
+        return new ConversationAssistant.Generator() {
+            @Override public Optional<Map<String, Object>> reducedContext(String text, Map<String, Object> context) {
+                return route.client().reducedContext(route.settings(), text, context);
+            }
+
+            @Override public void generate(PipelineDraft draft, List<List<Map<String, String>>> history, String text,
+                    Map<String, Object> context, Locale locale, Runnable guard, Consumer<Map<String, Object>> events) {
                 assistant.generateTurn(draft, route, history, text, context, locale, guard, events);
+            }
+        };
     }
 }

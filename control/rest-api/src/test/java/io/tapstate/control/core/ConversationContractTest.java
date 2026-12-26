@@ -334,15 +334,16 @@ class ConversationContractTest {
             if (!fixture.scoped.head(fixture.header).generation().active()) ended.countDown();
             return null;
         }).when(fixture.db).update(any(), anyLong());
-        ConversationAssistant.Generator generator = (base, history, text, context, locale, guard, events) -> {
-            events.accept(Map.of("type", "text-start", "id", "budget"));
-            throw new AssistantContextSelection.Required();
-        };
+        var generator = mock(ConversationAssistant.Generator.class);
+        when(generator.reducedContext(anyString(), anyMap())).thenAnswer(call ->
+                Optional.of(AssistantContextSelection.mandatory(call.getArgument(1))));
         new ConversationWorker(fixture.scoped, new ConversationTurns.Accepted("c", "t", "1", "accepted", 2)).launch(generator);
         assertThat(ended.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         var run = fixture.scoped.run(fixture.attempts.get("t/1"));
         assertThat(run.state()).isEqualTo("completed");
         assertThat(run.outcome()).isEqualTo("input_required");
+        verify(generator).reducedContext(eq("Design"), anyMap());
+        verifyNoMoreInteractions(generator);
         assertThat(fixture.active).isZero();
         var status = fixture.parts.stream().map(part -> access.fields(part.data()))
                 .filter(frame -> "data-status".equals(frame.get("type"))).findFirst().orElseThrow();
@@ -393,7 +394,8 @@ class ConversationContractTest {
         assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "failed")
                 .containsEntry("code", ControlError.AI_PROVIDER_OUTPUT_LIMIT.code());
         assertThat(fixture.used).isBetween(1L, 2000L);
-        verifyNoInteractions(generator);
+        verify(generator).reducedContext(eq("Design"), anyMap());
+        verifyNoMoreInteractions(generator);
     }
 
     @Test void correctingAnInvalidCandidateAddsInputsWithoutDiscardingCompanions() {

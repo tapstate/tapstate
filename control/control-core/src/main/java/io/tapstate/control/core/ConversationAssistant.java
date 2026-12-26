@@ -5,6 +5,7 @@ import io.tapstate.spi.store.PipelineDraft;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /** Scoped Builder capabilities used by the conversation service. */
@@ -20,6 +21,10 @@ public interface ConversationAssistant {
     /** Only validated Wizard projections may be emitted as proposals. Never forward provider tool payloads. */
     @FunctionalInterface
     interface Generator {
+        default Optional<Map<String, Object>> reducedContext(String text, Map<String, Object> context) {
+            return Optional.empty();
+        }
+
         void generate(PipelineDraft draft, List<List<Map<String,String>>> history, String text,
                 Map<String,Object> context, Locale locale, Runnable guard,
                 java.util.function.Consumer<Map<String,Object>> events);
