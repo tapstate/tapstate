@@ -40,6 +40,9 @@ final class MongoAlertNodeLifecycleStore implements AlertNodeLifecycleStore {
     private void admittedHost(ClientSession session){
         var facts=bindings.admittedAlertHost(session);
         if(facts==null){domain.alertReadKeyId(session);currentHost(session,true);return;}
+        requireAdmittedHost(facts);
+    }
+    private void requireAdmittedHost(MongoStorageBindingStore.AlertHostFacts facts) {
         var binding=facts.binding();
         if(!MongoAlertHostIdentity.current(facts.setup(),setup,binding))throw unreadable("host-installation");
         if(!setup.equals(binding.setup())||binding.mode()==StorageBinding.Mode.OP&&!scope.authorityId().equals(setup.installationId()))throw unreadable("host-binding");
@@ -112,8 +115,32 @@ final class MongoAlertNodeLifecycleStore implements AlertNodeLifecycleStore {
         });
     }
     @Override public Optional<Row> read(Key key){requireScope(key);return tx(false,session->load(session,key));}
-    @Override public List<Row> list(){return tx(false,session->list(session));}
-    List<Row> list(ClientSession session) {
+    @Override public List<Row> list() {
+        if (!db.getReadPreference().equals(com.mongodb.ReadPreference.primary())) return tx(false, this::list);
+        active.run();
+        var verified = domain.currentAlertSchema();
+        var budget = new MongoReadBudget(Duration.ofSeconds(10));
+        Function<ClientSession, List<Row>> read = session -> {
+            // The fallback transaction already owns its timeout. The driver rejects per-read overrides there.
+            var result = list(session, session.hasActiveTransaction() ? db : budget.database(db));
+            domain.requireVerifiedAlertSchema(verified);
+            active.run();
+            return result;
+        };
+        return domain.alertPollingRead(budget, session -> {
+            active.run();
+            var facts = bindings.admittedAlertHost(session, false, budget);
+            if (facts == null) return null;
+            requireAdmittedHost(facts);
+            return read.apply(session);
+        }, session -> {
+            active.run();
+            admittedHost(session);
+            return read.apply(session);
+        });
+    }
+    List<Row> list(ClientSession session) { return list(session, db); }
+    private List<Row> list(ClientSession session, MongoDatabase db) {
         var values=new ArrayList<Row>();
         try(var cursor=SystemCollections.ALERT_NODE_LIFECYCLES.on(db).find(session,scopeFilter()).batchSize(1).limit(MAX_ROWS+1).iterator()) {
             while(cursor.hasNext()){if(values.size()>=MAX_ROWS)throw unreadable("row-budget");values.add(decodeScoped(cursor.next()));}
