@@ -717,6 +717,19 @@ final class InProcessServer implements ServerHandle {
         forget.invoke(sampling, pipeline);
     }
 
+    /** Leave the first shared reservation to the Pipeline while other maintenance continues. */
+    void deferSourceLogReconciliation() throws Exception {
+        var context = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var coordinator = context.getBean("pipelineCaptureCoordinator");
+        var maintenance = (java.util.concurrent.ScheduledExecutorService) field(coordinator, "maintenance");
+        var next = coordinator.getClass().getDeclaredField("nextSourceReconcile");
+        next.setAccessible(true);
+        maintenance.submit(() -> {
+            next.setLong(coordinator, System.nanoTime() + java.time.Duration.ofHours(1).toNanos());
+            return null;
+        }).get(10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
     /** Hold one real start between committing capture preparation and opening the shared origin. */
     @SuppressWarnings("unchecked")
     AutoCloseable beforeResolvingSharedCaptureSource(String sourceId, Consumer<Object> before) throws ReflectiveOperationException {
@@ -735,16 +748,26 @@ final class InProcessServer implements ServerHandle {
         return () -> identities.set(coordinator, original);
     }
 
-    /** Test-only mutation access; no production setting admits a serial worker pool. */
-    java.util.concurrent.ThreadPoolExecutor convergenceWorkers() {
-        for (var owner : refreshedContexts) {
-            if (!owner.isActive() || !belongsToThisServer(owner)) continue;
-            for (ScheduledTaskHolder holder : owner.getBeansOfType(ScheduledTaskHolder.class).values())
-                for (ScheduledTask task : holder.getScheduledTasks())
-                    if (PUBLISHING_PASS.equals(String.valueOf(task.getTask().getRunnable())))
-                        return (java.util.concurrent.ThreadPoolExecutor) field(field(owner.getBean("convergenceDriver"),"passes"),"workers");
-        }
-        throw new AssertionError("no convergence worker pool belongs to this server");
+    /** Mutation control that makes periodic samples and lifecycle passes compete for one worker. */
+    AutoCloseable serializeConvergenceAndObservations() throws ReflectiveOperationException {
+        var driver = convergenceDriver();
+        var lifecycle = field(field(driver, "pipelineConvergences"), "work");
+        var workers = (java.util.concurrent.ThreadPoolExecutor) field(lifecycle, "workers");
+        var observations = field(driver, "periodicObservations");
+        var observationWorkers = org.springframework.util.ReflectionUtils.findField(observations.getClass(), "workers");
+        if (observationWorkers == null) throw new AssertionError("no periodic observation executor");
+        org.springframework.util.ReflectionUtils.makeAccessible(observationWorkers);
+        var original = observationWorkers.get(observations);
+        int core = workers.getCorePoolSize();
+        int max = workers.getMaximumPoolSize();
+        workers.setCorePoolSize(1);
+        workers.setMaximumPoolSize(1);
+        observationWorkers.set(observations, workers);
+        return () -> {
+            observationWorkers.set(observations, original);
+            workers.setMaximumPoolSize(max);
+            workers.setCorePoolSize(core);
+        };
     }
 
     private static Runnable synchronousPublishingPass(Object driver) {

@@ -18,24 +18,33 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /** Observes bounded correctness runs while delegating to the unchanged release artifact. */
 @TapConnectorClass("observed-dummy-spec.json")
 public final class ObservedDummyConnector implements TapConnector {
+    public static final Duration FIXED_INPUT_TIMEOUT = Duration.ofSeconds(25);
+    private static final long RELEASE_RECHECK_NANOS = Duration.ofMillis(100).toNanos();
     private final TapConnector delegate;
     private final ThreadLocal<String> readerIdentity = new ThreadLocal<>();
     private final Path witness;
     private final boolean countsOnly;
+    private final boolean fixedInputs;
 
     public ObservedDummyConnector() {
         var loader = getClass().getClassLoader();
         countsOnly = loader.getResource("dummy-counts-only.txt") != null;
+        fixedInputs = loader.getResource("dummy-fixed-inputs.txt") != null;
         try (var path = loader.getResourceAsStream("dummy-witness-path.txt")) {
             delegate = loader.loadClass("io.tapdata.dummy.DummyConnector")
                     .asSubclass(TapConnector.class).getDeclaredConstructor().newInstance();
@@ -70,12 +79,16 @@ public final class ObservedDummyConnector implements TapConnector {
                 }));
         var stream = functions.getStreamReadFunction();
         functions.supportStreamRead((context, tables, offset, size, downstream) -> {
+            boolean fixedLeft = fixedInputs && readsFixedLeft(context);
+            String channel = fixedInputs ? UUID.randomUUID().toString() : "";
             append("TAIL_START\t" + (offset == null ? "null" : offset.getClass().getSimpleName()));
+            if (fixedLeft) append("FIXED_INPUT_TAIL\t" + channel);
             try {
                 stream.streamRead(context, tables, offset, size, new StreamReadConsumer() {
                     @Override
                     public void accept(List<TapEvent> events, Object next) {
-                        events.forEach(event -> observe("CDC", "", "", event));
+                        if (fixedLeft) awaitFixedInputRelease(fixedInputRelease(witness), FIXED_INPUT_TIMEOUT);
+                        events.forEach(event -> observe("CDC", "", channel, event));
                         downstream.accept(events, next);
                     }
 
@@ -109,6 +122,52 @@ public final class ObservedDummyConnector implements TapConnector {
                 consumer.accept(result);
             });
         });
+    }
+
+    private static boolean readsFixedLeft(TapConnectionContext context) {
+        return fixedInputFields(1).equals(context.getConnectionConfig().get("table_fields"));
+    }
+
+    public static List<Map<String, Object>> fixedInputFields(int first) {
+        return List.of(Map.of("name", "id", "type", "serial(" + first + ",1)", "pri", true),
+                Map.of("name", "payload", "type", "string(8)", "def", "fixed123"));
+    }
+
+    public static Path fixedInputRelease(Path witness) {
+        return witness.resolveSibling(witness.getFileName() + ".fixed-input-release");
+    }
+
+    public static void awaitFixedInputRelease(Path release, Duration bound) {
+        awaitFixedInputRelease(release, bound, () -> {});
+    }
+
+    public static void awaitFixedInputRelease(Path release, Duration bound, Runnable watcherRegistered) {
+        long deadline = System.nanoTime() + bound.toNanos();
+        try {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (Files.exists(release)) return;
+            try (var watcher = release.getFileSystem().newWatchService()) {
+                release.toAbsolutePath().getParent().register(watcher, StandardWatchEventKinds.ENTRY_CREATE);
+                watcherRegistered.run();
+                while (!Files.exists(release)) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) throw new AssertionError("Fixed Dummy input was not released within " + bound);
+                    // Watch providers can batch notifications. Recheck the file even without an event.
+                    var change = watcher.poll(Math.min(remaining, RELEASE_RECHECK_NANOS), TimeUnit.NANOSECONDS);
+                    if (change != null) {
+                        change.pollEvents();
+                        if (!change.reset()) throw new IOException("The Dummy witness directory is no longer watched");
+                    }
+                }
+            }
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            var cancelled = new CancellationException("Fixed Dummy input release was interrupted");
+            cancelled.initCause(stopped);
+            throw cancelled;
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
     }
 
     private void observe(String phase, String table, String call, TapEvent event) {
