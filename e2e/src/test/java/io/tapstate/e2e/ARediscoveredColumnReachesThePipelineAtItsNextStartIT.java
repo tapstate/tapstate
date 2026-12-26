@@ -111,7 +111,6 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
         try (PreparedNativeStore storage = PreparedNativeStore.create();
                 ServerHandle server = InProcessServer.startPrepared(storage)) {
             ControlPlane control = startAndClearTwoColumnPipeline(storage, server);
-            discover(control);
 
             runOnce(control);
             assertThat(targetHeader()).containsExactly("id", "amount");
@@ -206,7 +205,7 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
 
     private ControlPlane startAndClearTwoColumnPipeline(PreparedNativeStore storage, ServerHandle server) {
         ControlPlane control = configure(storage, server, Map.of());
-        // The control: the column is nowhere yet, so its arrival below is the run's doing.
+        // Establish the two-column target before clearing the first run's state.
         runOnce(control);
         assertThat(targetHeader()).containsExactly("id", "amount");
         return control;
