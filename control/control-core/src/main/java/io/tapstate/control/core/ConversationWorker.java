@@ -22,6 +22,7 @@ public final class ConversationWorker {
     private final String id;
     private Set<String> sources = Set.of();
     private String generationConnections;
+    private Map<String, SourceSchemaQueryService.DiscoveryBinding> generationDiscovery;
     private List<Reference> selections = List.of();
     private List<Reference> answer = List.of();
     private final StringBuilder pending = new StringBuilder();
@@ -193,6 +194,7 @@ public final class ConversationWorker {
         var historyVisibility = a.visibility();
         if (!historyVisibility.checkedAgainst(visible).test(sources)) throw missing();
         generationConnections = visible.connectionDigest(sources, a);
+        generationDiscovery = visible.discoveryBindings(sources);
         var groups = a.read(db -> history(db, input.question(), input.sequence(), historyVisibility));
         a.write(db -> {
             var h = a.header(db, id);
@@ -345,7 +347,7 @@ public final class ConversationWorker {
             var candidate = ConversationCodec.object(data.get("data"));
             var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
                     ((Number) candidate.get("baseRevision")).longValue(), run.basis(), sources, selections,
-                    ConversationDependencies.proposalDigest(generationConnections, candidate, a));
+                    ConversationDependencies.proposalDigest(generationConnections, candidate, a), generationDiscovery);
             // Bind all verified outputs above. Only the optional transcript comparison has a display budget.
             var fields = candidate.get("outputFields");
             if (fields instanceof List<?> rows && exceedsComparisonBudget(rows)) {

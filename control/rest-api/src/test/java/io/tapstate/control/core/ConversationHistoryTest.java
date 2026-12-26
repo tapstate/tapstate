@@ -92,7 +92,7 @@ class ConversationHistoryTest {
     @Test void listPagesFromTheLastReturnedRowAndBatchesOnlyVisiblePageProposals() {
         var f = new Fixture();
         var path = Path.empty().advance("t", "main", null);
-        var proposal = new Proposal("p", "t", "1", 1, 1, f.access.basis(f.db, path), Set.of("sales"), List.of(), "binding");
+        var proposal = new Proposal("p", "t", "1", 1, 1, f.access.basis(f.db, path), Set.of("sales"), List.of(), "binding", Map.of());
         f.attempt("t", "1", Set.of("sales"));
         var first = f.header("first", 4, 900, Head.empty(null, "one").progress(1,
                 path.result(proposal, false), new Generation("t", "1", "completed"), Set.of("sales"), 0).nameIntent("Review orders"));

@@ -121,15 +121,24 @@ final class BuilderIntegrationFixture implements AutoCloseable {
     }
 
     private static String ordersSource(Map<String, Object> settings) {
+        return ordersSource(settings, List.of("orders", "customers", "order_items"));
+    }
+
+    private static String ordersSource(Map<String, Object> settings, List<String> tables) {
         return """
                 version: tapstate/v1
                 kind: source
                 id: orders_src
                 connector: mysql
                 mode: cdc
-                tables: [ orders, customers, order_items ]
+                tables: %s
                 config: %s
-                """.formatted(JsonWriter.write(settings));
+                """.formatted(JsonWriter.write(tables), JsonWriter.write(settings));
+    }
+
+    void includeAuditTable() {
+        control.apply(Map.of("orders_src.tap.yml", ordersSource(ordersConfig(mysql.getDatabaseName()),
+                List.of("orders", "customers", "order_items", "audit_log"))));
     }
 
     void pointOrdersAt(String database) {
@@ -193,6 +202,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
     private void seed() throws Exception {
         try (var connection = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
                 var sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE audit_log (id INT PRIMARY KEY)");
             sql.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL, status VARCHAR(32), total DECIMAL(12,2))");
             sql.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(64), phone VARCHAR(32), city VARCHAR(64), level VARCHAR(32), future_field VARCHAR(64))");
             sql.execute("CREATE TABLE order_items (id INT PRIMARY KEY, order_id INT NOT NULL, product VARCHAR(64), quantity INT, price DECIMAL(12,2))");

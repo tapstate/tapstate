@@ -27,8 +27,10 @@ public final class ConversationState {
         public boolean retryable() { return "failed".equals(state) || "interrupted".equals(state); }
     }
     public record Proposal(String id, String turn, String attempt, long part, long baseRevision,
-                           Basis basis, Set<String> dependencies, List<Reference> selections, String bindingDigest) {
+                           Basis basis, Set<String> dependencies, List<Reference> selections, String bindingDigest,
+                           Map<String, SourceSchemaQueryService.DiscoveryBinding> discovery) {
         public Proposal {
+            discovery = discovery == null ? Map.of() : Map.copyOf(discovery);
             selections = selections == null ? List.of() : List.copyOf(selections);
         }
     }

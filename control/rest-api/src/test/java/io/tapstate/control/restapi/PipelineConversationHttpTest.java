@@ -51,7 +51,7 @@ class PipelineConversationHttpTest {
         beans.registerSingleton("sources", sources);
         beans.registerSingleton("schemas", schemas);
         for (String source : List.of("src", "alternate")) {
-            when(schemas.findForCurrentConfiguration(source)).thenReturn(Optional.of(new SchemaReport(source, "mysql",
+            when(schemas.findForCurrentConfiguration(eq(source), any())).thenReturn(Optional.of(new SchemaReport(source, "mysql",
                     List.of(new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")),
                             List.of("id"), List.of())), 1)));
         }
@@ -401,8 +401,8 @@ class PipelineConversationHttpTest {
         if ("beforePut".equals(phase)) {
             connections.put(replaced, "other-database");
         } else if ("duringValidation".equals(phase)) {
-            var orders = schemas.findForCurrentConfiguration("src");
-            when(schemas.findForCurrentConfiguration("src")).thenAnswer(call -> {
+            var orders = schemas.findForCurrentConfiguration("src", null);
+            when(schemas.findForCurrentConfiguration(eq("src"), any())).thenAnswer(call -> {
                 // The read returns the old schema while an independent write keeps the same ID and table.
                 connections.put(replaced, "other-database");
                 return orders;
@@ -454,7 +454,7 @@ class PipelineConversationHttpTest {
         var orders = new SchemaReport.Table("orders", List.of(id, new SchemaReport.Field("customer_id", "int")),
                 List.of("id"), List.of());
         var customers = new SchemaReport.Table("customers", fields, List.of("id"), List.of());
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         var put = reviewedCustomerUpdate(client, path, initial, List.of());
         when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
@@ -477,13 +477,13 @@ class PipelineConversationHttpTest {
         var original = new ArrayList<>(fields);
         original.add(phone);
         var customers = new SchemaReport.Table("customers", original, List.of("id"), List.of());
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         var project = new PipelineDraft.Transform("project", "map", Map.of("customer",
                 "=has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)"));
         var put = reviewedCustomerUpdate(client, path, initial, List.of(project));
         var withoutPhone = new SchemaReport.Table("customers", fields, List.of("id"), List.of());
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, withoutPhone), 2)));
         when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
         assertThat(request(client, put, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
@@ -497,10 +497,10 @@ class PipelineConversationHttpTest {
         var client = client();
         var initial = create(client);
         String path = ROOT + "/" + initial.get("id");
-        var orders = schemas.findForCurrentConfiguration("src").orElseThrow().tables().getFirst();
+        var orders = schemas.findForCurrentConfiguration("src", null).orElseThrow().tables().getFirst();
         var customers = new SchemaReport.Table("customers", List.of(new SchemaReport.Field("id", "int")),
                 List.of("id"), List.of());
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         String proposal = propose(client, path, initial);
         var fresh = request(client, get(path), 200);
@@ -512,7 +512,7 @@ class PipelineConversationHttpTest {
             var proof = request(client, operation, 200);
             operation = reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
         }
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(customers), 2)));
         assertThat(request(client, operation, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
         verify(fixture.db, never()).replaceDraft(any());
@@ -523,9 +523,9 @@ class PipelineConversationHttpTest {
         var client = client();
         var initial = create(client);
         String path = ROOT + "/" + initial.get("id");
-        var orders = schemas.findForCurrentConfiguration("src").orElseThrow().tables().getFirst();
+        var orders = schemas.findForCurrentConfiguration("src", null).orElseThrow().tables().getFirst();
         var audit = new SchemaReport.Table("audit", List.of(new SchemaReport.Field("event", "int")), List.of(), List.of());
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, audit), 1)));
         String proposal = propose(client, path, initial);
         var fresh = request(client, get(path), 200);
@@ -623,7 +623,7 @@ class PipelineConversationHttpTest {
         blankWizard("src", "alternate");
         var orders = new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
         var customers = new SchemaReport.Table("customers", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         enableModel();
         var inventories = new ArrayList<String>();
         when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
@@ -761,7 +761,7 @@ class PipelineConversationHttpTest {
         blankWizard("src", "alternate", "other", "last");
         var tables = List.of("orders", "customers").stream()
                 .map(table -> new SchemaReport.Table(table, List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
-        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
         enableModel();
         var contexts = new ArrayList<Map<String, Object>>();
         when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
@@ -801,7 +801,7 @@ class PipelineConversationHttpTest {
             doReturn(new AiProviderController.Route(settings, provider.client)).when(providers).assistantRoute("local", model);
             var orders = new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of());
             var audit = new SchemaReport.Table("optional_audit", List.of(new SchemaReport.Field("event", "int")), List.of(), List.of());
-            when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+            when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                     new SchemaReport("src", "mysql", List.of(orders, audit), 1)));
             var browser = client();
             var head = create(browser);
@@ -811,14 +811,14 @@ class PipelineConversationHttpTest {
 
             var wide = new SchemaReport.Table("optional_audit", List.of(
                     new SchemaReport.Field("event", "\u4e2d".repeat(30000))), List.of(), List.of());
-            when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+            when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                     new SchemaReport("src", "mysql", List.of(orders, wide), 2)));
             assertThat(send(browser, path, submission(request(browser, get(path), 200), "narrow")))
                     .contains("OrderAnswer2.", "completed");
             assertThat(provider.requests).hasSize(2);
             assertThat(provider.requests.getLast()).contains("orders").doesNotContain("optional_audit");
 
-            when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+            when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                     new SchemaReport("src", "mysql", List.of(orders), 3)));
             restrictOrdersSource(List.of(io.tapstate.core.model.TableRef.literal("orders")));
             var resumed = request(client(), get(path), 200);
@@ -1009,7 +1009,7 @@ class PipelineConversationHttpTest {
         var original = submission(initial, "original");
         original.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
         var accepted = request(first, body(post(path + "/turns"), original), 202);
-        verify(schemas).findForCurrentConfiguration("src");
+        verify(schemas).findForCurrentConfiguration("src", null);
         var head = request(first, get(path), 200);
         var edit = submission(head, "edit");
         edit.put("editedTurnId", accepted.get("turnId"));

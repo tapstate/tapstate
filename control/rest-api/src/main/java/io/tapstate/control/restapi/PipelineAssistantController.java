@@ -15,6 +15,7 @@ import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
+import io.tapstate.control.core.SourceSchemaQueryService.DiscoveryBinding;
 import io.tapstate.control.core.SourceView;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateErrorCode;
@@ -176,7 +177,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         var remaining = new LinkedHashMap<String, Set<String>>();
         for (var ref : refs)
             remaining.computeIfAbsent(ref.sourceId(), ignored -> new LinkedHashSet<>()).add(ref.table());
-        for (var source : discoverSchemas(ids, true)) {
+        for (var source : discoverSchemas(ids, SchemaRead.CURRENT)) {
             var names = remaining.get(source.sourceId());
             for (var table : source.schema().tables()) names.remove(table.name());
         }
@@ -186,6 +187,17 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     @Override public Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs) {
+        return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, refs, Map.of());
+    }
+
+    @Override public Map<String, Object> reviewContext(PipelineDraft base, Map<String, Object> candidate,
+            ConversationState.Proposal original) {
+        return authorizedContext(base, List.of(), Map.of(), candidate, original.selections(), original.discovery());
+    }
+
+    private Map<String, Object> authorizedContext(PipelineDraft base,
+            List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
+            Map<String, Object> workingCandidate, List<Reference> refs, Map<String, DiscoveryBinding> discovery) {
         if (AssistantWizardSafety.sensitive(wizard(base))) throw ConversationState.invalid();
         var inventory = new LinkedHashSet<>(io.tapstate.control.core.ConversationClarification.inventory(necessaryClarification, refs));
         // Only the authorized server-side proposal may extend discovery. Its tables are
@@ -196,7 +208,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
                     tables.forEach(table -> inventory.add(new Reference(source, table))));
         }
         Map<String, Object> result = new LinkedHashMap<>(context(base, Map.of(),
-                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, List.copyOf(inventory)));
+                workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, new SchemaRead(true, discovery), List.copyOf(inventory)));
         if (!refs.isEmpty()) {
             result.put("references", refs.stream().map(r -> Map.of(SOURCE_ID, r.sourceId(), TABLE, r.table())).toList());
         }
@@ -475,6 +487,15 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         }
         return Map.of("kind", kind);
     }
+    private record SchemaRead(boolean persistent, Map<String, DiscoveryBinding> bindings) {
+        static final SchemaRead LEGACY = new SchemaRead(false, Map.of());
+        static final SchemaRead CURRENT = new SchemaRead(true, Map.of());
+
+        Optional<SchemaReport> find(SourceSchemaQueryService service, String id) {
+            return persistent ? service.findForCurrentConfiguration(id, bindings.get(id)) : service.find(id);
+        }
+    }
+
     private Map<String, Object> context(PipelineDraft base) {
         return context(base, Map.of(), null, null, ignored -> true);
     }
@@ -482,12 +503,13 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     private Map<String, Object> context(PipelineDraft base, Map<String, Object> focus,
             Object rawWorkingWizard, Object rawLastValidationDiagnostics,
             Predicate<Map<String, Object>> fitsRequest) {
-        return context(base, focus, rawWorkingWizard, rawLastValidationDiagnostics, fitsRequest, false, List.of());
+        return context(base, focus, rawWorkingWizard, rawLastValidationDiagnostics, fitsRequest, SchemaRead.LEGACY, List.of());
     }
 
     private Map<String, Object> context(PipelineDraft base, Map<String, Object> focus,
             Object rawWorkingWizard, Object rawLastValidationDiagnostics,
-            Predicate<Map<String, Object>> fitsRequest, boolean persistent, List<Reference> refs) {
+            Predicate<Map<String, Object>> fitsRequest, SchemaRead read, List<Reference> refs) {
+        boolean persistent = read.persistent();
         var currentWizard = AssistantWizardJson.view(wizard(base));
         var diagnostics = sanitizeLastValidationDiagnostics(rawLastValidationDiagnostics);
         SelectedInputScope selection = selectedInputScope(base, refs);
@@ -497,7 +519,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES)
             return context.chooseSources(sourceIds);
         if (persistent) requireTableBudget(selection);
-        List<SourceSchemaInventory> discovered = discoverSchemas(sourceIds, persistent);
+        List<SourceSchemaInventory> discovered = discoverSchemas(sourceIds, read);
         long tableCount = discovered.stream().mapToLong(source -> source.schema().tables().size()).sum();
         if (countSelectedTables(selection.tables()) > MAX_AUTO_TABLES || (pending && tableCount > MAX_AUTO_TABLES))
             return context.chooseTables(discovered);
@@ -643,11 +665,11 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     private record SelectedInputScope(Set<String> sourceIds, Map<String, Set<String>> tables,
             boolean rootTableSelected) { }
 
-    private List<SourceSchemaInventory> discoverSchemas(Set<String> sourceIds, boolean requireCurrent) {
+    private List<SourceSchemaInventory> discoverSchemas(Set<String> sourceIds, SchemaRead read) {
         List<SourceSchemaInventory> discovered = new ArrayList<>();
         if (schemas.getIfAvailable() == null) return discovered;
         for (String sourceId : sourceIds) {
-            var schema = findSchemaIfSourceExists(sourceId, requireCurrent).orElse(null);
+            var schema = findSchemaIfSourceExists(sourceId, read).orElse(null);
             if (schema == null || schema.tables().isEmpty()) continue;
             String connector = schema.connectorId().toLowerCase(java.util.Locale.ROOT);
             if (!connector.contains("postgres") && !connector.contains("mysql")) continue;
@@ -756,10 +778,9 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         }
         return available;
     }
-    private Optional<SchemaReport> findSchemaIfSourceExists(String sourceId, boolean requireCurrent) {
+    private Optional<SchemaReport> findSchemaIfSourceExists(String sourceId, SchemaRead read) {
         try {
-            var service = schemas.getObject();
-            return requireCurrent ? service.findForCurrentConfiguration(sourceId) : service.find(sourceId);
+            return read.find(schemas.getObject(), sourceId);
         } catch (TapstateException missing) {
             if (missing.code() == SourceError.NOT_FOUND) return Optional.empty();
             throw missing;

@@ -190,8 +190,8 @@ class ConversationContractTest {
         var dependencies = java.util.stream.IntStream.range(0, 1000).mapToObj(i -> "table-" + i + "x".repeat(240))
                 .collect(java.util.stream.Collectors.toSet());
         var selections = List.of(new Reference("sales", "orders"));
-        var large = new Proposal("large", "t", "1", 4, 1, fixture.basis, dependencies, selections, "binding");
-        var small = new Proposal("small", "t", "1", 4, 1, fixture.basis, Set.of(), List.of(), "binding");
+        var large = new Proposal("large", "t", "1", 4, 1, fixture.basis, dependencies, selections, "binding", Map.of());
+        var small = new Proposal("small", "t", "1", 4, 1, fixture.basis, Set.of(), List.of(), "binding", Map.of());
         var beforePath = fixture.path.result(grow ? small : large, false);
         var afterPath = fixture.path.result(grow ? large : small, false);
         var question = new Question("Design", "digest", null, "1", beforePath, 2, null, List.of(), null, null);
@@ -447,7 +447,7 @@ class ConversationContractTest {
             default -> "completed";
         };
         var path = f.path;
-        if ("reject".equals(operation)) path = path.result(new Proposal("p", "t", "1", 1, 1, f.basis, dependencies, List.of(), "binding"), false);
+        if ("reject".equals(operation)) path = path.result(new Proposal("p", "t", "1", 1, 1, f.basis, dependencies, List.of(), "binding", Map.of()), false);
         var question = new Question("Design", "digest", null, "1", path, 2, null, List.of(), null, null);
         when(f.db.turn("c", "t")).thenReturn(Optional.of(new Turn("t", 1, "first", access.encode(question))));
         f.header = new Header("c", "key", 2, 100, access.encode(Head.empty(null, "digest").progress(1, path,
@@ -660,7 +660,7 @@ class ConversationContractTest {
         var basis = new Basis(DraftVersionTag.format(summary), scoped.digest(List.of(path.historyFloor(), path.requirements())));
         String connections = scoped.visibility().connectionDigest(dependencies, scoped);
         var proposal = new Proposal("p", "t", "1", 1, 1, basis, dependencies, List.of(),
-                ConversationDependencies.proposalDigest(connections, Map.of(), scoped));
+                ConversationDependencies.proposalDigest(connections, Map.of(), scoped), Map.of());
         var head = Head.empty(null, "first").progress(1, path.result(proposal, false),
                 new Generation("t", "1", "completed"), dependencies, 0);
         var header = new Header("c", "key", 2, 100L, scoped.encode(head));
@@ -673,7 +673,7 @@ class ConversationContractTest {
         when(db.parts("c", "t", "1", 0, 1, 1)).thenReturn(List.of(candidatePart));
         var columns = new java.util.concurrent.atomic.AtomicReference<>(List.of("id", "name", "phone"));
         var finalEvidenceRead = new java.util.concurrent.atomic.AtomicBoolean();
-        when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenAnswer(call -> {
+        when(assistant.reviewContext(any(), anyMap(), any())).thenAnswer(call -> {
             if (finalEvidenceRead.get() && "logout-during-discovery".equals(boundary)) revoked.set(true);
             return Map.of("sources", List.of(Map.of("sourceId", "sales", "tables",
                     List.of(Map.of("name", "customers", "fields", columns.get())))));
@@ -784,7 +784,7 @@ class ConversationContractTest {
     @Test void changesToRequirementsInvalidateTheSameRevisionAndCannotBleedIntoAnEditedParent() {
         var original = Path.empty().advance("t1", "main", null);
         var basis = new Basis("one", access.digest(original.requirements()));
-        var proposal = new Proposal("p", "t1", "1", 4, 1, basis, Set.of(), List.of(), "binding");
+        var proposal = new Proposal("p", "t1", "1", 4, 1, basis, Set.of(), List.of(), "binding", Map.of());
         var confirmed = original.result(proposal, false).decide("confirm", new Requirement("r", "t1", "1"), 2);
         var newBasis = new Basis("one", access.digest(confirmed.requirements()));
         assertThat(proposalStatus(proposal, newBasis, null)).isEqualTo("stale");

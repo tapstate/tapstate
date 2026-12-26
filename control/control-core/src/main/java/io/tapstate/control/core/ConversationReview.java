@@ -66,7 +66,7 @@ public final class ConversationReview {
         });
         var original = view.proposal();
         java.util.function.Supplier<Map<String,Object>> discovery = () ->
-                a.assistant().authorizedContext(base, List.of(), Map.of(), view.wizard(), original.selections());
+                a.assistant().reviewContext(base, view.wizard(), original);
         var context = discovery.get();
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();

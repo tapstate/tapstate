@@ -130,6 +130,8 @@ class BuilderConversationIT {
             var mutation = draft(fixture, adjustedSnapshot);
             var current = get(device, path);
             var reviewed = review(device, path, current, mutation);
+            // A selector outside the reviewed model cannot change its connection or used tables.
+            fixture.includeAuditTable();
             String action = key();
             try (var writers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
                 var barrier = new java.util.concurrent.CyclicBarrier(2);
@@ -144,6 +146,7 @@ class BuilderConversationIT {
                     assertThat(object(JsonReader.parse(result.body()))).containsEntry("revision", 2L);
                 }
             }
+            fixture.pointOrdersAt("builder_fixture");
             assertThat(save(http, fixture, reviewed, changed, action).statusCode()).isEqualTo(409);
             var receipt = get(author, path + "/actions/" + action);
             assertThat(receipt).containsEntry("status","applied").containsEntry("revision",2L);

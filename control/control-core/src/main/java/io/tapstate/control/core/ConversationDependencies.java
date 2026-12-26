@@ -57,6 +57,16 @@ public final class ConversationDependencies {
             return dependencies.stream().allMatch(value -> visible(value, dependencies, sources));
         }
 
+        Map<String, SourceSchemaQueryService.DiscoveryBinding> discoveryBindings(Set<String> dependencies) {
+            var result = new java.util.LinkedHashMap<String, SourceSchemaQueryService.DiscoveryBinding>();
+            for (String id : sourceIds(dependencies)) {
+                var source = sources.get(id);
+                if (source == null) throw ConversationState.missing();
+                result.put(id, SourceSchemaQueryService.DiscoveryBinding.capture(source));
+            }
+            return Map.copyOf(result);
+        }
+
         // Bind just the connections used by this proposal. Table grants are checked independently.
         String connectionDigest(Set<String> dependencies, ConversationAccess access) {
             var bindings = new java.util.TreeMap<String, Object>();
