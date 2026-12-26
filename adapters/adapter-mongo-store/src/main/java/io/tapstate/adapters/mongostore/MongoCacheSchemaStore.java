@@ -149,7 +149,8 @@ final class MongoCacheSchemaStore implements SchemaStore {
             Document displaced = rows.findOneAndReplace(session, fence(current), replacement,
                     new FindOneAndReplaceOptions().returnDocument(ReturnDocument.BEFORE));
             if (displaced == null) throw contention(id);
-            if (publishDirectory) {
+            // Configuration-scoped reads require provenance even when the optional ordinal index is too large.
+            if (provenance != null) {
                 var key = provenanceKey(id);
                 var witness = access.stamp(new Document("_id", key).append(GENERATION, generation)
                         .append("configurationHash", provenance.configurationHash()).append("artifactHash", provenance.artifactHash())

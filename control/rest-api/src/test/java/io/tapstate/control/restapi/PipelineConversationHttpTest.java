@@ -425,6 +425,42 @@ class PipelineConversationHttpTest {
                 .header("X-AI-Review", token).header("X-AI-Action-Key", "apply-model"), document);
     }
 
+    private MockHttpServletRequestBuilder reviewedCustomerUpdate(MockMvc client, String path, Map<String,Object> initial,
+                                                                  List<PipelineDraft.Transform> transforms) throws Exception {
+        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "customer_id")),
+                PipelineDraft.Shape.OBJECT, "customer", List.of("id"), List.of());
+        var child = new PipelineDraft.Related("customer", "root", "src", "customers", relation, List.of());
+        var wizard = new PipelineDraft.Wizard(draft.wizard().root(), List.of(child), transforms,
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "dst", "table", "order_documents", "writeMode", "upsert")));
+        var proposed = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                wizard, null, null, null, draft.createdAt(), draft.updatedAt(), "author");
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(json, proposed).get("wizard")));
+        var proposal = propose(client, path, initial, candidate);
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
+        mutation.put("wizard", AssistantWizardJson.wire(candidate, AssistantWizardJson.object(mutation.get("wizard"))));
+        var fresh = request(client, get(path), 200);
+        var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
+        var proof = request(client, body(post(proposal + ":review"), review), 200);
+        return reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
+    }
+
+    @Test void wideOutputReviewDoesNotDependOnTheSizeOfTheBeforeAndAfterDisplay() throws Exception {
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        var id = new SchemaReport.Field("id", "int");
+        var fields = new java.util.ArrayList<>(List.of(id));
+        for (int i = 0; i < 95; i++) fields.add(new SchemaReport.Field("field_" + i + "_" + "x".repeat(90), "string"));
+        var orders = new SchemaReport.Table("orders", List.of(id, new SchemaReport.Field("customer_id", "int")),
+                List.of("id"), List.of());
+        var customers = new SchemaReport.Table("customers", fields, List.of("id"), List.of());
+        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        var put = reviewedCustomerUpdate(client, path, initial, List.of());
+        when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
+        assertThat(request(client, put, 200)).containsEntry("revision", 2);
+    }
+
     @Test void losingAProjectedColumnAfterReviewInvalidatesTheSave() throws Exception {
         var client = client();
         var initial = create(client);
@@ -437,27 +473,13 @@ class PipelineConversationHttpTest {
         var customers = new SchemaReport.Table("customers", List.of(id, name, phone), List.of("id"), List.of());
         when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
-        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "customer_id")),
-                PipelineDraft.Shape.OBJECT, "customer", List.of("id"), List.of());
-        var child = new PipelineDraft.Related("customer", "root", "src", "customers", relation, List.of());
         var project = new PipelineDraft.Transform("project", "map", Map.of("customer",
                 "=has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)"));
-        var wizard = new PipelineDraft.Wizard(draft.wizard().root(), List.of(child), List.of(project),
-                new PipelineDraft.Output("atlas", Map.of("sourceId", "dst", "table", "order_documents", "writeMode", "upsert")));
-        var proposed = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
-                wizard, null, null, null, draft.createdAt(), draft.updatedAt(), "author");
-        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(json, proposed).get("wizard")));
-        var proposal = propose(client, path, initial, candidate);
-        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
-        mutation.put("wizard", AssistantWizardJson.wire(candidate, AssistantWizardJson.object(mutation.get("wizard"))));
-        var fresh = request(client, get(path), 200);
-        var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
-        var proof = request(client, body(post(proposal + ":review"), review), 200);
+        var put = reviewedCustomerUpdate(client, path, initial, List.of(project));
         var withoutPhone = new SchemaReport.Table("customers", List.of(id, name), List.of("id"), List.of());
         when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, withoutPhone), 2)));
         when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
-        var put = reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
         assertThat(request(client, put, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
         verify(fixture.db, never()).replaceDraft(any());
         request(client, get(path + "/actions/apply-model"), 404);

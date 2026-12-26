@@ -332,6 +332,13 @@ public final class ConversationWorker {
             var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
                     ((Number) candidate.get("baseRevision")).longValue(), run.basis(), sources, selections,
                     ConversationDependencies.proposalDigest(generationConnections, candidate, a));
+            // Bind all verified outputs above. Only the optional transcript comparison has a display budget.
+            var fields = candidate.get("outputFields");
+            if (fields != null && a.encode(fields).getBytes(StandardCharsets.UTF_8).length > 16 * 1024) {
+                var summary = new LinkedHashMap<>(candidate);
+                summary.remove("outputFields");
+                data.put("data", summary);
+            }
             data.put("proposalId", proposal.id());
             head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
             var named = head.nameIntent(intent(candidate));

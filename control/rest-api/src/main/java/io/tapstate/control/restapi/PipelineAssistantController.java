@@ -266,9 +266,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             comparison = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy()).wizard();
         }
         var fields = AssistantModelEvidence.outputFields(comparison, normalized.wizard(), authorizedContext);
-        if (!fields.isEmpty() && JsonWriter.write(fields).getBytes(StandardCharsets.UTF_8).length <= 16384) {
-            result.put("outputFields", fields);
-        }
+        if (!fields.isEmpty()) result.put("outputFields", fields);
         return Map.copyOf(result);
     }
 

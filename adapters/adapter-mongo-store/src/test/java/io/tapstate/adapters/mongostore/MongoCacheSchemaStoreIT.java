@@ -81,6 +81,22 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void largeDiscoveryKeepsConfigurationEvidenceWithoutPublishingAnUnboundedDirectory() {
+        withFixture(f -> {
+            var tables = java.util.stream.IntStream.rangeClosed(0, 8192)
+                    .mapToObj(i -> new SourceTable("table_" + i, List.of(), List.of(), List.of()))
+                    .toList();
+            var source = new DiscoveredSourceModel("wide", "mysql", 1L, new SourceModel(tables));
+            var provenance = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var store = f.store();
+            store.save(source, provenance);
+            assertThat(store.getForConfiguration("wide", provenance.configurationHash()).map(
+                    model -> model.model().tables().getLast().name())).contains("table_8192");
+            assertThat(store.getForConfiguration("wide", "c".repeat(64))).isEmpty();
+            assertThat(store.observedTable("wide", "table_8192", provenance, Duration.ofSeconds(3))).isEmpty();
+        });
+    }
+
     @Test void exactTableReadsRequireThePublishedConfigurationAndArtifact() {
         withFixture(f -> {
             var store = f.store();
