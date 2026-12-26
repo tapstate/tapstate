@@ -157,18 +157,23 @@ class SrsReplicaJobTopologyIT {
             }
         }
     }
-    private static void assertIdleControlReads(com.mongodb.client.MongoDatabase cache) throws InterruptedException {
-        var filter = new Document("command.find", "srs_replica_control");
+
+    private static void assertIdleControlReads(com.mongodb.client.MongoDatabase cache) {
+        var filter = new Document("command.find", SystemCollections.SRS_REPLICA_CONTROL.collectionName());
+        var profile = cache.getCollection("system.profile");
         cache.runCommand(new Document("profile", 1).append("filter", filter));
         long start = System.nanoTime();
         try {
-            Thread.sleep(2000);
+            Await.until("two idle authority checks for each ready table", WAIT,
+                    () -> TABLES.stream().allMatch(table -> profile.countDocuments(
+                            new Document(filter).append("command.filter._id.table", table)) >= 2),
+                    () -> "replica control reads: " + profile.countDocuments(filter));
+            double seconds = (System.nanoTime() - start) / 1e9;
+            long reads = profile.countDocuments(filter);
+            assertThat(reads / seconds).as("idle replica control reads per second for two ready tables").isLessThanOrEqualTo(10);
         } finally {
             cache.runCommand(new Document("profile", 0).append("filter", "unset"));
         }
-        double seconds = (System.nanoTime() - start) / 1e9;
-        long reads = cache.getCollection("system.profile").countDocuments(filter);
-        assertThat(reads / seconds).as("idle replica control reads per second for two ready tables").isLessThanOrEqualTo(10);
     }
 
     private static List<Long> replicaJobs(PreparedNativeStore storage) {
