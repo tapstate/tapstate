@@ -619,7 +619,7 @@ class ConversationContractTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"before-attempt", "retry", "before-commit", "unrelated-table",
-            "replace-on-retry", "replace-before-commit"})
+            "replace-on-retry", "replace-before-commit", "rediscovery"})
     void reviewedSaveRollsBackWhenTableAccessNarrowsOrConnectionChanges(String boundary) {
         var db = mock(Write.class);
         var store = mock(AiConversationStore.class);
@@ -668,7 +668,10 @@ class ConversationContractTest {
         var candidatePart = new Part("t", "1", 1, scoped.encode(Map.of("proposalId", "p",
                 "type", "data-proposal", "data", Map.of("candidateWizard", Map.of()))));
         when(db.parts("c", "t", "1", 0, 1, 1)).thenReturn(List.of(candidatePart));
-        when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
+        var columns = new java.util.concurrent.atomic.AtomicReference<>(List.of("id", "name", "phone"));
+        when(assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenAnswer(call ->
+                Map.of("sources", List.of(Map.of("sourceId", "sales", "tables",
+                        List.of(Map.of("name", "customers", "fields", columns.get()))))));
         when(assistant.validateAuthorized(any(), anyMap(), anyMap(), any())).thenReturn(Map.of("valid", true));
         var body = Map.<String,Object>of();
         var proof = new ConversationReview.Proof("c", "p", "main", 2, basis, scoped.digest(body),
@@ -700,6 +703,7 @@ class ConversationContractTest {
                 guard.run();
                 result = write.apply(db);
             }
+            if ("rediscovery".equals(boundary)) columns.set(List.of("id", "name"));
             if (boundary.endsWith("before-commit") || "unrelated-table".equals(boundary)) inventory.set(updated);
             guard.run();
             System.arraycopy(staged, 0, committed, 0, staged.length);
@@ -714,7 +718,7 @@ class ConversationContractTest {
         } else {
             assertThatThrownBy(() -> new ConversationReview(scoped).apply(basis.tag(), "token", "action", body, replacement))
                     .isInstanceOfSatisfying(TapstateException.class,
-                            ex -> assertThat(ex.code()).isEqualTo(replaced ? changed().code() : missing().code()));
+                            ex -> assertThat(ex.code()).isEqualTo(replaced || "rediscovery".equals(boundary) ? changed().code() : missing().code()));
             assertThat(committed).containsExactly(original, header, attempt, null);
         }
         assertThat(ConversationDependencies.visibility(Map.of("sales", inventory.get()))

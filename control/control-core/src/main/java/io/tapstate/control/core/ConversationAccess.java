@@ -104,13 +104,17 @@ public final class ConversationAccess {
     }
 
     <T> T writeVisible(BiFunction<Write, Predicate<Set<String>>, T> action) {
-        return writeVisible(null, action);
+        return writeVisible(null, () -> {}, action);
     }
 
-    <T> T writeVisible(ConversationDependencies.Snapshot validated, BiFunction<Write, Predicate<Set<String>>, T> action) {
+    <T> T writeVisible(ConversationDependencies.Snapshot validated, Runnable verifyEvidence,
+                       BiFunction<Write, Predicate<Set<String>>, T> action) {
         var scopes = new java.util.LinkedHashSet<Set<String>>();
         // The store guards every transaction attempt and guards it again before commit.
-        return write(() -> requireVisibleScopes(scopes, validated), db -> {
+        return write(() -> {
+            requireVisibleScopes(scopes, validated);
+            if (!scopes.isEmpty()) verifyEvidence.run();
+        }, db -> {
             scopes.clear();
             var current = visibility(validated);
             return action.apply(db, dependencies -> {

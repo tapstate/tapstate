@@ -24,8 +24,11 @@ public final class ConversationRecovery {
         Attempt old = expired.attempt();
         Run run = json.readRun(old);
         var active = head.generation();
+        if (old.leaseUntil() <= 0 || old.leaseUntil() > now) throw changed();
+        // Both records came from the same transaction. A different active generation
+        // cannot be explained by a concurrent writer advancing the conversation.
         if (!active.active() || !old.turn().equals(active.turnId()) || !old.id().equals(active.attemptId())
-                || !run.state().equals(active.state()) || old.leaseUntil() <= 0 || old.leaseUntil() > now) throw changed();
+                || !run.state().equals(active.state())) throw ConversationCodec.unreadable(h.id(), null);
         long end = run.through() + 1;
         String terminal = json.writeValueAsString(Map.of("type", "finish", "state", "interrupted"));
         var result = new Run(run.basis(), "interrupted", end, run.dependencies(), null, null, run.bytes());

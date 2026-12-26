@@ -37,7 +37,7 @@ public interface ConversationCodec {
         return value;
     }
 
-    private static TapstateException unreadable(String id, Throwable cause) {
+    static TapstateException unreadable(String id, Throwable cause) {
         return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", id, "field", "data"), cause);
     }
 
