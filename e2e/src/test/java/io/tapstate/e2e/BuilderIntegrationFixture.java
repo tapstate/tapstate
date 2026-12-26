@@ -136,10 +136,8 @@ final class BuilderIntegrationFixture implements AutoCloseable {
                 """.formatted(JsonWriter.write(tables), JsonWriter.write(settings));
     }
 
-    void includeAuditTable(String table) {
-        var settings = ordersConfig(mysql.getDatabaseName());
-        control.apply(Map.of("orders_src.tap.yml", ordersSource(settings,
-                List.of("orders", "customers", "order_items", table))));
+    void selectOrdersTables(String... tables) {
+        control.apply(Map.of("orders_src.tap.yml", ordersSource(ordersConfig(mysql.getDatabaseName()), List.of(tables))));
     }
 
     void rediscoverOrders() {

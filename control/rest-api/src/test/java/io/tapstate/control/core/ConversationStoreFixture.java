@@ -22,13 +22,17 @@ public class ConversationStoreFixture {
         var snapshot = mock(ConversationDependencies.Snapshot.class);
         when(snapshot.test(anySet())).thenAnswer(call -> granted.test(call.getArgument(0)));
         when(snapshot.checkedAgainst(any())).thenReturn(snapshot);
-        when(snapshot.connectionDigest(anySet(), any())).thenReturn("test-connections");
+        when(snapshot.connectionDigest(anySet(), any(), any())).thenReturn("test-connections");
         return snapshot;
     }
 
     public ConversationStoreFixture(PipelineDraftSummary draft) {
         when(db.draft()).thenReturn(draft);
         when(db.epoch()).thenReturn("epoch");
+        when(db.sourceProofs(anySet())).thenAnswer(call -> {
+            Set<String> ids = call.getArgument(0);
+            return ids.stream().collect(java.util.stream.Collectors.toMap(id -> id, id -> "creation-" + id));
+        });
         when(store.read(any(), any())).thenAnswer(call -> read(call.getArgument(1)));
         when(store.create(any(), any(), any())).thenAnswer(call -> write(call.getArgument(1), call.getArgument(2)));
         when(store.write(any(), any(), any())).thenAnswer(call -> write(call.getArgument(1), call.getArgument(2)));

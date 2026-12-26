@@ -11,8 +11,13 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 /** A proof covers both the proposal's immutable basis and the precise draft mutation reviewed. */
 public final class ConversationReview {
     public record Review(long expectedVersion, String draftETag, Map<String,Object> draft) {}
-    private record Reviewed(Map<String,Object> wizard, Proposal proposal) {}
-    private record Validation(ConversationDependencies.Snapshot connections, String evidenceDigest, Runnable verifyEvidence) {}
+    private record Reviewed(Map<String,Object> wizard, Proposal proposal, String binding) {}
+    private record Validation(ConversationDependencies.Snapshot connections, String binding, String evidenceDigest,
+                              Runnable verifyEvidence) {
+        void recheck(ConversationAccess access, Read db, Proposal proposal) {
+            if (!binding.equals(connections.connectionDigest(proposal.dependencies(), access, db))) throw changed();
+        }
+    }
     public record Reject(long expectedVersion, String actionKey) {}
     record Proof(String conversation, String proposal, String branch, long version, Basis basis,
                  String bodyDigest, String evidenceDigest, long expires) {}
@@ -50,6 +55,7 @@ public final class ConversationReview {
         return a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
+            validated.recheck(a, db, head.path().proposal());
             var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
                     a.basis(db, head.path()), a.digest(input.draft()),
                     validated.evidenceDigest(), System.currentTimeMillis() + 300_000);
@@ -62,13 +68,13 @@ public final class ConversationReview {
         var view = a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();
-            return new Reviewed(candidate(a, db, id, p), p);
+            return new Reviewed(candidate(a, db, id, p), p, visible.connectionDigest(p.dependencies(), a, db));
         });
         var original = view.proposal();
         java.util.function.Supplier<Map<String,Object>> discovery = () ->
                 a.assistant().reviewContext(base, view.wizard(), original);
         var context = discovery.get();
-        String connections = visible.connectionDigest(original.dependencies(), a);
+        String connections = view.binding();
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();
         checkEvidence(a, original, result, context, connections);
@@ -76,7 +82,7 @@ public final class ConversationReview {
         // Discovery can change independently of the Source configuration. Recheck the
         // selected tables, keys and columns at the write boundary without a model call.
         var evidence = context.getOrDefault("sources", List.of());
-        return new Validation(visible, a.digest(List.of(connections, evidence)), () -> {
+        return new Validation(visible, connections, a.digest(List.of(connections, evidence)), () -> {
             if (!java.util.Objects.equals(evidence, discovery.get().getOrDefault("sources", List.of()))) throw changed();
         });
     }
@@ -176,6 +182,7 @@ public final class ConversationReview {
                     || !proof.basis().equals(a.basis(db, head.path()))
                     || !validated.evidenceDigest().equals(proof.evidenceDigest()))
                 throw changed();
+            validated.recheck(a, db, head.path().proposal());
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);
             dispose(db, h, head, "applied");
             db.recordReceipt(id, action, a.encode(new Receipt(digest, "applied", saved.revision(), DraftVersionTag.format(saved))));

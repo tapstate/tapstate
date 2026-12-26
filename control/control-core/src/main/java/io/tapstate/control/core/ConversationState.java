@@ -12,7 +12,8 @@ public final class ConversationState {
     private ConversationState() {}
 
     private static final Set<String> SECRET_NAMES = Set.of("password", "passwd", "secret", "token",
-            "apikey", "authorization", "cookie", "privatekey", "credential", "credentials");
+            "apikey", "authorization", "cookie", "setcookie", "privatekey", "credential", "credentials",
+            "connectionstring", "pwd");
     // Consume one boundary before each label and leave its delimiter available for the next one.
     private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
             "(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]++(?:\\s++(?i:key))?)\\s*+(?:[\"']\\s*+)?(?=[:=])");
@@ -46,10 +47,17 @@ public final class ConversationState {
         // A prompted choice also retains the clarification for authorization and remaining alternatives.
         public String pendingClarification() { return answer.isEmpty() ? clarification : null; }
 
+        List<Reference> withSelections(List<Reference> added) {
+            if (answer.isEmpty()) return added;
+            var combined = new java.util.LinkedHashSet<>(answer);
+            combined.addAll(added);
+            return List.copyOf(combined);
+        }
+
         Path answered(List<Reference> selected) {
             if (selected.isEmpty()) throw changed();
             // A later independent selection must not be constrained by a previously answered prompt.
-            return new Path(branch, tip, depth, requirements, proposal, pendingClarification(), historyFloor, selected);
+            return new Path(branch, tip, depth, requirements, proposal, pendingClarification(), historyFloor, withSelections(selected));
         }
         public Path advance(String id, String branchId, String replyTo) {
             if (replyTo != null && !replyTo.equals(pendingClarification())) throw changed();

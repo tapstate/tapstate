@@ -1,5 +1,7 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.IoError;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -383,6 +385,11 @@ public final class ConversationHistory {
         return new Frames(parts, offset.through(), last == 0 ? null : eventId(turn, attempt, last), offset.state(), next);
     }
 
+    static TapstateException unreadableSequence(Ref ref) {
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                Map.of("id", ref.turn() + "/" + ref.attempt(), "field", "seq"), null);
+    }
+
     private List<Map<String,Object>> frameParts(Read db, Ref ref, Offset offset, List<Part> preload) {
         String turn = ref.turn();
         String attempt = ref.attempt();
@@ -390,12 +397,14 @@ public final class ConversationHistory {
         long last = offset.seq();
         if (last < offset.through()) {
             for (var p : preload != null ? preload : db.parts(ref.conversation(), turn, attempt, last, offset.through(), 64)) {
-                if (p.seq() != ++last || !turn.equals(p.turn()) || !attempt.equals(p.attempt())) throw changed();
+                if (p.seq() != ++last || last > offset.through()
+                        || !turn.equals(p.turn()) || !attempt.equals(p.attempt())) throw unreadableSequence(ref);
                 var entry = access.json().readPart(p);
                 entry.put("partSeq", last);
                 parts.add(entry);
             }
-            if (last == offset.seq()) throw changed();
+            // A full page can stop before the high water. A short page must reach it.
+            if (last < offset.through() && parts.size() < 64) throw unreadableSequence(ref);
         }
         return parts;
     }

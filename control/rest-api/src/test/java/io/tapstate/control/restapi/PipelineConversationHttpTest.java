@@ -236,6 +236,30 @@ class PipelineConversationHttpTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"middle", "final", "empty", "identity"})
+    void incompleteCommittedReplyUsesStorageDiagnosticAcrossHistoryAndSnapshot(String damage) throws Exception {
+        String id = scopedHistory();
+        var first = new Part("t", "1", 1, json.writeValueAsString(Map.of("type", "text-delta", "delta", "private-reply")));
+        var second = new Part("t", "1", 2, json.writeValueAsString(Map.of("type", "text-delta", "delta", "private-middle")));
+        var last = new Part("t", "1", 3, json.writeValueAsString(Map.of("type", "finish", "state", "completed")));
+        var damaged = switch (damage) {
+            case "middle" -> List.of(first, last);
+            case "final" -> List.of(first, second);
+            case "empty" -> List.<Part>of();
+            default -> List.of(new Part("other", "1", 1, first.data()), second, last);
+        };
+        doReturn(Map.of(new Ref(id, "t", "1"), damaged)).when(fixture.db).initialParts(anyList(), anyInt());
+        doReturn(damaged).when(fixture.db).parts(eq(id), eq("t"), eq("1"), anyLong(), anyLong(), anyInt());
+        for (String operation : List.of("messages", "snapshot")) {
+            var failure = request(client(), get(historyEndpoint(id, operation)), 500);
+            assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+            assertThat(AssistantWizardJson.object(failure.get("params"))).containsEntry("field", "seq");
+            assertThat(json.writeValueAsString(failure)).doesNotContain("private-reply", "private-middle",
+                    "Restricted order question", "restricted-proposal");
+        }
+    }
+
     private String historyEndpoint(String id, String operation) {
         return ROOT + switch (operation) {
             case "list" -> "";
@@ -745,8 +769,10 @@ class PipelineConversationHttpTest {
             selection.put("references", List.of(Map.of("sourceId", "src", "table", table)));
             assertThat(send(client, path, selection)).contains("Using that ", "completed");
         }
-        assertThat(send(client, path, submission(request(client, get(path), 200), "continue"))).contains("Using that ", "completed");
-        assertThat(inventories.getLast()).contains("customers").doesNotContain("alternate");
+        assertThat(inventories.getLast()).contains("orders", "customers").doesNotContain("alternate");
+        var reopened = client();
+        assertThat(send(reopened, path, submission(request(reopened, get(path), 200), "continue"))).contains("Using that ", "completed");
+        assertThat(inventories.getLast()).contains("orders", "customers").doesNotContain("alternate");
         verify(fixture.db, never()).replaceDraft(any());
     }
 
@@ -1008,8 +1034,11 @@ class PipelineConversationHttpTest {
         blankWizard("src", "alternate", "other", "last");
         enableModel();
         var contexts = new ArrayList<Map<String, Object>>();
+        var histories = new ArrayList<List<?>>();
         when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
             contexts.add(call.getArgument(3));
+            histories.add(call.getArgument(1));
+            call.getArgument(4, AiProviderClient.Output.class).accept("Rejected-design-explanation.");
             return Optional.of(candidate());
         });
         var first = client();
@@ -1028,6 +1057,7 @@ class PipelineConversationHttpTest {
         followup.put("text", "Design a different model using only the order id");
         assertThat(send(reopened, path, followup)).contains("data-proposal", "completed").doesNotContain("select-tables");
         assertThat(contexts).hasSize(2);
+        assertThat(histories.getLast()).isEmpty();
         assertThat(contexts.getLast()).doesNotContainKey("workingWizard");
         assertThat(contexts.getLast().get("sources").toString()).contains("src", "orders")
                 .doesNotContain("alternate", "other", "last");

@@ -72,10 +72,9 @@ public final class SourceSchemaQueryService {
                 .map(SourceResource.class::cast)
                 .orElseThrow(() -> new TapstateException(SourceError.NOT_FOUND, Map.of("id", sourceId), null));
         var current = requireCurrent ? DiscoveryBinding.capture(source) : null;
-        var discovery = requireCurrent
-                ? schemas.getForConfiguration(source.id(), current.configuration())
-                : schemas.get(source.id());
-        if (read != null) {
+        var discovery = current == null ? schemas.get(source.id())
+                : schemas.getForConfiguration(source.id(), current.configuration());
+        if (current != null && read != null) {
             var previous = read.previous.get(sourceId);
             if (discovery.isEmpty() && previous != null && !current.configuration().equals(previous.configuration())
                     && current.withoutSelectors().equals(previous.withoutSelectors())) {

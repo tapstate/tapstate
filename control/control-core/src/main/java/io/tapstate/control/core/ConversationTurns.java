@@ -57,8 +57,25 @@ public final class ConversationTurns {
         return value;
     }
 
+    private record ReferenceCheck(Admission replay, Map<String, SourceSchemaQueryService.DiscoveryBinding> discovery) {}
+
+    private ReferenceCheck referenceCheck(Read db, String id, Submit input, String digest,
+                                          Predicate<Set<String>> visible) {
+        Header h = access.header(db, id);
+        var replay = replay(db, id, input.clientTurnId(), digest, false);
+        if (replay != null) return new ReferenceCheck(replay, Map.of());
+        Head head = access.head(h);
+        Proposal proposal = head.path().proposal();
+        // Only a continuation of this pending design can reuse its witnessed discovery.
+        boolean continuing = proposal != null && input.editedTurnId() == null && h.version() == input.expectedVersion()
+                && head.path().branch().equals(input.branchId()) && proposal.basis().tag().equals(input.draftETag())
+                && visible.test(head.dependencies()) && visible.test(proposal.dependencies())
+                && "pending".equals(access.status(db, id, head));
+        return new ReferenceCheck(null, continuing ? proposal.discovery() : Map.of());
+    }
+
     public Admission accept(String id, Submit input) {
-        String clientKey = key(input.clientTurnId());
+        key(input.clientTurnId());
         String message = text(input);
         String digest = access.digest(input);
         if (!"pipeline-assist".equals(input.capability())) throw invalid();
@@ -66,17 +83,15 @@ public final class ConversationTurns {
         input.references().forEach(ref -> tables.computeIfAbsent(ref.sourceId(), ignored -> new java.util.HashSet<>()).add(ref.table()));
         var referenced = ConversationDependencies.capture(Set.of(), tables);
         if (!referenced.isEmpty()) {
-            if (!access.visibility().test(referenced)) throw missing();
+            var visible = access.visibility();
+            if (!visible.test(referenced)) throw missing();
             // A lost acceptance still identifies the same turn when discovery is offline.
-            var replay = access.read(db -> {
-                access.header(db, id);
-                return replay(db, id, clientKey, digest, false);
-            });
-            if (replay != null) {
+            var check = access.read(db -> referenceCheck(db, id, input, digest, visible));
+            if (check.replay() != null) {
                 access.requireVisibleScopes(Set.of(referenced));
-                return replay;
+                return check.replay();
             }
-            access.assistant().checkReferences(access.current(input.draftETag()), input.references());
+            access.assistant().checkReferences(access.current(input.draftETag()), input.references(), check.discovery());
         }
         return access.writeVisible((db, visible) -> admit(db, visible, id, input, message, digest, referenced));
     }

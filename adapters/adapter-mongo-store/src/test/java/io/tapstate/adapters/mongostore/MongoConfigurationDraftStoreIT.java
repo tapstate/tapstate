@@ -1088,6 +1088,29 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @Test
+    void reviewedSourcesOnLegacyInstallationsStillDetectRecreation() {
+        withConfiguration((domain, database) -> {
+            SystemCollections.SCHEMA_MIGRATIONS.on(database).updateOne(new Document("_id", "config"),
+                    new Document("$unset", new Document("sourceIdentity", "")));
+            var source = source("legacy", "secret");
+            domain.artifacts().create(source);
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("local", "a", "orders");
+            var ids = java.util.Set.of("legacy");
+            var before = store.read(actor, tx -> tx.sourceProofs(ids));
+            assertThat(before).containsKey("legacy");
+            var again = store.read(actor, tx -> tx.sourceProofs(ids));
+            assertThat(again).isEqualTo(before);
+            domain.artifacts().delete("legacy", CanonicalHash.of(source));
+            domain.artifacts().create(source);
+            var after = store.read(actor, tx -> tx.sourceProofs(ids));
+            assertThat(after).isNotEqualTo(before);
+            assertThat(domain.sourceIdentityPreparation()).isEmpty();
+        });
+    }
+
+    @Test
     void privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation() {
         withConfiguration((domain, database) -> {
             var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
@@ -1623,17 +1646,21 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing", "nonboolean"})
+    @ValueSource(strings = {"missing", "nonboolean", "flipped", "payload"})
     void unreadableDeletionFlagRetainsRetirementUntilRepairWithoutStarvingHealthyCleanup(String damage) {
         withConfiguration((domain, database) -> {
             var store = domain.drafts().conversations().orElseThrow();
-            for (var pipeline : List.of("damaged", "healthy")) {
+            for (var pipeline : List.of("damaged", "healthy", "pending")) {
                 domain.drafts().create(draft(pipeline, 1, PipelineDraft.Mode.WIZARD, null, null, null));
                 store.create(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
                     tx.create(new AiConversationStore.Header(pipeline, pipeline, 1, 1, "title"));
                     tx.append(pipeline, new AiConversationStore.Turn("turn-" + pipeline, 1, "key", "question"));
                     tx.reserve(pipeline, 1, 8192);
                     tx.save(pipeline, new AiConversationStore.Attempt("turn-" + pipeline, "1", 200, "running"));
+                    return null;
+                });
+                if (pipeline.equals("pending")) store.write(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
+                    tx.delete(tx.header(pipeline).orElseThrow());
                     return null;
                 });
                 domain.drafts().delete(pipeline, 1);
@@ -1644,7 +1671,8 @@ class MongoConfigurationDraftStoreIT {
             var marker = new Document("_id", "retired/" + original.getString("epoch"));
             var bindings = SystemCollections.AI_PIPELINE_BINDINGS.on(database);
             heads.updateOne(key, damage.equals("missing") ? new Document("$unset", new Document("deleted", ""))
-                    : new Document("$set", new Document("deleted", "false")));
+                    : new Document("$set", new Document("deleted", damage.equals("nonboolean") ? "false" : true)));
+            if (damage.equals("payload")) heads.updateOne(key, new Document("$set", new Document("cleaned", false)));
             int failures = 0;
             for (int i = 0; i < 24; i++) {
                 try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
@@ -1654,9 +1682,10 @@ class MongoConfigurationDraftStoreIT {
                     failures++;
                 }
             }
-            assertThat(failures).isPositive();
             assertThat(bindings.find(marker).first()).as("damaged retirement remains recoverable").isNotNull();
+            assertThat(failures).isPositive();
             assertThat(heads.find(new Document("_id", "healthy")).first()).containsEntry("cleaned", true);
+            assertThat(heads.find(new Document("_id", "pending")).first()).containsEntry("cleaned", true);
             assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "damaged"))).isOne();
             heads.replaceOne(key, original);
             for (int i = 0; i < 24; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);

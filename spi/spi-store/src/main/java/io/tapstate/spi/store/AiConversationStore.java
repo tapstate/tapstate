@@ -23,6 +23,8 @@ public interface AiConversationStore {
     interface Read {
         PipelineDraftSummary draft();
         String epoch();
+        /** Bind authorized sources to their creation, or a conservative legacy configuration version. */
+        java.util.Map<String,String> sourceProofs(java.util.Set<String> sourceIds);
         String seal(String purpose, String data);
         String unseal(String purpose, String value);
         List<Header> list(long beforeActivity, String beforeId, int limit);

@@ -160,7 +160,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                     if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())) throw invalid();
                     var fence = new SourceConfigWriteScope(session);
                     if (!keys.verifyKeyInTransaction(fence, key.activeKeyId())) throw invalid();
-                    var snapshot = openSnapshot(session, scope, key, write, creation);
+                    var snapshot = openSnapshot(session, scope, key, write, creation, schema);
                     var result = action.apply(snapshot);
                     // Visibility may need the connector catalog while capture holds it and writes
                     // the same key row. Fence only after visibility, including for reviewed drafts.
@@ -174,7 +174,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     }
 
     private Snapshot openSnapshot(ClientSession session, Scope actor, SourceConfigCipher key,
-                                  boolean write, Creation creation) {
+                                  boolean write, Creation creation, Document schema) {
         var draft = drafts.conversationDraft(session, actor.pipelineId());
         if (creation != null && !creation.matches(draft)) draft = null;
         var binding = id(hash(cluster, actor.pipelineId()));
@@ -188,7 +188,7 @@ final class MongoAiConversationStore implements AiConversationStore {
         String bindingEpoch = row == null ? null : row.getString(EPOCH);
         if (bind) bindingEpoch = UUID.randomUUID().toString();
         var owner = Owner.forActor(cluster, actor, bindingEpoch);
-        var snapshot = new Snapshot(session, draft, key, owner, write && wizard,
+        var snapshot = new Snapshot(session, draft, key, owner, schema, write && wizard,
                 () -> ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client));
         if (bind) {
             snapshot.requireWrite();
@@ -331,9 +331,12 @@ final class MongoAiConversationStore implements AiConversationStore {
                 beginCleanupRecovery(session);
                 throw unreadable(retirement, damage);
             }
-            // A missing or malformed deletion flag must retain the retirement for repair.
+            // Only payload-free pending tombstones can defer cleanup to the deletion path.
             var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
-                    .append(DELETED, new Document("$ne", true))).first();
+                    .append("$or", List.of(new Document(DELETED, new Document("$ne", true)),
+                            new Document(CLEANED, new Document("$ne", false)),
+                            new Document(DATA, new Document("$exists", true)),
+                            new Document(VERSION, new Document("$exists", true))))).first();
             if (live == null) bindings.deleteOne(session, retirement);
             else cleanHeader(session, key, live, now);
         }
@@ -497,13 +500,14 @@ final class MongoAiConversationStore implements AiConversationStore {
     private Snapshot maintenance(ClientSession session, SourceConfigCipher key, Document row) {
         if (!Integer.valueOf(1).equals(row.get(FORMAT))) throw unreadable(row, FORMAT);
         // The enclosing maintenance transaction already checked writability and fenced the key.
-        return new Snapshot(session, null, key, Owner.verified(row, key.providerSecrets()), true, () -> {});
+        return new Snapshot(session, null, key, Owner.verified(row, key.providerSecrets()), null, true, () -> {});
     }
 
     private final class Snapshot implements Write {
         private final ClientSession session;
         private final PipelineDraftSummary draft;
         private final Owner owner;
+        private final Document schema;
         private final SourceConfigCipher sourceKey;
         private final ProviderSecretCipher cipher;
         private final boolean writable;
@@ -511,10 +515,11 @@ final class MongoAiConversationStore implements AiConversationStore {
         private boolean writeStarted;
 
         Snapshot(ClientSession session, PipelineDraftSummary draft, SourceConfigCipher key, Owner owner,
-                 boolean write, Runnable prepareWrite) {
+                 Document schema, boolean write, Runnable prepareWrite) {
             this.session = session;
             this.draft = draft;
             this.owner = owner;
+            this.schema = schema;
             this.sourceKey = key;
             this.cipher = key.providerSecrets();
             this.writable = write && owner.epoch() != null;
@@ -523,6 +528,30 @@ final class MongoAiConversationStore implements AiConversationStore {
 
         @Override public PipelineDraftSummary draft() { return draft; }
         @Override public String epoch() { return owner.epoch(); }
+
+        @Override public Map<String,String> sourceProofs(Set<String> sourceIds) {
+            if (sourceIds.isEmpty()) return Map.of();
+            // Legacy sources have no stable creation identity. A configuration write can
+            // include a delete/recreate, so expire that proof without migrating the source.
+            var state = MongoSourceIdentitySchema.marker(schema, cluster, sourceKey.activeKeyId());
+            if (state != null && state.phase() != MongoSourceIdentitySchema.Phase.READY)
+                throw MongoSourceIdentitySchema.unavailable(sourceIds.iterator().next());
+            String legacy = state == null ? "config-" + ConfigurationVersion.read(session, CONFIGURATION_VERSION.on(db)) : null;
+            var result = new java.util.TreeMap<String,String>();
+            var projection = new Document("kind", 1).append(MongoSourceIdentitySchema.FIELD, 1);
+            var query = new Document(ID, new Document("$in", List.copyOf(sourceIds)));
+            for (var row : SOURCES.on(db).find(session, query).projection(projection)) {
+                if (legacy != null) {
+                    if (row.containsKey(MongoSourceIdentitySchema.FIELD) || !"source".equals(row.get("kind")))
+                        throw MongoSourceIdentitySchema.unreadable("header");
+                    result.put(row.getString(ID), legacy);
+                } else {
+                    var binding = MongoSourceIdentity.read(row).binding();
+                    result.put(binding.sourceId(), binding.incarnation());
+                }
+            }
+            return result;
+        }
         @Override public String seal(String purpose, String value) {
             return cipher.encrypt(CIPHER_SCOPE + owner.scope(), purpose, value);
         }

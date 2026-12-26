@@ -38,14 +38,15 @@ final class ConversationHistoryContext {
     }
 
     List<List<Map<String,String>>> load(Read db) {
-        while (tip != null && remainingTurnReads > 0) {
+        boolean more = true;
+        while (more && tip != null && remainingTurnReads > 0) {
             // A jump over superseded turns can cost both a range query and a point lookup.
             var batch = ConversationHistory.branch(access, db, conversationId, tip, sequence, 64, this::takeRead);
             if (batch.isEmpty()) break;
             var runs = access.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
             var selected = preload(batch, runs);
             var parts = db.initialParts(selected, 2049);
-            if (!appendPage(batch, runs, selected, parts)) break;
+            more = appendPage(batch, runs, selected, parts);
         }
         Collections.reverse(groups);
         return groups;
@@ -58,7 +59,7 @@ final class ConversationHistoryContext {
     }
 
     static boolean eligible(Run run, Question question, Set<String> sources, Predicate<Set<String>> visible) {
-        return "completed".equals(run.state()) && !question.text().isBlank()
+        return "completed".equals(run.state()) && !"rejected".equals(run.disposition()) && !question.text().isBlank()
                 && sources.containsAll(run.dependencies()) && (run.dependencies().isEmpty() || visible.test(run.dependencies()))
                 && ("answer".equals(run.outcome()) || "proposal".equals(run.outcome()));
     }
@@ -109,11 +110,11 @@ final class ConversationHistoryContext {
         long next = 1;
         for (var part : parts) {
             if (part.seq() != next++ || !part.turn().equals(row.ref().turn())
-                    || !part.attempt().equals(row.ref().attempt())) throw changed();
+                    || !part.attempt().equals(row.ref().attempt())) throw ConversationHistory.unreadableSequence(row.ref());
             var frame = access.json().readPart(part);
             if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
         }
-        if (next != run.through() + 1) throw changed();
+        if (next != run.through() + 1) throw ConversationHistory.unreadableSequence(row.ref());
         return reply.toString();
     }
 }

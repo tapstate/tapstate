@@ -59,14 +59,19 @@ public final class ConversationDependencies {
         }
 
         // Bind just the connections used by this proposal. Table grants are checked independently.
-        String connectionDigest(Set<String> dependencies, ConversationAccess access) {
+        String connectionDigest(Set<String> dependencies, ConversationAccess access,
+                                io.tapstate.spi.store.AiConversationStore.Read db) {
             var bindings = new java.util.TreeMap<String, Object>();
             for (String id : sourceIds(dependencies)) {
                 var source = sources.get(id);
                 if (source == null) throw ConversationState.missing();
                 bindings.put(id, java.util.List.of(source.connector(), source.config()));
             }
-            return access.digest(bindings);
+            // Selector-only edits leave the incarnation intact. Delete and recreate must
+            // invalidate the proof even if every connection property is identical.
+            var proofs = db.sourceProofs(bindings.keySet());
+            if (!proofs.keySet().equals(bindings.keySet())) throw ConversationState.changed();
+            return access.digest(java.util.List.of(bindings, proofs));
         }
 
         Predicate<Set<String>> checkedAgainst(Snapshot validated) {

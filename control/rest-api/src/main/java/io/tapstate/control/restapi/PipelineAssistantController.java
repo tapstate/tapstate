@@ -68,6 +68,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     private static final String PRE_TRANSFORMS = "preTransforms";
     private static final String FIELDS = "fields";
     private static final String WIZARD = "wizard";
+    private static final String CANDIDATE_WIZARD = "candidateWizard";
     private static final String NODE_ID = "nodeId";
     private static final String ERROR_TEXT = "errorText";
     private static final String REASON = "reason";
@@ -170,14 +171,16 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return selections.stream().filter(ref -> tables.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())).toList();
     }
 
-    @Override public void checkReferences(PipelineDraft base, List<Reference> refs) {
+    @Override public void checkReferences(PipelineDraft base, List<Reference> refs,
+            Map<String, SourceSchemaQueryService.DiscoveryBinding> discovery) {
         if (refs.isEmpty()) return;
         requireTableBudget(selectedInputScope(base, refs));
         var ids = refs.stream().map(Reference::sourceId).collect(java.util.stream.Collectors.toSet());
         var remaining = new LinkedHashMap<String, Set<String>>();
         for (var ref : refs)
             remaining.computeIfAbsent(ref.sourceId(), ignored -> new LinkedHashSet<>()).add(ref.table());
-        for (var source : discoverSchemas(ids, SchemaRead.CURRENT)) {
+        var read = discovery.isEmpty() ? SchemaRead.CURRENT : new SchemaRead(true, new DiscoveryRead(discovery));
+        for (var source : discoverSchemas(ids, read)) {
             var names = remaining.get(source.sourceId());
             for (var table : source.schema().tables()) names.remove(table.name());
         }
@@ -195,7 +198,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         // The pending Wizard was already validated. Rebuild only its evidence, without
         // treating a newly referenced, same-named table as a change to its selections.
         var current = readCandidate(base, AssistantWizardJson.wire(candidate, wizard(base)));
-        return Map.of("candidateWizard", candidate,
+        return Map.of(CANDIDATE_WIZARD, candidate,
                 "outputFields", AssistantModelEvidence.outputFields(null, current.wizard(), context));
     }
 
@@ -207,7 +210,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
 
     @Override public Map<String,Object> inputEvidence(Map<String,Object> validated, Map<String,Object> context) {
         var selected = wireSelectedTables(AssistantWizardJson.wire(
-                AssistantWizardJson.object(validated.get("candidateWizard")), Map.of()));
+                AssistantWizardJson.object(validated.get(CANDIDATE_WIZARD)), Map.of()));
         var evidence = new java.util.TreeMap<String,Object>();
         for (var item : AssistantWizardJson.list(context.get(SOURCES))) {
             var source = AssistantWizardJson.object(item);
@@ -289,7 +292,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         Map<String, Object> validated = validate(base, base.pipelineId(), base.revision(), candidate, authorizedContext, locale);
         if (!Boolean.TRUE.equals(validated.get(VALID))) return validated;
         var original = wizard(base);
-        var wire = AssistantWizardJson.wire(AssistantWizardJson.object(validated.get("candidateWizard")), original);
+        var wire = AssistantWizardJson.wire(AssistantWizardJson.object(validated.get(CANDIDATE_WIZARD)), original);
         if (AssistantWizardSafety.sensitive(original) || AssistantWizardSafety.sensitive(wire)) {
             return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,
                     base.pipelineId(), locale)));
@@ -429,7 +432,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     ResponseEntity<Map<String, Object>> validate(@PathVariable("id") String id,
             @RequestBody Map<String, Object> body, HttpServletRequest request) {
         var workspace = providers.workspace(request);
-        Object raw = body.get("candidateWizard");
+        Object raw = body.get(CANDIDATE_WIZARD);
         if (!(raw instanceof Map<?, ?>)) throw malformed("candidateWizard must be an object");
         var result = validate(id, revision(body.get("revision")), AssistantWizardJson.object(raw),
                 ApiExceptionHandler.localeFor(request));
@@ -465,7 +468,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             if (JsonWriter.write(candidateView).getBytes(StandardCharsets.UTF_8).length > MAX_WORKING_WIZARD_BYTES) {
                 return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null, id, locale)));
             }
-            return Map.of(VALID, true, "candidateWizard", candidateView,
+            return Map.of(VALID, true, CANDIDATE_WIZARD, candidateView,
                     VALIDATION, Map.of(VALID, true, DIAGNOSTICS, List.of()),
                     "diff", Map.of("before", beforeDsl, "after", afterDsl, "changes", changes));
         } catch (AssistantWizardJson.InvalidField invalid) {

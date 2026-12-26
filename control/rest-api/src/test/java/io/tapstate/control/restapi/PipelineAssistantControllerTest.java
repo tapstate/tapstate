@@ -336,7 +336,7 @@ class PipelineAssistantControllerTest {
         var refs = java.util.stream.IntStream.range(0, 40)
                 .mapToObj(i -> new io.tapstate.control.core.ConversationState.Reference("src", "table_" + i)).toList();
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                assistant.checkReferences(draft(), refs))
+                assistant.checkReferences(draft(), refs, Map.of()))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
                         assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->

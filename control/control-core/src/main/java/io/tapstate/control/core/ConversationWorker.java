@@ -26,7 +26,7 @@ public final class ConversationWorker {
     private Map<String, SourceSchemaQueryService.DiscoveryBinding> generationDiscovery;
     private List<Reference> selections = List.of();
     private List<Reference> answer = List.of();
-    private final StringBuilder pending = new StringBuilder();
+    private final StringBuilder pendingText = new StringBuilder();
     private final TextBoundary boundary = new TextBoundary();
 
     /** Check the entire bounded text emitted so far, including previous flush boundaries. */
@@ -141,6 +141,8 @@ public final class ConversationWorker {
             clarification = prior.context();
             scope = prior.scope(scope);
         }
+        // A new table after a text reply extends the branch. It does not answer the old prompt again.
+        if (request == null) scope = head.path().withSelections(scope);
         var selected = new java.util.LinkedHashSet<>(scope);
         Map<String,Object> candidate = Map.of();
         Proposal pending = null;
@@ -174,16 +176,16 @@ public final class ConversationWorker {
         var visible = a.visibility();
         Inputs input = a.read(db -> inputs(db, visible));
         PipelineDraft draft = a.current(input.basis().tag());
-        a.write(db -> {
+        var pending = input.pending();
+        var priorBinding = a.write(db -> {
             var head = a.head(a.header(db, id));
             var attempt = owned(db, head);
             var run = a.run(attempt);
             if (!"accepted".equals(run.state()) || run.through() != 0
                     || !input.basis().equals(a.basis(db, head.path()))) throw changed();
             appendStage(db, attempt, run, "started");
-            return null;
+            return pending == null ? null : visible.connectionDigest(pending.dependencies(), a, db);
         });
-        var pending = input.pending();
         var discovery = new SourceSchemaQueryService.DiscoveryRead(pending == null ? Map.of() : pending.discovery());
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(),
                 input.candidate(), input.scope(), discovery);
@@ -192,8 +194,7 @@ public final class ConversationWorker {
             if (pending != null) {
                 // Reuse the exact inventory going to the generator. A stale rename can still compile.
                 var prior = a.assistant().workingProjection(draft, input.candidate(), context);
-                ConversationReview.checkEvidence(a, pending, prior, context,
-                        visible.connectionDigest(pending.dependencies(), a));
+                ConversationReview.checkEvidence(a, pending, prior, context, priorBinding);
             }
             context = generator.reducedContext(input.question().text(), context).orElse(context);
         }
@@ -207,10 +208,9 @@ public final class ConversationWorker {
         var historyVisibility = a.visibility();
         if (!historyVisibility.checkedAgainst(visible).test(sources)) throw missing();
         generationContext = context;
-        generationConnections = visible.connectionDigest(sources, a);
         generationDiscovery = discovery.usedBy(ConversationDependencies.sourceIds(sources));
         var groups = a.read(db -> history(db, input.question(), input.sequence(), historyVisibility));
-        a.write(db -> {
+        generationConnections = a.write(db -> {
             var h = a.header(db, id);
             var head = a.head(h);
             var attempt = owned(db, head);
@@ -221,7 +221,8 @@ public final class ConversationWorker {
             var original = a.run(attempt);
             var running = new Run(input.basis(), "running", original.through(), sources, "answer", null, original.bytes());
             appendStage(db, attempt, running, "completed");
-            return null;
+            if (pending != null && !priorBinding.equals(visible.connectionDigest(pending.dependencies(), a, db))) throw changed();
+            return visible.connectionDigest(sources, a, db);
         });
         if (Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
             selectTables(input);
@@ -268,8 +269,8 @@ public final class ConversationWorker {
     private void emit(Map<String,Object> event) {
         String type = (String) event.get("type");
         if ("text-delta".equals(type)) {
-            pending.append(event.get("delta"));
-            if (pending.length() < 1024 && System.nanoTime() - lastFlush < 250_000_000L) return;
+            pendingText.append(event.get("delta"));
+            if (pendingText.length() < 1024 && System.nanoTime() - lastFlush < 250_000_000L) return;
         }
         flushText("text-end".equals(type));
         if ("data-proposal".equals(type) || "data-status".equals(type)) {
@@ -280,10 +281,10 @@ public final class ConversationWorker {
     }
 
     private void flushText(boolean end) {
-        if (pending.isEmpty() && !end) return;
-        String text = boundary.accept(pending.toString(), end);
+        if (pendingText.isEmpty() && !end) return;
+        String text = boundary.accept(pendingText.toString(), end);
         if (!text.isEmpty()) writePart(Map.of("type", "text-delta", "delta", text));
-        pending.setLength(0);
+        pendingText.setLength(0);
         lastFlush = System.nanoTime();
     }
 

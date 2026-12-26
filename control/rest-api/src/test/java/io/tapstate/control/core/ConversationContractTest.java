@@ -420,11 +420,11 @@ class ConversationContractTest {
         var turns = new ConversationTurns(f.scoped);
         var first = turns.accept("c", request);
         assertThat(first.dispatch()).isTrue();
-        doThrow(ConversationState.missing()).when(f.assistant).checkReferences(draft, refs);
+        doThrow(ConversationState.missing()).when(f.assistant).checkReferences(draft, refs, Map.of());
         var replay = turns.accept("c", request);
         assertThat(replay.result()).isEqualTo(first.result());
         assertThat(replay.dispatch()).isFalse();
-        verify(f.assistant, times(1)).checkReferences(draft, refs);
+        verify(f.assistant, times(1)).checkReferences(draft, refs, Map.of());
         when(f.assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> false));
         assertThatThrownBy(() -> turns.accept("c", request)).isInstanceOfSatisfying(TapstateException.class,
                 e -> assertThat(e.code()).isEqualTo(ControlError.AI_CONVERSATION_NOT_FOUND));
@@ -462,7 +462,7 @@ class ConversationContractTest {
         var input = new ConversationTurns.Submit("design", 2, "main", "pipeline-assist", 1,
                 f.basis.tag(), "Design orders", null, null, null, null, null, refs);
         if ("discovery".equals(operation))
-            doAnswer(call -> { granted.set(false); return null; }).when(f.assistant).checkReferences(draft, refs);
+            doAnswer(call -> { granted.set(false); return null; }).when(f.assistant).checkReferences(draft, refs, Map.of());
         else if ("restart".equals(operation)) f.beforeRetry = () -> granted.set(false);
         else f.beforeCommit = () -> granted.set(false);
         var turns = new ConversationTurns(f.scoped);
@@ -658,7 +658,8 @@ class ConversationContractTest {
         var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", Set.of("customers")));
         var path = Path.empty().advance("t", "main", null);
         var basis = new Basis(DraftVersionTag.format(summary), scoped.digest(List.of(path.historyFloor(), path.requirements())));
-        String connections = scoped.visibility().connectionDigest(dependencies, scoped);
+        when(db.sourceProofs(Set.of("sales"))).thenReturn(Map.of("sales", "creation-sales"));
+        String connections = scoped.visibility().connectionDigest(dependencies, scoped, db);
         var proposal = new Proposal("p", "t", "1", 1, 1, basis, dependencies, List.of(),
                 ConversationDependencies.proposalDigest(connections, Map.of(), Map.of(), scoped), Map.of());
         var head = Head.empty(null, "first").progress(1, path.result(proposal, false),
@@ -823,7 +824,7 @@ class ConversationContractTest {
     @Test void labeledCredentialsAreRejectedBeforeAdmissionOrDispatch() {
         for (String label : List.of("refresh_token", "client_secret", "refreshToken", "client-secret",
                 "session_token", "db_password", "private_key", "authorization", "cookie", "credentials",
-                "API key", "private key", "api   key")) {
+                "API key", "private key", "api   key", "set-cookie", "connection_string", "pwd")) {
             var fixture = new QuotaFixture();
             var generator = mock(ConversationAssistant.Generator.class);
             var request = new ConversationTurns.Submit("credential", 2, "main", "pipeline-assist", 1,
@@ -882,7 +883,8 @@ class ConversationContractTest {
                 "https://user:private\u3002value@host", "redis://:\u79d8\uff01private@host/0",
                 "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
                 "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private",
-                "API key = private", "Private key: private")) {
+                "API key = private", "Private key: private", "Set-Cookie: sessionid=private",
+                "connection_string=Server=db;Pwd=private", "Pwd=private")) {
             for (int i = 1; i < value.length(); i++) {
                 var boundary = new ConversationWorker.TextBoundary();
                 int split = i;
@@ -1028,8 +1030,17 @@ class ConversationContractTest {
         assertThat(resumed.parts().getFirst()).containsEntry("type","finish").containsEntry("partSeq",66L);
         assertThat(resumed.state()).isEqualTo("completed");
         when(db.parts("c","t","1",63,66,64)).thenReturn(List.of(new Part("t","1",65,delta)));
-        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.1.63")).isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.2.63")).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.1.63"))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(error.args()).containsEntry("field", "seq");
+                });
+        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.1.67"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ControlError.AI_CONVERSATION_CHANGED));
+        assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.2.63"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
         assertThat(history.detail("c").toString()).contains("Order details");
         when(assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> false));
         assertThat(history.detail("c").toString()).contains("Tapstate AI").doesNotContain("Order details", "generation");

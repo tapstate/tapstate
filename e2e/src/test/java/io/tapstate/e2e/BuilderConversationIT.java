@@ -107,6 +107,14 @@ class BuilderConversationIT {
             changed.put("name", "unreviewed");
             assertThat(save(http, fixture, proof, changed, key()).statusCode()).isEqualTo(412);
             assertThat(author.pipelineDraft(BuilderIntegrationFixture.PIPELINE)).hasValue(fixture.original());
+            // A newly created Source is a distinct input even with an identical definition.
+            author.deleteSource("orders_src");
+            fixture.pointOrdersAt("builder_fixture");
+            fixture.rediscoverOrders();
+            var obsolete = key();
+            assertThat(save(http, fixture, proof, body, obsolete).statusCode()).isEqualTo(412);
+            device.sourceRequest("GET", path + "/actions/" + obsolete, null, null, 404);
+            assertThat(author.pipelineDraft(BuilderIntegrationFixture.PIPELINE)).hasValue(fixture.original());
             var decision = submit(head, null);
             decision.put("decision", Map.of("type","confirm","sourceTurnId",accepted.get("turnId"),
                     "attemptId",accepted.get("attemptId")));
@@ -132,9 +140,17 @@ class BuilderConversationIT {
             var reviewed = review(device, path, current, mutation);
             // A selector outside the reviewed model cannot change its connection or used tables.
             for (int refinement = 0; refinement < 2; refinement++) {
-                fixture.includeAuditTable("audit_log_" + refinement);
+                if (refinement == 1) {
+                    var denied = submit(get(device, path), "Use orders again.");
+                    denied.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
+                    fixture.selectOrdersTables("customers", "order_items");
+                    post(device, path + "/turns", denied, 404);
+                }
+                fixture.selectOrdersTables("orders", "customers", "order_items", "audit_log_" + refinement);
                 if (refinement == 0) fixture.rediscoverOrders();
-                var refined = post(device, path + "/turns", submit(get(device, path), "Keep the same customer name and phone."), 202);
+                var refinementInput = submit(get(device, path), "Keep the same customer name and phone.");
+                if (refinement == 1) refinementInput.put("references", List.of(Map.of("sourceId", "orders_src", "table", "orders")));
+                var refined = post(device, path + "/turns", refinementInput, 202);
                 String refinedAttempt = attempt(path, refined);
                 reader.read(device, refinedAttempt);
                 var refinedSnapshot = get(device, refinedAttempt);
