@@ -253,6 +253,59 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
+    void rediscoveryPreservesACompletedSnapshotAndItsCdcPosition(boolean local) throws Exception {
+        var nativeStores = new SrsStores(mock(SrsChainStore.class, RETURNS_SELF),
+                mock(SrsModelStore.class, RETURNS_SELF), mock(SrsLogStore.class),
+                mock(SrsConsumerStore.class, RETURNS_SELF));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "fixture", nativeStores)) {
+            var held = local ? ownedShared(f) : null;
+            if (held != null) {
+                retainSourceLog(f, held, "input");
+                held.run().stopCapture("flow", false);
+                when(held.tail().differsFrom(anyMap())).thenReturn(true);
+            }
+            var chain = held == null ? SHARED_CHAIN : held.chain();
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 7);
+            var key = new SrsModelKey(chain, "orders", "cache", 1, 0);
+            var pin = new SrsSnapshotPin(1, "original-cut", Map.of("orders", key));
+            var position = new ChainPosition(new SourceOrder(1, 9), "confirmed");
+            var cursor = new ConsumerOffset(context.key().consumerId(), Map.of("orders", 9L), position,
+                    List.of("orders"), "original-cut", 1, Map.of("orders", position), ConsumerProgressKind.SRS);
+            var saved = new SrsConsumerProgress(context, 1, 3, cursor, pin, null, Map.of("orders", 9L));
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var consumers = stores.consumers();
+            when(consumers.progress(context)).thenReturn(Optional.of(saved));
+            when(nativeStores.consumers().snapshotResumeProgress(context)).thenReturn(Optional.of(saved));
+            var resumed = new AtomicReference<CaptureRun>();
+            doAnswer(call -> {
+                var run = (CaptureRun) call.callRealMethod();
+                resumed.set(run);
+                return run;
+            }).when(f.runtime).beginSnapshot(any(), any(), anyLong(), any(), any(), any());
+            clearInvocations(consumers, stores.chains());
+            var changed = new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of());
+            f.memory.schemas().save(new DiscoveredSourceModel("input", "fixture", 1, new SourceModel(List.of(changed))));
+
+            var restart = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            restart.startCapture("flow", f.snapshot(), f.models());
+
+            assertThat(resumed.get().awaitLoaded(Duration.ofSeconds(3))).isTrue();
+            assertThat(resumed.get().failure()).isEmpty();
+            assertThat(resumed.get().snapshotCount()).isZero();
+            var binding = restart.captureBindings().logged().get("input");
+            assertThat(binding.snapshotEpoch()).isEqualTo(pin.snapshotEpoch());
+            assertThat(binding.recoveryAfter()).isEqualTo(saved.ringDoneThrough());
+            verify(nativeStores.consumers()).snapshotResumeProgress(context);
+            verify(nativeStores.consumers(), never()).pinSnapshot(any(), anyLong(), anyLong(), any(), any());
+            verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+            verify(consumers, never()).inspectLiveFreshFull(any(), any(), anyLong(), any(), any(), any());
+            verify(stores.chains(), never()).openEpoch(anyString(), anyLong(), any());
+            if (held != null) verify(held.tail(), never()).close();
+            assertThat(f.readRows).hasValue(0);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
     void aRemotePeerKeepsItsEpochAndTheIncompatibleReaderKeepsAnEmptyCursor(boolean admitted) {
         remoteRestart(admitted, "fixture", true, false);
     }
@@ -2648,6 +2701,11 @@ class ScopedPipelineCaptureCoordinatorTest {
         var stores = f.sources.srs(BUSINESS, () -> {});
         var changed = new SourceTable("orders", List.of(new SourceField("note", "string")), List.of(), List.of());
         f.memory.schemas().save(new DiscoveredSourceModel(sourceId, f.source.connector(), 1, new SourceModel(List.of(changed))));
+        // A clearing stop discards the previous run's initial offsets as well as its pin.
+        var context = new SrsConsumerContext(new SrsConsumerKey(held.chain(), "flow", sourceId), SCOPE.stateGeneration());
+        var empty = new ConsumerOffset(context.key().consumerId(), Map.of("orders", -1L), null,
+                List.of(), null, 0, Map.of(), ConsumerProgressKind.SRS);
+        when(stores.consumers().progress(context)).thenReturn(Optional.of(new SrsConsumerProgress(context, 1, 0, empty, null)));
         var live = stores.chains().load(held.chain()).orElseThrow();
         var full = mock(SrsFreshFullPreparation.class);
         when(full.originalChain()).thenReturn(new SrsChainState(held.chain(), live.captureId(), "1h", 2,

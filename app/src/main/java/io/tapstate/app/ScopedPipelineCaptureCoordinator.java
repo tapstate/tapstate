@@ -1613,9 +1613,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || published.orElseThrow().values().stream()
                         .anyMatch(model -> model.key().captureEpoch() != chain.epoch()))
             throw awaiting(source);
-        if (source.owner == null && session.snapshot && source.expectedModels != null
-                && progress.snapshot() == null && progress.ringDoneThrough().isEmpty())
+        if (source.owner == null && session.snapshot && source.expectedModels != null && needsInitialBaseline(progress))
             requireRemoteModels(session, source, chain, published.orElseThrow());
+    }
+
+    private static boolean needsInitialBaseline(SrsConsumerProgress progress) {
+        // A resumed reader must keep its own snapshot pin and recovery offsets across rediscovery.
+        return progress.snapshot() == null && progress.ringDoneThrough().isEmpty();
     }
 
     private void requireRemoteModels(Session session, Source source, SrsChainState chain, Map<String, SrsModel> published) {
@@ -1692,7 +1696,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 && source.expectedModels != null && before.servingTables().containsAll(source.selected.tables())) {
             // Recovery can finish the writer before it detaches the physical tail.
             requireAvailableTail(session, source, live);
-            if (live.tail.differsFrom(source.expectedModels)) {
+            if (needsInitialBaseline(retained) && live.tail.differsFrom(source.expectedModels)) {
                 prepareLiveReplacement(session, source, before, retained, node, live, completed);
                 return;
             }
@@ -1737,7 +1741,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             SrsConsumerProgress retained, WorkloadClaimFence node, Physical live,
             Supplier<Optional<CompletedPipelineFull>> completed) {
         requireLiveOwner(session, source, live);
-        if (before.consumerCount() != 1 || retained.snapshot() != null || before.resumeOverride() != null
+        if (before.consumerCount() != 1 || before.resumeOverride() != null
                 || !before.servingTables().equals(source.expectedModels.keySet())) throw modelUnproven(source);
         var full = completed.get().orElseThrow(() -> modelUnproven(source));
         source.freshFull = source.srs.consumers().inspectLiveFreshFull(
