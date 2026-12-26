@@ -3630,18 +3630,28 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @ParameterizedTest @ValueSource(booleans = {false, true})
-    void replacementWaitKeepsOnlyTheFirstAttachmentForFailedStartCleanup(boolean existing) {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "false,false,false,false", "true,false,false,false",
+            "false,true,false,false", "true,true,false,false", "false,true,false,true", "true,true,false,true",
+            "false,true,true,false", "true,true,true,false", "false,true,true,true", "true,true,true,true"})
+    void replacementWaitRetiresOnlyAProvenFirstAttachment(boolean existing, boolean restart, boolean withSync, boolean stop) {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var intents = mock(PipelineIntentStore.class);
             var bindings = mock(ConnectorBindingStore.class);
             when(intents.guardedBy(any())).thenReturn(intents);
             when(intents.connectorBindings()).thenReturn(bindings);
-            var pending = new ConnectorRunBindings.Handoff(2, ConnectorRunBindings.Phase.PREPARED, List.of(), List.of());
-            when(bindings.load(SCOPE)).thenReturn(Optional.of(new ConnectorRunBindings(SCOPE, 0, List.of(), pending)));
-            var executions = spy(new PipelineConnectorExecutions(intents, f.configuration, f.notes, f.sources,
-                    mock(LocalConnectorArtifacts.class), scope -> false, Duration.ofSeconds(30)));
-            doReturn(new PipelineConnectorExecutions.Selection(2, List.of(), List.of(), true)).when(executions).selection(eq(SCOPE), any());
+            var sink = new ConnectorRunBindings.Binding("output", PipelineNode.Purpose.SYNC, f.source.connector(), "1.0",
+                    "a".repeat(64), new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "output"),
+                            PipelineNode.Purpose.SYNC, SCOPE.stateGeneration()), 1), null, null);
+            var pending = new ConnectorRunBindings.Handoff(2, ConnectorRunBindings.Phase.PREPARED, List.of(sink), List.of());
+            var state = new ConnectorRunBindings(SCOPE, withSync ? 1 : 0, withSync ? List.of(sink) : List.of(), pending);
+            when(bindings.load(SCOPE)).thenReturn(Optional.of(state));
+            when(intents.executionBindings(SCOPE)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(state, 2)));
+            java.util.function.Supplier<PipelineConnectorExecutions> create = () -> new PipelineConnectorExecutions(
+                    intents, f.configuration, f.notes, f.sources, mock(LocalConnectorArtifacts.class),
+                    scope -> false, Duration.ofSeconds(30));
+            var executions = create.get();
             f.coordinator.withConnectorExecutions(executions);
             ownedShared(f, false, run -> {
                 var configured = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
@@ -3662,6 +3672,8 @@ class ScopedPipelineCaptureCoordinatorTest {
                 when(consumers.findMembership(context.key())).thenReturn(Optional.of(member));
                 var retry = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
                 assertThatThrownBy(() -> retry.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+                var resumed = restart ? create.get() : executions;
+                f.coordinator.withConnectorExecutions(resumed);
                 var successor = new WorkloadClaimFence(PIPELINE.key(), OWNER, PIPELINE.claimGeneration(),
                         PIPELINE.executionGeneration() + 1, PIPELINE.topologyRevision());
                 var renewed = new SrsConsumerMembership(context, member.revision() + 1, false, member.tables(), successor);
@@ -3673,9 +3685,19 @@ class ScopedPipelineCaptureCoordinatorTest {
                                 assertThat(error.code()).isEqualTo(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN));
                 when(consumers.find(context.key())).thenReturn(Optional.of(renewed));
                 when(consumers.detach(context, renewed.revision(), successor)).thenReturn(Optional.of(renewed));
-                var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.RUNNING, "pinned"));
-                executions.abandon(intent, successor, () -> {});
-                verify(consumers, times(existing ? 0 : 1)).detach(context, renewed.revision(), successor);
+                if (stop) {
+                    resumed.stopped(new PipelineIntentSnapshot(SCOPE, 3,
+                            new DesiredState("flow", PipelineState.STOPPED, "stop", false)), successor, () -> {});
+                } else {
+                    resumed.abandon(new PipelineIntentSnapshot(SCOPE, 2,
+                            new DesiredState("flow", PipelineState.RUNNING, "pinned")), successor, () -> {});
+                }
+                // An effective sink does not establish when this replacement reader first joined.
+                if (existing || restart) verify(consumers, never()).detach(any(), anyLong(), any());
+                else verify(consumers).detach(context, renewed.revision(), successor);
+                verify(consumers, never()).startReadingAfter(any(), anyLong(), anyLong(), anyMap(), any());
+                verify(consumers, never()).attach(argThat(value -> !context.equals(value)), anyLong(), any(), any(), any());
+                assertThat(f.opened).hasValue(0);
                 verify(bindings).abort(SCOPE, 2);
             }, () -> {});
         }

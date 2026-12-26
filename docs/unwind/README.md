@@ -217,6 +217,19 @@ Readers already bound to a separate log keep their chain and checkpoint across
 restarts. Only an explicit state clear makes a reader select a new subscription.
 Plan a full reload and check the target policy before clearing state.
 
+If the process stops while a reader waits for a replacement log, the next
+process may be unable to tell whether the reader joined during this start.
+It keeps the subscription and any checkpoint, even if the retry fails or
+the reader stops without clearing state. Resume the same reader to advance
+its position. If retiring it, disable its replicas first, then explicitly clear
+the reader state. Clearing discards progress and can require a full reload.
+
+For each table, ordinary trimming follows the lowest confirmed position
+among attached readers. Reading ahead does not advance that position.
+A stopped reader, snapshot or replica can hold back trimming. Time-based
+expiry is separate and can remove older events even if a reader still needs
+them. A retained position does not guarantee that its events remain available.
+
 Registering a new connector version leaves the running log on its original
 artifact. A new reader requesting a different version stops with
 `TS0480046`. A retained log created without PreImage also rejects new
