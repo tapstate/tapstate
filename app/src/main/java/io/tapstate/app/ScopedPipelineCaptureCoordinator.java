@@ -1033,8 +1033,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         java.util.function.Supplier<SrsConsumerStore> consumers =
                 () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
         // An interrupted handoff can predate Source-only subscriptions. Its candidate is not proof of membership.
-        if (shared && session.selection.prepared() && binding != null && !binding.equals(previous)
-                && !binding.chainId().equals(PipelineSourceConfig.chain(SourceRef.bare(definition.id()), definition))) {
+        boolean candidate = shared && session.selection.prepared() && binding != null && !binding.equals(previous);
+        if (candidate && !binding.chainId().equals(PipelineSourceConfig.chain(SourceRef.bare(definition.id()), definition))) {
             var member = opportunity == null ? Optional.<LegacySharedCapture.Retained>empty()
                     : LegacySharedCapture.attached(session.original.scope(), resolutionBeforePreparation, opportunity, consumers);
             if (member.isEmpty())
@@ -1091,6 +1091,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         else issued = stores.configuration().issueFirstCreate(request);
         var fixed = issued instanceof CaptureCreationResult.Issued first
                 ? first.creation().preparation() : ((CaptureCreationResult.AlreadyIssued) issued).preparation();
+        if (candidate && issued instanceof CaptureCreationResult.AlreadyIssued) {
+            var notes = stores.notes().guardedBy(() -> requireSession(session));
+            var owner = PipelineConnectorExecutions.chainOwner(session.original.scope(), fixed.canonicalChainId());
+            var published = notes.originIfPresent(notes.open(owner));
+            if (published.isPresent() && !binding.sha256().equals(published.orElseThrow().artifactHash()))
+                throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
+                        "capture", fixed.captureId(), "pipelines", pipeline.id()), null);
+        }
         if (shared && binding == null && legacy == null
                 && !resolutionBeforePreparation.chainId().value().equals(fixed.canonicalChainId()))
             throw refused();

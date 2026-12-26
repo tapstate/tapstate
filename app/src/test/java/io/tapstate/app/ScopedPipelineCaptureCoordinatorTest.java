@@ -2579,6 +2579,37 @@ class ScopedPipelineCaptureCoordinatorTest {
         openRecoveredRing(false, true, true, published);
     }
 
+    @Test void aPreparedReaderCannotAttachToANewerSourceArtifact() {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var chain = PipelineSourceConfig.chain(pipeline, f.source);
+            var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+            var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE,
+                    "fixture", "1.0", "b".repeat(64), notes, SourceCaptureIdentity.sharedCapture(chain), chain, chain);
+            var origin = ConnectorNoteOrigin.capturePipeline("fixture", f.connectors.resolve("fixture"), f.source.config(), Map.of());
+            when(f.notes.origin(notes)).thenReturn(origin);
+            when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+            var executions = mock(PipelineConnectorExecutions.class);
+            when(executions.selection(eq(SCOPE), any())).thenReturn(
+                    new PipelineConnectorExecutions.Selection(1, List.of(binding), List.of(), true));
+            f.coordinator.withConnectorExecutions(executions);
+            assertThatThrownBy(() -> ownedShared(f, false, run -> {
+                var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
+                when(readers.find(context.key())).thenReturn(Optional.empty());
+                when(readers.attach(eq(context), eq(0L), eq(Set.of("orders")), eq(PIPELINE), nullable(SourceBindingIdentity.class)))
+                        .thenReturn(Optional.of(new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE)));
+                run.startCapture("flow", f.snapshot(), f.models());
+            }, () -> {}, false, null, null, chain)).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                assertThat(error.args()).isEqualTo(Map.of("source", "input", "capture", binding.captureId(), "pipelines", "flow"));
+            });
+            verify(f.sources.srs(BUSINESS, () -> {}).consumers(), never()).attach(any(), anyLong(), anySet(),
+                    any(), nullable(SourceBindingIdentity.class));
+            verify(f.cache, never()).commitRoutes(any(), any(), any(), anyMap(), anyBoolean());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"peer", "prior-generation", "other-table", "retained"})
     void anUnpublishedAuthoredCandidateRequiresItsOwnMembership(String owner) {

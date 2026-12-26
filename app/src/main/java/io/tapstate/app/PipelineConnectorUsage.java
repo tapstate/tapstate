@@ -4,7 +4,6 @@ import io.tapstate.control.core.ConnectorUsageQuery;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
-import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ConnectorRunBindings;
@@ -81,8 +80,7 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
             if (resource instanceof PipelineResource pipeline) {
                 for (var ref : pipeline.sources()) {
                     if (state.find(ref.binding(), PipelineNode.Purpose.CAPTURE).isPresent()) continue;
-                    if (artifacts.get(ref.id()).orElse(null) instanceof SourceResource source)
-                        executions.replacementVersion(state.scope(), ref, source, active).ifPresent(versions::add);
+                    executions.replacementVersion(state.scope(), ref, active).ifPresent(versions::add);
                 }
             }
         } catch (TapstateException unavailable) {
