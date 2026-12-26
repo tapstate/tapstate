@@ -280,8 +280,8 @@
     "solution": "Restore the direct read mode and resume from its retained checkpoint."
   },
   "TS0480070": {
-    "message": "Pipeline {pipeline} cannot resume because its saved Join state uses an older format.",
-    "solution": "Stop the pipeline and verify that previous writes have finished. Prepare a compatible target, clear the pipeline state and run a full load. Clearing state keeps target data."
+    "message": "Pipeline {pipeline} cannot resume because its Join state uses an older format or a retained source key has uncertain numeric precision.",
+    "solution": "For signed targets, settle pending writes with the original version first. STOP the pipeline and verify all writes have finished. Retire any signed allocation. If a retained SRS event has an ambiguous key, use a fresh snapshot and capture with the upgraded version. Replaying the same event will fail again. Prepare a compatible target, CLEAR the pipeline state and run a full load. Clearing keeps target data."
   },
   "TS0480071": {
     "message": "Pipeline {pipeline} cannot verify exclusive access to the Join target or confirm that earlier writes have ended.",
@@ -294,5 +294,9 @@
   "TS0480073": {
     "message": "Pipeline {pipeline} cannot distinguish Join results using the selected target key.",
     "solution": "Choose non-null fields that distinguish every result, or prepare a compatible table for repeated rows. Verify existing results before rebuilding."
+  },
+  "TS0480074": {
+    "message": "Join cannot verify numeric key precision in the shared dimension replica for source {source}, table {table}.",
+    "solution": "Stop all linked pipelines and settle any pending writes. Manually rebuild the shared replica and wait for it to become ready. For each affected Join, run STOP and CLEAR, then restart with a full load."
   }
 }

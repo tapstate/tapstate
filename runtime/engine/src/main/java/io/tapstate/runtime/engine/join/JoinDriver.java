@@ -1,8 +1,10 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -87,6 +89,8 @@ public final class JoinDriver {
     private final JoinPlan plan;
     private final JoinStores stores;
     private final String outputStream;
+    private final String pipelineId;
+    private final Map<String, List<String>> retainedKeys;
     private final String factSource;
     private final List<String> factKeyColumns;
     /**
@@ -211,6 +215,13 @@ public final class JoinDriver {
             JoinStores stores, int keysPerRead, JoinGauge gauge,
             Map<String, List<String>> dimensionRowKeyColumns,
             DimensionRowDisplacedAlert displaced) {
+        this(plan, factKeyColumns, outputStream, stores, keysPerRead, gauge, dimensionRowKeyColumns, displaced, outputStream);
+    }
+
+    JoinDriver(JoinPlan plan, List<String> factKeyColumns, String outputStream,
+            JoinStores stores, int keysPerRead, JoinGauge gauge, Map<String, List<String>> dimensionRowKeyColumns,
+            DimensionRowDisplacedAlert displaced, String pipelineId) {
+        this.pipelineId = pipelineId;
         this.gauge = Objects.requireNonNull(gauge, "gauge");
         this.displaced = Objects.requireNonNull(displaced, "displaced");
         if (keysPerRead < 1) {
@@ -228,6 +239,7 @@ public final class JoinDriver {
         this.factReadColumns = List.copyOf(plan.readColumns().getOrDefault(this.factSource, List.of()));
         this.dimensions = compile(plan,
                 Objects.requireNonNull(dimensionRowKeyColumns, "dimensionRowKeyColumns"));
+        this.retainedKeys = JoinDag.inputKeyColumns(plan, this.factKeyColumns, dimensionRowKeyColumns);
     }
 
     /** Which source the rows are driven from: the one a change to any other source reaches through. */
@@ -263,6 +275,9 @@ public final class JoinDriver {
      * inside {@link #apply}, which is why the caller that needs to tell them apart is given both.
      */
     public void absorb(List<SourceChange> changes) {
+        for (var change : changes) {
+            JoinKeys.requireCompatible(pipelineId, change.event(), retainedKeys.get(change.source()));
+        }
         batch++;
         mirroredThisBatch = false;
         prime(changes);
@@ -1113,9 +1128,29 @@ public final class JoinDriver {
             sources.put(dimension.source(), dimensionRow);
         }
         Map<String, Object> row = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> logical = null;
         for (OutputField field : plan.outputFields()) {
-            row.put(field.name(),
-                    Expressions.coerce(Expressions.evaluate(field.from(), sources), field.type()));
+            // Share one logical view across computed expressions.
+            var column = JoinProjection.directColumn(plan, field.from());
+            boolean computed = column == null && field.from() instanceof Expr.Call;
+            if (computed && logical == null) {
+                logical = new HashMap<>();
+                for (var source : sources.entrySet()) {
+                    logical.put(source.getKey(), ConvertedValue.unwrapRow(source.getValue()));
+                }
+            }
+            var value = Expressions.evaluate(field.from(), computed ? logical : sources);
+            // A direct column keeps its source metadata only while coercion leaves its value intact.
+            if (column != null && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
+                var raw = ConvertedValue.unwrap(value);
+                // An unsigned source column can exceed the signed range of its INT64 declaration.
+                var projected = field.type() == io.tapstate.core.common.TapstateType.INT64
+                        && io.tapstate.spi.sink.internal.SourceNumbers.preserveInteger(raw)
+                        ? raw : Expressions.coerce(raw, field.type());
+                row.put(field.name(), Objects.equals(raw, projected) ? value : projected);
+            } else {
+                row.put(field.name(), Expressions.coerce(value, field.type()));
+            }
         }
         return removed ? Envelope.delete(ts, outputStream, row, null)
                 : Envelope.insert(ts, outputStream, row, null);

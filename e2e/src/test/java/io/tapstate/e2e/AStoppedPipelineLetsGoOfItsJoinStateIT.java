@@ -223,7 +223,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS)) {
                 assertThat(held(database, table, scope)).as(table.collectionName()).isPositive();
                 var row = table.on(database).find(new Document("_id.placement.scope", NativePipelineScopes.document(scope))).first();
-                assertThat(row.get("formatVersion")).isEqualTo(3);
+                assertThat(row.get("formatVersion")).isEqualTo(4);
                 var state = row.get("state", Document.class);
                 assertThat(state).containsEntry("payloadVersion", 1);
                 assertThat(state.get("payload")).isInstanceOf(Document.class);
@@ -258,8 +258,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 var refused = control.startExpectingRefusal(PIPELINE_ID);
                 assertThat(refused.status()).isEqualTo(409);
                 assertThat(refused.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                assertThat(refused.params()).containsExactly(Map.entry("pipeline", PIPELINE_ID));
                 assertThat(NativePipelineScopes.intent(storage, PIPELINE_ID)).isEqualTo(before);
-                assertThat(checkpoint.find(identity).first()).isEqualTo(position);
+                // The write fence can advance while stopped without a checkpoint change.
+                var current = checkpoint.find(identity).first();
+                assertThat(current).isNotNull();
+                assertThat(current.getLong("runtimeWriteFence")).isGreaterThanOrEqualTo(position.getLong("runtimeWriteFence"));
+                assertThat(current).containsExactlyInAnyOrderEntriesOf(new Document(position)
+                        .append("runtimeWriteFence", current.getLong("runtimeWriteFence")));
                 assertThat(facts.countDocuments(new Document(filter).append("formatVersion", 1))).isEqualTo(2);
                 assertThat(nameOf(mongo, target, 10)).isEqualTo("adelaide");
                 control.stop(PIPELINE_ID, true);

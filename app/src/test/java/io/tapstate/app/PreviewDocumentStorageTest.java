@@ -21,6 +21,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PreviewDocumentStorageTest {
 
     @Test
+    void materializesBothNumericCarriersAtOnePointer() {
+        var small = new ConvertedValue(new ConvertedValue(25L, null, "Int16", null, null),
+                "smallint", "RawNumber", null, null);
+        var wide = new ConvertedValue(new ConvertedValue(BigInteger.TEN.pow(38), null, "WideInteger", null, null),
+                null, "ExactNumber", null, null);
+        var rate = new ConvertedValue(-0.0d, null, "Float32", null, null);
+        Map<String, Object> row = Map.of("qty", small, "list", List.of(Map.of("i/d~", wide)), "rate", rate);
+        assertThat(PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row))).isEqualTo(row);
+    }
+
+    @Test
+    void stillRejectsAmbiguousDuplicateMetadata() {
+        var duplicate = """
+                {"document":{"n":25},"carriers":[
+                  {"path":"/n","kind":"long","value":25,"valueKind":"Int16"},
+                  {"path":"/n","kind":"long","value":25,"valueKind":"Int32"}]}
+                """;
+        assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");
+    }
+
+    @Test
     void preservesCompleteConversionMetadataAndNanoseconds() {
         ConvertedValue stamp = new ConvertedValue(Instant.parse("2021-11-22T00:08:03.849711123Z"),
                 "timestamp(9)", "TapDateTimeValue", "{\"fraction\":9}", "{\"nano\":849711123}");

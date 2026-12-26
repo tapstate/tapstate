@@ -3,9 +3,12 @@ package io.tapstate.app;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.core.common.FailureFact;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.runtime.engine.join.JoinStoresBinding;
@@ -16,6 +19,7 @@ import io.tapstate.spi.store.IoError;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
@@ -124,13 +128,14 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 }
                 candidate.coordinate(peers);
                 coordinated = true;
+                candidate.onFailure(fact -> targetFailure = fact);
                 complete = checkpoint.complete();
                 changes = new JoinReplicaChanges(prepared, candidate, state, plan.factSource().name(),
                         factKeys, this::identity, guard);
                 var interrupted = complete ? changes.interrupted() : Optional.<Envelope>empty();
                 if (complete && checkpoint.fact() != null && interrupted.isEmpty())
                     throw NativeJoinTargetApplications.refused(prepared.pipeline());
-                scan = candidate.beginScan();
+                scan = candidate.beginScan(factKeys);
                 interrupted.ifPresent(changes::accept);
                 load = candidate;
             } catch (RuntimeException | Error failed) {
@@ -148,18 +153,45 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             }
         }
 
-        private TapstateException conflict;
+        private static final Set<TapstateErrorCode> REFUSALS = Set.of(
+                IoError.JOIN_RESULT_KEY_CONFLICT, IoError.JOIN_STATE_REBUILD_REQUIRED, IoError.JOIN_REPLICA_REBUILD_REQUIRED,
+                IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STAGING_CAPACITY, IoError.DOCUMENT_TOO_LARGE,
+                IoError.DOCUMENT_UNREADABLE, IoError.DOCUMENT_INVALID,
+                RowValueError.INTEGER_NOT_EXACT, RowValueError.DECIMAL_NOT_EXACT);
+        private TapstateException refusal;
+        private FailureFact targetFailure;
+
+        @Override public FailureFact failureFact(Throwable failure) {
+            return targetFailure != null && targetFailure.cause() == failure
+                    ? targetFailure : SinkWriter.super.failureFact(failure);
+        }
 
         @Override public CompletionStage<WriteResult> write(List<Envelope> records) {
-            if (conflict != null) return CompletableFuture.failedFuture(conflict);
+            if (refusal != null) return CompletableFuture.failedFuture(refusal);
             try {
                 return deliver(records);
             } catch (TapstateException failure) {
-                if (failure.code() != IoError.JOIN_RESULT_KEY_CONFLICT) throw failure;
                 // The sink processor records failed stages before Jet discards the typed cause.
-                conflict = failure;
-                return CompletableFuture.failedFuture(failure);
+                return CompletableFuture.failedFuture(recordRefusal(failure));
             }
+        }
+
+        private TapstateException recordRefusal(TapstateException failure) {
+            if (targetFailure != null && targetFailure.cause() == failure) {
+                // Jet logs and serializes the failure, including the connector's cause.
+                // Keep the owner's redacted trace and expose only its catalog parameters.
+                var safe = targetFailure.publicFailure().params();
+                var args = new java.util.LinkedHashMap<String, Object>();
+                failure.code().placeholders().forEach(key ->
+                        args.put(key, safe.getOrDefault(key, "[diagnostic unavailable]")));
+                refusal = failure.withoutCause(args);
+                targetFailure = new FailureFact(refusal, targetFailure.diagnostic(), targetFailure.publicFailure());
+            } else if (REFUSALS.contains(failure.code())) {
+                refusal = failure;
+            } else {
+                throw failure;
+            }
+            return refusal;
         }
 
         private CompletionStage<WriteResult> deliver(List<Envelope> records) {
@@ -198,13 +230,17 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         }
 
         @Override public void snapshotDelivered(String stream) {
-            if (conflict != null) throw conflict;
+            if (refusal != null) throw refusal;
             // Only the driving stream owns the scan. A dimension bound cannot retire unseen facts.
             if (!fact.stream().equals(stream)) return;
-            open();
-            if (!complete) {
-                load.covered(scan);
-                complete = true;
+            try {
+                open();
+                if (!complete) {
+                    load.covered(scan);
+                    complete = true;
+                }
+            } catch (TapstateException failure) {
+                throw recordRefusal(failure);
             }
         }
 

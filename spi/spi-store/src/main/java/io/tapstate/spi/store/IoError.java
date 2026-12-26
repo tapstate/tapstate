@@ -94,6 +94,7 @@ public enum IoError implements TapstateErrorCode {
 
     /** Issued first-state authority has incomplete or inconsistent CACHE history; no counters may be recreated. */
     PIPELINE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED),
+    JOIN_REPLICA_REBUILD_REQUIRED(IoErrorDefinitions.JOIN_REPLICA_REBUILD_REQUIRED),
     JOIN_RESULT_KEY_CONFLICT(IoErrorDefinitions.JOIN_RESULT_KEY_CONFLICT),
     JOIN_STAGING_CAPACITY(IoErrorDefinitions.JOIN_STAGING_CAPACITY),
     JOIN_TARGET_UNPROVEN(IoErrorDefinitions.JOIN_TARGET_UNPROVEN),

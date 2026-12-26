@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine.join;
 
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.JoinPlan;
 
 import java.util.ArrayList;
@@ -20,6 +21,26 @@ public final class JoinProjection {
     public JoinProjection(JoinPlan plan, List<String> factKeys, String stream, JoinStores stores) {
         this.stores = stores;
         this.projector = new JoinDriver(plan, factKeys, stream, stores);
+    }
+
+    /** A direct selection from an OR join is lowered to a choice between the
+     * same column on the declared source and its synthetic alternatives. */
+    public static Expr.Column directColumn(JoinPlan plan, Expr expression) {
+        if (expression instanceof Expr.Column column) return column;
+        if (!(expression instanceof Expr.Call call) || !"CASE".equals(call.operator())) return null;
+        var args = call.arguments();
+        int branches = (args.size() - 1) / 2;
+        if (branches < 1 || !(args.get(branches) instanceof Expr.Column first)
+                || !(args.getLast() instanceof Expr.Column last)) return null;
+        for (int i = branches + 1; i < args.size(); i++) {
+            if (!(args.get(i) instanceof Expr.Column next) || !next.ref().column().equals(first.ref().column()))
+                return null;
+        }
+        for (var source : plan.from().sources()) {
+            if (source.name().equals(last.ref().source()) && first.ref().source().equals(source.alternativeOf()))
+                return first;
+        }
+        return null;
     }
 
     /** One mirror read per delivery, including missing facts that must now be deleted. */

@@ -434,7 +434,7 @@ class SrsExpansionCapacityIT {
                 if (change == null) continue;
                 var full = change.getFullDocument();
                 var row = logged ? full.get("after", Document.class) : full;
-                Integer id = ((Number) row.get("oid")).intValue();
+                Integer id = logged ? SrsLogJobRecoveryIT.readInt32(row, "oid") : ((Number) row.get("oid")).intValue();
                 times.putIfAbsent(id, change.getWallTime().getValue());
             }
         }

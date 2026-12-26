@@ -1,6 +1,9 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.core.sql.JoinKey;
 
 import java.util.ArrayList;
@@ -12,6 +15,23 @@ import java.util.Map;
 final class JoinKeys {
 
     private JoinKeys() {
+    }
+
+    // A retained source event can predate the exact payload even on an empty mirror.
+    // Refuse both images before splitting a move or mutating any row in its batch.
+    static void requireCompatible(String pipeline, Envelope event, List<String> columns) {
+        if (columns == null) return;
+        requireCompatible(pipeline, event.before(), columns);
+        requireCompatible(pipeline, event.after(), columns);
+    }
+
+    static void requireCompatible(String pipeline, Map<String, Object> row, List<String> columns) {
+        if (row == null) return;
+        for (String column : columns) {
+            if (io.tapstate.spi.sink.internal.SourceNumbers.hasLegacyNumber(row.get(column))) {
+                throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", pipeline), null);
+            }
+        }
     }
 
     static String nameOf(Map<String, Object> row, List<String> columns) {

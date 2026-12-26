@@ -249,7 +249,7 @@ class SrsKeyedReplicaCostIT {
             var event = stream.tryNext();
             if (event == null) continue;
             var image = log ? event.getFullDocument().get("after", Document.class) : event.getFullDocument();
-            int id = image.get(idField, Number.class).intValue();
+            int id = log ? SrsLogJobRecoveryIT.readInt32(image, idField) : image.get(idField, Number.class).intValue();
             assertThat(result.put(id, event.getWallTime().getValue())).as("measured event %s", id).isNull();
         }
         assertThat(result).hasSize(expected);

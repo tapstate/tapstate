@@ -13,6 +13,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
@@ -49,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -59,7 +61,387 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class PreparedSrsSnapshotIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Test void rawClockDescriptorAndLogicalKeysSurviveTheStoredSourceLog() throws Exception {
+        withFixture(f -> {
+            var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+            var model = new SrsModelKey(f.chain(), "t1", f.run.cacheScope().cacheIncarnation(), 1, 0);
+            var shape = new SourceTable("t1", List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            f.stores.models().publish(new SrsModel(model, ring, shape, 0), f.capture);
+            var time = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-05:00[America/New_York]");
+            var values = List.of(time, time.toOffsetDateTime(), time.toLocalDateTime(), time.toLocalDate(), time.toLocalTime());
+            var clocks = values.stream().map(item -> {
+                var raw = new io.tapdata.entity.schema.value.TapRawValue(item);
+                var type = new io.tapdata.entity.schema.type.TapRaw();
+                type.setCannotWrite(true);
+                raw.setTapType(type);
+                raw.setOriginType("time-column");
+                return raw;
+            }).toList();
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                    .after(Map.of("id", 1L, "clocks", clocks));
+            var converted = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
+                    new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of());
+            var log = f.stores.log();
+            log.storeAll(ring, 0, List.of(new SrsLogRecord("clock", Op.INSERT, 1L,
+                    null, converted.after(), 0, f.capture, 1)));
+            var restored = log.load(ring, 0).orElseThrow().after();
+            assertThat(io.tapstate.runtime.srs.RowKeyV1.encode(restored))
+                    .isEqualTo(io.tapstate.runtime.srs.RowKeyV1.encode(Map.of("id", 1L, "clocks", values)));
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, raw -> {
+                        assertThat(raw.getOriginType()).isEqualTo("time-column");
+                        assertThat(raw.getTapType()).isNotNull();
+                        assertThat(raw.getTapType().getCannotWrite()).isTrue();
+                        return raw.getValue();
+                    });
+            var result = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    Envelope.insert(1L, "t1", restored, null), target);
+            assertThat(result.getAfter()).containsEntry("clocks", values);
+        });
+    }
+
     @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
+        replicaJoin(JoinScenario.REPLAY);
+    }
+
+    @Test void takeoverRejectsAnAmbiguousOpenFactBeforeAnyTargetEffectOrProgress() throws Exception {
+        replicaJoin(JoinScenario.AMBIGUOUS);
+    }
+
+    @Test void aZoneChangeCannotRetractTheSameInstant() throws Exception {
+        replicaJoin(JoinScenario.ZONE);
+    }
+
+    @Test void countedIntegersKeepSeparateImagesAcrossReplacementAndRetraction() throws Exception {
+        replicaJoin(JoinScenario.WIDTH);
+    }
+
+    @Test void interruptedFactFailureReachesTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.OPEN_FACT);
+    }
+
+    @Test void selectedInputIsCheckedBeforeTheInterruptedEffect() throws Exception {
+        replicaJoin(JoinScenario.SELECTED_INPUT);
+    }
+
+    @Test void retainedEventFailureReachesTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.RETAINED);
+    }
+
+    @Test void ordinaryJoinPreservesTheRetainedKeyFailureAtTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.ORDINARY);
+    }
+
+    @Test void partitionedJoinPreservesTheRetainedKeyFailureAtTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.PARTITIONED);
+    }
+
+    @Test void legacyCountedStateFailsAtAdmissionBeforePendingEffectsAndProgress() throws Exception {
+        replicaJoin(JoinScenario.LEGACY_COUNTED);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"LEGACY_KEYED", "EARLIER_KEYED"})
+    void legacyKeyedStateFailsAtAdmissionBeforePendingEffectsAndProgress(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario);
+    }
+
+    @Test void mixedDimensionImagesOfOneFactSurviveInterruptedDispatchAndTwoTakeovers() throws Exception {
+        replicaJoin(JoinScenario.MIXED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pendingNumericRefusalReachesTheTerminalCheckpoint(boolean decimal) throws Exception {
+        replicaJoin(decimal ? JoinScenario.PENDING_DECIMAL : JoinScenario.PENDING_INTEGER);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void legacyContainersInCurrentJoinProgressStillValidateNumericLeaves(boolean decimal) throws Exception {
+        replicaJoin(decimal ? JoinScenario.ARRAY_DECIMAL : JoinScenario.ARRAY_INTEGER);
+    }
+
+    @Test void physicalDimensionIntegersKeepTheirFullRange() throws Exception {
+        replicaJoin(JoinScenario.UNSIGNED);
+    }
+
+    @Test void anInconsistentRetainedVariantFailsBeforeTargetLookup() throws Exception {
+        replicaJoin(JoinScenario.COLLISION);
+    }
+
+    @Test void aFullStagingWindowStopsRecoveryBeforeDispatch() throws Exception {
+        replicaJoin(JoinScenario.CAPACITY);
+    }
+
+    @Test void theSameWideKeyCannotRetractItselfOrDisplaceAnotherOwner() throws Exception {
+        replicaJoin(JoinScenario.WIDE_KEY);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"JSON_KEY", "JSON_OWNER", "NESTED_KEY", "NESTED_OWNER"})
+    void equalJsonKeysKeepOneOwnerUntilExplicitWithdrawal(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario);
+    }
+
+    @Test void countedMapOrderDoesNotSplitOneResultGroup(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.MAP_ORDER, dir);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aTargetRefusalSurvivesTakeover(boolean lookupFails, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(lookupFails ? JoinScenario.TARGET_LOOKUP : JoinScenario.TARGET_REFUSAL, dir);
+    }
+
+    @Test void anEmptySnapshotProtectsARejectedLookup(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.EMPTY, dir);
+    }
+
+    @Test void anUnsupportedClockAssociationStopsBeforeAnyLeftJoinOutput() throws Exception {
+        replicaJoin(JoinScenario.OFFSET_ASSOCIATION);
+    }
+
+    @Test void aSingleOversizedRecoveryImagePreservesTheDiagnostic() throws Exception {
+        replicaJoin(JoinScenario.OVERSIZED);
+    }
+
+    @Test void nativeKeyReplacementCannotAbandonTheOriginalRow(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.NATIVE_KEY, dir);
+    }
+
+    @Test void unprovenReplicaNeedsAFullBuildBeforeMatchingAdjacentIntegers() throws Exception {
+        replicaJoin(JoinScenario.OLD_DIMENSION);
+    }
+
+    @Test void keyedDeliveryReplacesOnlyTheChangedRepresentation(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.KEYED_DELIVERY, dir);
+    }
+
+    @Test void nativeKeyReplacementValidatesReorderedDocuments(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.NATIVE_MAP, dir);
+    }
+
+    @Test void equivalentNativeArraysConsumeEachConfirmedContributionOnce(
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.ARRAY_PEERS, dir);
+    }
+
+    @Test void containingArrayPeersKeepTheirNestedDocumentOrder(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.ARRAY_ORDER, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"UNREADABLE", "MISSING_IMAGE", "BAD_IMAGE", "BAD_COUNT", "ZERO_COUNT", "INVALID_BINARY"})
+    void unreadableContributionSurvivesTakeoverWithoutDispatch(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"NO_RECEIPT", "INVALID_RECEIPT", "INVALID_COUNT"})
+    void invalidKeyedReceiptCannotResumeDelivery(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"FLOAT_FIRST", "DOUBLE_FIRST"})
+    void countedFloatsRetainBothContributionsAcrossWidenedReadback(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @Test void nestedAssociationMatchesWideIntegersAndTheirDecimalReplica() throws Exception {
+        replicaJoin(JoinScenario.WIDE_MATCH);
+    }
+
+    @Test void countedLocalClocksShareAGroupAcrossRawDescriptors(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.LOCAL_CLOCK, dir);
+    }
+
+    @Test void nestedAssociationMatchesNativeReplicaIntegersAndReverseReferences() throws Exception {
+        replicaJoin(JoinScenario.NESTED_MATCH);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"ORDERED_KEY", "REVERSE_KEY", "WIDTH_KEY", "REVERSE_WIDTH_KEY"})
+    void aNativeOrderedKeyCannotAbandonThePriorDocument(JoinScenario scenario, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"ORDERED_COUNT", "REVERSE_COUNT", "WIDTH_COUNT", "REVERSE_WIDTH_COUNT"})
+    void aCountedPredicateOnlyReplacesMatchingDocuments(JoinScenario scenario, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"ZONE_NATIVE", "OFFSET_NATIVE"})
+    void anUnprovenNativeClockReplacementLeavesThePriorKey(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"WIDEN_COUNT", "REVERSE_WIDEN_COUNT",
+            "RECEIPT", "MISSING_RECEIPT", "BEFORE_COMMIT"})
+    void aWidenedDocumentLookupRequiresProvenCoverage(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"FLOAT_KEY", "DOUBLE_KEY", "FLOAT_OWNER", "DOUBLE_OWNER",
+            "FLOAT_NEIGHBOR", "DOUBLE_NEIGHBOR"})
+    void aSelectedFloatAndItsExpansionHaveOneOwner(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"BINARY_FIRST", "DECIMAL_FIRST", "HALF_FIRST", "HALF_SECOND",
+            "SHARED_HALF", "REVERSE_SHARED_HALF", "KEY_BINARY", "KEY_DECIMAL",
+            "KEY_LONG_DOUBLE", "KEY_DOUBLE_LONG", "KEY_LONG_DECIMAL", "KEY_DECIMAL_LONG",
+            "COUNT_LONG_DOUBLE", "COUNT_DOUBLE_LONG", "COUNT_LONG_DECIMAL", "COUNT_DECIMAL_LONG",
+            "COUNT_SCALE", "KEY_SCALE", "SHARED_LONG_DOUBLE", "SHARED_DECIMAL_LONG", "SHARED_SCALE"})
+    void countedBinaryAndDecimalPredicatesCheckActualCoverage(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @Test
+    void mixedArrayPeersConsumeExactOccurrencesFirst(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.MIXED_ARRAYS, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"WRONG_PRIOR", "NATIVE_PRIOR", "INVALID_INT32", "INVALID_FLOAT32", "INVALID_EXACT", "INVALID_RAW"})
+    void damagedResultImagesStopTakeoverBeforeAnyTargetEffect(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL"})
+    void aDamagedRetractionNeverTouchesTheNeighbor(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    private record WrappedDouble(double value) {}
+
+    private static final class ConnectorNumber extends io.tapdata.entity.schema.value.TapValue<Double, io.tapdata.entity.schema.type.TapNumber> {
+        ConnectorNumber(double number) { value = number; }
+        @Override public io.tapdata.entity.schema.type.TapType createDefaultTapType() {
+            return new io.tapdata.entity.schema.type.TapNumber();
+        }
+        @Override public Class<? extends io.tapdata.entity.schema.type.TapType> tapTypeClass() {
+            return io.tapdata.entity.schema.type.TapNumber.class;
+        }
+    }
+
+    @Test void currentNumberWrappersRemainUsableAfterSourceAndJoinReplay(
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.CURRENT_NUMBER, dir);
+    }
+
+    private enum JoinScenario {
+        WRONG_PRIOR, NATIVE_PRIOR, INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
+        CURRENT_NUMBER, HALF_FIRST, HALF_SECOND, SHARED_HALF, REVERSE_SHARED_HALF, KEY_BINARY, KEY_DECIMAL,
+        SHARED_LONG_DOUBLE, SHARED_DECIMAL_LONG, SHARED_SCALE,
+        KEY_LONG_DOUBLE, KEY_DOUBLE_LONG, KEY_LONG_DECIMAL, KEY_DECIMAL_LONG, KEY_SCALE,
+        COUNT_LONG_DOUBLE, COUNT_DOUBLE_LONG, COUNT_LONG_DECIMAL, COUNT_DECIMAL_LONG, COUNT_SCALE,
+        BAD_WITHDRAWAL, BAD_COUNTED, BAD_FROZEN, BAD_TOTAL, BINARY_FIRST, DECIMAL_FIRST, MIXED_ARRAYS,
+        FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR,
+        ZONE_NATIVE, OFFSET_NATIVE, WIDEN_COUNT, REVERSE_WIDEN_COUNT, RECEIPT, MISSING_RECEIPT, BEFORE_COMMIT,
+        NATIVE_MAP, ARRAY_PEERS, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY, ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT,
+        WIDTH_KEY, REVERSE_WIDTH_KEY, WIDTH_COUNT, REVERSE_WIDTH_COUNT, FLOAT_FIRST, DOUBLE_FIRST,
+        NO_RECEIPT, INVALID_RECEIPT, INVALID_COUNT, INVALID_BINARY,
+        MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
+        OLD_DIMENSION,
+        EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY,
+        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
+        UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
+        COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, TARGET_REFUSAL, TARGET_LOOKUP,
+        ARRAY_INTEGER, ARRAY_DECIMAL;
+
+        List<Number> numericPair() {
+            var decimal = new java.math.BigDecimal("7.00");
+            return switch (this) {
+                case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
+                case KEY_DOUBLE_LONG, COUNT_DOUBLE_LONG -> List.of(7.0d, 7L);
+                case KEY_LONG_DECIMAL, COUNT_LONG_DECIMAL -> List.of(7L, decimal);
+                case KEY_DECIMAL_LONG, COUNT_DECIMAL_LONG, SHARED_DECIMAL_LONG -> List.of(decimal, 7L);
+                case KEY_SCALE, COUNT_SCALE, SHARED_SCALE -> List.of(new java.math.BigDecimal("7.0"), decimal);
+                case HALF_FIRST, SHARED_HALF -> List.of(0.5d, new java.math.BigDecimal("0.50"));
+                case HALF_SECOND, REVERSE_SHARED_HALF -> List.of(new java.math.BigDecimal("0.50"), 0.5d);
+                case BINARY_FIRST, KEY_BINARY -> List.of(0.1d, new java.math.BigDecimal("0.10"));
+                case DECIMAL_FIRST, KEY_DECIMAL -> List.of(new java.math.BigDecimal("0.10"), 0.1d);
+                default -> List.of();
+            };
+        }
+
+        boolean changedPrior() { return this == WRONG_PRIOR || this == NATIVE_PRIOR; }
+        boolean damagedIntent() {
+            return this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
+                    || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
+                    || this == INVALID_EXACT || this == INVALID_RAW;
+        }
+        boolean damaged() {
+            return this == INVALID_BINARY || this == UNREADABLE || this == MISSING_IMAGE
+                    || this == BAD_IMAGE || this == BAD_COUNT || this == ZERO_COUNT;
+        }
+        boolean lookupFails() { return this == TARGET_LOOKUP || this == EMPTY; }
+        boolean pendingNumber() { return this == PENDING_INTEGER || this == PENDING_DECIMAL || legacyContainer(); }
+        boolean legacyContainer() { return this == ARRAY_INTEGER || this == ARRAY_DECIMAL; }
+        boolean integer() { return this == PENDING_INTEGER || this == ARRAY_INTEGER; }
+    }
+
+    private void replicaJoin(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario, null);
+    }
+
+    private void replicaJoin(JoinScenario scenario, Path directory) throws Exception {
+        boolean offsetKey = scenario == JoinScenario.OFFSET_ASSOCIATION;
+        boolean selectedInput = scenario == JoinScenario.SELECTED_INPUT;
+        boolean delivery = scenario == JoinScenario.KEYED_DELIVERY;
+        boolean wideMatch = scenario == JoinScenario.WIDE_MATCH;
+        boolean association = scenario == JoinScenario.NESTED_MATCH || wideMatch;
+        boolean localClock = scenario == JoinScenario.LOCAL_CLOCK;
+        boolean widened = scenario == JoinScenario.FLOAT_FIRST || scenario == JoinScenario.DOUBLE_FIRST;
+        boolean widthKey = scenario == JoinScenario.WIDTH_KEY || scenario == JoinScenario.REVERSE_WIDTH_KEY;
+        boolean otherOwner = scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
+        boolean neighbor = scenario == JoinScenario.FLOAT_NEIGHBOR || scenario == JoinScenario.DOUBLE_NEIGHBOR;
+        boolean selectedFloat = otherOwner || neighbor || scenario == JoinScenario.FLOAT_KEY || scenario == JoinScenario.DOUBLE_KEY;
+        boolean sharedPredicate = scenario.name().startsWith("SHARED_") || scenario == JoinScenario.REVERSE_SHARED_HALF;
+        var numericPair = scenario.numericPair();
+        boolean keyedNumbers = !numericPair.isEmpty() && scenario.name().startsWith("KEY_");
+        boolean countedNumbers = !numericPair.isEmpty() && !keyedNumbers;
+        boolean badCounted = scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL;
+        boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN;
+        boolean mixedArrays = scenario == JoinScenario.MIXED_ARRAYS;
+        boolean clockKey = scenario == JoinScenario.ZONE_NATIVE || scenario == JoinScenario.OFFSET_NATIVE;
+        boolean interrupted = scenario == JoinScenario.RECEIPT || scenario == JoinScenario.MISSING_RECEIPT
+                || scenario == JoinScenario.BEFORE_COMMIT;
+        boolean widenDocuments = interrupted || scenario == JoinScenario.WIDEN_COUNT || scenario == JoinScenario.REVERSE_WIDEN_COUNT;
+        boolean widthCount = widenDocuments || scenario == JoinScenario.WIDTH_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
+        boolean orderedKey = widthKey || scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
+        boolean orderedCount = widthCount || scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
+        boolean order = badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
+                || scenario == JoinScenario.ARRAY_PEERS;
+        boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
+        boolean keyed = scenario == JoinScenario.ZONE;
+        boolean mixed = scenario == JoinScenario.MIXED;
+        boolean unsigned = scenario == JoinScenario.UNSIGNED;
+        boolean collision = scenario == JoinScenario.COLLISION || scenario.damaged();
+        boolean full = scenario == JoinScenario.CAPACITY;
+        boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
+        boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
+        boolean nativeKey = keyedNumbers || badWithdrawal || clockKey || scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.NATIVE_MAP;
+        boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
+        boolean legacyKeyed = scenario == JoinScenario.LEGACY_KEYED || scenario == JoinScenario.EARLIER_KEYED;
+        boolean wideKey = json || legacyKeyed || scenario == JoinScenario.WIDE_KEY;
         withFixture(f -> {
             var run = f.run;
             var cache = run.cacheScope();
@@ -93,46 +475,189 @@ class PreparedSrsSnapshotIT {
             var building = reserved.startBuild("job", 1, point);
             assertThat(controls.replace(reserved, building)).isTrue();
             var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
-                    io.tapstate.core.common.TapstateType.INT64, false));
-            var plan = io.tapstate.core.sql.SqlFrontEnd.derive("SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
+                    offsetKey ? io.tapstate.core.common.TapstateType.TIME
+                            : association ? io.tapstate.core.common.TapstateType.JSON : io.tapstate.core.common.TapstateType.INT64, false),
+                    new io.tapstate.core.sql.SourceColumn("amount", json || order || delivery
+                            ? io.tapstate.core.common.TapstateType.JSON : io.tapstate.core.common.TapstateType.INT64, false),
+                    new io.tapstate.core.sql.SourceColumn("stamp", io.tapstate.core.common.TapstateType.DATETIME, false));
+            var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
+                    offsetKey ? "SELECT o.amount AS code FROM t1 o LEFT JOIN t2 c ON o.code=c.code"
+                            : delivery ? "SELECT o.code, o.amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : selectedInput || wideKey || order ? "SELECT o.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : mixed || unsigned ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : "SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
                     List.of(new io.tapstate.core.sql.SourceTable("t1", columns), new io.tapstate.core.sql.SourceTable("t2", columns)));
             var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var authority = new io.tapstate.adapters.mongostore.JoinTargetAllocation(issuer.getPublic(), "principal");
             var target = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
             var totals = new ArrayList<Long>();
+            var delivered = new ArrayList<Object>();
             org.mockito.Mockito.doAnswer(invocation -> {
                 invocation.getArgument(3, Runnable.class).run();
+                if (collision) {
+                    invocation.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class).variant(null);
+                }
+                if (association || scenario.pendingNumber() || unsigned || json) {
+                    var event = Envelope.insert(1L, "physical", invocation.getArgument(0), null);
+                    var encoded = (io.tapdata.entity.event.dml.TapInsertRecordEvent)
+                            io.tapstate.adapters.pdk.TapEventCodec.encode(event, new io.tapdata.entity.codec.TapCodecsRegistry());
+                    delivered.add(encoded.getAfter().get("code"));
+                }
                 totals.add(invocation.getArgument(1, Long.class));
+                if (mixed && totals.size() == 2) throw new IllegalStateException("interrupt second delivery");
                 return null;
             }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
-                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
             java.util.function.Supplier<Optional<JoinReplicaPreparation>> open = () ->
-                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, (replica, chain) -> {}, () -> {});
+                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, List.of(), (replica, chain) -> {}, () -> {});
             assertThat(open.get()).isEmpty();
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(Optional.empty());
             assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
-            f.database.getCollection(reserved.collection()).insertMany(List.of(
-                    new org.bson.Document("_id", 1).append("code", 7),
-                    new org.bson.Document("_id", 2).append("code", 7)));
+            var left = new Document("_id", 1).append("code", 7);
+            var right = new Document("_id", 2).append("code", keyed || wideKey || order || delivery ? 8 : 7);
+            var min = new java.math.BigDecimal("9223372036854775808");
+            var max = new java.math.BigDecimal("18446744073709551615");
+            if (association) {
+                var first = wideMatch ? new org.bson.types.Decimal128(min) : 25;
+                var next = wideMatch ? new org.bson.types.Decimal128(min.add(java.math.BigDecimal.ONE)) : 26;
+                left.put("code", new Document("items", List.of(new Document("qty", first))));
+                right.put("code", new Document("items", List.of(new Document("qty", next))));
+            } else if (unsigned) {
+                left.append("amount", new org.bson.types.Decimal128(min));
+                right.append("amount", new org.bson.types.Decimal128(max));
+            } else if (mixed) {
+                left.append("amount", 7L);
+                right.append("amount", 7);
+            }
+            f.database.getCollection(reserved.collection()).insertMany(List.of(left, right));
             var caught = building.finishScan("job", point);
             assertThat(controls.replace(building, caught)).isTrue();
             assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
+            if (scenario == JoinScenario.OLD_DIMENSION) {
+                long exact = 9_007_199_254_740_993L;
+                var rows = f.database.getCollection(reserved.collection());
+                rows.deleteMany(new Document());
+                rows.insertOne(new Document("_id", 1L).append("id", 1L).append("code", (double) exact));
+                var records = SystemCollections.SRS_REPLICA_CONTROL.on(f.database);
+                var selected = new Document("_id.table", "t2");
+                records.updateOne(selected, new Document("$set", new Document("formatVersion", 1))
+                        .append("$unset", new Document("numericVersion", "")));
+                var legacy = controls.load(id).orElseThrow();
+                var closed = legacy.release("job");
+                assertThat(controls.replace(legacy, closed)).isTrue();
+                var resumed = closed.resume("restart", 1);
+                assertThat(controls.replace(closed, resumed)).isTrue();
+                var beforeOpen = records.find(selected).first();
+                assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code().code()).isEqualTo("TS0480074");
+                    assertThat(failure.args()).containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
+                });
+                assertThat(records.find(selected).first()).isEqualTo(beforeOpen);
+                assertThat(rows.find().first()).containsEntry("code", (double) exact);
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(totals).isEmpty();
+
+                var stopped = resumed.release("restart");
+                assertThat(controls.replace(resumed, stopped)).isTrue();
+                var rebuild = stopped.startBuild("new", 2, point);
+                assertThat(controls.replace(stopped, rebuild)).isTrue();
+                var clear = new SrsReplicaControl.Write("clear", -1);
+                var clearing = rebuild.beginWrite("new", clear);
+                assertThat(controls.replace(rebuild, clearing)).isTrue();
+                rows.deleteMany(new Document());
+                var rebuilding = clearing.confirmWrite("new", clear);
+                assertThat(controls.replace(clearing, rebuilding)).isTrue();
+                rows.insertOne(new Document("_id", 1L).append("id", 1L).append("code", exact));
+                var fresh = rebuilding.finishScan("new", point);
+                assertThat(controls.replace(rebuilding, fresh)).isTrue();
+                var ready = fresh.publishReady("new");
+                assertThat(controls.replace(fresh, ready)).isTrue();
+                var paused = ready.release("new");
+                assertThat(controls.replace(ready, paused)).isTrue();
+                assertThat(controls.replace(paused, paused.resume("next", 2))).isTrue();
+                org.mockito.Mockito.when(settings.get(identity)).thenReturn(
+                        Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 2)));
+                var verified = open.get().orElseThrow();
+                for (var number : List.of(exact, exact - 1)) {
+                    var sourceEvent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("id", 41L, "code", io.tapdata.entity.schema.value.TapNumberValue.ofNumber(number)));
+                    var current = io.tapstate.adapters.pdk.TapEventCodec.decodeSnapshotRow(sourceEvent,
+                            new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                    var matches = new ArrayList<JoinReplicaMatches.Result>();
+                    assertThat(verified.matches().enumerate(current, matches::add)).isTrue();
+                    assertThat(matches).hasSize(number == exact ? 1 : 0);
+                }
+
+                // A bound Join must not keep using its original proof after an older replay.
+                var owner = controls.load(id).orElseThrow();
+                var projected = NativeSrsReplicaCoordinator.target(
+                        f.stores.models().require(keys.get("t2")).table(), key, owner.collection()).rows();
+                var targetReplica = org.mockito.Mockito.mock(io.tapstate.spi.sink.SinkWriter.class);
+                org.mockito.Mockito.when(targetReplica.write(org.mockito.ArgumentMatchers.anyList()))
+                        .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(new io.tapstate.spi.sink.WriteResult(1)));
+                var writer = new io.tapstate.runtime.srs.SrsReplicaWriter(controls, targetReplica, "next");
+                var update = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t2")
+                        .after(Map.of("id", 2L, "code", io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25d)));
+                var current = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(update,
+                        new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of());
+                var history = Envelope.insert(2L, "t2", Map.of("id", 3L, "code",
+                        new io.tapstate.core.event.ConvertedValue((double) exact, null, "TapNumberValue", null, null)), null);
+                for (var event : List.of(current, history)) {
+                    var projectedRows = projected.replay(event, io.tapstate.runtime.srs.SrsReplicaRows.Evidence.complete(
+                            owner.generation(), owner.nextSequence()));
+                    owner = writer.replay(owner, owner.nextSequence(), List.of(projectedRows)).toCompletableFuture().join();
+                    assertThat(owner.numericVersion()).isEqualTo(event == current ? 1 : 0);
+                }
+                org.mockito.Mockito.verify(targetReplica, org.mockito.Mockito.times(2)).write(org.mockito.ArgumentMatchers.anyList());
+                assertThat(records.find(selected).first()).containsEntry("numericVersion", 0);
+                assertThatThrownBy(() -> verified.matches().enumerate(Map.of("id", 41L, "code", exact),
+                        result -> { throw new AssertionError("unverified dimension used"); }))
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(totals).isEmpty();
+                return;
+            }
             var preparing = open.get().orElseThrow();
             var requestStore = preparing.results();
             var challenge = requestStore.challenge();
             long expires = Instant.now().plusSeconds(120).getEpochSecond();
             var signer = java.security.Signature.getInstance("Ed25519");
             signer.initSign(issuer.getPrivate());
-            var table = new io.tapstate.spi.sink.TargetTable("physical", List.of(
-                    new io.tapstate.spi.sink.TargetField("code", "integer", false)));
+            var table = order ? new io.tapstate.spi.sink.TargetTable("physical",
+                    List.of(new io.tapstate.spi.sink.TargetField("code", "json", false)))
+                    : json ? new io.tapstate.spi.sink.TargetTable("physical",
+                    List.of(new io.tapstate.spi.sink.TargetField("code", "json", false)), List.of(), null,
+                    List.of("code"), null, false, false)
+                    : new io.tapstate.spi.sink.TargetTable("physical", scenario.pendingNumber() || delivery ? List.of(
+                    new io.tapstate.spi.sink.TargetField("code", "integer", true),
+                    new io.tapstate.spi.sink.TargetField("amount", delivery ? "json" : "decimal", false)) : List.of(
+                    keyed ? new io.tapstate.spi.sink.TargetField("stamp", "datetime", true)
+                            : new io.tapstate.spi.sink.TargetField("code", "integer", selectedInput || wideKey || refusal || scenario.damagedIntent())));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
                     io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
             var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
-            org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
+            var targetRows = new ArrayList<Map<String, Object>>();
+            var withdrawals = new ArrayList<Map<String, Object>>();
+            var calls = new ArrayList<String>();
+            if (refusal) targetRows.add(Map.of("code", "private-target-record"));
+            if (directory != null) {
+                org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
+                        io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
+                                calls, scenario.lookupFails(), nativeKey || countedNumbers && !sharedPredicate || scenario.changedPrior()
+                                        || badCounted, orderedKey || orderedCount && !interrupted,
+                                widened || selectedFloat, widenDocuments,
+                                delivery ? List.of("code", "amount") : List.of("code"),
+                                withdrawals));
+            } else {
+                org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenReturn(target);
+            }
             var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
             signer.update(pending);
             var onBlockedRead = new AtomicReference<Runnable>();
@@ -158,8 +683,853 @@ class PreparedSrsSnapshotIT {
             assertThat(results.pendingRequest()).isEmpty();
             assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
                     .isInstanceOf(TapstateException.class);
-            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
+            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
+            if (scenario == JoinScenario.CURRENT_NUMBER) {
+                var registry = new io.tapdata.entity.codec.TapCodecsRegistry();
+                registry.registerToTapValue(WrappedDouble.class,
+                        (value, type) -> new ConnectorNumber(((WrappedDouble) value).value()));
+                var record = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                        .after(Map.of("id", 41L, "code", 7L, "amount", new WrappedDouble(0.1d)));
+                var captured = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(record, registry, Map.of()).after();
+                var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                var log = f.stores.log();
+                log.storeAll(ring, 0, List.of(new SrsLogRecord("source", Op.INSERT, 1L, null, captured, 0, f.capture, 1)));
+                try (load) {
+                    assertThat(load.fact("41", captured)).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", 0.1d));
+                }
+                var next = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(next.prepare(destination.contract(), "allocation", expires));
+                next.submit(destination.contract(), signer.sign());
+                try (var resumed = submitted.get().open(sinks, cleanup::add, privateState)) {
+                    resumed.beginScan();
+                    calls.clear();
+                    assertThat(resumed.fact("41", log.load(ring, 0).orElseThrow().after())).isTrue();
+                    assertThat(calls).containsExactly("lookup");
+                    assertThat(targetRows).containsExactly(Map.of("code", 0.1d));
+                    assertThat(resumed.fact("41", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (badWithdrawal || badCounted) {
+                try (load) {
+                    boolean badTotal = scenario == JoinScenario.BAD_TOTAL;
+                    long second = badTotal ? 7L : 8L;
+                    assertThat(load.fact("41", Map.of("code", 7L, "amount", 7L))).isTrue();
+                    assertThat(load.fact("42", Map.of("code", 7L, "amount", second))).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
+                    calls.clear();
+                    boolean resume = scenario != JoinScenario.BAD_WITHDRAWAL;
+                    if (resume) {
+                        results.beginFact("41", new byte[0]);
+                        var withdrawal = results.dispatch(results.stale().orElseThrow());
+                        assertThat(withdrawal.desired()).isEqualTo(badTotal ? 1L : 0L);
+                    }
+                    var selector = resume ? new Document("_id", results.pending().orElseThrow().operation())
+                            : new Document("fact", "41").append("active", true);
+                    var collection = (resume ? SystemCollections.CACHE_JOIN_REPLAY : SystemCollections.CACHE_JOIN_RESULTS).on(f.database);
+                    Object wrong = scenario == JoinScenario.BAD_FROZEN
+                            ? new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null) : 8L;
+                    var damage = badTotal ? new Document("desired", 0L) : new Document("row", new org.bson.types.Binary(
+                            io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", wrong))));
+                    assertThat(collection.updateOne(selector, new Document("$set", damage)).getModifiedCount()).isOne();
+                    var retained = collection.find(selector).first();
+                    var prefix = results.checkpoint().prefix();
+                    var error = catchThrowable(() -> {
+                        if (resume) load.resume("41", null);
+                        else load.fact("41", null);
+                    });
+                    assertThat(calls).as("rows %s", targetRows).isEmpty();
+                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
+                    assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
+                                Map.entry("field", "join-results"));
+                    });
+                    assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                    assertThat(collection.find(selector).first()).isEqualTo(retained);
+                    assertThat(consumers.progress(run.context())).contains(pinned);
+                }
+                return;
+            }
+            if (association) {
+                try (load) {
+                    var original = wideMatch ? Map.of("items", List.of(Map.of("qty", min.toBigIntegerExact()))) : left.get("code");
+                    var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("id", 41L, "code", original));
+                    var fact = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
+                            new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                    assertThat(io.tapstate.core.event.ConvertedValue.unwrap(fact.get("code")))
+                            .isEqualTo(Map.of("items", List.of(Map.of("qty", wideMatch ? min.toBigIntegerExact() : 25L))));
+                    assertThat(load.fact("41", fact)).isTrue();
+                    assertThat(totals).containsExactly(1L);
+                    if (wideMatch) {
+                        left.put("code", Map.of("items", List.of(Map.of("qty", min))));
+                        right.put("code", Map.of("items", List.of(Map.of("qty", min.add(java.math.BigDecimal.ONE)))));
+                    }
+                    assertThat(delivered).containsExactly(left.get("code"));
+                    var visited = new ArrayList<String>();
+                    assertThat(prepared.matches().affected(Set.of("c"), left, null, privateState,
+                            (keyName, row) -> visited.add(keyName))).isTrue();
+                    assertThat(visited).containsExactly("41");
+                    visited.clear();
+                    assertThat(prepared.matches().affected(Set.of("c"), right, null, privateState,
+                            (keyName, row) -> visited.add(keyName))).isTrue();
+                    assertThat(visited).isEmpty();
+                }
+                return;
+            }
+            if (delivery) {
+                try (load) {
+                    var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+                    var offset = stamp.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    for (Object value : List.of(25, 25L, 25, stamp, offset, stamp,
+                            Map.of("qty", List.of(25)), Map.of("qty", List.of(25L)))) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", value));
+                        var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                        var prior = List.copyOf(targetRows);
+                        withdrawals.clear();
+                        calls.clear();
+                        assertThat(load.fact("41", image)).isTrue();
+                        assertThat(withdrawals).isEqualTo(prior);
+                        assertThat(targetRows).containsExactly(Map.of("code", 7L, "amount", value));
+                        assertThat(calls).containsExactly("lookup", "begin", "commit", "lookup");
+                        calls.clear();
+                        assertThat(load.fact("41", image)).isTrue();
+                        assertThat(calls).containsExactly("lookup");
+                    }
+                    var last = List.copyOf(targetRows);
+                    withdrawals.clear();
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(withdrawals).isEqualTo(last);
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (keyed) {
+                var first = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+                var other = first.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
+                var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                var legacy = new io.tapdata.entity.schema.value.TapRawValue(first.toInstant());
+                legacy.setTapType(new io.tapdata.entity.schema.type.TapRaw());
+                for (Object stamp : List.of(legacy, first, other)) {
+                    var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("stamp", stamp, "code", 7));
+                    var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                    assertThat(load.fact("41", image)).isTrue();
+                }
+                assertThat(totals).as("the existing instant must remain on the target").containsExactly(1L, 1L, 1L);
+                var later = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                        .after(Map.of("stamp", first.withLaterOffsetAtOverlap(), "code", 7));
+                assertThat(load.fact("41", io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                        later, codecs, Map.of()).after())).isTrue();
+                assertThat(totals).as("a distinct instant must retract the earlier one").containsExactly(1L, 1L, 1L, 1L, 0L);
+                load.close();
+                return;
+            }
+            if (localClock) {
+                try (load) {
+                    var clock = java.time.LocalTime.of(1, 2, 3, 123456789);
+                    var typed = new io.tapdata.entity.schema.value.TapRawValue(clock);
+                    typed.setTapType(new io.tapdata.entity.schema.type.TapRaw());
+                    var values = List.of(typed, new io.tapdata.entity.schema.value.TapRawValue(clock));
+                    Map<String, Object> item = Map.of("code", clock);
+                    for (int i = 0; i < values.size(); i++) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("id", 41L + i, "code", 7L, "amount", values.get(i)));
+                        var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
+                                new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                        assertThat(load.fact(Integer.toString(41 + i), image)).isTrue();
+                        assertThat(targetRows).containsExactlyElementsOf(java.util.Collections.nCopies(i + 1, item));
+                    }
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(targetRows).containsExactly(item);
+                    assertThat(load.fact("42", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (countedNumbers || mixedArrays) {
+                try (load) {
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    java.util.function.Function<Object, Map<String, Object>> projected = amount ->
+                            io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                    io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                            .after(Map.of("code", 7L, "amount", amount)), codecs, Map.of()).after();
+                    if (mixedArrays) {
+                        var narrow = Map.<String, Object>of("code", List.of(25));
+                        var wide = Map.<String, Object>of("code", List.of(25L));
+                        assertThat(load.fact("41", projected.apply(List.of(25)))).isTrue();
+                        assertThat(load.fact("42", projected.apply(List.of(25)))).isTrue();
+                        assertThat(load.fact("43", projected.apply(List.of(25L)))).isTrue();
+                        for (int position = 1; position <= 3; position++) {
+                            assertThat(targetRows).containsExactlyInAnyOrder(narrow, narrow, wide);
+                            targetRows.remove(wide);
+                            targetRows.add(position % 3, wide);
+                            assertThat(load.fact("44", projected.apply(25L))).isTrue();
+                            assertThat(targetRows).containsExactlyInAnyOrder(narrow, narrow, wide, Map.of("code", 25L));
+                            assertThat(load.fact("44", null)).isTrue();
+                        }
+                        assertThat(targetRows).containsExactlyInAnyOrder(narrow, narrow, wide);
+                        return;
+                    }
+                    var first = projected.apply(numericPair.getFirst());
+                    var second = projected.apply(numericPair.getLast());
+                    assertThat(load.fact("41", first)).isTrue();
+                    assertThat(load.fact("42", second)).isTrue();
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", numericPair.getFirst()), Map.of("code", numericPair.getLast()));
+                    calls.clear();
+                    assertThat(load.fact("42", second)).isTrue();
+                    assertThat(calls).containsOnly("lookup");
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", numericPair.getLast()));
+                    assertThat(load.fact("42", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (widened) {
+                try (load) {
+                    var values = new ArrayList<Number>(List.of(0.1f, (double) 0.1f));
+                    if (scenario == JoinScenario.DOUBLE_FIRST) java.util.Collections.reverse(values);
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    for (int i = 0; i < values.size(); i++) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", values.get(i)));
+                        var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                        assertThat(load.fact(Integer.toString(41 + i), image)).isTrue();
+                        assertThat(targetRows).hasSize(i + 1);
+                    }
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 0.1f), Map.of("code", (double) 0.1f));
+                    var adjacent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("code", 7L, "amount", 0.1d));
+                    var separate = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(adjacent, codecs, Map.of()).after();
+                    assertThat(load.fact("43", separate)).isTrue();
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 0.1f), Map.of("code", (double) 0.1f),
+                            Map.of("code", 0.1d));
+                    calls.clear();
+                    assertThat(load.fact("43", separate)).isTrue();
+                    assertThat(calls).containsOnly("lookup");
+                    assertThat(load.fact("43", null)).isTrue();
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 0.1f), Map.of("code", (double) 0.1f));
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", values.getLast()));
+                    assertThat(load.fact("42", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (order) {
+                try (load) {
+                    var doc = new LinkedHashMap<String, Object>();
+                    doc.put("a", 25);
+                    doc.put("b", 1);
+                    var reversed = new LinkedHashMap<String, Object>();
+                    reversed.put("b", 1L);
+                    reversed.put("a", 25L);
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    if (scenario == JoinScenario.ARRAY_ORDER || scenario == JoinScenario.ARRAY_PEERS) {
+                        reversed.putAll(doc);
+                        java.util.function.Function<Object, Map<String, Object>> image = value ->
+                                io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                        io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                                .after(Map.of("code", 7L, "amount", value)), codecs, Map.of()).after();
+                        if (scenario == JoinScenario.ARRAY_PEERS) {
+                            var boxed = io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L);
+                            var plain = image.apply(List.of(25L));
+                            var typed = image.apply(List.of(boxed));
+                            assertThat(plain).isNotEqualTo(typed);
+                            Map<String, Object> array = Map.of("code", List.of(25L));
+                            assertThat(load.fact("41", plain)).isTrue();
+                            assertThat(load.fact("42", typed)).isTrue();
+                            assertThat(targetRows).containsExactly(array, array);
+                            assertThat(load.fact("43", image.apply(25L))).isTrue();
+                            assertThat(targetRows).containsExactlyInAnyOrder(array, array, Map.of("code", 25L));
+                            assertThat(load.fact("43", null)).isTrue();
+                            assertThat(targetRows).containsExactly(array, array);
+                            assertThat(load.fact("42", null)).isTrue();
+                            assertThat(targetRows).containsExactly(array);
+                            assertThat(load.fact("41", null)).isTrue();
+                            assertThat(targetRows).isEmpty();
+                            return;
+                        }
+                        assertThat(load.fact("41", image.apply(List.of(doc)))).isTrue();
+                        assertThat(load.fact("42", image.apply(List.of(reversed)))).isTrue();
+                        assertThat(load.fact("43", image.apply(doc))).isTrue();
+                        assertThat(targetRows).hasSize(3);
+                        assertThat(load.fact("43", null)).isTrue();
+                        assertThat(targetRows).hasSize(2);
+                        assertThat(targetRows.stream().map(row -> ((Map<?, ?>)
+                                ((List<?>) row.get("code")).getFirst()).keySet().toString()).toList())
+                                .containsExactlyInAnyOrder("[a, b]", "[b, a]");
+                        return;
+                    }
+                    if (widthCount) {
+                        reversed.clear();
+                        reversed.put("a", 25L);
+                        reversed.put("b", 1L);
+                    } else if (orderedCount) reversed.putAll(doc);
+                    boolean reverse = scenario == JoinScenario.REVERSE_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT
+                            || scenario == JoinScenario.REVERSE_WIDEN_COUNT;
+                    var firstDoc = reverse ? reversed : doc;
+                    var secondDoc = reverse ? doc : reversed;
+                    for (var value : List.of(firstDoc, secondDoc)) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", value));
+                        assertThat(load.fact(value == firstDoc ? "41" : "42",
+                                io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after())).isTrue();
+                        assertThat(targetRows).hasSize(value == firstDoc ? 1 : 2);
+                    }
+                    if (interrupted) {
+                        results.beginFact("41", new byte[0]);
+                        var effect = results.dispatch(results.stale().orElseThrow());
+                        var checkpoint = results.checkpoint();
+                        calls.clear();
+                        // A target commit and its durable receipt can be separated by a crash.
+                        if (scenario != JoinScenario.BEFORE_COMMIT) targetRows.removeFirst();
+                        if (scenario != JoinScenario.MISSING_RECEIPT) {
+                            if (scenario == JoinScenario.RECEIPT) results.committed(effect.operation());
+                            assertThat(load.resume("41", null)).isTrue();
+                            assertThat(results.pending()).isEmpty();
+                            assertThat(targetRows).containsExactly(Map.of("code", secondDoc));
+                        } else {
+                            assertThatThrownBy(() -> load.resume("41", null))
+                                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                        assertThat(failure.code().code()).isEqualTo("TS0060003");
+                                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                                Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                                    });
+                            assertThat(results.pending()).contains(effect);
+                            assertThat(results.checkpoint()).isEqualTo(checkpoint);
+                            assertThat(targetRows).containsExactly(Map.of("code", secondDoc));
+                        }
+                        if (scenario == JoinScenario.BEFORE_COMMIT)
+                            assertThat(calls).containsExactly("lookup", "lookup", "begin", "commit", "lookup");
+                        else assertThat(calls).containsExactly("lookup", "lookup");
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        return;
+                    }
+                    if (widthCount) {
+                        calls.clear();
+                        var same = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", secondDoc));
+                        assertThat(load.fact("42", io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                same, codecs, Map.of()).after())).isTrue();
+                        assertThat(calls).containsExactly("lookup", "lookup");
+                    }
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", doc), Map.of("code", reversed));
+                    assertThat(targetRows.stream().map(row -> ((Map<?, ?>) row.get("code")).keySet().toString()).toList())
+                            .containsExactlyInAnyOrder("[a, b]", widthCount ? "[a, b]" : "[b, a]");
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", secondDoc));
+                    assertThat(((Map<?, ?>) targetRows.getFirst().get("code")).keySet().stream().toList())
+                            .isEqualTo(reverse || widthCount ? List.of("a", "b") : List.of("b", "a"));
+                    assertThat(load.fact("42", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
+            if (selectedFloat || nativeKey || orderedKey) {
+                try (load) {
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    java.util.function.Function<Object, Map<String, Object>> projected = amount ->
+                            io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                    io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                            .after(Map.of("code", 7L, "amount", amount)), codecs, Map.of()).after();
+                    if (keyedNumbers || clockKey || selectedFloat) {
+                        var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+                        var values = keyedNumbers ? List.<Object>copyOf(numericPair)
+                                : clockKey ? List.<Object>of(stamp, stamp.toOffsetDateTime())
+                                : List.<Object>of(0.1f, (double) 0.1f);
+                        if (scenario == JoinScenario.OFFSET_NATIVE || scenario == JoinScenario.DOUBLE_KEY
+                                || scenario == JoinScenario.DOUBLE_OWNER || scenario == JoinScenario.DOUBLE_NEIGHBOR)
+                            values = values.reversed();
+                        var original = values.getFirst();
+                        var replacement = values.getLast();
+                        var firstImage = projected.apply(original);
+                        assertThat(load.fact("41", firstImage)).isTrue();
+                        calls.clear();
+                        assertThat(load.fact("41", firstImage)).isTrue();
+                        assertThat(calls).containsExactly("lookup");
+                        var prefix = results.checkpoint().prefix();
+                        calls.clear();
+                        if (neighbor) {
+                            var adjacent = projected.apply(0.1d);
+                            assertThat(load.fact("42", adjacent)).isTrue();
+                            assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", original), Map.of("code", 0.1d));
+                            calls.clear();
+                            assertThat(load.fact("42", adjacent)).isTrue();
+                            assertThat(calls).containsExactly("lookup");
+                            assertThat(load.fact("41", null)).isTrue();
+                            assertThat(targetRows).containsExactly(Map.of("code", 0.1d));
+                            assertThat(load.fact("42", null)).isTrue();
+                            assertThat(targetRows).isEmpty();
+                            return;
+                        }
+                        assertThat(catchThrowable(() -> load.fact(otherOwner ? "42" : "41", projected.apply(replacement))))
+                                .as("target after replacement %s", targetRows)
+                                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                                    if (otherOwner) {
+                                        assertThat(error.code()).isEqualTo(IoError.JOIN_RESULT_KEY_CONFLICT);
+                                        assertThat(error.args()).containsExactly(Map.entry("pipeline", run.scope().pipelineId()));
+                                        return;
+                                    }
+                                    assertThat(error.code().code()).isEqualTo("TS0060003");
+                                    assertThat(error.args()).containsOnly(Map.entry("connector", "demo"),
+                                            Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                                });
+                        assertThat(calls).isEmpty();
+                        assertThat(results.pending()).isEmpty();
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                        assertThat(targetRows).containsExactly(Map.of("code", original));
+                        return;
+                    }
+                    if (orderedKey || scenario == JoinScenario.NATIVE_MAP) {
+                        var doc = new LinkedHashMap<String, Object>();
+                        doc.put("a", 1L);
+                        doc.put("b", 2L);
+                        var reversed = new LinkedHashMap<String, Object>();
+                        reversed.put("b", 2L);
+                        reversed.put("a", 1L);
+                        if (widthKey) {
+                            reversed.clear();
+                            reversed.put("a", 1);
+                            reversed.put("b", 2);
+                        }
+                        boolean reverse = scenario == JoinScenario.REVERSE_KEY || scenario == JoinScenario.REVERSE_WIDTH_KEY;
+                        var firstDoc = reverse ? reversed : doc;
+                        var secondDoc = reverse ? doc : reversed;
+                        Object original = orderedKey ? firstDoc : "[a, b]";
+                        assertThat(load.fact("41", projected.apply(firstDoc))).isTrue();
+                        assertThat(targetRows).containsExactly(Map.of("code", original));
+                        var prefix = results.checkpoint().prefix();
+                        calls.clear();
+                        var failure = catchThrowable(() -> load.fact("41", projected.apply(secondDoc)));
+                        assertThat(targetRows).containsExactly(Map.of("code", original));
+                        if (orderedKey) assertThat(((Map<?, ?>) targetRows.getFirst().get("code")).keySet().stream().toList())
+                                .isEqualTo(List.copyOf(firstDoc.keySet()));
+                        assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code().code()).isEqualTo("TS0060003");
+                            assertThat(error.args()).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "physical"),
+                                    Map.entry("detail", "target key equivalence conflict"));
+                        });
+                        assertThat(calls).isEmpty();
+                        assertThat(results.pending()).isEmpty();
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                        return;
+                    }
+                    assertThat(load.fact("41", projected.apply(25L))).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", 25L));
+                    calls.clear();
+                    assertThat(load.fact("41", projected.apply(25L))).isTrue();
+                    assertThat(calls).containsExactly("lookup");
+                    calls.clear();
+                    var prefix = results.checkpoint().prefix();
+                    var changed = projected.apply(io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L));
+                    var problem = catchThrowable(() -> load.fact("41", changed));
+                    assertThat(targetRows).containsExactly(Map.of("code", 25L));
+                    assertThat(problem).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.adapters.pdk.ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                    });
+                    assertThat(calls).isEmpty();
+                    assertThat(results.pending()).isEmpty();
+                    assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                    assertThat(privateState.fact("41")).containsEntry("amount", 25L);
+                }
+                var retained = results.checkpoint();
+                var renewed = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+                renewed.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                verifyTerminal(f, plan, takeover, sinks, privateState,
+                        Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                                .withOrder(SourceOrder.snapshotRow(1)), scenario);
+                assertThat(takeover.prepared().results().checkpoint()).isEqualTo(retained);
+                assertThat(takeover.prepared().results().pending()).isEmpty();
+                assertThat(calls).isEmpty();
+                assertThat(targetRows).containsExactly(Map.of("code", 25L));
+                assertThat(privateState.fact("41")).containsEntry("amount", 25L);
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                return;
+            }
+            if (json) {
+                var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                java.util.function.Function<Number, Map<String, Object>> input = number -> {
+                    Object value = nested ? Map.of("qty", List.of(number, Map.of("weight", number))) : number;
+                    var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("code", 7L, "amount", value));
+                    return io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                };
+                var integer = input.apply(min.toBigIntegerExact());
+                var decimal = input.apply(min);
+                Object expected = nested ? Map.of("qty", List.of(min, Map.of("weight", min))) : min;
+                assertThat(load.fact("41", integer)).isTrue();
+                assertThat(delivered).containsExactly(expected);
+                if (conflict) {
+                    long prefix = results.checkpoint().prefix();
+                    assertThatThrownBy(() -> load.fact("42", decimal)).isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.JOIN_RESULT_KEY_CONFLICT);
+                        assertThat(error.args()).containsExactly(Map.entry("pipeline", run.scope().pipelineId()));
+                    });
+                    assertThat(totals).containsExactly(1L);
+                    assertThat(results.pending()).isEmpty();
+                    assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                    assertThat(privateState.fact("42")).isNull();
+                    load.close();
+                } else {
+                    load.close();
+                    var next = open.get().orElseThrow().results();
+                    signer.initSign(issuer.getPrivate());
+                    signer.update(next.prepare(destination.contract(), "allocation", expires));
+                    next.submit(destination.contract(), signer.sign());
+                    try (var resumed = submitted.get().open(sinks, cleanup::add, privateState)) {
+                        resumed.beginScan();
+                        assertThat(resumed.fact("41", decimal)).isTrue();
+                        assertThat(resumed.fact("41", integer)).isTrue();
+                        assertThat(totals).containsExactly(1L, 1L, 1L);
+                        assertThat(delivered).containsExactly(expected, expected, expected);
+                        assertThat(resumed.fact("41", null)).isTrue();
+                        assertThat(totals).containsExactly(1L, 1L, 1L, 0L);
+                        assertThat(resumed.fact("42", decimal)).isTrue();
+                        assertThat(totals).endsWith(0L, 1L);
+                    }
+                }
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                return;
+            }
+            if (scenario == JoinScenario.WIDE_KEY) {
+                var integer = io.tapstate.spi.sink.internal.SourceNumbers.carry(min.toBigIntegerExact());
+                var carried = Map.<String, Object>of("code", 7L, "amount", integer);
+                var replica = Map.<String, Object>of("code", 7L, "amount", min);
+                for (var image : List.of(carried, replica, carried)) assertThat(load.fact("41", image)).isTrue();
+                assertThat(totals).containsExactly(1L, 1L, 1L);
+                assertThatThrownBy(() -> load.fact("42", replica)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.JOIN_RESULT_KEY_CONFLICT);
+                    assertThat(failure.args()).containsExactly(Map.entry("pipeline", run.scope().pipelineId()));
+                });
+                assertThat(totals).containsExactly(1L, 1L, 1L);
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                load.close();
+                return;
+            }
+            if (unsigned) {
+                assertThat(load.fact("41", Map.of("id", 41L, "code", 7L))).isTrue();
+                assertThat(totals).containsExactly(1L, 1L);
+                assertThat(delivered).containsExactlyInAnyOrder(min, max);
+                load.close();
+                return;
+            }
+            if (mixed) {
+                var fact = Map.<String, Object>of("id", 41L, "code", 7L);
+                assertThatThrownBy(() -> load.fact("41", fact)).hasMessage("interrupt second delivery");
+                assertThat(results.pending()).isPresent();
+                assertThat(results.checkpoint().prefix()).isZero();
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                load.close();
+                var live = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                var narrow = new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    var next = open.get().orElseThrow().results();
+                    signer.initSign(issuer.getPrivate());
+                    signer.update(next.prepare(destination.contract(), "allocation", expires));
+                    next.submit(destination.contract(), signer.sign());
+                    var takeover = submitted.get();
+                    // An unversioned writer cannot admit the new state or consume the receipt.
+                    var oldReader = takeover.prepared().results();
+                    assertThatThrownBy(() -> oldReader.admit(takeover.proof().challenge(), takeover.proof().receipt(),
+                            destination.contract(), takeover.prepared().anchors()))
+                            .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                    assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+                    assertThat(oldReader.pendingRequest()).isPresent();
+                    try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                        resumed.beginScan();
+                        assertThat(resumed.fact("41", fact)).isTrue();
+                        assertThat(takeover.prepared().results().pending()).isEmpty();
+                        var rows = live.find(new Document("fact", "41").append("active", true)).into(new ArrayList<>());
+                        assertThat(rows).allSatisfy(row -> assertThat(row.getLong("count")).isOne())
+                                .extracting(row -> io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(
+                                        row.get("row", org.bson.types.Binary.class).getData()).get("code"))
+                                .containsExactlyInAnyOrder(7L, narrow);
+                        if (attempt == 1) {
+                            assertThat(resumed.fact("41", null)).isTrue();
+                            assertThat(live.countDocuments(new Document("active", true))).isZero();
+                            assertThat(totals).endsWith(0L, 0L);
+                        }
+                    }
+                }
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                return;
+            }
+            if (scenario == JoinScenario.WIDTH) {
+                var current = new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null);
+                assertThat(load.fact("41", Map.of("code", 7L))).isTrue();
+                assertThat(load.fact("42", Map.of("code", current))).isTrue();
+                assertThat(load.fact("42", Map.of("code", current))).isTrue();
+                assertThat(load.fact("41", null)).isTrue();
+                assertThat(totals).containsExactly(2L, 2L, 2L, 0L);
+                var live = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                var remaining = live.find(new Document("active", true)).into(new ArrayList<>());
+                assertThat(remaining).singleElement().satisfies(row -> {
+                    assertThat(row.getLong("count")).isEqualTo(2L);
+                    assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(
+                            row.get("row", org.bson.types.Binary.class).getData())).containsEntry("code", current);
+                });
+                assertThat(load.fact("42", Map.of("code", 7L))).isTrue();
+                assertThat(load.fact("42", null)).isTrue();
+                assertThat(totals).containsExactly(2L, 2L, 2L, 0L, 2L, 0L, 0L);
+                // Force a digest collision. A different logical row must never join this count.
+                results.beginFact("43", new byte[0]);
+                var original = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", current));
+                var different = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 8L));
+                results.stage(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change("43", "same", original, 1, false));
+                assertThatThrownBy(() -> results.stage(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                        "43", "same", different, 1, false))).isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+                load.close();
+                return;
+            }
+            if (scenario == JoinScenario.RETAINED || scenario == JoinScenario.ORDINARY
+                    || scenario == JoinScenario.PARTITIONED) {
+                var old = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
+                var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                var log = f.stores.log();
+                log.storeAll(ring, 0, List.of(new SrsLogRecord("old", Op.INSERT, 1L,
+                        null, Map.of("id", 41L, "code", old), 0, f.capture, 1)));
+                var saved = log.load(ring, 0).orElseThrow();
+                var event = Envelope.insert(1L, "t1", saved.after(), null).withOrder(new SourceOrder(1, 0)).withSrcPos("old");
+                var checkpoint = results.checkpoint();
+                verifyTerminal(f, plan, admission, sinks, privateState, event, scenario);
+                assertThat(results.checkpoint()).isEqualTo(checkpoint);
+                assertThat(totals).isEmpty();
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                load.close();
+                return;
+            }
+            if (scenario == JoinScenario.LEGACY_COUNTED || legacyKeyed) {
+                var input = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L, "code", 7L));
+                results.beginFact("41", input);
+                var effect = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                        "41", "old", input, legacyKeyed ? 1 : 2, legacyKeyed));
+                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+                progress.updateOne(new Document(), new Document("$set", new Document("contract",
+                        scenario == JoinScenario.EARLIER_KEYED ? "keyed-v2/" + destination.contract() : destination.contract())));
+                var saved = progress.find().first();
+                load.close();
+                var renewed = open.get().orElseThrow().results();
+                // Upgrade refusal cannot authorize retirement of an unsettled writer.
+                var retirement = io.tapstate.adapters.mongostore.MongoJoinResultStore.retirementContract("physical");
+                assertThatThrownBy(() -> renewed.prepare(retirement, "allocation", expires))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+                assertThat(progress.find().first()).isEqualTo(saved);
+                signer.initSign(issuer.getPrivate());
+                signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+                renewed.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                assertThatThrownBy(() -> takeover.open(sinks, cleanup::add, privateState))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED));
+                var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                        .withOrder(SourceOrder.snapshotRow(1));
+                verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
+                assertThat(progress.find().first()).isEqualTo(saved).containsEntry("pending", effect.operation());
+                assertThat(takeover.prepared().results().pendingRequest()).isPresent();
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(totals).isEmpty();
+                return;
+            }
+            if (selectedInput || scenario.damagedIntent() || offsetKey || scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT
+                    || collision || full || refusal || scenario.pendingNumber() || scenario == JoinScenario.OVERSIZED) {
+                var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
+                var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
+                        selectedInput ? Map.of("id", 41L, "code", 7L, "amount", legacy)
+                                : Map.of("id", 41L, "code", scenario.pendingNumber() || collision || full || refusal || scenario.damagedIntent() ? 7L : legacy));
+                var output = new LinkedHashMap<String, Object>();
+                output.put("code", 7L);
+                if (scenario.pendingNumber()) {
+                    var invalid = java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE);
+                    Number value = scenario.integer() ? invalid : new java.math.BigDecimal(invalid);
+                    output.put("amount", scenario.legacyContainer()
+                            ? new io.tapstate.core.event.ConvertedValue(List.of(Map.of("n", value)), "array")
+                            : new io.tapstate.core.event.ConvertedValue(value, null, "TapRawValue", null, null));
+                }
+                var result = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output);
+                var selected = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 7L));
+                var resultKey = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(selected));
+                if (collision) {
+                    // Retain a different logical value under the pending group's digest prefix.
+                    results.beginFact("40", image);
+                    var other = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 8L));
+                    var prior = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "40", resultKey + ":a", other, 1, false));
+                    results.committed(prior.operation());
+                    results.settle(prior.operation());
+                    results.confirmPrivate("40", true);
+                }
+                if (scenario.damaged()) {
+                    var variant = new Document("value", resultKey + ":a").append("active", true);
+                    var damage = switch (scenario) {
+                        case INVALID_BINARY -> new Document("$set", new Document("row",
+                                new org.bson.types.Binary(new byte[]{'{', '}'})));
+                        case MISSING_IMAGE -> new Document("$unset", new Document("row", 1));
+                        case BAD_IMAGE -> new Document("$set", new Document("row", "private-row"));
+                        case BAD_COUNT -> new Document("$set", new Document("count", "private-count"));
+                        case ZERO_COUNT -> new Document("$set", new Document("count", 0L));
+                        default -> new Document("$set", new Document("version", 9));
+                    };
+                    assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(variant, damage)
+                            .getModifiedCount()).isOne();
+                }
+                if (scenario.changedPrior()) {
+                    results.beginFact("41", image);
+                    var prior = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "41", resultKey, result, 1, true));
+                    results.committed(prior.operation());
+                    results.settle(prior.operation());
+                    results.confirmPrivate("41", true);
+                    targetRows.add(Map.of("code", 7L));
+                    targetRows.add(scenario == JoinScenario.NATIVE_PRIOR ? Map.of("code", 7.0f) : Map.of("code", 8L));
+                }
+                boolean freshInput = offsetKey || scenario == JoinScenario.OVERSIZED;
+                if (!freshInput) results.beginFact("41", image);
+                if (full) {
+                    // Simulate a full retained window without creating thousands of unrelated rows.
+                    SystemCollections.CACHE_JOIN_PROGRESS.on(f.database).updateOne(new Document(),
+                            new Document("$set", new Document("items", 16_384L)));
+                } else if (!freshInput) {
+                    results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "41", collision ? resultKey + ":" + resultKey : resultKey, result, 1, selectedInput || scenario.damagedIntent() || refusal || scenario.pendingNumber()));
+                }
+                var beforeEffect = results.pending();
+                assertThat(beforeEffect.isPresent()).isEqualTo(!full && !freshInput);
+                assertThat(privateState.fact("41")).isNull();
+                var beforeTakeover = results.checkpoint();
+                load.close();
+                var renewed = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+                renewed.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                if (scenario != JoinScenario.AMBIGUOUS) {
+                    var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+                    if (scenario.changedPrior()) {
+                        var prior = new Document("value", resultKey).append("active", true);
+                        Object retainedKey = scenario == JoinScenario.NATIVE_PRIOR
+                                ? new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null) : 8L;
+                        var wrong = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", retainedKey));
+                        assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior,
+                                new Document("$set", new Document("row", new org.bson.types.Binary(wrong))))
+                                .getModifiedCount()).isOne();
+                    }
+                    var damage = switch (scenario) {
+                        case INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW -> {
+                            var invalid = switch (scenario) {
+                                case INVALID_INT32 -> new io.tapstate.core.event.ConvertedValue(2147483648L, null, "Int32", null, null);
+                                case INVALID_FLOAT32 -> new io.tapstate.core.event.ConvertedValue(0.1d, null, "Float32", null, null);
+                                default -> new io.tapstate.core.event.ConvertedValue("private-row", null,
+                                        scenario == JoinScenario.INVALID_EXACT ? "ExactNumber" : "RawNumber", null, null);
+                            };
+                            var damaged = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
+                                    Map.of("code", 7L, "amount", List.of(Map.of("n", invalid))));
+                            yield new Document("$set", new Document("row", new org.bson.types.Binary(damaged)));
+                        }
+                        case NO_RECEIPT -> new Document("$unset", new Document("target", 1));
+                        case INVALID_RECEIPT -> new Document("$set", new Document("target", "private-flag"));
+                        case INVALID_COUNT -> new Document("$set", new Document("count", "private-count"));
+                        default -> null;
+                    };
+                    Document original = null;
+                    if (damage != null) {
+                        var receiptId = new Document("_id", beforeEffect.orElseThrow().operation());
+                        assertThat(receipts.updateOne(receiptId, damage).getModifiedCount()).isOne();
+                        original = receipts.find(receiptId).first();
+                    }
+                    var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                            .withOrder(SourceOrder.snapshotRow(1));
+                    if (offsetKey) {
+                        var timestamp = java.time.OffsetTime.parse("07:45:12.123456789+05:45");
+                        var inputEvent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("id", 41L, "code", timestamp, "amount", 17L));
+                        var row = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                inputEvent, new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                        var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                        var log = f.stores.log();
+                        log.storeAll(ring, 0, List.of(new SrsLogRecord("source", Op.INSERT, 1L,
+                                null, row, 0, f.capture, 1)));
+                        var restored = log.load(ring, 0).orElseThrow().after();
+                        assertThat(io.tapstate.core.event.ConvertedValue.unwrap(restored.get("code"))).isEqualTo(timestamp);
+                        event = Envelope.read(1L, "t1", restored, null).withOrder(SourceOrder.snapshotRow(1));
+                    } else if (freshInput) {
+                        var largeEvent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("id", 41L, "code", 7L, "data", java.util.Collections.nCopies(20_000, 25)));
+                        var row = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                largeEvent, new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                        var earlier = Map.<String, Object>of("id", 41L, "code", 7L, "data", java.util.Collections.nCopies(20_000, 25L));
+                        assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(earlier).length).isLessThan(1_048_576);
+                        assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(row).length).isGreaterThan(1_048_576);
+                        event = Envelope.read(1L, "t1", row, null).withOrder(SourceOrder.snapshotRow(1));
+                    }
+                    verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
+                    var saved = takeover.prepared().results();
+                    if (freshInput) {
+                        assertThat(saved.checkpoint().prefix()).isEqualTo(beforeTakeover.prefix());
+                        assertThat(saved.checkpoint().fact()).isNull();
+                        assertThat(saved.checkpoint().complete()).isFalse();
+                        assertThat(saved.pending()).isEmpty();
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        assertThat(totals).isEmpty();
+                        return;
+                    }
+                    assertThat(saved.checkpoint()).isEqualTo(beforeTakeover);
+                    if (damage == null) assertThat(saved.pending()).isEqualTo(beforeEffect);
+                    else assertThat(receipts.find(new Document("_id", original.get("_id"))).first()).isEqualTo(original);
+                    if (refusal) {
+                        assertThat(calls).containsExactly("lookup");
+                        assertThat(targetRows).containsExactly(Map.of("code", "private-target-record"));
+                    }
+                    if (scenario.changedPrior()) {
+                        assertThat(targetRows).containsExactly(Map.of("code", 7L),
+                                scenario == JoinScenario.NATIVE_PRIOR ? Map.of("code", 7.0f) : Map.of("code", 8L));
+                        assertThat(calls).isEmpty();
+                    } else if (selectedInput || scenario.damaged() || scenario.damagedIntent()) {
+                        assertThat(targetRows).isEmpty();
+                        assertThat(calls).isEmpty();
+                    }
+                    assertThat(saved.recoveryInput("41")).isEqualTo(image);
+                    assertThat(privateState.fact("41")).isNull();
+                    assertThat(totals).isEmpty();
+                    assertThat(consumers.progress(run.context())).contains(pinned);
+                    return;
+                }
+                try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                    var saved = takeover.prepared().results();
+                    var checkpoint = saved.checkpoint();
+                    var failure = catchThrowable(() -> resumed.beginScan());
+                    assertThat(totals).as("target effects before compatibility was proven").isEmpty();
+                    assertThat(failure).isInstanceOfSatisfying(TapstateException.class, problem -> {
+                        assertThat(problem.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED);
+                        assertThat(problem.args()).containsEntry("pipeline", run.scope().pipelineId());
+                    });
+                    assertThat(saved.checkpoint()).isEqualTo(checkpoint);
+                    assertThat(saved.pending()).isEqualTo(beforeEffect);
+                    if (refusal) {
+                        assertThat(calls).containsExactly("lookup");
+                        assertThat(targetRows).containsExactly(Map.of("code", "private-target-record"));
+                    }
+                    assertThat(saved.recoveryInput("41")).isEqualTo(image);
+                    assertThat(privateState.fact("41")).isNull();
+                    assertThat(consumers.progress(run.context())).contains(pinned);
+                }
+                return;
+            }
             var fact = Map.<String, Object>of("code", 7);
             org.mockito.Mockito.doThrow(new IllegalStateException("interrupt")).doCallRealMethod()
                     .when(privateState).putFact("41", fact);
@@ -238,6 +1608,141 @@ class PreparedSrsSnapshotIT {
                         f.database.getCollection(reserved.collection()));
             }
         });
+    }
+
+    private static void verifyTerminal(Fixture f, io.tapstate.core.sql.JoinPlan plan,
+            JoinReplicaPreparation.Authorized admission, io.tapstate.adapters.pdk.PdkSinkPort sinks,
+            io.tapstate.runtime.engine.join.JoinStores state, Envelope event, JoinScenario scenario) throws Exception {
+        var run = f.run;
+        var pipeline = run.scope().pipelineId();
+        var destination = admission.target();
+        var config = new com.hazelcast.config.Config().setClusterName("join-diagnostic-" + UUID.randomUUID());
+        config.getNetworkConfig().setPort(0).setPortAutoIncrement(false);
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        config.setProperty("hazelcast.phone.home.enabled", "false");
+        config.getJetConfig().setEnabled(true).setCooperativeThreadCount(2);
+        config.getSerializationConfig().addSerializerConfig(new com.hazelcast.config.SerializerConfig()
+                .setTypeClass(Envelope.class).setImplementation(new io.tapstate.runtime.engine.EnvelopeSerializer()));
+        var member = com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
+        try {
+            var authorization = org.mockito.Mockito.mock(ExecutionAuthorization.class);
+            org.mockito.Mockito.when(authorization.require(new ExecutionFence(run.scope(), run.originalClaim())))
+                    .thenReturn(run.originalClaim());
+            member.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+            member.getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission)
+                    (step, sql, inputs, target, guard) -> Optional.of(admission));
+            var sink = org.mockito.Mockito.mock(PdkSinkWriterFactory.class);
+            org.mockito.Mockito.when(sink.config()).thenReturn(destination.config());
+            org.mockito.Mockito.when(sink.targets()).thenReturn(Map.of("join", destination.table()));
+            org.mockito.Mockito.when(sink.joinPort(member)).thenReturn(sinks);
+            var factory = new JoinReplicaSink("join", plan, List.of("id"), admission.prepared().inputs(),
+                    (hz, name, step) -> state, sink, destination.bindingFingerprint());
+            member.getUserContext().put("join.writer", factory.getEx());
+            member.getUserContext().put("join.event", event);
+            var dag = new com.hazelcast.jet.core.DAG();
+            boolean empty = scenario == JoinScenario.EMPTY;
+            var facts = dag.newVertex("facts", () -> new JoinEvent(empty ? "t1" : null)).localParallelism(1);
+            var dimensions = dag.newVertex("dimensions", () -> empty ? new JoinEvent("t2") : new com.hazelcast.jet.core.AbstractProcessor() {})
+                    .localParallelism(1);
+            member.getUserContext().put("join.stores", state);
+            io.tapstate.runtime.engine.join.JoinStoresBinding snapshot =
+                    scenario == JoinScenario.ORDINARY || scenario == JoinScenario.PARTITIONED
+                    ? (server, name, step) -> (io.tapstate.runtime.engine.join.JoinStores)
+                            server.getUserContext().get("join.stores")
+                    : new io.tapstate.runtime.engine.join.ReplicaSnapshotInputs(
+                            io.tapstate.runtime.engine.join.JoinStoresBinding.onTheCluster(),
+                            Map.of("t1", 1L, "t2", 1L));
+            var gather = io.tapstate.runtime.engine.join.JoinDag.attach(dag, plan, pipeline, "join",
+                    List.of("id"), Map.of("c", List.of("id")), name -> List.of(name.equals("o") ? facts : dimensions),
+                    vertex -> 0, snapshot, io.tapstate.runtime.engine.join.DimensionRowDisplacedAlert.NONE,
+                    new io.tapstate.runtime.engine.NodeWidth("join", scenario == JoinScenario.PARTITIONED ? 2 : 0, 1, null),
+                    ChainAxes.assign(List.of("t1", "t2")),
+                    name -> List.of(name.equals("o") ? "t1" : "t2"));
+            var writer = dag.newVertex("serve.test", new JoinWriterSupplier(empty)).localParallelism(1);
+            dag.edge(com.hazelcast.jet.core.Edge.between(gather, writer));
+            var engine = new io.tapstate.runtime.engine.Engine(member);
+            engine.submit(pipeline, dag);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).until(() ->
+                    member.getJet().getJob(pipeline).getStatus() == com.hazelcast.jet.core.JobStatus.FAILED);
+            var fact = engine.failureFactOf(pipeline).orElseThrow();
+            var failure = PipelineFailures.of(pipeline, fact.cause(), fact.diagnostic(), fact.publicFailure());
+            var states = f.domain.pipelineStates(run.scope(), run.originalClaim(), () -> {});
+            states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
+            var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
+                    .get("terminalFailure", Document.class);
+            if (scenario == JoinScenario.OFFSET_ASSOCIATION) {
+                assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_INVALID.code());
+                assertThat(terminal.get("params", Document.class)).containsOnly(
+                        Map.entry("id", pipeline), Map.entry("field", "join-association-key"));
+                assertThat(terminal.toString()).doesNotContain("07:45:12", "+05:45");
+            } else if (scenario == JoinScenario.TARGET_REFUSAL || scenario == JoinScenario.NATIVE_KEY
+                    || scenario == JoinScenario.NATIVE_PRIOR) {
+                assertThat(terminal.getString("code")).isEqualTo(io.tapstate.adapters.pdk.ConnectorError.TARGET_IDENTITY_CHECK_FAILED.code());
+                assertThat(terminal.get("params", Document.class)).containsOnly(Map.entry("connector", "demo"),
+                        Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                assertThat(terminal.toString()).doesNotContain("private-target-record", "private-password");
+            } else if (scenario.damaged() || scenario.damagedIntent()) {
+                assertThat(terminal.toString()).doesNotContain("private-row", "private-count", "private-flag");
+                assertThat(terminal.getString("code")).isEqualTo("TS0480004");
+                assertThat(terminal.get("params", Document.class)).containsOnly(
+                        Map.entry("id", pipeline), Map.entry("field", "join-results"));
+            } else if (scenario == JoinScenario.OVERSIZED) {
+                assertThat(terminal.getString("code")).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
+                assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("id", pipeline));
+            } else if (scenario.lookupFails()) {
+                assertThat(terminal.getString("code")).isEqualTo(io.tapstate.adapters.pdk.ConnectorError.WRITE_FAILED.code());
+                assertThatThrownBy(member.getJet().getJob(pipeline)::join)
+                        .satisfies(error -> assertThat(org.assertj.core.util.Throwables.getStackTrace(error))
+                                .contains(io.tapstate.adapters.pdk.ConnectorError.WRITE_FAILED.code())
+                                .doesNotContain("private-password", "private-target-record"));
+                assertThat(terminal.get("params", Document.class)).containsOnly(
+                        Map.entry("connector", "demo"), Map.entry("detail", "Join target operation failed"));
+                assertThat(terminal.toString()).doesNotContain("private-password", "private-target-record");
+            } else if (scenario.pendingNumber()) {
+                var expected = scenario.integer()
+                        ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
+                assertThat(terminal.getString("code")).isEqualTo(expected.code());
+                assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("targetType", "Decimal128"));
+                assertThat(terminal.toString()).doesNotContain(java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE).toString());
+            } else {
+                var expected = switch (scenario) {
+                    case COLLISION -> IoError.JOIN_TARGET_UNPROVEN;
+                    case CAPACITY -> IoError.JOIN_STAGING_CAPACITY;
+                    default -> IoError.JOIN_STATE_REBUILD_REQUIRED;
+                };
+                assertThat(terminal.getString("code")).isEqualTo(expected.code());
+                assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("pipeline", pipeline));
+            }
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    private static final class JoinEvent extends com.hazelcast.jet.core.AbstractProcessor {
+        private final String stream;
+        private Object row;
+        JoinEvent(String stream) { this.stream = stream; }
+        @Override protected void init(Context context) {
+            row = stream == null ? context.hazelcastInstance().getUserContext().get("join.event")
+                    : new com.hazelcast.jet.core.Watermark(FrontierOrders.pack(stream, SourceOrder.snapshotRow(1)),
+                            ChainAxes.assign(List.of("t1", "t2")).axisOf(stream));
+        }
+        @Override public boolean complete() { return tryEmit(row); }
+    }
+
+    private static final class JoinWriterSupplier implements com.hazelcast.jet.core.ProcessorSupplier {
+        private final boolean empty;
+        JoinWriterSupplier(boolean empty) { this.empty = empty; }
+        private transient io.tapstate.spi.sink.SinkWriter writer;
+        @Override public void init(Context context) {
+            writer = (io.tapstate.spi.sink.SinkWriter) context.hazelcastInstance().getUserContext().get("join.writer");
+        }
+        @Override public Collection<? extends com.hazelcast.jet.core.Processor> get(int count) {
+            return List.of(empty ? io.tapstate.runtime.engine.JoinSnapshotProbe.processor(writer,
+                    ChainAxes.assign(List.of("t1", "t2"))) : new io.tapstate.runtime.engine.SinkProcessor(writer, 1, 1));
+        }
     }
 
     private static void verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,

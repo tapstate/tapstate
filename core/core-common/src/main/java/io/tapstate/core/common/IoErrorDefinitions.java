@@ -169,6 +169,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition JOIN_RESULT_KEY_CONFLICT =
             DEFINITIONS.define(73, Severity.ERROR, Set.of(PIPELINE));
 
+    public static final ProductErrorDefinition JOIN_REPLICA_REBUILD_REQUIRED =
+            DEFINITIONS.define(74, Severity.ERROR, Set.of("source", "table"));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

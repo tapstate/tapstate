@@ -55,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * <p>Every case here runs against a registry a connector has actually registered into, so the cells
  * below say what happens to an ordinary box <em>while</em> conversions are live - which is the whole
- * question, since a connector registers nothing for the ordinary boxes and they must stay bare.
+ * question, since an integer retains its source width independently of connector registrations.
  */
 class TapEventValueModelTest {
 
@@ -91,7 +91,7 @@ class TapEventValueModelTest {
     void anIntegerColumnArrivesAsTheSixtyFourBitIntegerItsTypeSaysItIs() {
         Envelope env = insert(row("qty", 5));
 
-        assertThat(env.after().get("qty"))
+        assertThat(ConvertedValue.unwrap(env.after().get("qty")))
                 .as("the namespace has one integer width, so the row must speak it")
                 .isEqualTo(5L)
                 .isInstanceOf(Long.class);
@@ -101,15 +101,15 @@ class TapEventValueModelTest {
     void theNarrowerIntegralBoxesWidenTheSameWay() {
         Envelope env = insert(row("small", (short) 7, "tiny", (byte) 3));
 
-        assertThat(env.after().get("small")).isEqualTo(7L);
-        assertThat(env.after().get("tiny")).isEqualTo(3L);
+        assertThat(ConvertedValue.unwrap(env.after().get("small"))).isEqualTo(7L);
+        assertThat(ConvertedValue.unwrap(env.after().get("tiny"))).isEqualTo(3L);
     }
 
     @Test
     void aFloatArrivesAsTheDoubleItsTypeSaysItIs() {
         Envelope env = insert(row("rate", 1.5f));
 
-        assertThat(env.after().get("rate"))
+        assertThat(ConvertedValue.unwrap(env.after().get("rate")))
                 .as("a binary floating point column is one width in the namespace, as integers are")
                 .isEqualTo(1.5d)
                 .isInstanceOf(Double.class);
@@ -119,7 +119,7 @@ class TapEventValueModelTest {
     void aBigIntegerInsideTheRangeArrivesAsTheSixtyFourBitInteger() {
         Envelope env = insert(row("big", BigInteger.valueOf(Long.MAX_VALUE)));
 
-        assertThat(env.after().get("big")).isEqualTo(Long.MAX_VALUE);
+        assertThat(ConvertedValue.unwrap(env.after().get("big"))).isEqualTo(Long.MAX_VALUE);
     }
 
     @Test
@@ -128,9 +128,9 @@ class TapEventValueModelTest {
 
         Envelope env = insert(row("big", wider));
 
-        // Narrowing it would hand every downstream reader a different number and report it as a
-        // success. It stays what it is and is refused by name where it has to be.
-        assertThat(env.after().get("big")).isEqualTo(wider);
+        assertThat(ConvertedValue.unwrap(env.after().get("big"))).isEqualTo(wider);
+        var written = (TapInsertRecordEvent) TapEventCodec.encode(env, CODECS);
+        assertThat(written.getAfter()).containsEntry("big", new BigDecimal(wider));
     }
 
     @Test
@@ -196,8 +196,8 @@ class TapEventValueModelTest {
 
         Envelope env = TapEventCodec.decodeChange(event, CODECS, Map.of());
 
-        assertThat(env.before().get("qty")).isEqualTo(5L);
-        assertThat(env.after().get("qty")).isEqualTo(6L);
+        assertThat(ConvertedValue.unwrap(env.before().get("qty"))).isEqualTo(5L);
+        assertThat(ConvertedValue.unwrap(env.after().get("qty"))).isEqualTo(6L);
     }
 
     @Test
@@ -208,7 +208,7 @@ class TapEventValueModelTest {
         Envelope env = TapEventCodec.decodeSnapshotRow(event, CODECS, Map.of());
 
         // The phase says which op a row carries, never what its values are.
-        assertThat(env.after().get("qty")).isEqualTo(5L);
+        assertThat(ConvertedValue.unwrap(env.after().get("qty"))).isEqualTo(5L);
     }
 
     // ---- the lane a connector's own types take ---------------------------------------------------
@@ -252,13 +252,11 @@ class TapEventValueModelTest {
     }
 
     @Test
-    void anOrdinaryBoxIsLeftBareEvenWhileConversionsAreLive() {
-        Envelope env = insert(row("qty", 5, "amount", new BigDecimal("1.50"), "name", "eu"));
+    void onlyIntegersThatNeedWidthRestorationAcquireACarrier() {
+        Envelope env = insert(row("qty", 5, "wide", 5L, "amount", new BigDecimal("1.50"), "name", "eu"));
 
-        // The frozen surface registers nothing for these on purpose. Wrapping them anyway would pay a
-        // carrier per value for a conversion that does not exist, and would make the row uniform by
-        // spending exactly what the surface declines to spend.
-        assertThat(env.after().get("qty")).isEqualTo(5L).isNotInstanceOf(ConvertedValue.class);
+        assertThat(env.after().get("qty")).isEqualTo(new ConvertedValue(5L, null, "Int32", null, null));
+        assertThat(env.after().get("wide")).isEqualTo(5L).isNotInstanceOf(ConvertedValue.class);
         assertThat(env.after().get("amount")).isEqualTo(new BigDecimal("1.50")).isNotInstanceOf(ConvertedValue.class);
         assertThat(env.after().get("name")).isEqualTo("eu").isNotInstanceOf(ConvertedValue.class);
     }
@@ -314,8 +312,7 @@ class TapEventValueModelTest {
         // A target writes what it is given. Handed the text the key travelled as, it writes text - the
         // row lands, the write reports success, and only the target's own key column is the wrong type.
         assertThat(encoded.getAfter().get("_id")).isEqualTo(key);
-        // The ordinary box took the bare lane in and must take it out: nothing converts it either way.
-        assertThat(encoded.getAfter().get("qty")).isEqualTo(5L);
+        assertThat(encoded.getAfter().get("qty")).isEqualTo(5);
     }
 
     @Test
@@ -684,7 +681,7 @@ class TapEventValueModelTest {
         Envelope decoded = insert(row("stamp", new DriverStamp(7), "qty", 5), codecs,
                 Map.of("stamp", "STAMP", "qty", "INT64"));
 
-        assertThat(decoded.after().get("qty")).as("the row decodes as it always did").isEqualTo(5L);
+        assertThat(ConvertedValue.unwrap(decoded.after().get("qty"))).as("the row decodes as it always did").isEqualTo(5L);
         assertThat(codecs.lookupsOf(DriverStamp.class))
                 .as("the walk's own lookup, with no reading taken on top of it")
                 .isEqualTo(1);
@@ -728,7 +725,7 @@ class TapEventValueModelTest {
         assertThat(((TapInsertRecordEvent) TapEventCodec.encode(decoded, codecs)).getAfter())
                 .as("the arrays decode as they always did, which is what makes the count below mean anything")
                 .containsEntry("tags", List.of("red", "blue"))
-                .containsEntry("sizes", List.of(1L, 2L));
+                .containsEntry("sizes", List.of(1, 2));
         assertThat(codecs.lookupsOf(DriverStamp.class))
                 .as("the walk's own lookup, with no reading taken on top of it")
                 .isEqualTo(1);

@@ -7,10 +7,23 @@ import java.util.function.Consumer;
 
 /** Optional streaming counterpart of matching. One read view covers every participating table. */
 public interface SrsReplicaScan extends SrsReplicaLookup {
-    record Table(SrsReplicaId id, long generation, long keyVersion, long floor) {
+    record Table(SrsReplicaId id, long generation, long keyVersion, long floor, boolean numericKey) {
+        public Table(SrsReplicaId id, long generation, long keyVersion, long floor) {
+            this(id, generation, keyVersion, floor, false);
+        }
+
+        public void requireCompatible(SrsReplicaControl held) {
+            if (numericKey && held.numericVersion() != SrsReplicaControl.EXACT_NUMBERS) {
+                throw new io.tapstate.core.common.TapstateException(IoError.JOIN_REPLICA_REBUILD_REQUIRED,
+                        Map.of("source", id.sourceId(), "table", id.table()), null);
+            }
+        }
+
         public boolean readable(SrsReplicaControl held) {
-            return held != null && id.equals(held.id()) && held.pendingWrite() == null
-                    && held.canRead(generation, keyVersion, floor);
+            if (held == null || !id.equals(held.id()) || held.pendingWrite() != null
+                    || !held.canRead(generation, keyVersion, floor)) return false;
+            requireCompatible(held);
+            return true;
         }
     }
 

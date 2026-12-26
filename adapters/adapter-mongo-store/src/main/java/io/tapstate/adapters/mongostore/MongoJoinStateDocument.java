@@ -16,7 +16,7 @@ import java.util.Set;
 
 /** Version and validate the cold Join payload at the original placement. */
 final class MongoJoinStateDocument {
-    static final int FORMAT = 3;
+    static final int FORMAT = 4;
     private static final JsonWriterSettings EXACT = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
     private static final Set<String> HEADER = Set.of("kind", "payloadVersion", "payload");
 
@@ -51,7 +51,8 @@ final class MongoJoinStateDocument {
             throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
                     Map.of("pipeline", access.scope.pipelineId()), null);
         }
-        if (!Integer.valueOf(FORMAT).equals(version) || !(row.get("state") instanceof Document state)
+        boolean previous = Integer.valueOf(3).equals(version);
+        if ((!previous && !Integer.valueOf(FORMAT).equals(version)) || !(row.get("state") instanceof Document state)
                 || !HEADER.equals(state.keySet()) || !kind.equals(state.get("kind"))
                 || !Integer.valueOf(1).equals(state.get("payloadVersion"))
                 || !(state.get("payload") instanceof Document payload)) {
@@ -59,6 +60,8 @@ final class MongoJoinStateDocument {
         }
         var bson = payload.toBsonDocument();
         if (!valid(kind, bson)) throw access.unreadable("join-state");
+        if (previous) throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
+                Map.of("pipeline", access.scope.pipelineId()), null);
         return bson.toJson(EXACT).getBytes(StandardCharsets.UTF_8);
     }
 

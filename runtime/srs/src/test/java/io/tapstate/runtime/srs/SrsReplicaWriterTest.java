@@ -1,6 +1,7 @@
 package io.tapstate.runtime.srs;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.SinkWriter;
@@ -11,6 +12,7 @@ import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
 import io.tapstate.spi.store.SrsReplicaId;
+import io.tapstate.spi.store.SrsReplicaScan;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import org.junit.jupiter.api.Test;
 
@@ -201,6 +203,38 @@ class SrsReplicaWriterTest {
         assertThat(writer.replay(pending, 5, List.of(List.of(original))).toCompletableFuture().join().acknowledgedThrough())
                 .isEqualTo(5);
         assertThat(target.calls).containsExactly(List.of(original));
+    }
+
+    @Test
+    void aRetriedReplayCommitsTheNumericProofWithTheAck() {
+        for (String kind : List.of("TapNumberValue", "ExactNumber")) {
+            var store = new Control(catchingUp());
+            var target = new Target(store);
+            var writer = new SrsReplicaWriter(store, target, OWNER);
+            var value = new ConvertedValue(9_007_199_254_740_992d, null, kind, null, null);
+            var event = Envelope.insert(1, "orders", Map.of("id", 3L, "detail", List.of(Map.of("price", value))), null);
+            var rows = new SrsReplicaRows("replica", List.of("id"), "_id", "saved");
+            var batch = List.of(rows.replay(event, SrsReplicaRows.Evidence.complete(1, 5)));
+            var completion = writer.replay(store.current, 5, batch).toCompletableFuture();
+            store.failNextReplacement = true;
+            target.replies.getFirst().complete(new WriteResult(1));
+            assertThatThrownBy(completion::join).hasCauseInstanceOf(TapstateException.class);
+            assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+            var numeric = new SrsReplicaScan.Table(ID, 1, 1, 5, true);
+            assertThat(numeric.readable(store.current)).isFalse();
+
+            var ready = writer.replay(store.current, 5, batch).toCompletableFuture().join().publishReady(OWNER);
+            assertThat(target.calls).containsExactlyElementsOf(batch);
+            var resumed = ready.transfer(OWNER, "second", 5).release("second").resume("third", 1);
+            assertThat(new SrsReplicaScan.Table(ID, 1, 1, 5).readable(resumed)).isTrue();
+            if (kind.equals("ExactNumber")) {
+                assertThat(numeric.readable(resumed)).isTrue();
+            } else {
+                assertThat(resumed.numericVersion()).isZero();
+                assertThatThrownBy(() -> numeric.readable(resumed)).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code().code()).isEqualTo("TS0480074"));
+            }
+        }
     }
 
     private static SrsReplicaControl catchingUp() {

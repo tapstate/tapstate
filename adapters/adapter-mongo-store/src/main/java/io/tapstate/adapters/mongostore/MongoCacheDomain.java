@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.SinkPreparationStore;
@@ -1228,14 +1229,40 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** Check retained Join placements before a start request or a controller takeover opens inputs. */
     public void requireCompatibleJoin(PipelineIntentScope scope, Runnable requireActive) {
         var access = pipelineAccess(scope, null, requireActive);
-        access.transaction(session -> {
+        for (var placement : retainedJoinPlacements(access)) {
+            new MongoCacheOperatorStateStore(access, placement).checkJoinVersions();
+        }
+    }
+
+    public void requireCompatibleJoin(PipelineIntentScope scope, Runnable requireActive,
+            java.util.function.Function<OperatorPlacement, List<String>> keyColumns,
+            java.util.function.BiConsumer<List<String>, byte[]> check) {
+        var access = pipelineAccess(scope, null, requireActive);
+        // Read candidates outside the short inventory transaction, before any input opens.
+        for (var placement : retainedJoinPlacements(access)) {
+            var store = new MongoCacheOperatorStateStore(access, placement);
+            if (placement.resource() == OperatorPlacement.Resource.JOIN_FACTS
+                    || placement.resource() == OperatorPlacement.Resource.JOIN_DIMENSIONS) {
+                store.checkJoinKeys(keyColumns, check);
+            } else {
+                store.checkJoinVersions();
+            }
+        }
+    }
+
+    private List<OperatorPlacement> retainedJoinPlacements(MongoCachePipelineAccess access) {
+        return access.transaction(session -> {
+            var scope = access.scope;
             var inventory = MongoOperatorInventory.require(session, database, scope);
+            MongoJoinResultStore.requireCompatibleProgress(session, access);
+            var retained = new ArrayList<OperatorPlacement>();
             for (var location : inventory.getList("placements", Document.class)) {
                 var placement = MongoOperatorInventory.placement(scope, location);
-                if (MongoJoinStateDocument.kind(placement.resource()) != null)
-                    new MongoCacheOperatorStateStore(access, placement).requireCompatibleJoin(session);
+                if (MongoJoinStateDocument.kind(placement.resource()) == null) continue;
+                new MongoCacheOperatorStateStore(access, placement).requireCompatibleJoin(session);
+                retained.add(placement);
             }
-            return null;
+            return retained;
         });
     }
 

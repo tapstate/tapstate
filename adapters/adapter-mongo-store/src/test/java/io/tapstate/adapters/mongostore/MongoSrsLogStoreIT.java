@@ -347,6 +347,56 @@ class MongoSrsLogStoreIT {
     }
 
     @Test
+    void malformedCarriersStopSharedReplayBeforeDelivery() {
+        withStore(store -> {
+            var unknown = new ConvertedValue(25L, null, "FutureInteger", null, null);
+            var kinds = List.of(unknown, new ConvertedValue(2147483648L, null, "Int32", null, null),
+                    new ConvertedValue(0.1d, null, "Float32", null, null),
+                    new ConvertedValue("private-row", null, "ExactNumber", null, null),
+                    new ConvertedValue("private-row", null, "RawNumber", null, null),
+                    new ConvertedValue("private-row", null, "OffsetTime", null, null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "private-row", null),
+                    new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "private-row", null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH.atStartOfDay(), null, "LocalDateTime", "private-row", null));
+            for (int index = 0; index < kinds.size(); index++) {
+                long seq = index;
+                var row = Map.<String, Object>of("items", List.of(Map.of("amount", kinds.get(index))));
+                var record = new SrsLogRecord("position", Op.INSERT, 1, null, row, 3);
+                store.store(RING, seq, record);
+                if (index == 0) {
+                    assertThat(store.load(RING, seq)).contains(record);
+                    continue;
+                }
+                var bounds = store.bounds(RING);
+                assertThatThrownBy(() -> store.load(RING, seq)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", MongoSrsLogStore.key(RING, seq).toString()),
+                            Map.entry("field", "record"));
+                    assertThat(org.assertj.core.util.Throwables.getStackTrace(failure)).doesNotContain("private-row");
+                });
+                assertThat(store.bounds(RING)).isEqualTo(bounds);
+            }
+        });
+    }
+
+    @Test
+    void retainedIntegerWidthsAndLegacyLongsSurviveAClientRestart() {
+        String database = "tapstate_log_width_" + System.nanoTime();
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        var before = Map.<String, Object>of("qty", 25L);
+        var after = Map.<String, Object>of("qty", narrow, "items", List.of(25L, Map.of("qty", narrow)));
+        var change = new SrsLogRecord("position", Op.UPDATE, 1L, before, after, 0L);
+        try (var client = MongoClients.create(REPLICA_SET.getConnectionString())) {
+            var collection = client.getDatabase(database).getCollection("srs_log");
+            new MongoSrsLogStore(collection).store(RING, 1L, change);
+        }
+        try (var client = MongoClients.create(REPLICA_SET.getConnectionString())) {
+            var recovered = new MongoSrsLogStore(client.getDatabase(database).getCollection("srs_log"));
+            assertThat(recovered.load(RING, 1L)).contains(change);
+        }
+    }
+
+    @Test
     void anExactDecimalReloadsAsThePortableValueTheChangeCarried() {
         withStore(store -> {
             BigDecimal exact = new BigDecimal("1234567890.123456789012345678901234");

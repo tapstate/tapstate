@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 import static io.tapstate.adapters.mongostore.SystemCollections.*;
@@ -22,6 +23,8 @@ import static io.tapstate.adapters.mongostore.SystemCollections.*;
  * may be in flight. A confirmed fragment hands recovery to its contribution before reusing space.
  */
 public final class MongoJoinResultStore {
+    private static final String KEYED_CONTRACT = "keyed-v3/";
+    private static final String COUNTED_CONTRACT = "counted-v3/";
     private static final int PAGE_BYTES = 1024 * 1024;
     private static final int WINDOW_ITEMS = 16_384;
     private static final long WINDOW_BYTES = 64L * PAGE_BYTES;
@@ -36,6 +39,22 @@ public final class MongoJoinResultStore {
     private final String proposal = UUID.randomUUID().toString();
     private volatile String writer;
     private java.util.List<MongoJoinResultStore> destinations = java.util.List.of(this);
+    private Function<byte[], byte[]> countedIdentity;
+    private BiConsumer<byte[], byte[]> checkReplacement;
+
+    /** Verify changed images against the active contribution before creating any target intent. */
+    public void checkKeyedReplacements(BiConsumer<byte[], byte[]> check) {
+        checkReplacement = Objects.requireNonNull(check);
+    }
+
+    /** The writer owns the row codec. Only unequal delivery images need a full identity comparison. */
+    public void useCountedIdentity(Function<byte[], byte[]> identity) {
+        countedIdentity = Objects.requireNonNull(identity);
+    }
+
+    private static boolean sameCountedRow(Binary image, Document previous) {
+        return image.equals(previous.get("row"));
+    }
 
     /** Each destination maintains its own effects. Only the original input boundaries
      * are advanced together, using this scope's single CACHE transaction. */
@@ -285,6 +304,22 @@ public final class MongoJoinResultStore {
         return saved;
     }
 
+    // A replica can have pending target effects even before the first mirror row exists.
+    static void requireCompatibleProgress(ClientSession session, MongoCachePipelineAccess access) {
+        var filter = new Document("_id.scope", MongoPipelinePreparationFacts.scope(access.scope));
+        try (var rows = CACHE_JOIN_PROGRESS.on(access.database).find(session, filter)
+                .projection(new Document("contract", 1)).iterator()) {
+            while (rows.hasNext()) requireCurrentContract(access, rows.next());
+        }
+    }
+
+    private static void requireCurrentContract(MongoCachePipelineAccess access, Document state) {
+        if (!(state.get("contract") instanceof String contract)) throw access.unreadable("join-results");
+        if (!contract.startsWith(KEYED_CONTRACT) && !contract.startsWith(COUNTED_CONTRACT))
+            throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
+                    Map.of("pipeline", access.scope.pipelineId()), null);
+    }
+
     private Checkpoint admit(ClientSession session, Challenge expected, JoinTargetAllocation.Receipt receipt,
             String contract, Map<String, String> anchors) {
         var old = owner(session);
@@ -292,18 +327,22 @@ public final class MongoJoinResultStore {
         if (contract.startsWith("retire/") || pending == null || writer != null || !challenge(old).equals(expected)
                 || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
         verify(expected, contract, pending, receipt);
+        // Sign the unchanged target contract. Fence the private contribution format in
+        // the persisted comparison so older writers cannot admit the new representation.
+        String storedContract = (countedIdentity == null ? KEYED_CONTRACT : COUNTED_CONTRACT) + contract;
         var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
         var state = progress.find(session, new Document("_id", run)).first();
+        if (state != null) requireCurrentContract(access, state);
         if (expected.previous() == null) {
             if (state != null || old.containsKey("allocation") || old.containsKey("pending")
                     || expected.revision() != 0) throw refused();
-            state = new Document("_id", run).append("version", 1).append("contract", contract)
+            state = new Document("_id", run).append("version", 1).append("contract", storedContract)
                     .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
                     .append("items", 0L).append("bytes", 0L).append("complete", false);
             progress.insertOne(session, state);
         } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
-                || !contract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
+                || !storedContract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
                 || !Objects.equals(old.get("pending"), state.get("pending"))) {
             throw refused();
         }
@@ -487,9 +526,9 @@ public final class MongoJoinResultStore {
     }
 
     private long combinedCount(Change change, Binary row, Document previous) {
-        boolean keyed = checked(previous).getBoolean("keyed");
+        boolean keyed = checkedContribution(previous).getBoolean("keyed");
         if (change.keyed() && keyed) throw keyConflict();
-        if (change.keyed() || keyed || !row.equals(previous.get("row"))) throw refused();
+        if (change.keyed() || keyed || !sameCountedRow(row, previous)) throw refused();
         return Math.addExact(previous.getLong("count"), change.count());
     }
 
@@ -522,7 +561,7 @@ public final class MongoJoinResultStore {
         if (!state.containsKey("fact")) throw refused();
         var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
                 .append("active", false)).first();
-        return row == null ? null : checked(row);
+        return row == null ? null : checkedContribution(row);
     }
 
     /** Discard only unissued candidates. Settled effects remain discoverable on the next scan. */
@@ -553,10 +592,16 @@ public final class MongoJoinResultStore {
             var row = new Binary(change.row());
             try (var cursor = results.find(session, group).batchSize(1).iterator()) {
                 while (cursor.hasNext()) {
-                    var contribution = checked(cursor.next());
+                    var contribution = checkedContribution(cursor.next());
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
-                    if (!change.keyed() && !row.equals(contribution.get("row"))) throw refused();
-                    if (change.fact().equals(contribution.get("fact"))) continue;
+                    if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
+                    if (change.fact().equals(contribution.get("fact"))) {
+                        if (change.keyed() && change.count() != 0 && !row.equals(contribution.get("row"))) {
+                            if (checkReplacement == null) throw keyConflict();
+                            checkReplacement.accept(contribution.get("row", Binary.class).getData(), change.row());
+                        }
+                        continue;
+                    }
                     if (change.keyed()) throw keyConflict();
                     desired = Math.addExact(desired, contribution.getLong("count"));
                 }
@@ -603,6 +648,53 @@ public final class MongoJoinResultStore {
         }
     }
 
+    /** Only needed when two different predicates return indistinguishable target rows. */
+    public long confirmedCount(String operation) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = intent(session, state(session), operation);
+            if (head.getBoolean("keyed")) throw refused();
+            long desired = head.getLong("desired");
+            if (head.getBoolean("target")) return desired;
+            var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
+            var prior = results.find(session, new Document("_id", id)).first();
+            long others = desired - head.getLong("count");
+            return prior == null ? others : Math.addExact(others, checkedContribution(prior).getLong("count"));
+        });
+    }
+
+    /** A pending effect freezes the other representations of this logical group.
+     * Read one at a time using the existing ordered value index, including after takeover. */
+    public Optional<Peer> nextVariant(String operation, String after) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = intent(session, state(session), operation);
+            var identity = head.getString("value");
+            int separator = identity.indexOf(':');
+            if (separator < 0 || countedIdentity == null || head.getBoolean("keyed")) throw refused();
+            var prefix = identity.substring(0, separator);
+            // The suffix is lowercase hexadecimal. Bound the scan to this prefix only.
+            var range = new Document("$gt", after == null ? prefix + ":" : after)
+                    .append("$lt", prefix + ":g").append("$ne", identity);
+            var group = new Document("run", run).append("active", true).append("value", range);
+            var first = results.find(session, group).sort(new Document("value", 1)).first();
+            if (first == null) return Optional.empty();
+            var key = checkedContribution(first).getString("value");
+            var image = first.get("row", Binary.class);
+            if (!Arrays.equals(countedIdentity.apply(image.getData()),
+                    countedIdentity.apply(head.get("row", Binary.class).getData()))) throw refused();
+            long count = 0;
+            try (var rows = results.find(session, group.append("value", key)).batchSize(1).iterator()) {
+                while (rows.hasNext()) {
+                    var row = checkedContribution(rows.next());
+                    if (row.getBoolean("keyed") || !sameCountedRow(image, row)) throw refused();
+                    count = Math.addExact(count, row.getLong("count"));
+                }
+            }
+            return Optional.of(new Peer(key, image.getData(), count));
+        });
+    }
+
     /** Page distinct committed images in the value index. The serialized writer cannot
      * settle another contribution while this operation is outstanding. */
     public java.util.List<Peer> countedImages(String operation, String after) {
@@ -616,7 +708,7 @@ public final class MongoJoinResultStore {
             try (var rows = results.find(session, filter).sort(new Document("value", 1))
                     .limit(256).batchSize(1).iterator()) {
                 while (rows.hasNext()) {
-                    var row = checked(rows.next());
+                    var row = checkedContribution(rows.next());
                     var identity = row.getString("value");
                     if (!page.isEmpty() && identity.equals(page.getLast().identity())) continue;
                     var image = row.get("row", Binary.class).getData();
@@ -629,16 +721,63 @@ public final class MongoJoinResultStore {
         });
     }
 
+    /** Until settlement the active keyed image is the previous delivery. A durable target
+     * receipt already covers the replacement even if the contribution has not advanced. */
+    public Optional<byte[]> keyedBeforeImage(String operation) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = intent(session, state(session), operation);
+            if (!head.getBoolean("keyed")) throw refused();
+            if (head.getBoolean("target") && head.getLong("count") != 0L) return Optional.empty();
+            var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
+            var previous = results.find(session, new Document("_id", id)).first();
+            if (head.getLong("count") == 0L) {
+                // A withdrawal cannot change the native predicate of the frozen contribution.
+                if (!checkedContribution(previous).getBoolean("keyed") || !head.get("row").equals(previous.get("row")))
+                    throw access.unreadable("join-results");
+                return Optional.empty();
+            }
+            if (previous == null || head.get("row").equals(checkedContribution(previous).get("row"))) return Optional.empty();
+            return Optional.of(previous.get("row", Binary.class).getData());
+        });
+    }
+
     private static Document removePeerMarker() {
         return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
+    }
+
+    // The serialized writer freezes the active group until settlement. Check the
+    // retained total against that group before clearing any markers on takeover.
+    private void checkCountedReplay(ClientSession session, Document head) {
+        long remaining = head.getLong("desired") - head.getLong("count");
+        boolean withdrawing = head.getLong("count") == 0L;
+        var group = new Document("run", run).append("value", head.get("value")).append("active", true);
+        try (var rows = results.find(session, group).batchSize(1).iterator()) {
+            while (rows.hasNext()) {
+                var row = checkedContribution(rows.next());
+                if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
+                    throw access.unreadable("join-results");
+                if (head.get("fact").equals(row.get("fact"))) {
+                    withdrawing = false;
+                } else {
+                    remaining -= row.getLong("count");
+                    if (remaining < 0) throw access.unreadable("join-results");
+                }
+            }
+        }
+        if (withdrawing || remaining != 0) throw access.unreadable("join-results");
     }
 
     /** Rebuild the comparison group after retirement. Tagged contributions outlive the operation. */
     public void clearPeers(String operation) {
         boolean more;
+        boolean first = true;
         do {
+            boolean validate = first;
+            first = false;
             more = update((session, state) -> {
-                intent(session, state, operation);
+                var head = intent(session, state, operation);
+                if (validate) checkCountedReplay(session, head);
                 var group = new Document("run", run).append("peerOf", operation);
                 var rows = results.find(session, group).projection(new Document("size", 1).append("active", 1))
                         .limit(256).into(new java.util.ArrayList<>());
@@ -668,23 +807,36 @@ public final class MongoJoinResultStore {
     }
 
     public void peer(String operation, String identity, byte[] before, boolean verify) {
-        update((session, state) -> {
+        if (!recordPeer(operation, identity, before, verify, false)) throw refused();
+    }
+
+    /** Distinct contributions may encode to an identical target row. A candidate that
+     * has no occurrences left must yield to the next matching image in the same scan. */
+    public boolean tryConfirmedPeer(String operation, Peer candidate, boolean verify) {
+        return recordPeer(operation, candidate.identity(), candidate.before(), verify, true);
+    }
+
+    private boolean recordPeer(String operation, String identity, byte[] before, boolean verify, boolean confirmed) {
+        return update((session, state) -> {
             intent(session, state, operation);
             var group = new Document("run", run).append("value", identity);
             var previous = results.find(session, new Document(group).append("peerOf", operation)).first();
             var bytes = new Binary(before);
             if (previous == null) {
-                if (verify) throw refused();
-                if (markContribution(session, group, bytes, operation)) return null;
+                if (verify) return false;
+                if (markContribution(session, group, bytes, operation)) return true;
+                if (confirmed) throw refused();
                 var id = new Document("operation", operation).append("peer", identity);
                 var peer = new Document("_id", id).append("run", run).append("version", 1).append("peerOf", operation)
                         .append("value", identity).append("row", bytes).append("count", 1L);
                 reserve(session, state, peer);
                 results.insertOne(session, peer);
             } else {
-                if (!bytes.equals(checked(previous).get("row"))) throw refused();
+                if (!sameCountedRow(bytes, checked(previous))) throw refused();
                 var key = new Document("_id", previous.get("_id"));
                 boolean live = previous.getBoolean("active", false);
+                if (confirmed && !live) throw refused();
+                if (live && !verify && previous.getLong("peerCount") >= previous.getLong("peerTotal")) return false;
                 String counter = live ? "peerCount" : "count";
                 if (verify && previous.getLong(counter) == 1) {
                     if (live) results.updateOne(session, key, removePeerMarker());
@@ -694,7 +846,7 @@ public final class MongoJoinResultStore {
                     }
                 } else results.updateOne(session, key, new Document("$inc", new Document(counter, verify ? -1L : 1L)));
             }
-            return null;
+            return true;
         });
     }
 
@@ -705,8 +857,8 @@ public final class MongoJoinResultStore {
         long total = 0;
         try (var rows = results.find(session, group.append("active", true)).batchSize(1).iterator()) {
             while (rows.hasNext()) {
-                var row = checked(rows.next());
-                if (!image.equals(row.get("row")) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
+                var row = checkedContribution(rows.next());
+                if (!sameCountedRow(image, row) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
                 if (first == null) first = row.get("_id");
                 total = Math.addExact(total, row.getLong("count"));
             }
@@ -846,7 +998,7 @@ public final class MongoJoinResultStore {
     private Document stale(ClientSession session, Document state) {
         var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
                 .append("active", true).append("attempt", new Document("$ne", state.get("attempt")))).first();
-        return row == null ? null : checked(row);
+        return row == null ? null : checkedContribution(row);
     }
 
     public Checkpoint confirmPrivate(String fact, boolean present) {
@@ -959,6 +1111,13 @@ public final class MongoJoinResultStore {
     private Document intent(ClientSession session, Document state, String operation) {
         if (!operation.equals(state.get("pending"))) throw refused();
         var row = checked(replay.find(session, new Document("_id", operation).append("run", run)).first());
+        if (!(row.get("target") instanceof Boolean) || !(row.get("settled") instanceof Boolean)
+                || !(row.get("fact") instanceof String) || !(row.get("value") instanceof String)
+                || !(row.get("batch") instanceof Long) || !(row.get("fragment") instanceof Long)
+                || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed)
+                || !(row.get("count") instanceof Long count) || count < 0
+                || !(row.get("desired") instanceof Long desired) || desired < count
+                || keyed && (desired > 1 || !desired.equals(count))) throw access.unreadable("join-results");
         if (row.getBoolean("settled") || !row.getString("fact").equals(state.get("fact"))
                 || row.getLong("batch") != state.getLong("prefix") + 1
                 || row.getLong("fragment") != state.getLong("fragment") + 1) throw refused();
@@ -1040,6 +1199,14 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         return checked(progress.find(session, new Document("_id", run)).first());
+    }
+
+    private Document checkedContribution(Document row) {
+        checked(row);
+        if (!(row.get("row") instanceof Binary) || !(row.get("value") instanceof String)
+                || !(row.get("keyed") instanceof Boolean keyed) || !(row.get("count") instanceof Long count)
+                || count < 1 || keyed && count != 1) throw access.unreadable("join-results");
+        return row;
     }
 
     private Document checked(Document row) {

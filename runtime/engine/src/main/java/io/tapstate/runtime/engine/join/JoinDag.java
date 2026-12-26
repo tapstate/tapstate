@@ -97,6 +97,7 @@ public final class JoinDag {
             keyColumns.put(source.name(), dimensionKeyColumns(plan.from(), source.name()));
         }
 
+        var retained = inputKeyColumns(plan, factKeyColumns, dimensionRowKeyColumns);
         Map<Integer, List<String>> chainsByOrdinal = new LinkedHashMap<>();
         if (axes != null) {
             sourceByOrdinal.forEach((edge, source) -> chainsByOrdinal.put(edge, chainsOfSource.apply(declared.get(source))));
@@ -104,8 +105,10 @@ public final class JoinDag {
         if (stores instanceof ReplicaSnapshotInputs snapshot) {
             if (width.isNative() || axes == null) throw new IllegalStateException("snapshot Join needs one ordered lane");
             var epochs = snapshot.epochs();
+            var checked = new LinkedHashMap<Integer, List<String>>();
+            sourceByOrdinal.forEach((edge, source) -> checked.put(edge, retained.get(source)));
             var supplier = ProcessorSupplier.of((com.hazelcast.function.SupplierEx<Processor>) () ->
-                    new ReplicaSnapshotInputs.Gather(pipelineId, nodeId, epochs, chainsByOrdinal, axes));
+                    new ReplicaSnapshotInputs.Gather(pipelineId, nodeId, epochs, chainsByOrdinal, axes, checked));
             var gather = width.sized(dag.newVertex(nodeId, width.metaSupplier(nodeId, supplier, axes, chainsByOrdinal)));
             width.buffer(gather, new io.tapstate.runtime.engine.VertexBufferBound(1, 1, true));
             sourceByOrdinal.forEach((edge, source) -> {
@@ -148,7 +151,7 @@ public final class JoinDag {
                 producer = owners;
             }
             dag.edge(width.into(Edge.from(producer, nextOutbound.applyAsInt(producer)).to(vertex, edge),
-                    nodeId, keyOf(keyColumns.get(source))));
+                    nodeId, keyOf(pipelineId, keyColumns.get(source), retained.get(source))));
         });
         String projecting = nodeId + ":project";
         Vertex projection = width.sized(dag.newVertex(projecting, width.metaSupplier(projecting,
@@ -184,6 +187,37 @@ public final class JoinDag {
         return merge;
     }
 
+    // Disjunctive joins fan one physical input out to several alternatives. Validate them
+    // together before the first edge can change a mirror or route a recomputation.
+    static Map<String, List<String>> inputKeyColumns(JoinPlan plan, List<String> factKey,
+            Map<String, List<String>> dimensionKeys) {
+        var retained = retainedKeyColumns(plan, factKey, dimensionKeys);
+        var grouped = new LinkedHashMap<String, java.util.LinkedHashSet<String>>();
+        for (var source : plan.from().sources()) {
+            grouped.computeIfAbsent(source.declared(), ignored -> new java.util.LinkedHashSet<>())
+                    .addAll(retained.get(source.name()));
+        }
+        if (grouped.size() == retained.size()) return retained;
+        var result = new LinkedHashMap<String, List<String>>();
+        for (var source : plan.from().sources()) {
+            result.put(source.name(), List.copyOf(grouped.get(source.declared())));
+        }
+        return Map.copyOf(result);
+    }
+
+    /** Identity and lookup columns whose historical value must be known before retaining a mirror. */
+    public static Map<String, List<String>> retainedKeyColumns(JoinPlan plan, List<String> factKey,
+            Map<String, List<String>> dimensionKeys) {
+        var result = new LinkedHashMap<String, List<String>>();
+        for (var source : plan.from().sources()) {
+            var columns = new ArrayList<>(source.equals(plan.factSource())
+                    ? factKey : dimensionKeys.getOrDefault(source.name(), List.of()));
+            collectKeyColumns(plan.from(), source.name(), columns);
+            result.put(source.name(), columns.stream().distinct().toList());
+        }
+        return Map.copyOf(result);
+    }
+
     /** The columns one dimension source is matched on, in the order the plan's key pairs name them. */
     private static List<String> dimensionKeyColumns(JoinTree tree, String source) {
         List<String> columns = new ArrayList<>();
@@ -214,15 +248,17 @@ public final class JoinDag {
      * being removed has only its earlier image, and routing that by the image it does not have would
      * send every deletion to a partition that holds nothing about it.
      */
-    private static FunctionEx<Object, Object> keyOf(List<String> columns) {
+    private static FunctionEx<Object, Object> keyOf(String pipeline, List<String> columns, List<String> retained) {
         return item -> {
             if (item instanceof SettledPositions) {
                 return SETTLED_POSITIONS_LANE;
             }
             if (item instanceof Tuple2<?, ?> change) {
+                JoinKeys.requireCompatible(pipeline, (Envelope) change.f1(), retained);
                 return change.f0();
             }
             Envelope event = (Envelope) item;
+            JoinKeys.requireCompatible(pipeline, event, retained);
             Map<String, Object> row = event.after() != null ? event.after() : event.before();
             if (row == null) {
                 return "";
@@ -340,7 +376,7 @@ public final class JoinDag {
                         ? new JoinProjectionProcessor(new JoinProjection(plan, factKeyColumns, stepId, stores))
                         : new JoinProcessor(new JoinDriver(plan, factKeyColumns, stepId, stores,
                                 JoinDriver.DEFAULT_KEYS_PER_READ, gauge, dimensionRowKeyColumns,
-                                boundDisplaced), sourceByOrdinal,
+                                boundDisplaced, pipelineId), sourceByOrdinal,
                                 axes == null ? null : new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING)));
             }
             return processors;

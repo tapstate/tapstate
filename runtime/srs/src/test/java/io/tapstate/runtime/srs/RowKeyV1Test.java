@@ -53,6 +53,7 @@ class RowKeyV1Test {
         assertValue((byte) 1, "020000000101");
         assertValue((short) 1, "020000000101");
         assertValue(1L, "020000000101");
+        assertValue(new ConvertedValue(1L, null, "Int32", null, null), "020000000101");
         assertValue(BigInteger.ONE, "020000000101");
         assertValue(BigInteger.ZERO, "020000000100");
         assertValue(new BigInteger("9007199254740993"), "020000000720000000000001");

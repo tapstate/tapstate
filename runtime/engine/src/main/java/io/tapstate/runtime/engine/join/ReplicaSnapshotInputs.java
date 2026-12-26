@@ -13,6 +13,7 @@ import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.runtime.engine.LevelBounds;
+import io.tapstate.runtime.engine.JobFailureRegistry;
 import io.tapstate.spi.store.IoError;
 
 import java.util.ArrayDeque;
@@ -37,19 +38,28 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
         private final Map<String, Long> epochs;
         private final Map<Integer, List<String>> inputs;
         private final LevelBounds bounds;
+        private final Map<String, List<String>> keyColumns = new LinkedHashMap<>();
         private final Map<String, Integer> firstEdge = new LinkedHashMap<>();
         private final ChainAxes axes;
         private final Map<String, Watermark> arrived = new LinkedHashMap<>();
         private final ArrayDeque<Watermark> outgoing = new ArrayDeque<>();
+        private JobFailureRegistry.Recorder failures;
         private StageTimer timer = StageTimer.none(Stage.JOIN);
 
-        Gather(String pipeline, String step, Map<String, Long> epochs, Map<Integer, List<String>> inputs, ChainAxes axes) {
+        Gather(String pipeline, String step, Map<String, Long> epochs, Map<Integer, List<String>> inputs, ChainAxes axes,
+                Map<Integer, List<String>> keyColumns) {
             this.pipeline = pipeline;
             this.step = step;
             this.epochs = epochs;
             this.inputs = inputs;
             this.axes = axes;
-            inputs.forEach((edge, streams) -> streams.forEach(stream -> firstEdge.merge(stream, edge, Math::min)));
+            // The first copy can reach every alias in the writer before another edge runs.
+            var columns = new LinkedHashMap<String, java.util.Set<String>>();
+            inputs.forEach((edge, streams) -> streams.forEach(stream -> {
+                firstEdge.merge(stream, edge, Math::min);
+                columns.computeIfAbsent(stream, ignored -> new java.util.LinkedHashSet<>()).addAll(keyColumns.get(edge));
+            }));
+            columns.forEach((stream, names) -> this.keyColumns.put(stream, List.copyOf(names)));
             bounds = new LevelBounds(inputs, axes, LevelBounds.HOLDS_NOTHING);
         }
 
@@ -57,12 +67,16 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
 
         @Override protected void init(Processor.Context context) {
             timer = StageTimer.of(stage(), context);
+            failures = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
         }
 
         @Override protected boolean tryProcess(int ordinal, Object item) {
             long started = timer.begin();
             try {
                 return gather(ordinal, item);
+            } catch (TapstateException failure) {
+                if (failures != null) failures.record(failure);
+                throw failure;
             } finally {
                 timer.end(started);
             }
@@ -71,6 +85,7 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
         private boolean gather(int ordinal, Object item) {
             if (!(item instanceof Envelope event) || !inputs.get(ordinal).contains(event.src())
                     || event.position() == null || event.position().order() == null) throw refused();
+            JoinKeys.requireCompatible(pipeline, event, keyColumns.get(event.src()));
             var order = event.position().order();
             if (order.seq() >= 0) {
                 if (order.epoch() < 1 || event.positions().size() != 1 || event.op() == io.tapstate.core.event.Op.READ)

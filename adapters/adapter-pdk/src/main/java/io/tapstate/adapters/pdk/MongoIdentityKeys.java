@@ -7,7 +7,10 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,12 +36,12 @@ final class MongoIdentityKeys {
     }
 
     private static Object scalar(TargetIdentityPlan plan, Object carried) {
-        ConvertedValue carrier = carried instanceof ConvertedValue converted ? converted : null;
+        ConvertedValue carrier = keyCarrier(carried);
         Object value = carrier == null ? carried : carrier.value();
         String kind = carrier == null ? null : carrier.valueKind();
         if (value instanceof Instant instant) return instant(plan, carrier, instant);
         if (carrier != null && carrier.temporalDescription() != null) throw unsupported(plan);
-        if (value instanceof Long number && kindMatches(kind, "TapNumberValue")) {
+        if (value instanceof Long number && (numericKeyKind(kind) || carrier != null && SourceNumbers.marked(carrier))) {
             return Map.of("$numberLong", number.toString());
         }
         if (value instanceof Boolean bool && kindMatches(kind, "TapBooleanValue")) return bool;
@@ -48,6 +51,16 @@ final class MongoIdentityKeys {
                     "subType", String.format(java.util.Locale.ROOT, "%02x", bytes.tag() & 0xff)));
         }
         throw unsupported(plan);
+    }
+
+    // Exact PDK numbers may wrap a second carrier that owns the source width.
+    private static ConvertedValue keyCarrier(Object carried) {
+        if (!(carried instanceof ConvertedValue outer)) return null;
+        if (PdkValueConversions.EXACT_NUMBER.equals(outer.valueKind()) && outer.temporalDescription() == null
+                && outer.value() instanceof ConvertedValue inner && SourceNumbers.marked(inner)) {
+            return inner;
+        }
+        return outer;
     }
 
     private static Object string(TargetIdentityPlan plan, ConvertedValue carrier, String text) {
@@ -63,8 +76,13 @@ final class MongoIdentityKeys {
             if (carrier.temporalDescription() != null) throw unsupported(plan);
             return instantValue(plan, instant);
         }
-        if (!List.of("TapDateTimeValue", "TapDateValue", "TapTimeValue").contains(kind)) throw unsupported(plan);
-        validateCarriedTime(plan, carrier, instant);
+        switch (kind) {
+            case "TapDateTimeValue", "TapDateValue", "TapTimeValue" -> validateCarriedTime(plan, carrier, instant);
+            case "ZonedDateTime", "OffsetDateTime", "RawZonedDateTime", "RawOffsetDateTime" -> {
+                if (carrier.typeDescription() == null || carrier.temporalDescription() != null) throw unsupported(plan);
+            }
+            default -> throw unsupported(plan);
+        }
         return instantValue(plan, instant);
     }
 
@@ -128,10 +146,22 @@ final class MongoIdentityKeys {
             return objectId ? driverInstance("org.bson.types.ObjectId", encoded) && text.equals(encoded.toString())
                     : encoded instanceof String && text.equals(encoded);
         }
+        ConvertedValue carrier = keyCarrier(carried);
+        if (carrier != null && SourceNumbers.marked(carrier)) {
+            return SourceNumbers.restore(carrier).equals(encoded);
+        }
         if (portable instanceof Long || portable instanceof Boolean) return portable.equals(encoded);
         if (portable instanceof Instant instant) {
-            return encoded instanceof Instant time && instant.equals(time)
-                    || encoded instanceof java.util.Date date && instant.equals(date.toInstant());
+            if (encoded instanceof Instant time) return instant.equals(time);
+            if (encoded instanceof java.util.Date date) return instant.equals(date.toInstant());
+            if (carrier == null) return false;
+            return switch (carrier.valueKind()) {
+                case "ZonedDateTime", "RawZonedDateTime" ->
+                        encoded instanceof ZonedDateTime zoned && instant.equals(zoned.toInstant());
+                case "OffsetDateTime", "RawOffsetDateTime" ->
+                        encoded instanceof OffsetDateTime offset && instant.equals(offset.toInstant());
+                case null, default -> false;
+            };
         }
         // Content and subtype were compared after the frozen codec decoded this native value.
         return portable instanceof Bytes && driverInstance("org.bson.types.Binary", encoded);
@@ -148,6 +178,10 @@ final class MongoIdentityKeys {
 
     private static boolean kindMatches(String actual, String expected) {
         return actual == null || actual.equals(expected);
+    }
+
+    private static boolean numericKeyKind(String actual) {
+        return kindMatches(actual, "TapNumberValue") || PdkValueConversions.EXACT_NUMBER.equals(actual);
     }
 
     static Map<String, Object> storedTypes(TargetIdentityPlan plan) {

@@ -1,6 +1,8 @@
 package io.tapstate.adapters.pdk;
 
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Hands the assembly module's tests a synthetic sink connector, which is otherwise reachable only from
@@ -93,5 +95,69 @@ public final class SyntheticSinkJars {
                 """.formatted(file, acceptedPrefix);
         return SyntheticJar.compileToJar(workDir, "synthetic.StorageProbe", code,
                 java.util.Map.of("mongodb-spec.json", "{\"properties\":{\"id\":\"" + connectorId + "\"}}"), java.util.Map.of());
+    }
+
+    /** Read and write actual target images through the transactional Join callback. */
+    public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
+            List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, boolean widenFloat,
+            boolean widenDocuments, List<String> fields,
+            List<Map<String, Object>> withdrawals) {
+        var spec = """
+                {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
+                "credential":{"type":"string","x-component":"Password"}}}}}
+                """;
+        var ref = new ConnectorRef(List.of(Synthetic.countingSink(directory)), "synthetic.CountingSink", "2.0.8", null, spec);
+        var connector = PdkConnector.open("demo", ref, Map.of("credential", "private-password"));
+        if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class,
+                number -> "exact:" + number.numberValue());
+        if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapMapValue.class,
+                document -> document.getValue().keySet().toString());
+        connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                    calls.add("lookup");
+                    if (lookupFails) throw new IllegalStateException("query refused for private-password at private-target-record");
+                    var result = new io.tapdata.pdk.apis.entity.FilterResults();
+                    var key = filter.getMatch().get("code");
+                    var selected = rows.stream().filter(row -> ordered ? sameDocument(row.get("code"), key)
+                            : widenFloat && !keys.isEmpty() ? sameNumber(row.get("code"), key)
+                            : !nativeKey || row.get("code").equals(key));
+                    if (widenDocuments) selected = selected.map(row -> {
+                        var widened = new java.util.LinkedHashMap<String, Object>();
+                        ((Map<?, ?>) row.get("code")).forEach((name, value) ->
+                                widened.put(name.toString(), ((Number) value).longValue()));
+                        return Map.of("code", widened);
+                    });
+                    if (widenFloat) selected = selected.map(row -> row.get("code") instanceof Float number
+                            ? Map.of("code", number.doubleValue()) : row);
+                    result.setResults(selected.toList());
+                    consumer.accept(result);
+                }).supportWriteRecord((ctx, events, table, consumer) -> {
+                    for (var event : events) {
+                        if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent delete) {
+                            withdrawals.add(new java.util.LinkedHashMap<>(delete.getBefore()));
+                            if (ordered) rows.removeIf(row -> sameDocument(row.get("code"), delete.getBefore().get("code")));
+                            else if (widenFloat && !keys.isEmpty())
+                                rows.removeIf(row -> sameNumber(row.get("code"), delete.getBefore().get("code")));
+                            else if (nativeKey) rows.removeIf(row -> row.get("code").equals(delete.getBefore().get("code")));
+                            else rows.clear();
+                        } else if (event instanceof io.tapdata.entity.event.dml.TapInsertRecordEvent insert)
+                            rows.add(new java.util.LinkedHashMap<>(insert.getAfter()));
+                        else throw new AssertionError("unexpected Join operation");
+                    }
+                    consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L));
+                });
+        return new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("physical"),
+                fields, keys, connector::close);
+    }
+
+    private static boolean sameNumber(Object left, Object right) {
+        return Double.compare(((Number) left).doubleValue(), ((Number) right).doubleValue()) == 0;
+    }
+
+    private static boolean sameDocument(Object left, Object right) {
+        return new java.util.ArrayList<>(((Map<?, ?>) left).entrySet())
+                .equals(new java.util.ArrayList<>(((Map<?, ?>) right).entrySet()));
     }
 }

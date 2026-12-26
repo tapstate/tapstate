@@ -13,6 +13,9 @@ import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.core.sql.OutputField;
+import io.tapstate.core.sql.SourceColumn;
+import io.tapstate.core.sql.SourceTable;
+import io.tapstate.core.sql.SqlFrontEnd;
 import io.tapstate.runtime.engine.NodeWidth;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -74,6 +77,31 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
 
     private static final Map<String, Object> ORDER = Map.of("id", 10L, "cust_id", "64f0c0de");
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sameOrderDocumentsRouteAndMatchAcrossIntegerWidths(boolean routing) {
+        var a = new LinkedHashMap<String, Object>();
+        a.put("a", new ConvertedValue(25L, null, "Int32", null, null));
+        a.put("b", 1L);
+        var b = new LinkedHashMap<String, Object>();
+        b.put("a", 25L);
+        b.put("b", 1);
+        var first = Map.of("items", List.of(a));
+        var second = Map.of("items", List.of(b));
+        var customer = event(Map.of("id", first, "name", "Ada"));
+        if (routing) {
+            var dag = graphWithOneJoin();
+            assertThat(routingKeyOf(dag, DIMENSION_EDGE, customer))
+                    .isEqualTo(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", second))));
+            return;
+        }
+        var driver = new JoinDriver(PLAN, List.of("id"), STREAM, new MapJoinStores());
+        var published = new ArrayList<Envelope>();
+        apply(driver, published, new SourceChange("c", customer));
+        apply(driver, published, new SourceChange("o", event(Map.of("id", 10L, "cust_id", second))));
+        assertThat(published.getLast().after()).containsEntry("customer_name", "Ada");
+    }
+
     @Test
     @DisplayName("a side that met a connector conversion joins to the side that did not")
     void aConvertedValueAndThePlainValueInsideItAreOneJoinKey() {
@@ -105,6 +133,61 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
                 .as("the customer's name is joined in -- null here is the whole defect, and it is "
                         + "what an operator sees instead of an error")
                 .isEqualTo("Ada");
+    }
+
+    @Test
+    void retainedReferenceArrayKeysRejectOnlyUnprovenNumbers() {
+        for (String kind : List.of("ExactNumber", "TapNumberValue")) {
+            var key = new Object[] {Map.of("nested", new ConvertedValue[] {
+                    new ConvertedValue(25d, null, kind, null, null)})};
+            var image = JoinStateEncoding.encodeRow(Map.of("id", key));
+            assertThat(JoinStateEncoding.decodeRow(image).get("id")).isInstanceOf(Object[].class);
+            JoinStateEncoding.requireCompatibleKeys("shop", List.of("other"), image);
+            if ("ExactNumber".equals(kind)) {
+                JoinStateEncoding.requireCompatibleKeys("shop", List.of("id"), image);
+            } else {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        JoinStateEncoding.requireCompatibleKeys("shop", List.of("id"), image))
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED);
+                            assertThat(failure.args()).containsExactly(Map.entry("pipeline", "shop"));
+                        });
+            }
+        }
+    }
+
+    @Test
+    void ambiguousReplayedKeysFailBeforeRoutingOrChangingEitherMirror() {
+        var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+        var current = new ConvertedValue(25d, null, "ExactNumber", null, null);
+        var exact = new ConvertedValue(25L, null, "ExactNumber", null, null);
+        var dag = graphWithOneJoin();
+        assertThat(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", current))))
+                .isEqualTo(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", 25d))))
+                .isNotEqualTo(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", exact))));
+        assertThat(routingKeyOf(dag, 0, event(Map.of("id", new ConvertedValue(9007199254740993L, null,
+                "ExactNumber", null, null))))).isNotEqualTo(routingKeyOf(dag, 0, event(Map.of("id", 9007199254740992L))));
+        var stores = new MapJoinStores();
+        var driver = new JoinDriver(PLAN, List.of("id"), STREAM, stores);
+        var published = new ArrayList<Envelope>();
+        for (var change : List.of(new SourceChange("o", event(Map.of("id", old))),
+                new SourceChange("o", event(Map.of("id", 10L, "cust_id", old))),
+                new SourceChange("c", event(Map.of("id", old))),
+                new SourceChange("c", Envelope.update(1, "src", Map.of("id", old), Map.of("id", exact), null)))) {
+            int ordinal = change.source().equals("c") ? DIMENSION_EDGE : 0;
+            assertRebuild(() -> routingKeyOf(dag, ordinal, change.event()));
+            assertRebuild(() -> apply(driver, published, change));
+        }
+        assertThat(published).isEmpty();
+        apply(driver, published, new SourceChange("c", event(Map.of("id", current, "name", "Ada", "other", old))));
+        apply(driver, published, new SourceChange("o", event(Map.of("id", 10L, "cust_id", current))));
+        assertThat(published).singleElement().satisfies(row -> assertThat(row.after()).containsEntry("customer_name", "Ada"));
+    }
+
+    private static void assertRebuild(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(action)
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
     }
 
     /** The graph one join node draws, with a stand-in vertex feeding each source it reads. */
@@ -180,4 +263,34 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
                             new JoinTree.ColumnRef("c", "id"))),
                     false),
             Map.of("o", List.of("cust_id", "id"), "c", List.of("id", "name")));
+
+    @Test
+    void bothAlternativesAreCheckedBeforeEitherCanChangeAMirror() {
+        var columns = List.of(new SourceColumn("id", TapstateType.INT64, false),
+                new SourceColumn("alternate", TapstateType.INT64, false),
+                new SourceColumn("customer", TapstateType.INT64, false));
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.id AS counterpart FROM orders o LEFT JOIN customers c "
+                + "ON o.customer=c.id OR o.customer=c.alternate",
+                List.of(new SourceTable("orders", columns), new SourceTable("customers", columns)));
+        var legacy = new ConvertedValue(25d, null, "TapNumberValue", null, null);
+        var event = Envelope.insert(2L, "customers", Map.of("id", 25L, "alternate", legacy), null);
+        var key = io.tapstate.core.sql.JoinKey.of(List.of(25L)).name();
+        for (var source : plan.from().sources()) {
+            if (source.equals(plan.factSource())) continue;
+            var stores = new MapJoinStores();
+            var driver = new JoinDriver(plan, List.of("id"), STREAM, stores);
+            driver.absorb(List.of(new SourceChange("o",
+                    Envelope.insert(1L, "orders", Map.of("id", 1L, "customer", 25L), null))));
+            var updates = new ArrayList<JoinUpdate>();
+            driver.drainUpdates(updates::add);
+            updates.clear();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    driver.absorb(List.of(new SourceChange(source.name(), event))))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            ex -> assertThat(ex.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED));
+            driver.drainUpdates(updates::add);
+            assertThat(updates).isEmpty();
+            for (var alias : driver.dimensionSources()) assertThat(stores.dimensionRow(alias, key)).isNull();
+        }
+    }
 }

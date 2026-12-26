@@ -5,7 +5,19 @@ import java.util.Objects;
 /** Current authority and durable progress for one fixed replica collection. */
 public record SrsReplicaControl(SrsReplicaId id, String collection, long revision, long generation,
         long keyVersion, Phase phase, String writer, Write pendingWrite, SrsTableCheckpoint replayAnchor,
-        Long catchUpThrough, long acknowledgedThrough, Placement placement) {
+        Long catchUpThrough, long acknowledgedThrough, Placement placement, int numericVersion) {
+
+    /** No field on a legacy control. Zero marks a new generation that applied an unproven replay. */
+    public static final int LEGACY_NUMBERS = -1;
+    public static final int EXACT_NUMBERS = 1;
+
+    /** Controls written before exact number transport have no proof for the existing rows. */
+    public SrsReplicaControl(SrsReplicaId id, String collection, long revision, long generation, long keyVersion,
+            Phase phase, String writer, Write pendingWrite, SrsTableCheckpoint replayAnchor,
+            Long catchUpThrough, long acknowledgedThrough, Placement placement) {
+        this(id, collection, revision, generation, keyVersion, phase, writer, pendingWrite, replayAnchor,
+                catchUpThrough, acknowledgedThrough, placement, LEGACY_NUMBERS);
+    }
 
     public enum Phase { RESERVED, CLEARING, BUILDING, CATCHING_UP, READY }
 
@@ -38,7 +50,9 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
     public SrsReplicaControl {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(phase, "phase");
-        if (!SrsReplicaId.isShortName(collection) || revision < 0 || revision == Long.MAX_VALUE
+        if (numericVersion < LEGACY_NUMBERS || numericVersion > EXACT_NUMBERS
+                || generation == 0 && numericVersion != LEGACY_NUMBERS
+                || !SrsReplicaId.isShortName(collection) || revision < 0 || revision == Long.MAX_VALUE
                 || generation < 0 || generation == Long.MAX_VALUE || keyVersion < 1
                 || acknowledgedThrough < -1 || acknowledgedThrough == Long.MAX_VALUE
                 || (writer != null && !present(writer))) {
@@ -81,7 +95,7 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
         }
         if (nextPlacement.equals(placement)) return this;
         return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion, phase, null, null,
-                replayAnchor, catchUpThrough, acknowledgedThrough, nextPlacement);
+                replayAnchor, catchUpThrough, acknowledgedThrough, nextPlacement, numericVersion);
     }
 
     public SrsReplicaControl startBuild(String newWriter, long version, SrsTableCheckpoint anchor) {
@@ -90,7 +104,7 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
         }
         Phase next = phase == Phase.RESERVED ? Phase.BUILDING : Phase.CLEARING;
         return new SrsReplicaControl(id, collection, revision + 1, generation + 1, version, next,
-                newWriter, null, anchor, null, -1, placement);
+                newWriter, null, anchor, null, -1, placement, EXACT_NUMBERS);
     }
 
     public SrsReplicaControl resume(String newWriter, long version) {
@@ -122,10 +136,17 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
 
     /** Settle only a confirmed successful PDK operation. An unknown result retains its intent. */
     public SrsReplicaControl confirmWrite(String currentWriter, Write write) {
+        return confirmWrite(currentWriter, write, true);
+    }
+
+    /** Old log payloads can invalidate evidence, but only a fresh generation can establish it. */
+    public SrsReplicaControl confirmWrite(String currentWriter, Write write, boolean numbersProven) {
         requireOwner(currentWriter);
         if (write == null || !write.equals(pendingWrite)) throw new IllegalStateException("wrong replica write receipt");
-        return next(phase == Phase.CLEARING ? Phase.BUILDING : phase, writer, null, catchUpThrough,
-                write.through() < 0 ? acknowledgedThrough : write.through());
+        return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion,
+                phase == Phase.CLEARING ? Phase.BUILDING : phase, writer, null, replayAnchor, catchUpThrough,
+                write.through() < 0 ? acknowledgedThrough : write.through(), placement,
+                numbersProven || numericVersion == LEGACY_NUMBERS ? numericVersion : 0);
     }
 
     /** Settle the exact pending call after the sink has proved it ended without writing rows. */
@@ -162,7 +183,7 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
         }
         Placement returned = placement == null ? null : new Placement(placement.homeJob(), placement.homeJob());
         return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion, Phase.READY, successor,
-                null, replayAnchor, catchUpThrough, acknowledgedThrough, returned);
+                null, replayAnchor, catchUpThrough, acknowledgedThrough, returned, numericVersion);
     }
 
     /** An unclaimed handoff grant is durable and can never authorize a PDK write. */
@@ -193,7 +214,7 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
 
     private SrsReplicaControl next(Phase nextPhase, String nextWriter, Write write, Long target, long ack) {
         return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion, nextPhase,
-                nextWriter, write, replayAnchor, target, ack, placement);
+                nextWriter, write, replayAnchor, target, ack, placement, numericVersion);
     }
 
     private void requireDrained(String currentWriter) {

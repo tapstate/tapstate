@@ -10,6 +10,15 @@ public final class RowValueErrorDefinitions {
     public static final ProductErrorDefinition NON_STRING_MAP_KEY =
             DEFINITIONS.define(1, Severity.ERROR, Set.of("path", "keyType"));
 
+    public static final ProductErrorDefinition INTEGER_NOT_EXACT =
+            DEFINITIONS.define(2, Severity.ERROR, Set.of("targetType"));
+
+    public static final ProductErrorDefinition DECIMAL_NOT_EXACT =
+            DEFINITIONS.define(3, Severity.ERROR, Set.of("targetType"));
+
+    public static final ProductErrorDefinition LOCAL_DATE_OUT_OF_RANGE =
+            DEFINITIONS.define(4, Severity.ERROR, Set.of("targetType"));
+
     private RowValueErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

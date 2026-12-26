@@ -22,7 +22,47 @@ class ReplicaSnapshotInputsTest {
     private final TestOutbox outbox = new TestOutbox(new int[]{1}, 1);
     private final ReplicaSnapshotInputs.Gather gather = new ReplicaSnapshotInputs.Gather("shop", "wide",
             Map.of("orders", 4L, "customers", 6L),
-            Map.of(0, List.of("orders"), 1, List.of("customers"), 2, List.of("customers")), axes);
+            Map.of(0, List.of("orders"), 1, List.of("customers"), 2, List.of("customers")), axes,
+            Map.of(0, List.of("id", "customer"), 1, List.of("id"), 2, List.of("alternate")));
+
+    @Test void theFirstCopyChecksEveryAliasBeforeForwardingInEitherOrder() throws Exception {
+        gather.init(outbox, new TestProcessorContext());
+        var old = new io.tapstate.core.event.ConvertedValue(25d, null, "TapNumberValue", null, null);
+        var image = Map.<String, Object>of("id", 42L, "alternate", old);
+        var event = Envelope.insert(10, "customers", image, null).withOrder(new SourceOrder(7, 2)).withSrcPos("offset");
+        for (int ordinal : List.of(1, 2, 2, 1)) {
+            assertThatThrownBy(() -> gather.process(ordinal, new TestInbox(List.of(event))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED);
+                        assertThat(failure.args()).containsEntry("pipeline", "shop");
+                    });
+            assertThat(take()).isEmpty();
+        }
+        var fact = Envelope.insert(11, "orders", image, null).withOrder(new SourceOrder(7, 3)).withSrcPos("other");
+        gather.process(0, new TestInbox(List.of(fact)));
+        assertThat(take()).containsExactly(fact);
+    }
+
+    @Test void oldSharedEventsCannotIntroduceAnAmbiguousKeyOnEitherImage() throws Exception {
+        gather.init(outbox, new TestProcessorContext());
+        var legacy = new io.tapstate.core.event.ConvertedValue(25d, null, "TapNumberValue", null, null);
+        var old = Map.<String, Object>of("id", List.of(Map.of("n", legacy)));
+        var current = Map.<String, Object>of("id", new io.tapstate.core.event.ConvertedValue(25d, null,
+                "ExactNumber", null, null), "note", legacy);
+        for (var change : List.of(Envelope.update(9, "customers", old, current, null),
+                Envelope.update(9, "customers", current, old, null))) {
+            var event = change.withOrder(new SourceOrder(7, 2)).withSrcPos("offset");
+            assertThatThrownBy(() -> gather.process(1, new TestInbox(List.of(event))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED);
+                        assertThat(failure.args()).containsEntry("pipeline", "shop");
+                    });
+            assertThat(take()).isEmpty();
+        }
+        var safe = Envelope.insert(10, "customers", current, null).withOrder(new SourceOrder(7, 3)).withSrcPos("next");
+        gather.process(1, new TestInbox(List.of(safe)));
+        assertThat(take()).containsExactly(safe);
+    }
 
     @Test void anEmptyFactScanWaitsForBothBranchesAndRetriesOnlyTheUnsentBound() throws Exception {
         gather.init(outbox, new TestProcessorContext());

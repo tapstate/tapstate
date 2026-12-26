@@ -33,6 +33,18 @@ import org.junit.jupiter.api.Test;
 class MapTransformTest {
 
     @Test
+    void filteringAndRenamingRetainWidthWhileExpressionsReturnTheirOwnTypes() {
+        var qty = new ConvertedValue(25L, null, "Int32", null, null);
+        var input = Envelope.insert(1L, "orders", Map.of("qty", qty, "wide", 25L), null);
+        var filtered = StatelessTransforms.filter("after.qty == after.wide").transform(input).getFirst();
+        var result = map(fields("renamed", FieldRule.rename("qty"),
+                "calculated", FieldRule.computed("after.qty + 0"),
+                "cast", FieldRule.computed("double(after.qty)"))).transform(filtered).getFirst();
+        assertThat(result.after()).containsExactlyInAnyOrderEntriesOf(
+                Map.of("renamed", qty, "wide", 25L, "calculated", 25L, "cast", 25.0d));
+    }
+
+    @Test
     void identityEvidenceAgreesWithTheCarriersInBothProjectedCdcImages() {
         var rules = fields("order_no", FieldRule.rename("id"), "evaluated", FieldRule.computed("after.id"),
                 "maybe", FieldRule.computed("null"));

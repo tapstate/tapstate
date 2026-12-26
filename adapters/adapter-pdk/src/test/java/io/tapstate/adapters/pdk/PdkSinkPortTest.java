@@ -57,6 +57,281 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void aWidenedContainingArrayKeepsItsConfirmedIntegerWidth(@TempDir Path dir) throws Exception {
+        var scalar = Map.<String, Object>of("id", 25L, "value", "x");
+        for (var id : List.<Number>of((byte) 25, (short) 25, 25)) {
+            var peer = Map.<String, Object>of("id", id, "value", List.of("x"));
+            var retained = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(peer),
+                    new TapCodecsRegistry(), Map.of()).after();
+            try (var target = new JoinTransactionTarget(dir, List.of(scalar, peer, peer));
+                    var writer = target.writer(List.of())) {
+                target.readback = row -> Map.of("id", ((Number) row.get("id")).longValue(), "value", row.get("value"));
+                writer.reconcile(scalar, 0, new RetainedJoinPeers(retained), () -> {});
+                assertThat(target.rows).containsExactly(peer, peer);
+                target.calls.clear();
+                writer.reconcile(scalar, 0, new RetainedJoinPeers(retained), () -> {});
+                assertThat(target.calls).containsExactly("lookup", "lookup");
+            }
+        }
+    }
+
+    @Test
+    void aContainingArrayKeepsTheOtherColumnsOfItsOwnContribution(@TempDir Path dir) throws Exception {
+        var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        for (var pair : List.<List<?>>of(List.of(25, 25L), List.of(25L, 25), List.of(stamp, stamp.toOffsetDateTime()),
+                List.of(Map.of("n", List.of(25)), Map.of("n", List.of(25L))))) {
+            var scalar = Map.<String, Object>of("id", pair.getFirst(), "value", "x");
+            var peer = Map.<String, Object>of("id", pair.getLast(), "value", List.of("x"));
+            var codecs = new TapCodecsRegistry();
+            var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(scalar),
+                    codecs, Map.of()).after();
+            var committed = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(peer),
+                    codecs, Map.of()).after();
+            try (var target = new JoinTransactionTarget(dir, List.of(scalar, peer));
+                    var writer = target.writer(List.of())) {
+                writer.reconcile(projection, 0, new RetainedJoinPeers(committed), () -> {});
+                assertThat(target.rows).containsExactly(peer);
+                target.calls.clear();
+                writer.reconcile(projection, 0, new RetainedJoinPeers(committed), () -> {});
+                assertThat(target.calls).containsExactly("lookup", "lookup");
+            }
+        }
+    }
+
+    @Test
+    void countedReconciliationKeepsEachPhysicalPeerAcrossReplayAndRetraction(@TempDir Path dir) throws Exception {
+        var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        for (var pair : List.<List<?>>of(List.of(25L, 25), List.of(new java.math.BigDecimal("25.0"),
+                new java.math.BigDecimal("25.00")), List.of(stamp, stamp.toOffsetDateTime()),
+                List.of(Map.of("qty", List.of(25L)), Map.of("qty", List.of(25))))) {
+            var first = Map.<String, Object>of("id", 7L, "value", pair.getFirst());
+            var second = Map.<String, Object>of("id", 7L, "value", pair.getLast());
+            var codecs = new TapCodecsRegistry();
+            var one = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(first),
+                    codecs, Map.of()).after();
+            var two = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(second),
+                    codecs, Map.of()).after();
+            try (var target = new JoinTransactionTarget(dir, List.of(first, first))) {
+                try (var writer = target.writer(List.of())) {
+                    writer.reconcile(two, 2, variants(one, 2, 0), () -> {});
+                    assertThat(target.rows).containsExactlyInAnyOrder(first, first, second, second);
+                }
+                target.calls.clear();
+                try (var writer = target.writer(List.of())) {
+                    writer.reconcile(two, 2, variants(one, 2, 2), () -> {});
+                    if (pair.getFirst() instanceof Long && pair.getLast() instanceof Integer)
+                        assertThat(target.calls).containsExactly("lookup");
+                    else assertThat(target.calls).containsExactly("lookup", "lookup");
+                    assertThat(target.rows).containsExactlyInAnyOrder(first, first, second, second);
+                    writer.reconcile(one, 0, variants(two, 2, 2), () -> {});
+                    assertThat(target.rows).containsExactly(second, second);
+                }
+                try (var writer = target.writer(List.of())) {
+                    writer.reconcile(two, 0, new RetainedJoinPeers(), () -> {});
+                    assertThat(target.rows).isEmpty();
+                }
+            }
+        }
+    }
+
+    private static RetainedJoinPeers variants(Map<String, Object> row, long count, long own) {
+        var peers = new RetainedJoinPeers();
+        peers.own = own;
+        peers.variant = new PdkJoinWriter.Peer("sibling", row, count);
+        return peers;
+    }
+
+    @Test
+    void aWideningTargetCannotEraseTheRemainingIntegerContribution(@TempDir Path dir) throws Exception {
+        var wide = Map.<String, Object>of("id", 7L, "value", 25L);
+        var narrow = Map.<String, Object>of("id", 7, "value", 25);
+        var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(narrow),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(wide, wide, narrow, narrow));
+                var writer = target.writer(List.of())) {
+            target.readback = image -> Map.of("id", ((Number) image.get("id")).longValue(),
+                    "value", ((Number) image.get("value")).longValue());
+            writer.reconcile(wide, 0, variants(row, 2, 2), () -> {});
+            assertThat(target.rows).containsExactly(narrow, narrow);
+        }
+    }
+
+    @Test
+    void exactFloatWideningCanConfirmAKeyedWriteWithoutAnotherTransaction(@TempDir Path dir) throws Exception {
+        var value = 0.1f;
+        var nativeRow = Map.<String, Object>of("id", 7L, "value", value);
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(nativeRow), new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of());
+                var writer = target.writer(List.of("id"))) {
+            target.readback = row -> Map.of("id", row.get("id"), "value", ((Number) row.get("value")).doubleValue());
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.rows).containsExactly(nativeRow);
+            target.calls.clear();
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            target.readback = row -> Map.of("id", row.get("id"), "value", Math.nextUp((double) value));
+            assertThatThrownBy(() -> writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                Map.entry("table", "orders"), Map.entry("detail", "unconfirmed Join result"));
+                    });
+        }
+    }
+
+    @Test
+    void selectedDoubleRecognizesOnlyTheExactExpansionOfAStoredFloat(@TempDir Path dir) throws Exception {
+        var first = Map.<String, Object>of("id", 0.1f, "value", "same");
+        try (var target = new JoinTransactionTarget(dir, List.of(first));
+                var writer = target.writer(List.of("id"))) {
+            writer.reconcile(Map.of("id", (double) 0.1f, "value", "same"), 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThatThrownBy(() -> writer.reconcile(Map.of("id", 0.1d, "value", "same"), 1,
+                    new RetainedJoinPeers(), () -> {})).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "orders"),
+                                Map.entry("detail", "target key equivalence conflict"));
+                    });
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+            assertThat(target.rows).containsExactly(first);
+        }
+    }
+
+    @Test
+    void selectedJsonKeyRecognizesNestedNumbersAcrossWidthsOnReplay(@TempDir Path dir) throws Exception {
+        var stored = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(new Object[] {25L}, 2L)));
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("id", 7L, "value", Map.of("qty", List.of(new Object[] {25}, 2)))), new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of("value"))) {
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+            target.readback = row -> Map.of("id", 7L, "value", Map.of("qty", List.of(new Object[] {"25"}, 2L)));
+            assertThatThrownBy(() -> writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+        }
+    }
+
+    @Test
+    void selectedJsonKeyCannotReplaceANativeIdWithItsText(@TempDir Path dir) throws Exception {
+        var id = new org.bson.types.ObjectId();
+        var stored = Map.<String, Object>of("id", 7L, "value", Map.of("id", id));
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of("value"))) {
+            target.connector.codecs().registerToTapValue(org.bson.types.ObjectId.class, (value, type) ->
+                    new io.tapdata.entity.schema.value.TapStringValue(((org.bson.types.ObjectId) value).toHexString()));
+            assertThatThrownBy(() -> writer.reconcile(Map.of("id", 7L, "value", Map.of("id", id.toHexString())),
+                    1, new RetainedJoinPeers(), () -> {})).isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+        }
+    }
+
+    @Test
+    void widenedNestedReadbackCannotEraseTheNarrowContribution(@TempDir Path dir) throws Exception {
+        var wide = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25L)));
+        var narrow = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25)));
+        var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(narrow),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(wide, wide, narrow, narrow));
+                var writer = target.writer(List.of())) {
+            target.readback = image -> {
+                var document = (Map<?, ?>) image.get("value");
+                var qty = (Number) ((List<?>) document.get("qty")).getFirst();
+                return Map.of("id", image.get("id"), "value", Map.of("qty", List.of(qty.longValue())));
+            };
+            writer.reconcile(wide, 2, variants(row, 2, 2), () -> {});
+            // The second predicate must return the same visible group before replacing both widths.
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+            writer.reconcile(wide, 0, variants(row, 2, 2), () -> {});
+            assertThat(target.rows).containsExactly(narrow, narrow);
+        }
+    }
+
+    @Test
+    void partialCoverageOfAnIndistinguishableGroupCannotAuthorizeDeletion(@TempDir Path dir) throws Exception {
+        var wide = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25L)));
+        var narrow = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25)));
+        var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(narrow),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(wide, narrow));
+                var writer = target.writer(List.of())) {
+            target.readback = ignored -> wide;
+            assertThatThrownBy(() -> writer.reconcile(wide, 0, variants(row, 2, 1), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "orders"),
+                                Map.entry("detail", "target key equivalence conflict"));
+                    });
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+            assertThat(target.rows).containsExactly(wide, narrow);
+        }
+    }
+
+    @Test
+    void aNullPredicateExcludesOtherRowsBeforeComparingTheirRepresentations(@TempDir Path dir) throws Exception {
+        var other = Map.<String, Object>of("id", 7L, "value", "x");
+        var row = new java.util.LinkedHashMap<String, Object>();
+        row.put("id", 7);
+        row.put("value", null);
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(row),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(other));
+                var writer = target.writer(List.of())) {
+            writer.reconcile(projection, 0, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(other);
+        }
+    }
+
+    @Test
+    void aNumericTargetMayWidenAValueOnReadback(@TempDir Path dir) throws Exception {
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("id", 7, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
+        var stored = Map.<String, Object>of("id", 7L, "value", 25L);
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of())) {
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+        }
+    }
+
+    @Test
+    void joinRecognizesAnExistingIntegerAcrossWidthsWithoutRewritingIt(@TempDir Path dir) throws Exception {
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("id", 7, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
+        var stored = Map.<String, Object>of("id", 7L, "value", 25L);
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of("id"))) {
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+        }
+    }
+
+    @Test
+    void joinWritesTheSourceWidthAndKeepsOneRowForAnEquivalentInstant(@TempDir Path dir) throws Exception {
+        var first = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var other = first.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
+        try (var target = new JoinTransactionTarget(dir, List.of());
+                var writer = target.writer(List.of("id"))) {
+            for (Object stamp : List.of(first, other)) {
+                var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                        .after(Map.of("id", stamp, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
+                writer.reconcile(row, 1, new RetainedJoinPeers(), () -> {});
+                assertThat(target.rows).containsExactly(Map.of("id", first, "value", 25));
+            }
+            assertThat(target.calls).containsOnlyOnce("insert").doesNotContain("delete");
+        }
+    }
+
+    @Test
     void keyedJoinReplacesOneImageAndRollsBackAFailedDispatch(@TempDir Path dir) throws Exception {
         var original = Map.<String, Object>of("id", 7, "value", "old");
         var changed = Map.<String, Object>of("id", 7, "value", "new");
@@ -154,10 +429,14 @@ class PdkSinkPortTest {
         }
     }
 
-    private static final class RetainedJoinPeers implements PdkJoinWriter.Peers {
+    private static final class RetainedJoinPeers implements PdkJoinWriter.CountedPeers {
         private Map<String, Object> image;
         private long count;
         private int validations;
+        private PdkJoinWriter.Peer variant;
+        private long own;
+        @Override public java.util.OptionalLong confirmedCount(long min, long max) { return java.util.OptionalLong.of(own); }
+        @Override public PdkJoinWriter.Peer variant(String after) { return after == null ? variant : null; }
         private final Map<String, Object> confirmed;
         RetainedJoinPeers() { this.confirmed = null; }
         RetainedJoinPeers(Map<String, Object> confirmed) { this.confirmed = confirmed; }
@@ -187,6 +466,7 @@ class PdkSinkPortTest {
         private final java.util.ArrayList<Map<String, Object>> rows = new java.util.ArrayList<>();
         private final java.util.ArrayList<String> calls = new java.util.ArrayList<>();
         private List<Map<String, Object>> before;
+        private java.util.function.UnaryOperator<Map<String, Object>> readback = java.util.function.UnaryOperator.identity();
         private boolean rejectInsert;
         private boolean missingReceipt;
         private boolean corruptCommit;
@@ -204,7 +484,7 @@ class PdkSinkPortTest {
             }).supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
                 calls.add("lookup");
                 var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                result.setResults(List.copyOf(rows));
+                result.setResults(rows.stream().map(readback).toList());
                 consumer.accept(result);
             }).supportWriteRecord((ctx, events, table, consumer) -> {
                 for (var event : events) {
@@ -732,6 +1012,51 @@ class PdkSinkPortTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void deleteReplayComparesClockOwnersByInstantAndPreservesTheSourceClock(boolean offset, @TempDir Path dir)
+            throws Exception {
+        var zone = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123-04:00[America/New_York]");
+        Object owner = offset ? zone.toOffsetDateTime() : zone;
+        var input = io.tapdata.entity.event.dml.TapDeleteRecordEvent.create().table("orders")
+                .before(Map.of("number", 101L, "stamp", owner));
+        var replay = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())
+                .withDeleteOwnerFields(List.of("stamp"));
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true), new TargetField("stamp", "timestamp", false)),
+                List.of(), null, List.of("number"));
+        var stored = new java.util.LinkedHashMap<String, Object>();
+        stored.put("number", 101L);
+        var writes = new AtomicInteger();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writes.incrementAndGet();
+            var deletion = (io.tapdata.entity.event.dml.TapDeleteRecordEvent) events.getFirst();
+            assertThat(deletion.getBefore()).containsEntry("stamp", owner);
+            stored.clear();
+            result.accept(new WriteListResult<>(0L, 0L, 1L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+                var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                response.setResults(stored.isEmpty() ? List.of() : List.of(stored));
+                consumer.accept(response);
+            });
+            stored.put("stamp", java.sql.Timestamp.from(zone.withLaterOffsetAtOverlap().toInstant()));
+            assertThatThrownBy(() -> await(writer, List.of(replay))).cause()
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                                "connector", "mongodb-atlas", "table", "live_orders",
+                                "detail", "delete replay cannot verify original owner"));
+                    });
+            assertThat(writes).hasValue(0);
+            stored.put("stamp", offset ? java.util.Date.from(zone.toInstant()) : java.sql.Timestamp.from(zone.toInstant()));
+            assertThat(await(writer, List.of(replay)).acknowledgedRows()).isOne();
+            assertThat(writes).hasValue(1);
+        }
+    }
+
     @Test
     void deleteReplayChecksOwnershipAndAddsAnAtomicPredicateOnlyForThatWrite(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
@@ -786,6 +1111,44 @@ class PdkSinkPortTest {
             omitReceipt.set(true);
             assertThatThrownBy(() -> await(writer, List.of(replay)))
                     .hasStackTraceContaining("could not confirm removal");
+        }
+    }
+
+    @Test
+    void uniqueClockKeyComparesInstantsWithoutChangingTheUpdate(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(new TargetField("stamp", "timestamp", true)),
+                List.of(), null, List.of("stamp"), null, true, false);
+        var zone = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123-04:00[America/New_York]");
+        var offset = zone.toInstant().atOffset(java.time.ZoneOffset.UTC);
+        var later = zone.withLaterOffsetAtOverlap();
+        var writes = new java.util.ArrayList<io.tapdata.entity.event.dml.TapRecordEvent>();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writes.addAll(events);
+            result.accept(new WriteListResult<>(0L, (long) events.size(), 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            for (var next : List.of(offset, later)) {
+                var input = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders")
+                        .before(Map.of("stamp", zone)).after(Map.of("stamp", next));
+                var event = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of());
+                if (next == later) {
+                    assertThatThrownBy(() -> await(writer, List.of(event))).cause()
+                            .isInstanceOfSatisfying(TapstateException.class, error -> {
+                                assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                                assertThat(error.args()).containsEntry("detail",
+                                        "unique match_fields key move requires query support to verify destination key");
+                            });
+                } else {
+                    assertThat(await(writer, List.of(event)).acknowledgedRows()).isOne();
+                    assertThat(writes).singleElement().isInstanceOfSatisfying(
+                            io.tapdata.entity.event.dml.TapUpdateRecordEvent.class, update -> {
+                                assertThat(update.getBefore()).containsEntry("stamp", zone);
+                                assertThat(update.getAfter()).containsEntry("stamp", offset);
+                            });
+                }
+            }
+            assertThat(writes).hasSize(1);
         }
     }
 

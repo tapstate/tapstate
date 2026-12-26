@@ -46,6 +46,62 @@ class RowImagesTest {
     private static final String OID = "650f1a2b3c4d5e6f70819200";
 
     @Test
+    void exactLongCoefficientsNearTheMinimumExponentFitTheBsonWire() {
+        for (int sign : List.of(-1, 1)) {
+            var value = new BigDecimal(java.math.BigInteger.TEN.pow(55).multiply(java.math.BigInteger.valueOf(sign)), 6177);
+            var exact = new ConvertedValue(value, null, "ExactNumber", null, null);
+            var normal = new BigDecimal("1.2300");
+            var row = RowImages.toDocument(Map.of("n", value, "nested", List.of(exact), "normal", normal));
+            var stored = new org.bson.RawBsonDocument(row, new DocumentCodec());
+            var read = RowImages.toRow(stored.decode(new DocumentCodec()));
+            var expected = value.setScale(6155, java.math.RoundingMode.UNNECESSARY);
+            assertThat(read).containsEntry("n", expected).containsEntry("normal", normal)
+                    .containsEntry("nested", List.of(new ConvertedValue(expected, null, "ExactNumber", null, null)));
+        }
+    }
+
+    @Test
+    void localClocksRespectBothMillisecondLimitsWithoutLeakingDates() {
+        var start = java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(Long.MIN_VALUE), java.time.ZoneOffset.UTC);
+        var end = java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(Long.MAX_VALUE), java.time.ZoneOffset.UTC);
+        for (var value : List.of(start, end.plusNanos(999999), start.toLocalDate().plusDays(1), end.toLocalDate())) {
+            var clock = new ConvertedValue(value, null, value.getClass().getSimpleName(), null, null);
+            var document = new org.bson.RawBsonDocument(RowImages.toDocument(Map.of("t", clock)), new DocumentCodec());
+            assertThat(RowImages.toRow(document.decode(new DocumentCodec()))).containsEntry("t", clock);
+        }
+        for (var value : List.of(start.minusNanos(1), end.plusNanos(1000000), start.toLocalDate(),
+                end.toLocalDate().plusDays(1), java.time.LocalDate.MIN, java.time.LocalDate.MAX,
+                java.time.LocalDateTime.MIN, java.time.LocalDateTime.MAX)) {
+            var clock = new ConvertedValue(value, null, value.getClass().getSimpleName(), null, null);
+            assertThatThrownBy(() -> RowImages.toDocument(Map.of("nested", List.of(clock))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.LOCAL_DATE_OUT_OF_RANGE);
+                        assertThat(failure.args()).containsExactly(Map.entry("targetType", "BSON Date"));
+                        assertThat(failure).hasStackTraceContaining("ArithmeticException");
+                        assertThat(failure.getMessage()).doesNotContain(value.toString());
+                    });
+        }
+    }
+
+    @Test
+    void refusesAnInexactDecimalBeforeBsonCanDiscloseItsValue() {
+        for (String text : List.of("1E6145", "1E-6177", "12345678901234567890123456789012345.678")) {
+            var decimal = new BigDecimal(text);
+            var nested = new ConvertedValue(decimal, null, "ExactNumber", null, null);
+            assertThatThrownBy(() -> RowImages.toDocument(Map.of("list", List.of(nested))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RowValueError.DECIMAL_NOT_EXACT);
+                        assertThat(failure.getMessage()).doesNotContain(decimal.toString());
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+        for (String text : List.of("1E6144", "10E-6177", "1234567890123456789012345678901234.000")) {
+            var decimal = new BigDecimal(text);
+            assertThat((BigDecimal) overTheWire(Map.of("v", decimal)).get("v")).isEqualByComparingTo(decimal);
+        }
+    }
+
+    @Test
     void codecMetadataAndNanosecondsSurviveTheStoredRowImage() {
         var instant = java.time.Instant.parse("2021-11-22T00:08:03.849711123Z");
         var value = new ConvertedValue(instant, "timestamp(9)", "TapDateTimeValue",
@@ -57,6 +113,42 @@ class RowImagesTest {
     void nestedConversionMetadataSurvivesTheStoredRowImage() {
         var value = new ConvertedValue("payload", "varchar(30)", "TapStringValue", "{\"bytes\":30}", null);
         Map<String, Object> row = Map.of("object", Map.of("value", value), "array", List.of(value));
+        assertThat(overTheWire(row)).isEqualTo(row);
+    }
+
+    @Test
+    void omitOnlyNullCarrierDescriptionsAndReadOlderExplicitNulls() {
+        String type = "__tapstate_typeDescription";
+        String temporal = "__tapstate_temporalDescription";
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        var text = new ConvertedValue("v", "varchar", "TapStringValue", "", null);
+        var time = new ConvertedValue(42L, null, "FutureKind", null, "");
+        var user = new Document(type, null).append(temporal, "");
+        Map<String, Object> row = Map.of("qty", narrow, "array", List.of(text), "object", Map.of("t", time),
+                "user", user, "untyped", new ConvertedValue("v", null, null, "descriptor", null));
+        var document = RowImages.toDocument(row);
+        assertThat(document.get("qty", Document.class)).doesNotContainKeys(type, temporal);
+        assertThat(document.getList("array", Document.class).getFirst()).containsEntry(type, "").doesNotContainKey(temporal);
+        assertThat(document.get("object", Document.class).get("t", Document.class))
+                .containsEntry(temporal, "").doesNotContainKey(type);
+        assertThat(document.get("user")).isEqualTo(user);
+        assertThat(overTheWire(row)).isEqualTo(row);
+
+        var legacy = new Document("__tapstate_carried", 25L).append("__tapstate_valueKind", "Int32")
+                .append(type, null).append(temporal, null);
+        assertThat(RowImages.toRow(new Document("qty", legacy))).containsEntry("qty", narrow);
+    }
+
+    @Test
+    void exactWideIntegersAndLocalClocksSurviveTheStoredRowImage() {
+        var local = java.time.LocalDateTime.parse("2026-11-01T01:30:12.123456789");
+        var values = List.of(new ConvertedValue(java.math.BigInteger.TEN.pow(6144), null, "WideInteger", null, null),
+                new ConvertedValue(local, null, "LocalDateTime", null, null),
+                new ConvertedValue(local.toLocalDate(), null, "LocalDate", null, null),
+                new ConvertedValue(local.toLocalTime(), null, "LocalTime", null, null),
+                new ConvertedValue(java.time.OffsetTime.parse("12:34:56.123456789+05:45"), null, "OffsetTime", null, null),
+                new ConvertedValue(local.toInstant(java.time.ZoneOffset.UTC), null, "ZonedDateTime", "Asia/Tokyo", null));
+        Map<String, Object> row = Map.of("items", values, "nested", Map.of("items", values));
         assertThat(overTheWire(row)).isEqualTo(row);
     }
 

@@ -77,7 +77,7 @@ class JoinReplicaSinkTest {
         var load = mock(JoinReplicaFullLoad.class);
         when(load.fact(any(), any())).thenReturn(true);
         when(load.fact(any(), any(), any())).thenReturn(true);
-        when(load.beginScan()).thenReturn(2L);
+        when(load.beginScan(List.of("id"))).thenReturn(2L);
         when(prepared.openHandle(any(), any(), any(), any())).thenReturn(load);
         if (rejected) when(prepared.openHandle(any(), any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
         var sink = mock(PdkSinkWriterFactory.class);
@@ -103,10 +103,9 @@ class JoinReplicaSinkTest {
                 doThrow(cleanup).when(second).close();
                 var matches = prepared.matches();
                 var otherStore = mock(MongoJoinResultStore.class);
-                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(
-                        new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null),
-                        new JoinReplicaFullLoad("shop", matches, otherStore,
-                                List.of(), second, Runnable::run, null));
+                var primary = new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null);
+                var peer = new JoinReplicaFullLoad("shop", matches, otherStore, List.of(), second, Runnable::run, null);
+                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(primary, peer);
                 var outputs = List.of(factory.current().getFirst(), new JoinReplicaSink.Output(sink, "peer"));
                 var multi = new JoinReplicaSink("wide", plan, List.of("id"), factory.inputs(), factory.stores(), outputs);
                 try (var writer = multi.getEx()) {
@@ -136,7 +135,7 @@ class JoinReplicaSinkTest {
                     org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of(row)))
                             .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                                     failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
-                    verify(load, never()).beginScan();
+                    verify(load, never()).beginScan(anyList());
                     verify(results, never()).finishEvent(any());
                     return;
                 }

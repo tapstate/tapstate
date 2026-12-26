@@ -1,12 +1,24 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.RowMapKeys;
+import io.tapstate.core.event.RowDecimals;
+import io.tapstate.core.event.RowValueError;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.util.Date;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -75,12 +87,42 @@ final class RowImages {
 
     /** One stored image back as a row, with every carrier it held put back. */
     static Map<String, Object> toRow(Document image) {
-        return decodedMap(image);
+        try {
+            return decodedMap(image);
+        } catch (java.time.format.DateTimeParseException invalid) {
+            // The parser retains the original field text. The store supplies the safe record identity.
+            throw new IllegalArgumentException();
+        }
     }
 
     private static Object encoded(Object value) {
+        if (value instanceof BigDecimal decimal) {
+            RowDecimals.requireExact(decimal);
+            // The BSON driver adjusts scales above 6176 without also limiting the
+            // coefficient. Only remove the extra zeroes needed to fit 34 digits.
+            int extra = decimal.precision() - 34;
+            if (decimal.scale() > 6176 && extra > decimal.scale() - 6176) {
+                return decimal.setScale(decimal.scale() - extra, java.math.RoundingMode.UNNECESSARY);
+            }
+            return decimal;
+        }
         if (value instanceof ConvertedValue carrier) {
-            Document held = new Document(CARRIED, encoded(carrier.value()));
+            Object payload = carrier.value();
+            // Keep the BSON date older readers saw, alongside the exact local clock for replay.
+            // UTC is only the driver's wire convention. The local value never acquires a zone.
+            String description = carrier.typeDescription();
+            Object stored = switch (carrier.valueKind()) {
+                case "WideInteger" -> new BigDecimal((BigInteger) payload);
+                case "LocalDateTime" -> bsonDate(((LocalDateTime) payload).toInstant(ZoneOffset.UTC));
+                case "LocalDate" -> bsonDate(((LocalDate) payload).atStartOfDay().toInstant(ZoneOffset.UTC));
+                case "LocalTime" -> Date.from(((LocalTime) payload).atDate(LocalDate.EPOCH).toInstant(ZoneOffset.UTC));
+                case "OffsetTime" -> payload.toString();
+                case null, default -> encoded(payload);
+            };
+            if (stored instanceof Date && payload instanceof java.time.temporal.Temporal && description == null) {
+                description = payload.toString();
+            }
+            Document held = new Document(CARRIED, stored);
             // Written only when present, never as an explicit null: the target's way back tests this, and
             // "no declared type" and "a type spelled with no characters" must not arrive as one answer.
             if (carrier.originType() != null) {
@@ -88,7 +130,11 @@ final class RowImages {
             }
             if (carrier.valueKind() != null) {
                 held.append(VALUE_KIND, carrier.valueKind());
-                held.append(TYPE_DESCRIPTION, carrier.typeDescription());
+            }
+            if (description != null) {
+                held.append(TYPE_DESCRIPTION, description);
+            }
+            if (carrier.temporalDescription() != null) {
                 held.append(TEMPORAL_DESCRIPTION, carrier.temporalDescription());
             }
             return held;
@@ -112,6 +158,15 @@ final class RowImages {
             return elements;
         }
         return value;
+    }
+
+    private static Date bsonDate(Instant instant) {
+        try {
+            return new Date(instant.toEpochMilli());
+        } catch (ArithmeticException overflow) {
+            throw new TapstateException(RowValueError.LOCAL_DATE_OUT_OF_RANGE,
+                    Map.of("targetType", "BSON Date"), overflow);
+        }
     }
 
     private static Object decoded(Object value) {
@@ -143,9 +198,30 @@ final class RowImages {
         }
         if (value instanceof Map<?, ?> map) {
             if (map.get(CARRIED) != null) {
-                return new ConvertedValue(decoded(map.get(CARRIED)), (String) map.get(ORIGIN_TYPE),
-                        (String) map.get(VALUE_KIND), (String) map.get(TYPE_DESCRIPTION),
-                        (String) map.get(TEMPORAL_DESCRIPTION));
+                String kind = (String) map.get(VALUE_KIND);
+                String description = (String) map.get(TYPE_DESCRIPTION);
+                Object stored = decoded(map.get(CARRIED));
+                boolean local = stored instanceof Date && ("LocalDateTime".equals(kind)
+                        || "LocalDate".equals(kind) || "LocalTime".equals(kind));
+                // A typed raw clock also retains its descriptor alongside the exact wall time.
+                String clock = description;
+                if (local && description.startsWith("[")) {
+                    clock = (String) ((List<?>) io.tapstate.core.common.JsonReader.parseUnique(description)).getFirst();
+                } else if (local) {
+                    description = null;
+                }
+                Object payload = switch (kind) {
+                    case "WideInteger" -> ((BigDecimal) stored).toBigIntegerExact();
+                    case "LocalDateTime" -> LocalDateTime.parse(clock);
+                    case "LocalDate" -> LocalDate.parse(clock);
+                    case "LocalTime" -> LocalTime.parse(clock);
+                    case "OffsetTime" -> OffsetTime.parse((String) stored);
+                    case null, default -> stored;
+                };
+                var carrier = new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
+                        description, (String) map.get(TEMPORAL_DESCRIPTION));
+                if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)) throw new IllegalArgumentException();
+                return carrier;
             }
             if (map.get(INSTANT) instanceof String instant) {
                 return java.time.Instant.parse(instant);

@@ -77,19 +77,23 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
             BiConsumer<SrsReplicaId, String> requireHealthy, Runnable active) {
         var run = inputs.get(plan.factSource().name()).binding().run();
         var proof = cache.submittedJoinTarget(run.scope(), run.originalClaim(), step, target.contract(), publicKey, active);
-        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(), requireHealthy, active)
+        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(),
+                target.table().writeKey(), requireHealthy, active)
                 .map(prepared -> new Authorized(prepared, proof, target));
     }
 
     static Optional<JoinReplicaPreparation> prepare(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
             String step, JoinPlan plan, Map<String, Input> inputs, String destination,
-            JoinTargetAllocation authority, BiConsumer<SrsReplicaId, String> requireHealthy, Runnable active) {
+            JoinTargetAllocation authority, List<String> selected, BiConsumer<SrsReplicaId, String> requireHealthy,
+            Runnable active) {
         var fact = inputs.get(plan.factSource().name()).binding().run();
         var stores = cache.runtimeSrs(fact.cacheScope(), active);
         var controls = cache.srsReplicaControls(fact.cacheScope(), active);
         var results = cache.joinResults(fact.scope(), fact.originalClaim(), step, destination, authority, active);
         var original = results.completedAnchors();
         var dimensions = new LinkedHashMap<String, JoinReplicaMatches.Dimension>();
+        var associations = io.tapstate.runtime.engine.join.JoinDag.retainedKeyColumns(plan, List.of(), Map.of());
+        var primaryKeys = new LinkedHashMap<String, List<String>>();
         var anchors = new LinkedHashMap<String, String>();
         for (var alias : plan.from().sources()) {
             if (alias.alternativeOf() != null) continue;
@@ -107,6 +111,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     || !snapshot.models().containsKey(table) || !input.binding().recoveryAfter().containsKey(table))
                 throw unavailable(run.miningChainId());
             var model = stores.models().require(snapshot.models().get(table));
+            primaryKeys.put(alias.name(), model.table().primaryKey());
             long floor = input.binding().recoveryAfter().get(table);
             var identity = new SrsReplicaSettingsStore.Identity(input.sourceId(), chain.captureId(),
                     input.database(), input.schema(), table);
@@ -131,8 +136,11 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 }
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
+                var scan = new SrsReplicaScan.Table(id, generation, keyVersion, floor,
+                        needsNumericProof(plan, alias.name(), associations, key.fields(), selected, model.table().fields()));
+                scan.requireCompatible(current);
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
-                        new SrsReplicaScan.Table(id, generation, keyVersion, floor), rows, run.miningChainId(),
+                        scan, rows, run.miningChainId(),
                         controls, () -> requireHealthy.accept(id, run.miningChainId())));
             }
             // Keep the original anchor in the admission CAS. Only the per-table reader advances.
@@ -148,7 +156,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     snapshot.snapshotEpoch(), snapshot.sourcePosition(), pinnedFloor, generation, keyVersion)));
         }
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
-        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024));
+        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024), primaryKeys);
         if (!matches.prepare()) {
             dimensions.values().forEach(dimension -> dimension.requireHealthy().run());
             return Optional.empty();
@@ -192,6 +200,27 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     input.binding().run().originalClaim());
         }
         sink.flush(true);
+    }
+
+    // A disjunction can reference more than one column on the same physical dimension.
+    // Any numeric input to a lookup or result key needs a proven conversion version.
+    private static boolean needsNumericProof(JoinPlan plan, String alias, Map<String, List<String>> associations,
+            List<String> identity, List<String> selected, List<io.tapstate.spi.store.SourceField> fields) {
+        // A collapsed physical row key can erase a row even when the lookup uses only text.
+        var keys = new java.util.LinkedHashSet<>(identity);
+        keys.addAll(JoinReplicaMatches.selectedInputs(plan, selected, alias));
+        for (var branch : plan.from().sources()) {
+            if (branch.declared().equals(alias)) keys.addAll(associations.get(branch.name()));
+        }
+        for (String column : keys) {
+            var field = fields.stream().filter(candidate -> candidate.name().equals(column)).findFirst();
+            if (field.isEmpty()) return true;
+            switch (field.get().type()) {
+                case STRING, BOOLEAN, BINARY, DATE, TIME, DATETIME -> { }
+                default -> { return true; }
+            }
+        }
+        return false;
     }
 
     private static TapstateException unavailable(String chain) {

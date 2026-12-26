@@ -6,6 +6,7 @@ import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.TargetKeyConstraints;
+import io.tapstate.spi.sink.internal.DocumentIdentity;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -262,7 +263,7 @@ final class SinkLaneClaims implements java.io.Serializable {
             }
         }
         if (e.op() == Op.UPDATE && (hasId(e.before()) || hasId(e.after()))
-                && !java.util.Objects.equals(e.before().get("_id"), e.after().get("_id"))) throw unsupported(e);
+                && !DocumentIdentity.same(e.before().get("_id"), e.after().get("_id"))) throw unsupported(e);
         return new Row(e, table(), keys, List.copyOf(fences), RoutingKeys.writerLane(node, target, e, last),
                 reserved, tableOrdered, null);
     }

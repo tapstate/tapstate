@@ -4,8 +4,11 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.codec.filter.EntryFilter;
 import io.tapdata.entity.codec.filter.StopFilterException;
 import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
+import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
+import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapdata.entity.schema.value.TapValue;
 import java.util.Collection;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -30,10 +33,16 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
+        if (value instanceof java.math.BigDecimal decimal) io.tapstate.core.event.RowDecimals.requireExact(decimal);
+        // A floating schema must not round a large integer before its exactness can be checked.
+        if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE) {
+            io.tapstate.spi.sink.internal.SourceNumbers.exactDecimal(n);
+            if (codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
+        }
         boolean customContainer = retainContainerClass(value);
         Object traversed = children(value, path, filter, customContainer, originals);
         Object converted = filter.filter(path, traversed, nested);
-        if (originals != null && converted instanceof io.tapdata.entity.schema.value.TapValue<?, ?> tap) {
+        if (originals != null && converted instanceof TapValue<?, ?> tap) {
             originals.converted(tap, value);
         }
         return converted == null ? traversed : converted;
@@ -43,6 +52,22 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             PdkSourceRow originals) {
         PdkContainerValues.Child child = (key, index, item) ->
                 to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
+        if (value instanceof Object[] array && codecsRegistry.getCustomToTapValueCodec(array.getClass()) == null) {
+            return PdkContainerValues.array(array, child);
+        }
+        if (value instanceof TapMapValue || value instanceof TapArrayValue || value instanceof TapRawValue) {
+            var raw = (TapValue<?, ?>) value;
+            var converted = switch (raw.getValue()) {
+                case Object[] array -> PdkContainerValues.array(array, child);
+                case Map<?, ?> map -> PdkContainerValues.map(map, child);
+                case Collection<?> items -> PdkContainerValues.collection(items, child);
+                case null, default -> raw.getValue();
+            };
+            if (converted == raw.getValue()) return raw;
+            if (value instanceof TapArrayValue array) return copyContainer(array, new TapArrayValue(), converted);
+            if (value instanceof TapMapValue map) return copyContainer(map, new TapMapValue(), converted);
+            return copyContainer((TapRawValue) value, new TapRawValue(), converted);
+        }
         if (value instanceof Map<?, ?> map) {
             if (customContainer) {
                 // PDK codecs receive their registered driver class, with its original mutation
@@ -72,6 +97,16 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             return converted;
         }
         return value;
+    }
+
+    // The PDK skips preconverted containers. Visit their children without mutating the source box.
+    @SuppressWarnings("unchecked")
+    private static <V, T extends TapType> TapValue<V, T> copyContainer(
+            TapValue<V, T> source, TapValue<V, T> copy, Object converted) {
+        copy.setValue((V) converted);
+        copy.setOriginType(source.getOriginType());
+        copy.setTapType(source.getTapType());
+        return copy;
     }
 
     private boolean retainContainerClass(Object value) {
@@ -112,12 +147,19 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     private static Object from(Object value, String path, boolean nested, EntryFilter filter) {
         Object converted = filter.filter(path, value, nested);
         Object result = converted == null ? value : converted;
-        if (value instanceof TapMapValue && result instanceof Map<?, ?> map) {
+        boolean rawContainer = value instanceof TapRawValue raw
+                && (raw.getValue() instanceof Map<?, ?> || raw.getValue() instanceof Collection<?>
+                        || raw.getValue() instanceof Object[]);
+        if ((value instanceof TapMapValue || rawContainer) && result instanceof Map<?, ?> map) {
             return PdkContainerValues.map(map, (key, index, child) ->
                     from(child, PdkContainerValues.childPath(path, key, index), true, filter));
         }
-        if (value instanceof TapArrayValue && result instanceof Collection<?> collection) {
+        if ((value instanceof TapArrayValue || rawContainer) && result instanceof Collection<?> collection) {
             return PdkContainerValues.collection(collection, (key, index, child) ->
+                    from(child, path + ".#" + index, true, filter));
+        }
+        if ((value instanceof Object[] || rawContainer) && result instanceof Object[] array) {
+            return PdkContainerValues.array(array, (key, index, child) ->
                     from(child, path + ".#" + index, true, filter));
         }
         return result;

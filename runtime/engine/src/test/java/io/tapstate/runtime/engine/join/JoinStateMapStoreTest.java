@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine.join;
 
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.spi.store.KeyedStateStore;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +49,29 @@ class JoinStateMapStoreTest {
                         assertThat(failure.args().toString()).doesNotContain("private-invalid-date", "private-value");
                     });
         }
+    }
+
+    @Test void knownWidthsMustMatchTheirPayloadsButUnknownKindsRemainReadable() {
+        for (var broken : List.of(new ConvertedValue(128L, null, "Int8", null, null),
+                new ConvertedValue(-32769L, null, "Int16", null, null),
+                new ConvertedValue(2147483648L, null, "Int32", null, null),
+                new ConvertedValue(1.0d, null, "BigInteger", null, null),
+                new ConvertedValue("private-value", null, "WideInteger", null, null),
+                new ConvertedValue(0.1d, null, "Float32", null, null))) {
+            var outer = new ConvertedValue(broken, null, "RawNumber", null, null);
+            var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(Map.of("value", outer))));
+            assertThatThrownBy(() -> JoinStateEncoding.decodeRow(bytes))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "join-result"), Map.entry("field", "join-state"));
+                        assertThat(failure.getCause()).isNull();
+                    });
+        }
+        var values = List.of(new ConvertedValue(2147483648L, null, "FutureNumber", null, null),
+                new ConvertedValue(2147483647L, null, "Int32", null, null),
+                new ConvertedValue((double) 0.1f, null, "Float32", null, null));
+        var row = Map.<String, Object>of("items", values);
+        assertThat(JoinStateEncoding.decodeRow(JoinStateEncoding.encodeRow(row))).isEqualTo(row);
     }
 
     @Test void coldRowsPreserveSupportedScalarTypesAndExactTemporalValues() {

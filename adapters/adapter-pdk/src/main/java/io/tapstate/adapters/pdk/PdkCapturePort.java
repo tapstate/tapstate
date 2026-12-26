@@ -7,6 +7,7 @@ import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.core.common.RetryWindow;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.spi.store.RetrySettingsStore;
 import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapstate.core.event.CdcEventCapability;
@@ -2372,6 +2373,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         event, connector.conversions(), declaredTypes(declared, event)));
             }
         } catch (RuntimeException e) {
+            if (e instanceof TapstateException coded && (coded.code() == RowValueError.INTEGER_NOT_EXACT
+                    || coded.code() == RowValueError.DECIMAL_NOT_EXACT)) throw coded;
             throw new TapstateException(ConnectorError.PROJECTION_FAILED,
                     Map.of(CONNECTOR, connector.connectorId(), DETAIL, detail(e)), e);
         }

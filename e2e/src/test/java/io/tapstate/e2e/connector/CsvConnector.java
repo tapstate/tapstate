@@ -449,7 +449,7 @@ public class CsvConnector implements TapConnector {
                 nested.put("7", "text-key");
                 row.put("dict", nested);
             }
-            events.add(insert(table, row));
+            events.add(insert(context, table, row));
         }
         return events;
     }
@@ -501,7 +501,7 @@ public class CsvConnector implements TapConnector {
                 for (Map<String, Object> row : rows(file(context, table))) {
                     long id = idOf(row);
                     if (id > delivered.getOrDefault(table, 0L)) {
-                        fresh.add(insert(table, row));
+                        fresh.add(insert(context, table, row));
                         delivered.put(table, id);
                     }
                 }
@@ -567,7 +567,22 @@ public class CsvConnector implements TapConnector {
         }
     }
 
-    private static TapEvent insert(String table, Map<String, Object> row) {
+    private static TapEvent insert(TapConnectionContext context, String table, Map<String, Object> row) {
+        // A CSV seed cannot itself express an arbitrary-precision number from a driver.
+        if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject("integer_field") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> new java.math.BigInteger(value.toString()));
+        } else if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject("decimal_field") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> new java.math.BigDecimal(value.toString()));
+        } else if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject("local_time_field") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> java.time.LocalDateTime.parse(value.toString()));
+        } else if (context.getConnectionConfig() != null
+                && context.getConnectionConfig().getObject(table + "_double") instanceof String field) {
+            row.computeIfPresent(field, (key, value) -> new io.tapdata.entity.schema.value.TapNumberValue(
+                    Double.valueOf(value.toString())));
+        }
         return TapInsertRecordEvent.create().table(table).referenceTime(System.currentTimeMillis()).after(row);
     }
 

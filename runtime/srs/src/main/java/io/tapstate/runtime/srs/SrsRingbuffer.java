@@ -1,9 +1,12 @@
 package io.tapstate.runtime.srs;
 
+import com.hazelcast.core.HazelcastException;
 import com.hazelcast.ringbuffer.OverflowPolicy;
 import com.hazelcast.ringbuffer.Ringbuffer;
 import com.hazelcast.splitbrainprotection.SplitBrainProtectionException;
 
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.RowValueError;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletionException;
@@ -155,8 +158,14 @@ public final class SrsRingbuffer {
      * which nothing on that path recognised, so the run ended instead of waiting.
      */
     private RuntimeException translate(RuntimeException raised) {
-        return raised instanceof SplitBrainProtectionException refused
-                ? new RingWriteRefusedException(ringbuffer.getName(), refused)
-                : raised;
+        if (raised instanceof SplitBrainProtectionException refused) {
+            return new RingWriteRefusedException(ringbuffer.getName(), refused);
+        }
+        // The ring operation wraps a store refusal. Keep its safe row diagnostic at the capture boundary.
+        if (raised instanceof HazelcastException && raised.getCause() instanceof TapstateException row
+                && row.code() == RowValueError.LOCAL_DATE_OUT_OF_RANGE) {
+            return row;
+        }
+        return raised;
     }
 }

@@ -145,6 +145,61 @@ For MySQL targets, choose a `timezone` listed by the connector. The current
 catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
 returns `TS0010016` on `config.timezone` before the Join can start.
 
+## Restart after the Join cache format changes
+
+A private Join cache from an earlier format cannot resume. This applies to
+ordinary and partitioned Joins and to replica Joins with or without a selected
+key. The new format compares equivalent numbers in selected keys, including
+nested JSON values, independently of the original values delivered to the target.
+An older cache can assign two owners to the same key.
+
+If you see `TS0480070`, keep the old state until you have checked the target.
+For signed targets, use the original version to settle outstanding writes before
+upgrading. Verify that every writer has stopped and obtain the retirement
+receipt described below. A pending transaction blocks retirement.
+
+The same error can identify a retained SRS event whose key may have lost
+numeric precision before capture. Clearing private state cannot restore those
+digits. In that case use a fresh snapshot and capture changes with the upgraded
+version. Replaying the same ambiguous event will fail again. Do not delete a
+shared log to resolve a private Join failure.
+
+Use **STOP** and explicitly **CLEAR** the affected pipeline state, then run a
+full load against a prepared target. Clearing leaves existing target data in
+place. Check for stale rows before reloading. Keep the shared source log and
+replicas unless the separate precision check below requires a replica rebuild.
+A compatible cache can resume normally after a restart.
+
+### Check numeric keys in a shared dimension
+
+Upgrade all capture workers, replica workers and readers before creating or
+rebuilding replicas. Drain older writers first. A new replica generation records
+the number conversion version in its control record. Older binaries reject the
+extra field, including after a replay invalidates the proof. Do not roll back
+to a binary that cannot read this field or remove it to bypass the check.
+
+An older connector value can leave two adjacent integers indistinguishable in a
+physical dimension. A restart, a Job handoff or an index rebuild cannot recover
+the lost digits. A Join checks the configured replica row key, every alternative
+association and the dimension columns used to compute a selected result key.
+A rounded row key can overwrite another row even when their text labels differ.
+An older generation remains usable when all these keys exclude numbers, for
+example when they contain only text or dates. Numeric keys and keys whose
+type cannot rule out numbers require a verified generation.
+
+If you see `TS0480074`, take these steps.
+
+1. Stop all pipelines linked to that shared table, including paused pipelines.
+   Settle outstanding writes with the original version before upgrading.
+2. Manually rebuild the affected shared replica and wait for **READY**.
+   Keep the source log. Rebuilding the replica takes a fresh snapshot. If an
+   older capture later supplies a number with ambiguous precision, applying it
+   invalidates the proof again. Verify the capture version before rebuilding.
+3. For each affected Join, use **STOP**, retire any signed allocation as
+   described below, then **CLEAR** and restart with a full load. Check the
+   target first because clearing private state leaves existing rows in place.
+   The precision check never clears or rebuilds shared data automatically.
+
 ## Prepare and upgrade a current-result target
 
 1. Stop the old writers, revoke their access, close their sessions and check that
@@ -158,7 +213,8 @@ returns `TS0010016` on `config.timezone` before the Join can start.
    check on each one.
 3. For incompatible old state (`TS0480070`), explicitly clear private state once
    while stopped. For an existing signed allocation first obtain the retirement
-   receipt below. Clearing state leaves target rows intact. Keep shared replicas.
+   receipt below. Clearing state leaves target rows intact. Handle any shared replica precision
+   failure separately and check for ambiguous retained events as described above.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one
