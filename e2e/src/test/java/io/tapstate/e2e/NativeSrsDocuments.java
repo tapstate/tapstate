@@ -8,6 +8,7 @@ import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.SrsConsumerId;
+import io.tapstate.spi.store.WorkloadClaimType;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Set;
@@ -45,6 +46,15 @@ final class NativeSrsDocuments implements AutoCloseable {
         if (chain(member.get("_id", Document.class).getString("chain")) == null)
             throw new AssertionError("the consumer's original chain is unavailable");
         return member;
+    }
+
+    long pipelineExecutionGeneration(String pipeline) {
+        var claim = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(new Document("_id.clusterId", scope.clusterId())
+                        .append("_id.resourceType", WorkloadClaimType.PIPELINE_ACTUATION.name())
+                        .append("_id.resourceId", pipeline))
+                .projection(new Document("executionGeneration", 1)).first();
+        return claim == null ? 0L : claim.getLong("executionGeneration");
     }
 
     Document directChannel(String pipeline, String source) {

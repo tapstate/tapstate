@@ -232,14 +232,16 @@ class RealDummyPipelineIT {
                 String source = "left_source";
                 control.apply(inputWorkspace(id, "cdc_only", source, inputFields(1, false)));
                 assertThat(documents.pipelineMembership(id, source)).as("membership before the first fixed input start").isNull();
+                long priorExecution = documents.pipelineExecutionGeneration(id);
                 int writeStart = rows(witness, "WRITE").size();
                 control.lifecycle(id, LifecycleVerb.START);
                 Path release = ObservedDummyConnector.fixedInputRelease(witness);
                 Await.until("the first three generated Dummy inserts to be acknowledged", ObservedDummyConnector.FIXED_INPUT_TIMEOUT,
-                        () -> releaseFixedInputs(control, documents, id, source, release)
+                        () -> releaseFixedInputs(documents, id, source, priorExecution, release)
                                 && confirmedInputCohort(witness, writeStart),
                         () -> "fixed input released=" + Files.exists(release) + "; fixed stream invocations="
-                                + rows(witness, "FIXED_INPUT_TAIL").size() + "; " + control.logs(id));
+                                + rows(witness, "FIXED_INPUT_TAIL").size() + "; durable execution="
+                                + documents.pipelineExecutionGeneration(id) + "; " + control.logs(id));
                 assertThat(control.errorCount(id)).contains(0L);
                 control.stop(id, false);
                 awaitState(control, id, PipelineState.STOPPED);
@@ -264,16 +266,16 @@ class RealDummyPipelineIT {
     }
 
     private static boolean releaseFixedInputs(
-            ControlPlane control, NativeSrsDocuments documents, String pipeline, String source, Path release) {
+            NativeSrsDocuments documents, String pipeline, String source, long priorExecution, Path release) {
         if (Files.exists(release)) return true;
         var member = documents.pipelineMembership(pipeline, source);
         if (member == null) return false;
         var key = member.get("_id", Document.class);
         var cursor = documents.consumerOffset(key.getString("chain"), key.getString("consumer"));
         if (cursor == null) return false;
-        var execution = control.executionGenerationOf(pipeline);
-        if (execution.isEmpty()) return false;
-        var arrival = fixedInputArrival(member, cursor, execution.orElseThrow());
+        long execution = documents.pipelineExecutionGeneration(pipeline);
+        if (execution <= priorExecution) return false;
+        var arrival = fixedInputArrival(member, cursor, execution);
         if (arrival.isEmpty()) return false;
         try {
             Files.createFile(release);
