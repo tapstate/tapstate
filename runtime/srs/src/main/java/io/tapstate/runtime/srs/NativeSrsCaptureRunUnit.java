@@ -32,7 +32,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             Thread.ofPlatform().daemon().name("tapstate-srs-flush-", 0).factory());
     private final Set<Tail> tails = ConcurrentHashMap.newKeySet();
     private final Set<CaptureRun> snapshots = ConcurrentHashMap.newKeySet();
-    private final Set<CaptureRun> preparedSnapshots = ConcurrentHashMap.newKeySet();
+    private final Map<CaptureRun, PreparedSnapshot> preparedSnapshots = new ConcurrentHashMap<>();
     private final Set<CaptureRun> closingSnapshots = ConcurrentHashMap.newKeySet();
     private final Map<Runnable,CompletableFuture<Void>> closingOpenings = new ConcurrentHashMap<>();
     private final Map<Runnable,Runnable> pendingCloses = new ConcurrentHashMap<>();
@@ -362,14 +362,15 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 @Override public void accept(io.tapstate.core.event.Envelope row) { fixed.run(); handoff.accept(row); }
                 @Override public void loaded(String table) { fixed.run(); handoff.loaded(table); }
             };
-            BackgroundLoad background;
+            PreparedSnapshot opening;
             synchronized (this) {
                 fixed.run();
                 load = SnapshotPhase.openPrepared(Objects.requireNonNull(ports.apply(preparation), "prepared snapshot port"),
                         config, preparation, session -> retainSession(session, requireActive));
-                background = new BackgroundLoad(load, guarded, Optional::empty, health, "tapstate-native-load-" + run.sourceId());
+                var background = new BackgroundLoad(load, guarded, Optional::empty, health, "tapstate-native-load-" + run.sourceId());
                 provisional = new CaptureRun(Optional.of(new MiningChainId(run.miningChainId())), false, Optional.empty(), health, background);
-                preparedSnapshots.add(provisional);
+                opening = new PreparedSnapshot(provisional, background);
+                preparedSnapshots.put(provisional, opening);
                 register(provisional, requireActive);
             }
             // Jet opens the replacement tail on another thread that needs this monitor.
@@ -380,7 +381,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             }
             synchronized (this) {
                 fixed.run();
-                startPrepared(provisional, background);
+                opening.start();
                 return provisional;
             }
         } catch (RuntimeException | Error failure) {
@@ -578,24 +579,30 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private static void closePortOpening(CapturePort port,String captureId) {
         if(port instanceof AutoCloseable opening)closeOpening(opening,captureId);
     }
-    // Only a prepared, unreturned run needs to serialize start and cancellation. Its reader
-    // has not started, so closing it cannot wait for a worker that needs this monitor.
-    private void startPrepared(CaptureRun run, BackgroundLoad background) {
-        synchronized (run) {
-            if (!preparedSnapshots.contains(run)) throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
-            background.start();
-            preparedSnapshots.remove(run);
-        }
-    }
+    // Each opening has a private monitor. The tail worker never needs it, and independent
+    // captures remain free to stop while one connector is closing.
+    private final class PreparedSnapshot {
+        private final CaptureRun run;
+        private final BackgroundLoad background;
 
-    private boolean stopPrepared(CaptureRun run) {
-        synchronized (run) {
-            if (!preparedSnapshots.contains(run)) return false;
+        private PreparedSnapshot(CaptureRun run, BackgroundLoad background) {
+            this.run = run;
+            this.background = background;
+        }
+
+        private synchronized void start() {
+            if (preparedSnapshots.get(run) != this) throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            background.start();
+            preparedSnapshots.remove(run, this);
+        }
+
+        private synchronized boolean stopBeforeStart() {
+            if (preparedSnapshots.get(run) != this) return false;
             try { run.close(); }
             finally {
                 // A deferred connector close remains owned by pendingCloses, never by a cancelled run.
                 unregister(run);
-                preparedSnapshots.remove(run);
+                preparedSnapshots.remove(run, this);
             }
             return true;
         }
@@ -608,7 +615,8 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
 
     public void stopSnapshot(CaptureRun original) {
         Objects.requireNonNull(original, "original");
-        if (preparedSnapshots.contains(original) && stopPrepared(original)) return;
+        var opening = preparedSnapshots.get(original);
+        if (opening != null && opening.stopBeforeStart()) return;
         if (!snapshots.contains(original)) return;
         if (!closingSnapshots.add(original)) throw stillEnding(original.chainId().map(MiningChainId::value).orElse("snapshot"));
         try {

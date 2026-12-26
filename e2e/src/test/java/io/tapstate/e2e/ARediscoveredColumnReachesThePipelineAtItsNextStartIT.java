@@ -92,7 +92,7 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
             writeOrders("id,amount,note\n1,12,hello\n");
             discover(control);
 
-            runOnce(control);
+            runOnce(control, "1,12,hello");
             assertThat(targetHeader())
                     .as("the next run builds its target from what the source holds now")
                     .containsExactly("id", "amount", "note");
@@ -106,7 +106,7 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                 ServerHandle server = InProcessServer.startPrepared(storage)) {
             ControlPlane control = startAndClearTwoColumnPipeline(storage, server);
 
-            runOnce(control);
+            runOnce(control, "1,12");
             assertThat(targetHeader()).containsExactly("id", "amount");
         }
     }
@@ -129,22 +129,27 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                 .doesNotContainKey("observedState");
 
         // Establish the two-column target before clearing the first run's state.
-        runOnce(control);
+        runOnce(control, "1,12");
         assertThat(targetHeader()).containsExactly("id", "amount");
         return control;
     }
 
     /** Runs the pipeline once over a target that was not there, so the file read after it is this run's. */
-    private void runOnce(ControlPlane control) {
+    private void runOnce(ControlPlane control, String expectedRow) {
         removeTargetFile();
         control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
-        Await.until("the run writes the target",
-                () -> Files.exists(targetFile()),
-                () -> "the target file is still absent");
+        Await.until("the run writes the expected target row",
+                () -> targetRows().equals(List.of(expectedRow)),
+                () -> Files.exists(targetFile()) ? "target rows " + targetRows() : "the target file is still absent");
         control.stop(PIPELINE_ID, true);
         Await.until("the pipeline has stopped",
                 () -> control.state(PIPELINE_ID).filter(PipelineState.STOPPED::equals).isPresent(),
                 () -> String.valueOf(control.state(PIPELINE_ID)));
+        assertThat(targetRows()).containsExactly(expectedRow);
+    }
+
+    private List<String> targetRows() {
+        return Files.exists(targetFile()) ? targetLines().stream().skip(1).toList() : List.of();
     }
 
     private void discover(ControlPlane control) {
@@ -154,9 +159,13 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
 
     /** The columns the target file declares, which is the model the sink was created to. */
     private List<String> targetHeader() {
+        List<String> lines = targetLines();
+        return lines.isEmpty() ? List.of() : List.of(lines.get(0).split(",", -1));
+    }
+
+    private List<String> targetLines() {
         try {
-            List<String> lines = Files.readAllLines(targetFile());
-            return lines.isEmpty() ? List.of() : List.of(lines.get(0).split(",", -1));
+            return Files.readAllLines(targetFile());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
