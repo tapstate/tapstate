@@ -89,6 +89,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     /** Other committed representations of the same logical result, in stable order. */
     public interface CountedPeers extends Peers {
         Peer variant(String after);
+        java.util.OptionalLong confirmedCount(long min, long max);
     }
 
     public record Peer(String identity, Map<String, Object> image, long count) {}
@@ -176,8 +177,14 @@ public final class PdkJoinWriter implements AutoCloseable {
     private TapstateException report(Throwable failure) {
         stopped = true;
         var reported = failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
-        if (failureObserver != null && reported.code() instanceof ConnectorError)
-            failureObserver.accept(connector.failureFact(reported));
+        if (failureObserver != null && reported.code() instanceof ConnectorError) {
+            // A connector exception can quote a complete record in its message or cause chain.
+            var visible = reported.code() == ConnectorError.WRITE_FAILED
+                    ? reported.withoutCause(Map.of("connector", connector.connectorId(), "detail", "Join target operation failed"))
+                    : reported;
+            var fact = connector.failureFact(visible);
+            failureObserver.accept(new FailureFact(reported, fact.diagnostic(), fact.publicFailure()));
+        }
         return reported;
     }
 
@@ -187,8 +194,9 @@ public final class PdkJoinWriter implements AutoCloseable {
         if (!keys.isEmpty() || !(peers instanceof CountedPeers counted)) return 0;
         long count = 0;
         int index = 0;
-        // The intent freezes this ordered scan. One bit per representation is sufficient
-        // to replay only covered images, without holding their payloads in memory.
+        long candidates = 0;
+        var possible = new java.util.BitSet(0);
+        // The intent freezes this ordered scan. Only retain positions, never sibling payloads.
         for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
             int position = index++;
             if (write) {
@@ -196,17 +204,32 @@ public final class PdkJoinWriter implements AutoCloseable {
                 continue;
             }
             var nativeRow = targetRow(variant.image());
-            if (!fields.stream().allMatch(field -> sameValue(encoded.get(field), nativeRow.get(field), Comparison.COUNTED)))
+            if (!fields.stream().allMatch(field -> sameValue(encoded.get(field), nativeRow.get(field), Comparison.RESULT_KEY)))
                 continue;
             if (!fields.stream().allMatch(field -> sameKeyPredicate(encoded.get(field), nativeRow.get(field)))) {
                 // An ordered document predicate can leave an equivalent sibling untouched.
                 current.ambiguous = true;
-                if (current.sample == null || !covers(nativeRow, current)) continue;
+                if (current.sample != null && sameReadback(nativeRow, current)) {
+                    possible.set(position);
+                    candidates = Math.addExact(candidates, variant.count());
+                }
+                continue;
             }
             current.covered.set(position);
             count = Math.addExact(count, variant.count());
         }
-        return count;
+        if (candidates == 0) return count;
+        // A strict predicate can find a disjoint group of exactly the same size and
+        // width-normalized contents. Confirm how many rows the current image accounts
+        // for before accepting any overlap. A partial subset has no proven identities.
+        long max = current.exact - count;
+        if (max < 0) throw refused("target key equivalence conflict");
+        long min = max - candidates;
+        long own = counted.confirmedCount(min, max).orElseThrow(() -> refused("target key equivalence conflict"));
+        if (own == max) return count;
+        if (own != min) throw refused("target key equivalence conflict");
+        current.covered.or(possible);
+        return Math.addExact(count, candidates);
     }
 
     // A narrower document predicate may not find reordered variants. A broader
@@ -215,7 +238,10 @@ public final class PdkJoinWriter implements AutoCloseable {
         // Exact scalar equality does not attest how a target compares fields inside a document.
         if (left instanceof Map<?, ?> || left instanceof List<?> || left instanceof Object[])
             return sameDelivery(left, right);
-        if (left instanceof Float || right instanceof Float) return sameDelivery(left, right);
+        if (left instanceof Float || right instanceof Float
+                || left instanceof java.time.ZonedDateTime || right instanceof java.time.ZonedDateTime
+                || left instanceof java.time.OffsetDateTime || right instanceof java.time.OffsetDateTime)
+            return sameDelivery(left, right);
         return sameValue(left, right, Comparison.PREDICATE);
     }
 
@@ -224,7 +250,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         return sameValue(left, right, Comparison.DELIVERY);
     }
 
-    private enum Comparison { DELIVERY, PREDICATE, READBACK, COUNTED, CONFIRMED }
+    private enum Comparison { DELIVERY, PREDICATE, READBACK, RESULT_KEY, CONFIRMED }
 
     private static boolean sameValue(Object left, Object right, Comparison comparison) {
         if (left == right) return true;
@@ -258,8 +284,15 @@ public final class PdkJoinWriter implements AutoCloseable {
         if (comparison == Comparison.DELIVERY) return Objects.deepEquals(left, right);
         if (left instanceof Float original && right instanceof Double stored)
             return Double.compare(original.doubleValue(), stored) == 0;
-        if (comparison == Comparison.CONFIRMED) return Objects.deepEquals(left, right);
-        if (comparison == Comparison.COUNTED) {
+        if (comparison == Comparison.CONFIRMED) {
+            if (left instanceof Byte || left instanceof Short || left instanceof Integer) {
+                if (right instanceof Long || right instanceof Integer && !(left instanceof Integer)
+                        || right instanceof Short && left instanceof Byte)
+                    return ((Number) left).longValue() == ((Number) right).longValue();
+            }
+            return Objects.deepEquals(left, right);
+        }
+        if (comparison == Comparison.RESULT_KEY) {
             if (left instanceof Float number) left = number.doubleValue();
             if (right instanceof Float number) right = number.doubleValue();
         }
@@ -277,7 +310,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         final java.util.BitSet covered = new java.util.BitSet(0);
     }
 
-    private boolean covers(Map<String, Object> variant, Group current) throws Throwable {
+    private boolean sameReadback(Map<String, Object> variant, Group current) throws Throwable {
         var comparison = new Group();
         query(variant, raw -> {
             if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
@@ -319,7 +352,6 @@ public final class PdkJoinWriter implements AutoCloseable {
             Peers peers, boolean verify, Group group) throws Throwable {
         var predicate = keys.isEmpty() ? fields : keys;
         boolean counted = keys.isEmpty() && peers instanceof CountedPeers;
-        var comparison = counted ? Comparison.COUNTED : Comparison.READBACK;
         query(encoded, raw -> {
             if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
             var stored = new LinkedHashMap<String, Object>();
@@ -328,10 +360,11 @@ public final class PdkJoinWriter implements AutoCloseable {
                 var value = raw.get(field);
                 var expected = projection.get(field);
                 if (expected instanceof ConvertedValue || expected instanceof Map<?, ?> || expected instanceof List<?>
-                        || expected instanceof Object[] || counted && expected instanceof Number
+                        || expected instanceof Object[] || (counted || keys.contains(field)) && expected instanceof Number
                         || keys.isEmpty() && (value instanceof Map<?, ?> || value instanceof List<?> || value instanceof Object[])) {
                     // Decoding without the source schema can collapse a native identifier and
                     // its text. Compare the actual driver values before retaining a preimage.
+                    var comparison = counted || keys.contains(field) ? Comparison.RESULT_KEY : Comparison.READBACK;
                     boolean matches = !keys.isEmpty() || counted
                             ? sameValue(encoded.get(field), value, comparison) : same(encoded.get(field), value);
                     if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {

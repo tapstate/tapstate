@@ -57,6 +57,25 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void aWidenedContainingArrayKeepsItsConfirmedIntegerWidth(@TempDir Path dir) throws Exception {
+        var scalar = Map.<String, Object>of("id", 25L, "value", "x");
+        for (var id : List.<Number>of((byte) 25, (short) 25, 25)) {
+            var peer = Map.<String, Object>of("id", id, "value", List.of("x"));
+            var retained = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(peer),
+                    new TapCodecsRegistry(), Map.of()).after();
+            try (var target = new JoinTransactionTarget(dir, List.of(scalar, peer, peer));
+                    var writer = target.writer(List.of())) {
+                target.readback = row -> Map.of("id", ((Number) row.get("id")).longValue(), "value", row.get("value"));
+                writer.reconcile(scalar, 0, new RetainedJoinPeers(retained), () -> {});
+                assertThat(target.rows).containsExactly(peer, peer);
+                target.calls.clear();
+                writer.reconcile(scalar, 0, new RetainedJoinPeers(retained), () -> {});
+                assertThat(target.calls).containsExactly("lookup", "lookup");
+            }
+        }
+    }
+
+    @Test
     void aContainingArrayKeepsTheOtherColumnsOfItsOwnContribution(@TempDir Path dir) throws Exception {
         var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
         for (var pair : List.<List<?>>of(List.of(25, 25L), List.of(25L, 25), List.of(stamp, stamp.toOffsetDateTime()),
@@ -94,15 +113,16 @@ class PdkSinkPortTest {
                     codecs, Map.of()).after();
             try (var target = new JoinTransactionTarget(dir, List.of(first, first))) {
                 try (var writer = target.writer(List.of())) {
-                    writer.reconcile(two, 2, variants(one, 2), () -> {});
+                    writer.reconcile(two, 2, variants(one, 2, 0), () -> {});
                     assertThat(target.rows).containsExactlyInAnyOrder(first, first, second, second);
                 }
                 target.calls.clear();
                 try (var writer = target.writer(List.of())) {
-                    writer.reconcile(two, 2, variants(one, 2), () -> {});
-                    if (pair.getFirst() instanceof Map<?, ?>) assertThat(target.calls).containsExactly("lookup", "lookup");
+                    writer.reconcile(two, 2, variants(one, 2, 2), () -> {});
+                    if (pair.getFirst() instanceof Map<?, ?> || pair.getFirst() instanceof java.time.ZonedDateTime)
+                        assertThat(target.calls).containsExactly("lookup", "lookup");
                     else assertThat(target.calls).containsExactly("lookup");
-                    writer.reconcile(one, 0, variants(two, 2), () -> {});
+                    writer.reconcile(one, 0, variants(two, 2, 2), () -> {});
                     assertThat(target.rows).containsExactly(second, second);
                 }
                 try (var writer = target.writer(List.of())) {
@@ -113,8 +133,9 @@ class PdkSinkPortTest {
         }
     }
 
-    private static RetainedJoinPeers variants(Map<String, Object> row, long count) {
+    private static RetainedJoinPeers variants(Map<String, Object> row, long count, long own) {
         var peers = new RetainedJoinPeers();
+        peers.own = own;
         peers.variant = new PdkJoinWriter.Peer("sibling", row, count);
         return peers;
     }
@@ -129,7 +150,7 @@ class PdkSinkPortTest {
                 var writer = target.writer(List.of())) {
             target.readback = image -> Map.of("id", ((Number) image.get("id")).longValue(),
                     "value", ((Number) image.get("value")).longValue());
-            writer.reconcile(wide, 0, variants(row, 2), () -> {});
+            writer.reconcile(wide, 0, variants(row, 2, 2), () -> {});
             assertThat(target.rows).containsExactly(narrow, narrow);
         }
     }
@@ -155,6 +176,24 @@ class PdkSinkPortTest {
                         assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
                                 Map.entry("table", "orders"), Map.entry("detail", "unconfirmed Join result"));
                     });
+        }
+    }
+
+    @Test
+    void selectedDoubleRecognizesOnlyTheExactExpansionOfAStoredFloat(@TempDir Path dir) throws Exception {
+        var first = Map.<String, Object>of("id", 0.1f, "value", "same");
+        try (var target = new JoinTransactionTarget(dir, List.of(first));
+                var writer = target.writer(List.of("id"))) {
+            writer.reconcile(Map.of("id", (double) 0.1f, "value", "same"), 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThatThrownBy(() -> writer.reconcile(Map.of("id", 0.1d, "value", "same"), 1,
+                    new RetainedJoinPeers(), () -> {})).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "orders"),
+                                Map.entry("detail", "target key equivalence conflict"));
+                    });
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+            assertThat(target.rows).containsExactly(first);
         }
     }
 
@@ -205,11 +244,31 @@ class PdkSinkPortTest {
                 var qty = (Number) ((List<?>) document.get("qty")).getFirst();
                 return Map.of("id", image.get("id"), "value", Map.of("qty", List.of(qty.longValue())));
             };
-            writer.reconcile(wide, 2, variants(row, 2), () -> {});
+            writer.reconcile(wide, 2, variants(row, 2, 2), () -> {});
             // The second predicate must return the same visible group before replacing both widths.
             assertThat(target.calls).containsExactly("lookup", "lookup");
-            writer.reconcile(wide, 0, variants(row, 2), () -> {});
+            writer.reconcile(wide, 0, variants(row, 2, 2), () -> {});
             assertThat(target.rows).containsExactly(narrow, narrow);
+        }
+    }
+
+    @Test
+    void partialCoverageOfAnIndistinguishableGroupCannotAuthorizeDeletion(@TempDir Path dir) throws Exception {
+        var wide = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25L)));
+        var narrow = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25)));
+        var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(narrow),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(wide, narrow));
+                var writer = target.writer(List.of())) {
+            target.readback = ignored -> wide;
+            assertThatThrownBy(() -> writer.reconcile(wide, 0, variants(row, 2, 1), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"), Map.entry("table", "orders"),
+                                Map.entry("detail", "target key equivalence conflict"));
+                    });
+            assertThat(target.calls).containsExactly("lookup", "lookup");
+            assertThat(target.rows).containsExactly(wide, narrow);
         }
     }
 
@@ -374,6 +433,8 @@ class PdkSinkPortTest {
         private long count;
         private int validations;
         private PdkJoinWriter.Peer variant;
+        private long own;
+        @Override public java.util.OptionalLong confirmedCount(long min, long max) { return java.util.OptionalLong.of(own); }
         @Override public PdkJoinWriter.Peer variant(String after) { return after == null ? variant : null; }
         private final Map<String, Object> confirmed;
         RetainedJoinPeers() { this.confirmed = null; }

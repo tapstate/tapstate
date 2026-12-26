@@ -23,7 +23,7 @@ import static io.tapstate.adapters.mongostore.SystemCollections.*;
  * may be in flight. A confirmed fragment hands recovery to its contribution before reusing space.
  */
 public final class MongoJoinResultStore {
-    private static final String KEYED_CONTRACT = "keyed-v2/";
+    private static final String KEYED_CONTRACT = "keyed-v3/";
     private static final String COUNTED_CONTRACT = "counted-v3/";
     private static final int PAGE_BYTES = 1024 * 1024;
     private static final int WINDOW_ITEMS = 16_384;
@@ -648,6 +648,21 @@ public final class MongoJoinResultStore {
         }
     }
 
+    /** Only needed when two different predicates return indistinguishable target rows. */
+    public long confirmedCount(String operation) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = intent(session, state(session), operation);
+            if (head.getBoolean("keyed")) throw refused();
+            long desired = head.getLong("desired");
+            if (head.getBoolean("target")) return desired;
+            var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
+            var prior = results.find(session, new Document("_id", id)).first();
+            long others = desired - head.getLong("count");
+            return prior == null ? others : Math.addExact(others, checkedContribution(prior).getLong("count"));
+        });
+    }
+
     /** A pending effect freezes the other representations of this logical group.
      * Read one at a time using the existing ordered value index, including after takeover. */
     public Optional<Peer> nextVariant(String operation, String after) {
@@ -1064,6 +1079,13 @@ public final class MongoJoinResultStore {
     private Document intent(ClientSession session, Document state, String operation) {
         if (!operation.equals(state.get("pending"))) throw refused();
         var row = checked(replay.find(session, new Document("_id", operation).append("run", run)).first());
+        if (!(row.get("target") instanceof Boolean) || !(row.get("settled") instanceof Boolean)
+                || !(row.get("fact") instanceof String) || !(row.get("value") instanceof String)
+                || !(row.get("batch") instanceof Long) || !(row.get("fragment") instanceof Long)
+                || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed)
+                || !(row.get("count") instanceof Long count) || count < 0
+                || !(row.get("desired") instanceof Long desired) || desired < count
+                || keyed && (desired > 1 || !desired.equals(count))) throw access.unreadable("join-results");
         if (row.getBoolean("settled") || !row.getString("fact").equals(state.get("fact"))
                 || row.getLong("batch") != state.getLong("prefix") + 1
                 || row.getLong("fragment") != state.getLong("fragment") + 1) throw refused();

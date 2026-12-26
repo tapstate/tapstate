@@ -99,7 +99,8 @@ public final class SyntheticSinkJars {
 
     /** Read and write actual target images through the transactional Join callback. */
     public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
-            List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, boolean widenFloat, List<String> fields,
+            List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, boolean widenFloat,
+            boolean widenDocuments, List<String> fields,
             List<Map<String, Object>> withdrawals) {
         var spec = """
                 {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
@@ -116,20 +117,30 @@ public final class SyntheticSinkJars {
                 .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
                 .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
                     calls.add("lookup");
-                    if (lookupFails) throw new IllegalStateException("query refused for private-password");
+                    if (lookupFails) throw new IllegalStateException("query refused for private-password at private-target-record");
                     var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                    result.setResults(widenFloat ? rows.stream().map(row -> row.get("code") instanceof Float number
-                            ? Map.<String, Object>of("code", number.doubleValue()) : row).toList()
-                            : ordered ? rows.stream()
-                            .filter(row -> sameDocument(row.get("code"), filter.getMatch().get("code"))).toList()
-                            : nativeKey ? rows.stream()
-                            .filter(row -> row.get("code").equals(filter.getMatch().get("code"))).toList() : List.copyOf(rows));
+                    var key = filter.getMatch().get("code");
+                    var selected = rows.stream().filter(row -> ordered ? sameDocument(row.get("code"), key)
+                            : widenFloat && !keys.isEmpty() ? sameNumber(row.get("code"), key)
+                            : !nativeKey || row.get("code").equals(key));
+                    if (widenDocuments) selected = selected.map(row -> {
+                        var widened = new java.util.LinkedHashMap<String, Object>();
+                        ((Map<?, ?>) row.get("code")).forEach((name, value) ->
+                                widened.put(name.toString(), ((Number) value).longValue()));
+                        return Map.of("code", widened);
+                    });
+                    if (widenFloat) selected = selected.map(row -> row.get("code") instanceof Float number
+                            ? Map.of("code", number.doubleValue()) : row);
+                    result.setResults(selected.toList());
                     consumer.accept(result);
                 }).supportWriteRecord((ctx, events, table, consumer) -> {
                     for (var event : events) {
                         if (event instanceof io.tapdata.entity.event.dml.TapDeleteRecordEvent delete) {
                             withdrawals.add(new java.util.LinkedHashMap<>(delete.getBefore()));
                             if (ordered) rows.removeIf(row -> sameDocument(row.get("code"), delete.getBefore().get("code")));
+                            else if (widenFloat && !keys.isEmpty())
+                                rows.removeIf(row -> sameNumber(row.get("code"), delete.getBefore().get("code")));
+                            else if (nativeKey) rows.removeIf(row -> row.get("code").equals(delete.getBefore().get("code")));
                             else rows.clear();
                         } else if (event instanceof io.tapdata.entity.event.dml.TapInsertRecordEvent insert)
                             rows.add(new java.util.LinkedHashMap<>(insert.getAfter()));
@@ -139,6 +150,10 @@ public final class SyntheticSinkJars {
                 });
         return new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("physical"),
                 fields, keys, connector::close);
+    }
+
+    private static boolean sameNumber(Object left, Object right) {
+        return Double.compare(((Number) left).doubleValue(), ((Number) right).doubleValue()) == 0;
     }
 
     private static boolean sameDocument(Object left, Object right) {

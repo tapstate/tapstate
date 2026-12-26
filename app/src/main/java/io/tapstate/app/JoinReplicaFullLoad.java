@@ -52,9 +52,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.store = store;
         this.keys = List.copyOf(keys);
         this.selectedFactInputs = keys.isEmpty() ? List.of() : matches.selectedFactInputs(keys);
-        if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(JoinStateEncoding.decodeRow(bytes), bytes));
+        if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(resultRow(bytes), bytes));
         else store.checkKeyedReplacements((prior, next) ->
-                writer.requireSameKey(JoinStateEncoding.decodeRow(prior), JoinStateEncoding.decodeRow(next)));
+                writer.requireSameKey(resultRow(prior), resultRow(next)));
         this.writer = writer;
         this.cleanup = cleanup;
     }
@@ -69,7 +69,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     boolean resume(String instance, Map<String, Object> image) {
         requireSelectedFact(image);
         for (var target : targets) {
-            target.store.pending().ifPresent(target::apply);
+            target.store.pending().ifPresent(effect -> target.apply(effect, true));
             target.store.restartFact(instance);
         }
         return replace(instance, image);
@@ -198,7 +198,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private static byte[] identityImage(Map<String, Object> row, byte[] payload) {
         Map<String, Object> identity = null;
         for (var field : row.entrySet()) {
-            var value = logicalValue(field.getValue(), true);
+            var value = logicalValue(field.getValue());
             if (value != field.getValue()) {
                 if (identity == null) identity = new LinkedHashMap<>(row);
                 identity.put(field.getKey(), value);
@@ -207,25 +207,20 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return identity == null ? payload : countedImage(identity);
     }
 
-    // A counted Float can return as its exact Double expansion. Group only that
-    // expansion with it. Selected keys still compare the original decimal spelling.
-    private static Object logicalValue(Object value, boolean counted) {
+    // Counted and selected result keys share the exact Double expansion visible on readback.
+    private static Object logicalValue(Object value) {
         var raw = value;
-        while (raw instanceof ConvertedValue carrier) {
-            raw = !counted && carrier.value() instanceof Double number
-                    && (SourceNumbers.marked(carrier) || "TapFloatValue".equals(carrier.valueKind()))
-                    ? number.floatValue() : carrier.value();
-        }
-        if (counted && raw instanceof Float number) raw = number.doubleValue();
+        while (raw instanceof ConvertedValue carrier) raw = carrier.value();
+        if (raw instanceof Float number) raw = number.doubleValue();
         if (raw instanceof java.time.Instant) return raw;
         if (raw instanceof Map<?, ?> map) {
             // Target readback compares JSON objects by field name, independently of insertion order.
             var result = new java.util.TreeMap<String, Object>();
-            map.forEach((key, child) -> result.put((String) key, logicalValue(child, counted)));
+            map.forEach((key, child) -> result.put((String) key, logicalValue(child)));
             return result;
         }
-        if (raw instanceof Object[] array) return java.util.Arrays.stream(array).map(child -> logicalValue(child, counted)).toArray();
-        if (raw instanceof List<?> list) return list.stream().map(child -> logicalValue(child, counted)).toList();
+        if (raw instanceof Object[] array) return java.util.Arrays.stream(array).map(JoinReplicaFullLoad::logicalValue).toArray();
+        if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::logicalValue).toList();
         // The target compares all finite numbers by value, including bare BSON
         // dimension leaves and their carried counterparts in a fact.
         if (raw instanceof Number number) {
@@ -247,29 +242,39 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         for (var key : keys) {
             if (row.get(key) == null)
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
-            selected.put(key, logicalValue(row.get(key), false));
+            selected.put(key, logicalValue(row.get(key)));
         }
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }
 
     private void drainCandidates() {
-        for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
+        for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()), false);
     }
 
     private void retractStale() {
-        for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
+        for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()), false);
     }
 
-    private void apply(Effect effect) {
+    private Map<String, Object> resultRow(byte[] bytes) {
+        try {
+            return JoinStateEncoding.decodeRow(bytes);
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", pipeline, "field", "join-results"), failure);
+        }
+    }
+
+    private void apply(Effect effect, boolean replaying) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
-        var row = JoinStateEncoding.decodeRow(effect.row());
+        var row = resultRow(effect.row());
         Map<String, Object> previous = null;
         if (effect.keyed()) {
-            previous = store.keyedBeforeImage(effect.operation()).map(JoinStateEncoding::decodeRow).orElse(null);
+            previous = store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null);
             JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
             JoinStateEncoding.requireCompatibleKeys(pipeline, keys, previous);
         } else store.clearPeers(effect.operation());
-        writer.reconcile(row, effect.desired(), peers(effect.operation()), () -> {
+        writer.reconcile(row, effect.desired(), peers(effect, replaying), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
         }, previous);
@@ -294,7 +299,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         });
     }
 
-    private PdkJoinWriter.Peers peers(String operation) {
+    private PdkJoinWriter.Peers peers(Effect effect, boolean replaying) {
+        var operation = effect.operation();
         return new PdkJoinWriter.CountedPeers() {
             @Override public void record(Map<String, Object> peer, boolean verify) {
                 var image = canonical(matches.peerImage(peer));
@@ -302,10 +308,21 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 store.peer(operation, countedKey(image, bytes), bytes, verify);
             }
 
+            @Override public java.util.OptionalLong confirmedCount(long min, long max) {
+                long prior = store.confirmedCount(operation);
+                // An interrupted transaction can commit without a receipt. If the observed
+                // range admits both counts, the predicates may address disjoint rows.
+                if (replaying && prior != effect.desired() && min <= effect.desired() && effect.desired() <= max) {
+                    if (min <= prior && prior <= max) return java.util.OptionalLong.empty();
+                    return java.util.OptionalLong.of(effect.desired());
+                }
+                return java.util.OptionalLong.of(prior);
+            }
+
             @Override public PdkJoinWriter.Peer variant(String after) {
                 return store.nextVariant(operation, after).map(peer -> {
                     var bytes = peer.before();
-                    var image = JoinStateEncoding.decodeRow(bytes);
+                    var image = resultRow(bytes);
                     if (!peer.identity().equals(countedKey(image, bytes))) throw refused();
                     return new PdkJoinWriter.Peer(peer.identity(), image, peer.count());
                 }).orElse(null);
@@ -331,7 +348,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             private boolean recordIfMatching(MongoJoinResultStore.Peer candidate,
                     java.util.function.Predicate<Map<String, Object>> matches, boolean verify) {
                 var bytes = candidate.before();
-                var image = JoinStateEncoding.decodeRow(bytes);
+                var image = resultRow(bytes);
                 if (!matches.test(image)) return false;
                 if (!candidate.identity().equals(countedKey(image, bytes))) throw refused();
                 if (!store.tryConfirmedPeer(operation, candidate, verify)) return false;
@@ -343,7 +360,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
             @Override public PdkJoinWriter.Peer next(String after) {
                 return store.nextPeer(operation, after).map(peer -> new PdkJoinWriter.Peer(peer.identity(),
-                        JoinStateEncoding.decodeRow(peer.before()), peer.count())).orElse(null);
+                        resultRow(peer.before()), peer.count())).orElse(null);
             }
         };
     }
