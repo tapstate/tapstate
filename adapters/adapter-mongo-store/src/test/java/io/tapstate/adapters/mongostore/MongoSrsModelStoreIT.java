@@ -1840,4 +1840,83 @@ class MongoSrsModelStoreIT {
         WorkloadClaimFence fence() { return WorkloadClaimFence.from(claim); }
     }
     @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void firstCacheUseCannotChangeCommittedPublication(boolean shutdown,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) {
+        withBusiness(f -> {
+            var output = root.resolve("child.log");
+            var parent = shutdown ? root : java.nio.file.Files.createFile(root.resolve("not-a-directory"));
+            var child = new ProcessBuilder(System.getProperty("java.home") + "/bin/java", "-Xmx160m",
+                    "-cp", System.getProperty("java.class.path"), FirstPublication.class.getName(),
+                    f.database().getName(), parent.toString(), Boolean.toString(shutdown))
+                    .redirectErrorStream(true).redirectOutput(output.toFile()).start();
+            try {
+                try (var input = new java.io.PrintWriter(child.getOutputStream())) {
+                    input.println(MONGO.getReplicaSetUrl());
+                }
+                assertThat(child.waitFor(25, TimeUnit.SECONDS)).isTrue();
+                var expected = model(0, table("id", null));
+                assertThat(models(f.database()).find().first()).isEqualTo(MongoSrsModelStore.document(expected));
+                var control = SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).find().first();
+                assertThat(control.getLong("publishedVersion")).isZero();
+                assertThat(control.getString("publishedHash")).isEqualTo(MongoSrsModelStore.document(expected).getString("contentHash"));
+                assertThat(f.models().require(expected.key())).isEqualTo(expected);
+                assertThat(java.nio.file.Files.readString(output)).contains("publication and read succeeded");
+                assertThat(child.exitValue()).isZero();
+            } finally {
+                if (child.isAlive()) child.destroyForcibly().waitFor();
+            }
+        });
+    }
+
+    public static class FirstPublication {
+        public static void main(String[] args) throws Exception {
+            var uri = new java.io.BufferedReader(new java.io.InputStreamReader(System.in)).readLine();
+            var client = MongoClients.create(uri);
+            var database = client.getDatabase(args[0]);
+            var chain = SystemCollections.SRS_CHAINS.on(database).find().first();
+            var fence = WorkloadClaimDocuments.readCapture(chain.get("captureFence", Document.class));
+            var store = new MongoSrsModelStore(client, database, SCOPE);
+            var expected = model(0, table("id", null));
+            System.setProperty("java.io.tmpdir", args[1]);
+            Runnable publish = () -> {
+                try (client) {
+                    assertThat(store.publish(expected, fence)).isEqualTo(expected);
+                    assertThat(store.require(expected.key())).isEqualTo(expected);
+                    System.out.println("publication and read succeeded");
+                }
+            };
+            if (Boolean.parseBoolean(args[2])) Runtime.getRuntime().addShutdownHook(new Thread(publish));
+            else publish.run();
+        }
+    }
+
+    @Test void wideModelReplayRequiresTheOriginalBodyAcrossDdl() {
+        withBusiness(f -> {
+            var log = modelLog(f);
+            var fields = new ArrayList<SourceField>();
+            fields.add(new SourceField("id", "NUMBER(18)"));
+            for (int i = 0; i < 420; i++) fields.add(new SourceField("attribute_" + i, "VARCHAR2(128)"));
+            var first = model(0, new SourceTable("orders", fields, List.of("id"), List.of()));
+            fields.add(new SourceField("added", "NUMBER(10)"));
+            var second = model(1, new SourceTable("orders", fields, List.of("id"), List.of()));
+            assertThat(MongoSrsModelStore.document(first).toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+                    .isGreaterThan(64 * 1024);
+            f.models().publish(first, f.fence());
+            log.store(RING, 0, event(0, 7, f.fence()));
+            f.models().publish(second, f.fence());
+            log.store(RING, 1, event(1, 7, f.fence()));
+            assertThat(log.readBatch(RING, 0, 2).records().keySet()).containsExactly(0L, 1L);
+            assertThat(f.models().requireEvent(key(0), RING, 0, f.fence())).isEqualTo(first);
+            assertThat(f.models().requireEvent(key(1), RING, 1, f.fence())).isEqualTo(second);
+            assertThatThrownBy(() -> f.models().requireEvent(key(0), RING, 1, f.fence()))
+                    .satisfies(MongoSrsModelStoreIT::eventUnavailable);
+            assertThat(models(f.database()).deleteOne(new Document("_id", MongoSrsModelStore.key(key(0))))
+                    .getDeletedCount()).isOne();
+            assertThatThrownBy(() -> f.models().requireEvent(key(0), RING, 0, f.fence()))
+                    .satisfies(MongoSrsModelStoreIT::eventUnavailable);
+        });
+    }
 }

@@ -27,12 +27,27 @@ final class SrsModelCache implements AutoCloseable {
     private PersistentCacheManager files;
     private Cache<String, byte[]> disk;
     private Path directory;
+    private volatile boolean closed;
 
     private static final class Node {
-        static final SrsModelCache INSTANCE = new SrsModelCache(Path.of(System.getProperty("java.io.tmpdir")), 256, 128);
-        static {
-            Runtime.getRuntime().addShutdownHook(new Thread(INSTANCE::close, "srs-model-cache-close"));
+        static final SrsModelCache INSTANCE = start();
+
+        private static SrsModelCache start() {
+            try {
+                // Register before allocating resources. A hook racing initialization waits for this class.
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> INSTANCE.close(), "srs-model-cache-close"));
+                return new SrsModelCache(Path.of(System.getProperty("java.io.tmpdir")), 256, 128);
+            } catch (RuntimeException unavailable) {
+                // The first publication may already have committed when shutdown starts.
+                return new SrsModelCache();
+            }
         }
+    }
+
+    private SrsModelCache() {
+        manager = null;
+        heap = null;
+        closed = true;
     }
 
     static SrsModelCache node() {
@@ -40,9 +55,11 @@ final class SrsModelCache implements AutoCloseable {
     }
 
     SrsModelCache(Path parent, int entries, int diskMiB) {
-        manager = CacheManagerBuilder.newCacheManagerBuilder().build(true);
-        heap = manager.createCache("models", CacheConfigurationBuilder.newCacheConfigurationBuilder(
-                String.class, SrsModel.class, ResourcePoolsBuilder.heap(entries)));
+        manager = CacheManagerBuilder.newCacheManagerBuilder()
+                .withCache("models", CacheConfigurationBuilder.newCacheConfigurationBuilder(
+                        String.class, SrsModel.class, ResourcePoolsBuilder.heap(entries)))
+                .build(true);
+        heap = manager.getCache("models", String.class, SrsModel.class);
         try {
             directory = Files.createTempDirectory(parent, "tapstate-srs-models-");
             files = CacheManagerBuilder.newCacheManagerBuilder()
@@ -61,7 +78,7 @@ final class SrsModelCache implements AutoCloseable {
     }
 
     SrsModel get(CacheBusinessScope scope, String token) {
-        if (token == null) return null;
+        if (closed || token == null) return null;
         try {
             var hit = heap.get(token);
             if (hit != null || disk == null) return hit;
@@ -80,6 +97,7 @@ final class SrsModelCache implements AutoCloseable {
     }
 
     void invalidate(String token) {
+        if (closed) return;
         try {
             heap.remove(token);
             if (disk != null) disk.remove(token);
@@ -102,6 +120,7 @@ final class SrsModelCache implements AutoCloseable {
     }
 
     String committed(CacheBusinessScope scope, SrsModel model) {
+        if (closed) return null;
         try {
             var row = MongoSrsModelStore.document(model);
             var token = token(scope, row.getString("contentHash"));
@@ -117,7 +136,9 @@ final class SrsModelCache implements AutoCloseable {
         }
     }
 
-    @Override public void close() {
+    @Override public synchronized void close() {
+        if (closed) return;
+        closed = true;
         try {
             manager.close();
         } finally {

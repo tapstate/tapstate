@@ -63,4 +63,17 @@ class SrsModelCacheTest {
             assertThat(cache.committed(SCOPE, wide)).isNull();
         }
     }
+
+    @Test void stoppingTheCacheTwiceLeavesOnlyMisses(@TempDir Path root) {
+        var body = model("a", 1, 0);
+        var cache = new SrsModelCache(root, 1, 16);
+        var token = cache.committed(SCOPE, body);
+        try (cache) {
+            assertThat(cache.get(SCOPE, token)).isEqualTo(body);
+        }
+        cache.close();
+        assertThat(cache.get(SCOPE, token)).isNull();
+        assertThat(cache.committed(SCOPE, body)).isNull();
+        assertThat(root).isEmptyDirectory();
+    }
 }
