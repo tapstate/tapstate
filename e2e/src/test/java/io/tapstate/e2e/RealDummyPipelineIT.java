@@ -388,8 +388,7 @@ class RealDummyPipelineIT {
                 rate.sourcePerSecond(), rate.inputPerSecond(), rate.perSecond(rate.to().driven() - rate.from().driven()),
                 rate.outputPerSecond(), rate.unconfirmedGrowth(), to.delivery().averageMillisSince(from.delivery()),
                 stopMillis);
-        System.out.printf(Locale.ROOT, "%s stages: transform (ms/row) %s, sink processor (ms/call) %s%n", id,
-                to.transform().stageAverageSince(from.transform()), to.target().stageAverageSince(from.target()));
+        System.out.printf(Locale.ROOT, "%s stages: %s%n", id, to.stageSummarySince(from));
         return rate;
     }
 
@@ -443,22 +442,24 @@ class RealDummyPipelineIT {
             return new Timing(((Number) point.get("count")).longValue(), ((Number) point.get("sum")).doubleValue());
         }
 
-        String stageAverageSince(Timing earlier) {
-            // Confirmations can advance while this stage adds no samples.
-            if (count == earlier.count) {
-                return "unavailable";
-            }
-            return String.format(Locale.ROOT, "%.3f", averageMillisSince(earlier));
-        }
-
         double averageMillisSince(Timing earlier) {
             assertThat(count).isGreaterThan(earlier.count);
             return 1_000 * (seconds - earlier.seconds) / (count - earlier.count);
         }
     }
 
-    private record RateReading(Instant at, long input, long driven, long output,
-            Timing delivery, Timing transform, Timing target) {}
+    record RateReading(Instant at, long input, long driven, long output,
+            Timing delivery, Timing transform, Timing target) {
+        String stageSummarySince(RateReading earlier) {
+            // This one-to-one pipeline can confirm rows transformed before the window.
+            boolean draining = input == earlier.input && output > earlier.output && output <= earlier.input;
+            String transformAverage = draining && transform.count() == earlier.transform.count()
+                    ? "unavailable"
+                    : String.format(Locale.ROOT, "%.3f", transform.averageMillisSince(earlier.transform));
+            return String.format(Locale.ROOT, "transform (ms/row) %s, sink processor (ms/call) %.3f",
+                    transformAverage, target.averageMillisSince(earlier.target));
+        }
+    }
 
     private record CdcRate(RateReading from, RateReading to, long sourceFrom, long sourceTo) {
         double sourcePerSecond() { return perSecond(sourceTo - sourceFrom); }
