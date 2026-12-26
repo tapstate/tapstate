@@ -5,7 +5,10 @@ from hashlib import sha256
 from http.client import IncompleteRead
 from pathlib import Path
 import json
+import platform
 import re
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from urllib.error import HTTPError, URLError
@@ -136,9 +139,112 @@ def copy_release(source, target, relative, key):
         print(f'{relative.name}>{key}=', file=marker)
 
 
+# The Oracle reactor resolves this compiler through a plugin that reports only "missing"
+# after failed transfers. Keep the pinned tool in this job's Maven repository.
+ORACLE_PROTOC_VERSION = '3.19.1'
+ORACLE_PROTOC = f'com.google.protobuf:protoc:exe:linux-x86_64:{ORACLE_PROTOC_VERSION}'
+ORACLE_PROTOC_PATH = Path('com/google/protobuf/protoc') / ORACLE_PROTOC_VERSION
+ORACLE_PROTOC_EXECUTABLE = f'protoc-{ORACLE_PROTOC_VERSION}-linux-x86_64.exe'
+ORACLE_PROTOC_FILES = {
+    f'protoc-{ORACLE_PROTOC_VERSION}.pom': '71a3da76c0c3b7bedb71c1e65f18f47193cc73ef1f27fc26b0a70715794019b7',
+    ORACLE_PROTOC_EXECUTABLE: '0b1099f537d44ee862b0c3708f32f1d66cfd76e2e2c1437f0c57a98476c20605',
+}
+
+
+class ProtocPreparationError(ValueError):
+    pass
+
+
+def transfer_oracle_protoc(url, destination, origin, fallback_context=''):
+    timeout_message = f'{ORACLE_PROTOC}: {origin} transfer timed out{fallback_context}'
+    try:
+        result = subprocess.run(
+            ['curl', '--disable', '--silent', '--proto', '=https',
+             '--connect-timeout', '5', '--max-time', '10', '--retry', '1',
+             '--retry-delay', '1', '--retry-max-time', '12',
+             '--output', str(destination), '--write-out', '%{http_code}', url],
+            capture_output=True, text=True, timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        raise ProtocPreparationError(timeout_message) from None
+    if result.returncode == 28:  # curl's operation timeout
+        raise ProtocPreparationError(timeout_message)
+    status = result.stdout if re.fullmatch(r'[0-9]{3}', result.stdout) else 'unavailable'
+    return result.returncode, status
+
+
+def download_oracle_protoc(relative, destination):
+    origin = 'Central mirror'
+    exit_code, status = transfer_oracle_protoc(URL + relative.as_posix(), destination, origin)
+    # Only a completed 404 for the pinned Linux executable can use the upstream origin.
+    fallback_context = ''
+    if exit_code == 0 and status == '404' and relative == ORACLE_PROTOC_PATH / ORACLE_PROTOC_EXECUTABLE:
+        origin = 'Maven Central fallback'
+        fallback_context = ' after Central mirror HTTP 404'
+        upstream = 'https://repo.maven.apache.org/maven2/' + relative.as_posix()
+        exit_code, status = transfer_oracle_protoc(upstream, destination, origin, fallback_context)
+    if exit_code or status != '200':
+        raise ProtocPreparationError(f'{ORACLE_PROTOC}: {origin} transfer failed for {relative.name} '
+                                     f'(HTTP {status}, curl exit {exit_code}){fallback_context}')
+    return fallback_context
+
+
+def prepare_oracle_protoc(pom, repository):
+    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
+        return
+    if not pom.is_file():
+        return
+    ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+    project = ET.parse(pom).getroot()
+    declaration = project.find(
+        "./m:build/m:plugins/m:plugin[m:artifactId='protobuf-maven-plugin']"
+        "/m:configuration/m:protocArtifact", ns,
+    )
+    if (project.findtext('m:properties/m:protoc.version', namespaces=ns) != ORACLE_PROTOC_VERSION
+            or declaration is None
+            or (declaration.text or '').strip()
+            != 'com.google.protobuf:protoc:${protoc.version}:exe:${os.detected.classifier}'):
+        print('Oracle selects a different protoc coordinate; using normal Maven resolution.')
+        return
+
+    relative = ORACLE_PROTOC_PATH
+    target = repository / relative
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / '_remote.repositories'
+    origins = marker.read_text().splitlines() if marker.exists() else []
+    verified_inputs = []
+    with tempfile.TemporaryDirectory(dir=target) as temporary:
+        staging = Path(temporary)
+        for name, expected in ORACLE_PROTOC_FILES.items():
+            file = target / name
+            source = file
+            input_source = 'local reuse'
+            fallback_context = ''
+            if not file.exists():
+                source = staging / name
+                fallback_context = download_oracle_protoc(relative / name, source)
+                input_source = 'Maven Central fallback' if fallback_context else 'Central mirror'
+            if fingerprint(source) != expected:
+                origin = f' from Maven Central fallback{fallback_context}' if fallback_context else ''
+                raise ProtocPreparationError(f'{ORACLE_PROTOC}: SHA-256 mismatch for {name}{origin}')
+            verified_inputs.append(f'{name} ({input_source})')
+        for name in ORACLE_PROTOC_FILES:
+            source = staging / name
+            if source.exists():
+                source.replace(target / name)
+            # Maven resolves the staged files under the configured repository ID.
+            entry = f'{name}>central='
+            if entry not in origins:
+                origins.append(entry)
+        staged_marker = staging / marker.name
+        staged_marker.write_text('\n'.join(origins) + '\n')
+        staged_marker.replace(marker)
+    print(f'Prepared {ORACLE_PROTOC} with SHA-256 verified inputs: {", ".join(verified_inputs)}.')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['inventory', 'publish', 'seed', 'configure'])
+    parser.add_argument('mode', choices=['inventory', 'publish', 'seed', 'configure', 'prepare-oracle-protoc'])
     parser.add_argument('source', type=Path)
     parser.add_argument('target', type=Path)
     parser.add_argument('--previous', type=Path)
@@ -146,6 +252,14 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.mode == 'configure':
         configure(args.source, args.target)
+        raise SystemExit(0)
+    if args.mode == 'prepare-oracle-protoc':
+        try:
+            prepare_oracle_protoc(args.source, args.target)
+        except ProtocPreparationError as error:
+            raise SystemExit(str(error)) from None
+        except (OSError, ET.ParseError, ValueError) as error:
+            raise SystemExit(f'{ORACLE_PROTOC}: cannot read or stage compiler inputs ({type(error).__name__})') from None
         raise SystemExit(0)
     if args.mode == 'inventory':
         inventory(args.source, args.target)
