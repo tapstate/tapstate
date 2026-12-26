@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
 /** A lost lease can produce only an empty interruption. It never resumes a provider or a business action. */
 final class ConversationMaintenance implements InitializingBean, DisposableBean {
     private static final Set<String> DIAGNOSTIC_FIELDS = Set.of("_id", "data", "secret", "scope", "conversation", "turn", "attempt", "leaseUntil",
-                "version", "activity", "deleted", "workspace", "account", "epoch", "createKey");
+                "version", "activity", "deleted", "workspace", "account", "epoch", "createKey", "ownerProof", "active", "bytes");
     private final ObjectProvider<PipelineDraftService> drafts;
     private final ObjectMapper json;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
@@ -54,9 +54,9 @@ final class ConversationMaintenance implements InitializingBean, DisposableBean 
         String safeField = field instanceof String name && DIAGNOSTIC_FIELDS.contains(name) ? name : "unknown";
         Object id = error.args().get("id");
         // Identifiers may be caller supplied. Retain correlation without logging their values.
-        String record = id instanceof String name && !name.isBlank() && name.length() <= 128
+        String recordHash = id instanceof String name && !name.isBlank() && name.length() <= 128
                 ? CanonicalHash.ofText(name) : "unknown";
-        return code + " field=" + safeField + " record=" + record;
+        return code + " field=" + safeField + " record=" + recordHash;
     }
 
     @Override public void destroy() { timer.shutdownNow(); }

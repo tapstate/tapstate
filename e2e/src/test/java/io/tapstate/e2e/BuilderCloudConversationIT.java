@@ -330,6 +330,67 @@ class BuilderCloudConversationIT {
         } finally { release.countDown(); }
     }
 
+    @Test
+    void logoutBeforeSynchronousDeliveryOrDeletePreservesPrivateHistory() throws Exception {
+        try (var storage = PreparedNativeStore.createCloud(); var runtime = new AtlasRuntime(storage);
+                var server = runtime.launch(Tiers.IN_PROCESS, java.util.List.of(BuilderCommandMeasurements.SOURCE));
+                var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
+                        new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null,
+                                java.time.Duration.ofSeconds(5)), storage.clusterId());
+                var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
+                        java.time.Duration.ofSeconds(5), "synchronous-revocation-models");
+                var http = java.net.http.HttpClient.newHttpClient()) {
+            var initial = runtime.control(server, true);
+            seedDraft(configuration.artifacts(), cache.schemas(
+                    configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {}), initial);
+            var device = cloudDevice(runtime, server);
+            var softly = new org.assertj.core.api.SoftAssertions();
+            for (String operation : java.util.List.of("detail", "delete")) {
+                var author = cloudDevice(runtime, server);
+                String title = "PrivateSyncRevocationSentinel";
+                var head = conversationPost(author, "/api/pipelines/blank_auto/ai/conversations", Map.of(
+                        "createKey", System.currentTimeMillis() + ":" + UUID.randomUUID(), "title", title), 201);
+                String path = "/api/pipelines/blank_auto/ai/conversations/" + head.get("id");
+                var entered = new java.util.concurrent.CountDownLatch(1);
+                var release = new java.util.concurrent.CountDownLatch(1);
+                var checks = new java.util.concurrent.atomic.AtomicInteger();
+                try (var observation = runtime.observeManagedAuthorization(server, thread -> {
+                    boolean selected = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                            frame.getClassName().equals("io.tapstate.control.core.ConversationHistory")
+                                    && frame.getMethodName().equals(operation)));
+                    if (selected && checks.incrementAndGet() == 2) {
+                        entered.countDown();
+                        try { if (!release.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("request not released"); }
+                        catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw new AssertionError(ex); }
+                    }
+                }, (thread, snapshot) -> {})) {
+                    var builder = java.net.http.HttpRequest.newBuilder(server.baseUrl().resolve(path))
+                            .timeout(java.time.Duration.ofSeconds(25)).header("Cookie", author.credential())
+                            .header("Origin", server.baseUrl().toString());
+                    if (operation.equals("delete")) builder.header("If-Match", "\"" + head.get("version") + "\"").DELETE();
+                    else builder.GET();
+                    var response = http.sendAsync(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+                    try {
+                        assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                                .as("%s reached its final authority check", operation).isTrue();
+                        author.sourceRequest("POST", "/auth/logout", null, null, 204);
+                        release.countDown();
+                        var received = response.get(15, java.util.concurrent.TimeUnit.SECONDS);
+                        var commands = runtime.builderMeasurements(server).commands(received);
+                        softly.assertThat(commands.getOrDefault("cloud_sessions.find", 0L))
+                                .as("bounded retained session reads for %s", operation).isLessThanOrEqualTo(3L);
+                        softly.assertThat(received.statusCode()).as("revoked %s refused", operation).isEqualTo(401);
+                        softly.assertThat(received.body()).as("revoked %s discloses no title", operation).doesNotContain(title);
+                        var preserved = device.sourceResponse("GET", path, null, null);
+                        softly.assertThat(preserved.statusCode()).as("%s preserves the conversation", operation).isEqualTo(200);
+                        softly.assertThat(preserved.body()).contains(title);
+                    } finally { release.countDown(); }
+                }
+            }
+            softly.assertAll();
+        }
+    }
+
     private static ControlPlane cloudDevice(AtlasRuntime runtime, ServerHandle server) {
         var device = new ControlPlane(server.baseUrl());
         device.exchangeCloudCode(runtime.issueExchangeCode(server));

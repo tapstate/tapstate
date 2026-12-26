@@ -15,7 +15,15 @@ import static io.tapstate.control.restapi.AssistantWizardJson.*;
 
 /** Only the authorized catalog can prove a Wizard join. Model-supplied field names are not evidence. */
 final class AssistantModelEvidence {
-    private record Name(String source, String table) {}
+    private static final String SOURCE_ID = "sourceId";
+    private static final String TABLE = "table";
+    private static final String ORIGIN_TURN_ID = "originTurnId";
+
+    private record Name(String source, String table) {
+        Map<String,String> reference() {
+            return Map.of(SOURCE_ID, source, TABLE, table);
+        }
+    }
     private record Table(List<?> primary, Map<String,String> types, Map<String,String> origins, Set<String> catalogFields) {
         Table(List<?> primary, Map<String,String> types) {
             this(primary, types, types.keySet().stream().collect(java.util.stream.Collectors.toMap(name -> name, name -> name)), Set.copyOf(types.keySet()));
@@ -35,38 +43,42 @@ final class AssistantModelEvidence {
             return origins.containsKey(field) && (!catalogFields.contains(field) || field.equals(origins.get(field)));
         }
         Table processed(List<PipelineDraft.Transform> steps) {
-            var knownTypes = new LinkedHashMap<>(types);
-            var knownOrigins = new LinkedHashMap<>(origins);
+            var current = this;
             for (var step : steps) {
                 if ("filter".equals(step.type())) continue;
                 if (!"map".equals(step.type())) return new Table(primary, Map.of(), Map.of(), catalogFields);
-                var beforeTypes = new LinkedHashMap<>(knownTypes);
-                var beforeOrigins = new LinkedHashMap<>(knownOrigins);
-                // Every rule reads the original row; a rename consumes its source even when another
-                // rule also writes that source name. Never update provenance in rule iteration order.
-                for (var rule : step.fields().entrySet()) {
-                    knownTypes.remove(rule.getKey());
-                    knownOrigins.remove(rule.getKey());
-                    if (rule.getValue() instanceof String value && value.startsWith("$")) {
-                        knownTypes.remove(value.substring(1));
-                        knownOrigins.remove(value.substring(1));
-                    }
-                }
-                for (var rule : step.fields().entrySet()) {
-                    if (rule.getValue() instanceof String value && value.startsWith("$")) {
-                        String source = value.substring(1);
-                        if (beforeTypes.containsKey(source) && beforeOrigins.containsKey(source)) {
-                            knownTypes.put(rule.getKey(), beforeTypes.get(source));
-                            knownOrigins.put(rule.getKey(), beforeOrigins.get(source));
-                        }
-                    }
-                }
-                if (step.softDelete() != null) {
-                    knownTypes.remove(step.softDelete());
-                    knownOrigins.remove(step.softDelete());
+                current = current.mapped(step);
+            }
+            return current;
+        }
+
+        private Table mapped(PipelineDraft.Transform step) {
+            var mappedTypes = new LinkedHashMap<>(types);
+            var mappedOrigins = new LinkedHashMap<>(origins);
+            // Every rule reads the original row; a rename consumes its source even when another
+            // rule also writes that source name. Never update provenance in rule iteration order.
+            for (var rule : step.fields().entrySet()) {
+                mappedTypes.remove(rule.getKey());
+                mappedOrigins.remove(rule.getKey());
+                if (rule.getValue() instanceof String value && value.startsWith("$")) {
+                    mappedTypes.remove(value.substring(1));
+                    mappedOrigins.remove(value.substring(1));
                 }
             }
-            return new Table(primary, knownTypes, knownOrigins, catalogFields);
+            for (var rule : step.fields().entrySet()) {
+                if (rule.getValue() instanceof String value && value.startsWith("$")) {
+                    String source = value.substring(1);
+                    if (types.containsKey(source) && origins.containsKey(source)) {
+                        mappedTypes.put(rule.getKey(), types.get(source));
+                        mappedOrigins.put(rule.getKey(), origins.get(source));
+                    }
+                }
+            }
+            if (step.softDelete() != null) {
+                mappedTypes.remove(step.softDelete());
+                mappedOrigins.remove(step.softDelete());
+            }
+            return new Table(primary, mappedTypes, mappedOrigins, catalogFields);
         }
     }
 
@@ -97,7 +109,7 @@ final class AssistantModelEvidence {
                     String type = text(info.get("type")).strip().toLowerCase(java.util.Locale.ROOT);
                     if (fields.put(text(info.get("name")), type) != null) return Map.of();
                 }
-                inventory.put(new Name(text(source.get("sourceId")), name), new Table(list(table.get("primaryKey")), fields));
+                inventory.put(new Name(text(source.get(SOURCE_ID)), name), new Table(list(table.get("primaryKey")), fields));
             }
         }
         return inventory;
@@ -134,20 +146,28 @@ final class AssistantModelEvidence {
         if (relation.orOn() != null && !relation.orOn().isEmpty() && !inherited) return false;
         if (!relation.key().isEmpty() && !child.key(relation.key())) return false;
         if (relation.arrayKey().stream().anyMatch(field -> !child.preserves(field))) return false;
-        if (relation.shape().holdsRows()) {
-            // An explicit array key overrides the primary key during assembly.
-            if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey()) && !inherited) return false;
-            // Older saved row collections can carry just the assembly key.
-            var key = relation.key().isEmpty() && inherited ? relation.arrayKey() : relation.key();
-            if (!child.key(key) || !parent.coversKey(relation.on().stream()
-                    .map(PipelineDraft.FieldPair::parentField).toList())) return false;
-        } else if (!child.coversKey(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
-            return false;
+        if (!validJoinKey(relation, parent, child, inherited)) return false;
+        return joinFields(relation).stream().allMatch(pair -> compatible(parent, child, pair));
+    }
+
+    private static boolean validJoinKey(PipelineDraft.Relation relation, Table parent, Table child,
+                                        boolean inherited) {
+        if (!relation.shape().holdsRows()) {
+            return child.coversKey(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList());
         }
-        var joinFields = new ArrayList<>(relation.on());
+        // An explicit array key overrides the primary key during assembly.
+        if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey()) && !inherited) return false;
+        // Older saved row collections can carry just the assembly key.
+        var key = relation.key().isEmpty() && inherited ? relation.arrayKey() : relation.key();
+        return child.key(key) && parent.coversKey(relation.on().stream()
+                .map(PipelineDraft.FieldPair::parentField).toList());
+    }
+
+    private static List<PipelineDraft.FieldPair> joinFields(PipelineDraft.Relation relation) {
+        var fields = new ArrayList<>(relation.on());
         if (relation.orOn() != null) relation.orOn().forEach(alternative -> alternative.forEach(
-                (childField, parentField) -> joinFields.add(new PipelineDraft.FieldPair(childField, parentField))));
-        return joinFields.stream().allMatch(pair -> compatible(parent, child, pair));
+                (childField, parentField) -> fields.add(new PipelineDraft.FieldPair(childField, parentField))));
+        return fields;
     }
 
     private static boolean compatible(Table parent, Table child, PipelineDraft.FieldPair pair) {
@@ -205,25 +225,30 @@ final class AssistantModelEvidence {
         }
         for (var step : wizard.transforms()) {
             if ("filter".equals(step.type())) continue;
-            if (!"map".equals(step.type())) return Map.of();
-            var beforeStep = new LinkedHashMap<>(fields);
-            for (var rule : step.fields().entrySet()) {
-                fields.remove(rule.getKey());
-                if (rule.getValue() instanceof String value && value.startsWith("$")) {
-                    fields.remove(value.substring(1));
-                }
-            }
-            if (step.softDelete() != null) fields.remove(step.softDelete());
-            for (var rule : step.fields().entrySet()) {
-                var path = rule.getKey();
-                if (path.contains(".")) return Map.of();
-                var current = beforeStep.get(path);
-                if (path.equals(step.softDelete()) || current == null || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
-                RowExpressions.directObjectProjection(value.substring(1), path)
-                        .filter(current::containsAll).ifPresent(names -> fields.put(path, names));
-            }
+            if (!"map".equals(step.type()) || !projectDirectFields(fields, step)) return Map.of();
         }
         return fields;
+    }
+
+    private static boolean projectDirectFields(Map<String,List<String>> fields, PipelineDraft.Transform step) {
+        var beforeStep = new LinkedHashMap<>(fields);
+        for (var rule : step.fields().entrySet()) {
+            fields.remove(rule.getKey());
+            if (rule.getValue() instanceof String value && value.startsWith("$")) {
+                fields.remove(value.substring(1));
+            }
+        }
+        if (step.softDelete() != null) fields.remove(step.softDelete());
+        for (var rule : step.fields().entrySet()) {
+            var path = rule.getKey();
+            if (path.contains(".")) return false;
+            var current = beforeStep.get(path);
+            if (path.equals(step.softDelete()) || current == null
+                    || !(rule.getValue() instanceof String value) || !value.startsWith("=")) continue;
+            RowExpressions.directObjectProjection(value.substring(1), path)
+                    .filter(current::containsAll).ifPresent(names -> fields.put(path, names));
+        }
+        return true;
     }
 
     /** Ask only for an ambiguous table that the compiled candidate actually needs. */
@@ -232,49 +257,60 @@ final class AssistantModelEvidence {
         var inputs = new ArrayList<Name>();
         inputs.add(new Name(wizard.root().sourceId(), wizard.root().table()));
         wizard.related().forEach(child -> inputs.add(new Name(child.sourceId(), child.table())));
+        var sources = tableSources(context);
+        for (var input : inputs) {
+            var matches = sources.get(input.table());
+            if (matches == null || matches.size() < 2 || !matches.contains(input.source())
+                    || selected(context, input.source(), input.table())) continue;
+            return ambiguityFeedback(input, inputs, sources, context);
+        }
+        return Map.of();
+    }
+
+    private static Map<String,Set<String>> tableSources(Map<String,Object> context) {
         var sources = new LinkedHashMap<String,Set<String>>();
         for (var source : list(context.get("sources"))) {
             var row = object(source);
             for (var table : list(row.get("tables"))) {
                 sources.computeIfAbsent(text(object(table).get("name")), ignored -> new java.util.TreeSet<>())
-                        .add(text(row.get("sourceId")));
+                        .add(text(row.get(SOURCE_ID)));
             }
         }
-        for (var input : inputs) {
-            var matches = sources.get(input.table());
-            if (matches == null || matches.size() < 2 || !matches.contains(input.source())
-                    || selected(context, input.source(), input.table())) continue;
-            var choices = matches.stream().map(source -> Map.of("sourceId", source, "table", input.table())).toList();
-            // Keep the next ambiguous table discoverable without treating any alternative as selected.
-            var companions = new ArrayList<Map<String,String>>();
-            var unresolved = new ArrayList<Map<String,String>>();
-            for (var other : inputs.stream().distinct().toList()) {
-                if (other.table().equals(input.table())) continue;
-                var alternatives = sources.getOrDefault(other.table(), Set.of());
-                if (!alternatives.contains(other.source())) continue;
-                if (alternatives.size() == 1 || selected(context, other.source(), other.table())) {
-                    companions.add(Map.of("sourceId", other.source(), "table", other.table()));
-                } else {
-                    for (String source : alternatives) unresolved.add(Map.of("sourceId", source, "table", other.table()));
-                }
+        return sources;
+    }
+
+    private static Map<String,Object> ambiguityFeedback(Name input, List<Name> inputs,
+                                                        Map<String,Set<String>> sources, Map<String,Object> context) {
+        var choices = sources.get(input.table()).stream()
+                .map(source -> new Name(source, input.table()).reference()).toList();
+        // Keep the next ambiguous table discoverable without treating any alternative as selected.
+        var companions = new ArrayList<Map<String,String>>();
+        var unresolved = new ArrayList<Map<String,String>>();
+        for (var other : inputs.stream().distinct().toList()) {
+            if (other.table().equals(input.table())) continue;
+            var alternatives = sources.getOrDefault(other.table(), Set.of());
+            if (!alternatives.contains(other.source())) continue;
+            if (alternatives.size() == 1 || selected(context, other.source(), other.table())) {
+                companions.add(other.reference());
+            } else {
+                for (String source : alternatives) unresolved.add(new Name(source, other.table()).reference());
             }
-            var feedback = new LinkedHashMap<String,Object>();
-            feedback.put("state", "needs-input");
-            feedback.put("reason", "ambiguous-table");
-            feedback.put("choices", choices);
-            feedback.put("companionTables", companions);
-            if (!unresolved.isEmpty()) feedback.put("unresolvedTables", unresolved);
-            var prior = object(context.get("necessaryClarification"));
-            if (prior.containsKey("originTurnId")) feedback.put("originTurnId", prior.get("originTurnId"));
-            return Map.copyOf(feedback);
         }
-        return Map.of();
+        var feedback = new LinkedHashMap<String,Object>();
+        feedback.put("state", "needs-input");
+        feedback.put("reason", "ambiguous-table");
+        feedback.put("choices", choices);
+        feedback.put("companionTables", companions);
+        if (!unresolved.isEmpty()) feedback.put("unresolvedTables", unresolved);
+        var prior = object(context.get("necessaryClarification"));
+        if (prior.containsKey(ORIGIN_TURN_ID)) feedback.put(ORIGIN_TURN_ID, prior.get(ORIGIN_TURN_ID));
+        return Map.copyOf(feedback);
     }
 
     private static boolean selected(Map<String,Object> context, String source, String table) {
         for (var raw : list(context.get("references"))) {
             var ref = object(raw);
-            if (source.equals(ref.get("sourceId")) && table.equals(ref.get("table"))) return true;
+            if (source.equals(ref.get(SOURCE_ID)) && table.equals(ref.get(TABLE))) return true;
         }
         var current = object(context.get("currentWizard"));
         return matches(object(current.get("root")), source, table)
@@ -282,7 +318,7 @@ final class AssistantModelEvidence {
     }
 
     private static boolean matches(Map<String,Object> input, String source, String table) {
-        return source.equals(input.get("source")) && table.equals(input.get("table"));
+        return source.equals(input.get("source")) && table.equals(input.get(TABLE));
     }
 
     private static boolean selectedRelation(List<?> relations, String source, String table) {

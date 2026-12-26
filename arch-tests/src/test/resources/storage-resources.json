@@ -6134,7 +6134,7 @@
     {
       "id": "mongo.config.ai_conversations",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
@@ -6150,7 +6150,7 @@
       ],
       "recovery": "builder-conversations-v1",
       "consistency": "builder-conversations-v1",
-      "growth": "One bounded header per create key. No embedded transcript. Deleted headers retain only limited replay metadata and accounting hashes until bounded child cleanup releases quota. Remove cleaned markers after the create replay window. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "growth": "One bounded header per create key. No embedded transcript. Bind accounting hashes and pipeline epoch to the scoped conversation with one bounded authenticated owner proof. Deleted headers retain only limited replay and verified accounting metadata until bounded child cleanup releases quota. Missing or damaged ownership evidence cannot release quota. Remove cleaned markers after the create replay window. Enforce workspace and caller limits. Clean retired content in bounded batches.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
         "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"

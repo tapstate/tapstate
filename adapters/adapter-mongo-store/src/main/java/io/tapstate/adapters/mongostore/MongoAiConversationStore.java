@@ -40,11 +40,19 @@ final class MongoAiConversationStore implements AiConversationStore {
     private static final String ID = "_id";
     private static final String FORMAT = "formatVersion";
     private static final String DELETED = "deleted";
+    private static final String CLEANED = "cleaned";
+    private static final String ACTIVE = "active";
+    private static final String BYTES = "bytes";
+    private static final String RETIRED = "retired";
+    private static final String RETIRED_PREFIX = "retired/";
     private static final String ACTIVITY = "activity";
     private static final String CLIENT_KEY = "clientKey";
     private static final String CREATE_KEY = "createKey";
     private static final String DATA = "data";
     private static final String SCOPE = "scope";
+    private static final String OWNER_PROOF = "ownerProof";
+    private static final String ACCOUNT = "account";
+    private static final String WORKSPACE = "workspace";
     private static final String TURN = "turn";
     private static final String ATTEMPT = "attempt";
     private static final String CONVERSATION = "conversation";
@@ -58,10 +66,21 @@ final class MongoAiConversationStore implements AiConversationStore {
     private final String cluster;
     private final MongoFirstAdminStore admin;
     private final MongoConfigurationDraftStore drafts;
-    private RecoveryCursor recovery;
+    private RecoveryCursor<ObjectId> recovery;
+    private RecoveryCursor<String> cleanupRecovery;
 
-    /** Failure recovery visits a fixed, finite ID range in bounded metadata pages. */
-    private record RecoveryCursor(ObjectId after, ObjectId through) {}
+    /** A failed sweep must revisit repaired entries even while new entries keep arriving. */
+    private record RecoveryCursor<T>(T after, T through) {
+        Document page() {
+            var range = new Document("$lte", through);
+            if (after != null) range.append("$gt", after);
+            return new Document(ID, range);
+        }
+
+        RecoveryCursor<T> advance(T visited) {
+            return visited == null || visited.equals(through) ? null : new RecoveryCursor<>(visited, through);
+        }
+    }
 
     MongoAiConversationStore(MongoClient client, MongoDatabase db, SourceConfigCipherProvider keys,
                              String cluster, MongoFirstAdminStore admin, MongoConfigurationDraftStore drafts) {
@@ -98,8 +117,8 @@ final class MongoAiConversationStore implements AiConversationStore {
         var row = table.findOneAndDelete(session, id(hash(cluster, pipeline)));
         if (row != null) {
             String epoch = row.getString(EPOCH);
-            table.insertOne(session, id("retired/" + epoch).append(FORMAT, 1).append(EPOCH, epoch)
-                    .append("retired", true));
+            table.insertOne(session, id(RETIRED_PREFIX + epoch).append(FORMAT, 1).append(EPOCH, epoch)
+                    .append(RETIRED, true));
         }
     }
 
@@ -160,7 +179,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     }
 
     private void markDeleted(ClientSession session, Document match, long now) {
-        var update = new Document("$set", new Document(DELETED, true).append("cleaned", false).append(ACTIVITY, now))
+        var update = new Document("$set", new Document(DELETED, true).append(CLEANED, false).append(ACTIVITY, now))
                 .append("$unset", new Document(DATA, "").append(VERSION, ""));
         if (AI_CONVERSATIONS.on(db).updateOne(session, match, update).getMatchedCount() != 1) throw invalid();
     }
@@ -179,29 +198,31 @@ final class MongoAiConversationStore implements AiConversationStore {
                     try { clean(now); }
                     catch (TapstateException cleanupError) { error.addSuppressed(cleanupError); }
                     recovery = recovery == null ? startRecovery() : scan.nextPage();
+                } else if (cleanupRecovery != null && recovery == null) {
+                    // An expired attempt on the damaged tombstone can also head the lease index.
+                    recovery = startRecovery();
                 }
                 throw error;
             }
         });
     }
 
-    private RecoveryCursor startRecovery() {
+    private RecoveryCursor<ObjectId> startRecovery() {
         var last = AI_ATTEMPTS.on(db).find().sort(new Document(ID, -1)).projection(new Document(ID, 1)).first();
-        return last == null ? null : new RecoveryCursor(null, last.getObjectId(ID));
+        return last == null ? null : new RecoveryCursor<>(null, last.getObjectId(ID));
     }
 
     /** A corrupt earliest lease must not starve later accounts. The normal path uses the
      * lease index. Recovery walks a fixed ID range, fetching payloads only for expired rows. */
     private final class ExpirationScan {
-        private final RecoveryCursor cursor;
+        private final RecoveryCursor<ObjectId> cursor;
         private ObjectId visited;
         private boolean expiring;
 
-        ExpirationScan(RecoveryCursor cursor) { this.cursor = cursor; }
+        ExpirationScan(RecoveryCursor<ObjectId> cursor) { this.cursor = cursor; }
 
-        RecoveryCursor nextPage() {
-            return cursor == null || visited == null || visited.equals(cursor.through())
-                    ? null : new RecoveryCursor(visited, cursor.through());
+        RecoveryCursor<ObjectId> nextPage() {
+            return cursor == null ? null : cursor.advance(visited);
         }
 
         boolean run(ClientSession session, long now, Function<Expired, Interruption> interrupt) {
@@ -231,9 +252,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                 var expired = new Document(LEASE, new Document("$gt", 0L).append("$lte", now));
                 return Optional.ofNullable(attempts.find(session, expired).sort(new Document(LEASE, 1)).first());
             }
-            var range = new Document("$lte", cursor.through());
-            if (cursor.after() != null) range.append("$gt", cursor.after());
-            var page = attempts.find(session, new Document(ID, range)).sort(new Document(ID, 1))
+            var page = attempts.find(session, cursor.page()).sort(new Document(ID, 1))
                     .projection(new Document(ID, 1).append(LEASE, 1)).limit(64);
             for (var row : page) {
                 visited = row.getObjectId(ID);
@@ -265,30 +284,85 @@ final class MongoAiConversationStore implements AiConversationStore {
     private boolean clean(ClientSession session, long now, SourceConfigCipher fencedKey) {
         var bindings = AI_PIPELINE_BINDINGS.on(db);
         var heads = AI_CONVERSATIONS.on(db);
-        Document retirement = bindings.find(session, new Document("retired", true)).first();
-        var deleted = heads.find(session, new Document(DELETED, true).append("cleaned", false))
+        Document retirement = bindings.find(session, new Document(RETIRED, true)).first();
+        var deleted = heads.find(session, new Document(DELETED, true).append(CLEANED, false))
                 .sort(new Document(ACTIVITY, 1)).first();
-        var aged = new Document(DELETED, true).append("cleaned", true)
+        var aged = new Document(DELETED, true).append(CLEANED, true)
                 .append(ACTIVITY, new Document("$lt", now - 90_000_000L));
         Document obsolete = heads.find(session, aged).first();
-        if (retirement == null && deleted == null && obsolete == null) return false;
+        if (retirement == null && deleted == null && obsolete == null) {
+            cleanupRecovery = null;
+            return false;
+        }
         var key = fencedKey == null ? maintenanceKey(session) : fencedKey;
+        if (obsolete != null) heads.deleteOne(session, id(obsolete.getString(ID)).append(CLEANED, true));
+        if (cleanupRecovery != null) {
+            recoverCleanup(session, key, now);
+            return true;
+        }
         if (retirement != null) {
             var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
                     .append(DELETED, false)).first();
             if (live == null) bindings.deleteOne(session, retirement);
-            else markDeleted(session, id(live.getString(ID)).append(DELETED, false), now);
+            else cleanHeader(session, key, live, now);
         }
-        if (obsolete != null) heads.deleteOne(session, id(obsolete.getString(ID)).append("cleaned", true));
-        if (deleted != null) maintenance(session, key, deleted).purge(deleted);
+        if (deleted != null) cleanHeader(session, key, deleted, now);
         return true;
     }
 
+    private void cleanHeader(ClientSession session, SourceConfigCipher key, Document row, long now) {
+        try {
+            var snapshot = maintenance(session, key, row);
+            if (deleted(row)) snapshot.purge(row);
+            else markDeleted(session, id(text(row, ID)).append(DELETED, false), now);
+        } catch (TapstateException error) {
+            if (error.code() == IoError.DOCUMENT_UNREADABLE) {
+                // Revisit earlier IDs once, then skip each corrupt header until the next sweep.
+                if (cleanupRecovery == null) {
+                    var last = AI_CONVERSATIONS.on(db).find(session).sort(new Document(ID, -1))
+                            .projection(new Document(ID, 1)).first();
+                    cleanupRecovery = new RecoveryCursor<>(null, text(last, ID));
+                } else {
+                    // Even at the upper bound, let the next empty page release unrelated leases.
+                    cleanupRecovery = new RecoveryCursor<>(text(row, ID), cleanupRecovery.through());
+                }
+            }
+            throw error;
+        }
+    }
+
+    /** Only after an unreadable header, walk bounded metadata pages in primary-key order.
+     * Check retired bindings in one batch so a corrupt epoch cannot hide other retirements. */
+    private void recoverCleanup(ClientSession session, SourceConfigCipher key, long now) {
+        var heads = AI_CONVERSATIONS.on(db);
+        var page = heads.find(session, cleanupRecovery.page())
+                .sort(new Document(ID, 1)).projection(new Document(EPOCH, 1).append(DELETED, 1).append(CLEANED, 1))
+                .limit(64).into(new ArrayList<>());
+        var bindings = page.stream().filter(row -> Boolean.FALSE.equals(row.get(DELETED)))
+                .map(row -> RETIRED_PREFIX + row.get(EPOCH)).distinct().toList();
+        var retired = AI_PIPELINE_BINDINGS.on(db).find(session, new Document(ID, new Document("$in", bindings))
+                .append(RETIRED, true)).map(row -> text(row, ID)).into(new java.util.HashSet<>());
+        for (var row : page) {
+            boolean pending = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.FALSE.equals(row.get(CLEANED));
+            boolean retiring = Boolean.FALSE.equals(row.get(DELETED)) && retired.contains(RETIRED_PREFIX + row.get(EPOCH));
+            if (pending || retiring) {
+                cleanHeader(session, key, heads.find(session, id(text(row, ID))).first(), now);
+                return;
+            }
+        }
+        cleanupRecovery = page.size() < 64 ? null : cleanupRecovery.advance(text(page.getLast(), ID));
+    }
+
     private static TapstateException unreadable(Document row, String field) {
+        return unreadable(row, field, null);
+    }
+
+    private static TapstateException unreadable(Document row, String field, Throwable cause) {
         Object value = row.get(ID);
-        String name = value instanceof String id && id.length() <= 128 ? id
-                : value instanceof ObjectId id ? id.toHexString() : "builder-conversation";
-        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", name, "field", field), null);
+        String name = "builder-conversation";
+        if (value instanceof String id && id.length() <= 128) name = id;
+        else if (value instanceof ObjectId id) name = id.toHexString();
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", name, "field", field), cause);
     }
 
     private static String text(Document row, String field) {
@@ -299,6 +373,11 @@ final class MongoAiConversationStore implements AiConversationStore {
     private static long number(Document row, String field) {
         if (!(row.get(field) instanceof Long value) || value < 0) throw unreadable(row, field);
         return value;
+    }
+
+    private static int activeCount(Document row) {
+        if (!(row.get(ACTIVE) instanceof Integer count) || count < 0) throw unreadable(row, ACTIVE);
+        return count;
     }
 
     private static boolean deleted(Document row) {
@@ -314,14 +393,36 @@ final class MongoAiConversationStore implements AiConversationStore {
             return new Owner(workspace, account, hash(account, actor.pipelineId(), epoch == null ? "" : epoch), epoch);
         }
 
-        static Owner persisted(Document row) {
-            return new Owner(text(row, "workspace"), text(row, "account"), text(row, SCOPE), text(row, EPOCH));
+        Document routing() {
+            return new Document(WORKSPACE, workspace).append(ACCOUNT, account).append(EPOCH, epoch);
+        }
+
+        void requireMatching(Document row) {
+            if (!workspace.equals(text(row, WORKSPACE))) throw unreadable(row, WORKSPACE);
+            if (!account.equals(text(row, ACCOUNT))) throw unreadable(row, ACCOUNT);
+            if (!epoch.equals(text(row, EPOCH))) throw unreadable(row, EPOCH);
+        }
+
+        // The title and history are removed at deletion. A bounded proof stays until quota is released.
+        static Owner verified(Document row, ProviderSecretCipher cipher) {
+            String scope = text(row, SCOPE);
+            String id = text(row, ID);
+            String proof = text(row, OWNER_PROOF);
+            Document routing;
+            try {
+                routing = Document.parse(cipher.decrypt("builder/" + scope, "owner/" + id, proof));
+            } catch (TapstateException | org.bson.json.JsonParseException failure) {
+                throw unreadable(row, OWNER_PROOF, failure);
+            }
+            var verified = new Owner(text(routing, WORKSPACE), text(routing, ACCOUNT), scope, text(routing, EPOCH));
+            verified.requireMatching(row);
+            return verified;
         }
     }
 
     private Snapshot maintenance(ClientSession session, SourceConfigCipher key, Document row) {
         // The enclosing maintenance transaction already checked writability and fenced the key.
-        return new Snapshot(session, null, key, Owner.persisted(row), true, () -> {});
+        return new Snapshot(session, null, key, Owner.verified(row, key.providerSecrets()), true, () -> {});
     }
 
     private final class Snapshot implements Write {
@@ -368,7 +469,11 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
 
         private void purge(Document deleted) {
-            String conversation = deleted.getString(ID);
+            String conversation = text(deleted, ID);
+            int active = activeCount(deleted);
+            long bytes = number(deleted, BYTES);
+            String createKey = text(deleted, CREATE_KEY);
+            long activity = number(deleted, ACTIVITY);
             for (var name : List.of(AI_PARTS, AI_ATTEMPTS, AI_TURNS, AI_ACTIONS)) {
                 var records = table(name);
                 var ids = records.find(session, child(conversation)).projection(new Document(ID, 1))
@@ -378,15 +483,13 @@ final class MongoAiConversationStore implements AiConversationStore {
                     return;
                 }
             }
-            int active = deleted.getInteger("active");
-            long bytes = deleted.getLong("bytes");
             adjust(owner.account(), -active, -bytes, 4, 256L << 20);
             adjust(owner.workspace(), -active, -bytes, 32, 2L << 30);
             var marker = filter().append(ID, conversation).append(FORMAT, 1)
-                    .append(CREATE_KEY, deleted.getString(CREATE_KEY)).append(ACTIVITY, deleted.getLong(ACTIVITY))
-                    .append(DELETED, true).append("cleaned", true);
+                    .append(CREATE_KEY, createKey).append(ACTIVITY, activity)
+                    .append(DELETED, true).append(CLEANED, true);
             if (table(AI_CONVERSATIONS).replaceOne(session, filter().append(ID, conversation)
-                    .append(DELETED, true).append("cleaned", false), marker).getMatchedCount() != 1) throw invalid();
+                    .append(DELETED, true).append(CLEANED, false), marker).getMatchedCount() != 1) throw invalid();
         }
 
         private Document filter() { return new Document(SCOPE, owner.scope()); }
@@ -417,12 +520,12 @@ final class MongoAiConversationStore implements AiConversationStore {
         private Header head(Document d) {
             String name = text(d, ID);
             deleted(d);
+            owner.requireMatching(d);
             return new Header(name, text(d, CREATE_KEY), number(d, VERSION),
                     number(d, ACTIVITY), readPayload(d, "header/" + name));
         }
         private Document headRow(Header h) {
-            return payload(filter().append(EPOCH, owner.epoch()).append("account", owner.account()).append("workspace", owner.workspace())
-                    .append(CREATE_KEY, h.createKey())
+            return payload(filter().append(CREATE_KEY, h.createKey())
                     .append(VERSION, h.version()).append(ACTIVITY, h.activity()).append(DELETED, false),
                     "header/" + h.id(), h.data());
         }
@@ -452,7 +555,11 @@ final class MongoAiConversationStore implements AiConversationStore {
             return one(AI_CONVERSATIONS, filter().append(CREATE_KEY, key)).map(this::includingTombstone);
         }
         @Override public void create(Header h) {
-            table(AI_CONVERSATIONS).insertOne(session, headRow(h).append(ID, h.id()));
+            var row = headRow(h).append(ID, h.id());
+            var routing = owner.routing();
+            row.putAll(routing);
+            row.append(OWNER_PROOF, seal("owner/" + h.id(), routing.toJson()));
+            table(AI_CONVERSATIONS).insertOne(session, row);
             reserve(h.id(), 0, 4096);
         }
         @Override public void update(Header h, long previous) {
@@ -566,7 +673,7 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
         @Override public void reserve(String conversation, int attempts, long bytes) {
             requireWrite();
-            var delta = new Document("active", attempts).append("bytes", bytes);
+            var delta = new Document(ACTIVE, attempts).append(BYTES, bytes);
             if (table(AI_CONVERSATIONS).updateOne(session, filter().append(ID, conversation).append(DELETED, false),
                     new Document("$inc", delta)).getMatchedCount() != 1) throw invalid();
             adjust(owner.account(), attempts, bytes, 4, 256L << 20);
@@ -576,15 +683,15 @@ final class MongoAiConversationStore implements AiConversationStore {
             var table = table(AI_USAGE_LIMITS);
             var current = table.find(session, id(owner)).first();
             if (current != null && !Integer.valueOf(1).equals(current.get(FORMAT))) throw invalid();
-            int active = (current == null ? 0 : current.getInteger("active")) + delta;
-            long used = (current == null ? 0L : current.getLong("bytes")) + bytes;
+            int active = (current == null ? 0 : activeCount(current)) + delta;
+            long used = (current == null ? 0L : number(current, BYTES)) + bytes;
             if (active < 0 || used < 0) throw invalid();
             if (active > maxActive)
                 throw new TapstateException(IoError.CONVERSATION_REPLY_LIMIT, Map.of(), null);
             if (used > maxBytes)
                 throw new TapstateException(IoError.CONVERSATION_HISTORY_LIMIT, Map.of(), null);
             table.replaceOne(session, id(owner), id(owner).append(FORMAT, 1)
-                    .append("active", active).append("bytes", used), UPSERT);
+                    .append(ACTIVE, active).append(BYTES, used), UPSERT);
         }
         @Override public PipelineDraftMutation replaceDraft(PipelineDraft replacement) {
             requireWrite();

@@ -126,7 +126,7 @@ class PipelineDraftController {
         if (review == null && action == null) return replace(id, ifMatch, body);
         if (review == null || action == null)
             throw io.tapstate.control.core.ConversationState.invalid();
-        var a = conversations.retainedAccess(id, request);
+        var a = conversations.access(id, request);
         long revision = DraftEntityTag.parsePrecondition(id, ifMatch).revision();
         PipelineDraft replacement = parse(body, id, revision + 1, a.actor());
         var result = a.audit(io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,

@@ -1169,7 +1169,7 @@ class MongoConfigurationDraftStoreIT {
     @ParameterizedTest
     @CsvSource({"data,missing", "data,bson", "data,envelope", "turn,missing", "turn,bson", "attempt,missing",
             "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson", "scope,text", "conversation,text", "conversation,foreign",
-            "deleted,header-missing", "deleted,header-bson"})
+            "deleted,header-missing", "deleted,header-bson", "ownerProof,header-missing"})
     void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried(String field, String damage) {
         withConfiguration((domain, database) -> {
             domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
@@ -1252,6 +1252,140 @@ class MongoConfigurationDraftStoreIT {
             for (int n = 0; n < 8 && !recoveries.contains("poison"); n++) store.maintain(now, interrupt);
             assertThat(recoveries).containsExactly("healthy", "poison");
             assertThat(attempts.find(poisonKey).first()).containsEntry("leaseUntil", 0L);
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"expiration,account", "expiration,workspace", "cleanup,account", "cleanup,workspace"})
+    void corruptMaintenanceOwnerCannotSettleAnotherActiveOwnersQuota(String operation, String field) {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("workspace-a", "account-a", "orders");
+            var foreignActor = new AiConversationStore.Scope("workspace-b", "account-b", "orders");
+            for (var scope : List.of(actor, foreignActor)) {
+                String conversation = scope.equals(actor) ? "damaged-owner" : "foreign-owner";
+                store.create(scope, () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header(conversation, conversation, 1, 1, "private-title"));
+                    tx.reserve(conversation, 1, 8192);
+                    tx.save(conversation, new AiConversationStore.Attempt("turn", "1",
+                            scope.equals(actor) ? 10 : Long.MAX_VALUE, "running"));
+                    return null;
+                });
+            }
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var foreign = heads.find(new Document("_id", "foreign-owner")).first();
+            var usage = SystemCollections.AI_USAGE_LIMITS.on(database);
+            var foreignKey = new Document("_id", foreign.getString(field));
+            var before = usage.find(foreignKey).first();
+            if (operation.equals("cleanup")) store.write(actor, () -> {}, tx -> {
+                tx.delete(tx.header("damaged-owner").orElseThrow());
+                return null;
+            });
+            heads.updateOne(new Document("_id", "damaged-owner"),
+                    new Document("$set", new Document(field, foreign.getString(field))));
+            Throwable failure = org.assertj.core.api.Assertions.catchThrowable(() -> {
+                for (int n = 0; n < 4; n++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            });
+            assertThat(usage.find(foreignKey).first()).as("unrelated active owner quota").isEqualTo(before);
+            assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(error.args()).containsEntry("field", field);
+            });
+            assertThat(heads.find(new Document("_id", "foreign-owner")).first()).isEqualTo(foreign);
+        });
+    }
+
+    @Test
+    void unreadableRetirementAtEndOfSweepCannotStarveExpiredWorkers() {
+        withConfiguration((domain, database) -> {
+            var store = domain.drafts().conversations().orElseThrow();
+            for (var pipeline : List.of("live", "retired")) {
+                domain.drafts().create(draft(pipeline, 1, PipelineDraft.Mode.WIZARD, null, null, null));
+                store.create(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header(pipeline, pipeline, 1, 1, "title"));
+                    if (pipeline.equals("live")) {
+                        tx.reserve(pipeline, 1, 8192);
+                        tx.save(pipeline, new AiConversationStore.Attempt("turn", "1", 20, "running"));
+                    }
+                    return null;
+                });
+            }
+            domain.drafts().delete("retired", 1);
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var retired = new Document("_id", "retired");
+            var original = heads.find(retired).first();
+            heads.updateOne(retired, new Document("$unset", new Document("ownerProof", "")));
+            var attempts = SystemCollections.AI_ATTEMPTS.on(database);
+            for (int i = 0; i < 5; i++) {
+                try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.args()).containsEntry("field", "ownerProof");
+                }
+            }
+            assertThat(attempts.find(new Document("conversation", "live")).first()).containsEntry("leaseUntil", 0L);
+            assertThat(heads.find(retired).first()).containsEntry("deleted", false);
+            heads.replaceOne(retired, original);
+            for (int i = 0; i < 5; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(heads.find(retired).first()).containsEntry("cleaned", true);
+        });
+    }
+
+    private static AiConversationStore.Interruption interruptWorker(AiConversationStore.Expired expired) {
+        var h = expired.header();
+        return new AiConversationStore.Interruption(
+                new AiConversationStore.Header(h.id(), h.createKey(), h.version() + 1, 90, "done"),
+                new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
+                new AiConversationStore.Part("turn", "1", 1, "finish"), 4096);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ownerProof", "active", "bytes"})
+    void damagedTombstoneCannotBlockOtherDeletionsOrHealthyExpirations(String field) {
+        String badId = "damaged";
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var scope = new AiConversationStore.Scope("space", "account", "orders");
+            store.create(scope, () -> {}, tx -> {
+                for (String name : List.of(badId, "deleted", "expiring")) {
+                    tx.create(new AiConversationStore.Header(name, name, 1, 1, "title"));
+                    tx.reserve(name, 1, 8192);
+                    tx.save(name, new AiConversationStore.Attempt("turn", "1",
+                            name.equals(badId) ? 10 : 20, "running"));
+                    if (!name.equals("expiring")) tx.delete(tx.header(name).orElseThrow());
+                }
+                return null;
+            });
+
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var damaged = new Document("_id", badId);
+            var original = heads.find(damaged).first();
+            var other = heads.find(new Document("_id", "deleted")).first();
+            var changes = new Document("activity", 1L);
+            var mutation = new Document("$set", changes);
+            if (field.equals("bytes")) mutation.append("$unset", new Document(field, ""));
+            else changes.append(field, field.equals("ownerProof") ? other.get(field) : "invalid");
+            heads.updateOne(damaged, mutation);
+            var attempts = SystemCollections.AI_ATTEMPTS.on(database);
+            var completed = new Document("conversation", "expiring");
+            int failures = 0;
+            for (int i = 0; i < 10; i++) {
+                try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("field", field);
+                    failures++;
+                }
+            }
+            assertThat(failures).isPositive();
+            assertThat(attempts.find(completed).first()).containsEntry("leaseUntil", 0L);
+            assertThat(heads.find(new Document("_id", "deleted")).first()).containsEntry("cleaned", true);
+            assertThat(heads.find(damaged).first()).containsEntry("cleaned", false);
+            assertThat(attempts.find(new Document("conversation", badId)).first()).containsEntry("leaseUntil", 10L);
+            heads.replaceOne(damaged, original);
+            for (int i = 0; i < 5; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(heads.find(damaged).first()).containsEntry("cleaned", true);
         });
     }
 

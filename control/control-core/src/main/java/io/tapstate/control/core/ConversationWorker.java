@@ -4,8 +4,6 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.PipelineDraft;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -209,70 +207,12 @@ public final class ConversationWorker {
     }
 
     static boolean eligible(Run run, Question question, Set<String> sources, java.util.function.Predicate<Set<String>> visible) {
-        return "completed".equals(run.state()) && !question.text().isBlank()
-                && sources.containsAll(run.dependencies()) && (run.dependencies().isEmpty() || visible.test(run.dependencies()))
-                && ("answer".equals(run.outcome()) || "proposal".equals(run.outcome()));
+        return ConversationHistoryContext.eligible(run, question, sources, visible);
     }
 
     List<List<Map<String,String>>> history(Read db, Question question, long sequence,
             java.util.function.Predicate<Set<String>> visible) {
-        var groups = new ArrayList<List<Map<String,String>>>();
-        String tip = question.parent();
-        // This is the largest wire envelope, not a count of messages. Only charge a lower
-        // bound here. The provider serializes the final payload with its actual protocol.
-        int remaining = 512 * 1024;
-        pages: while (tip != null) {
-            var batch = ConversationHistory.branch(a, db, id, tip, sequence, 64);
-            if (batch.isEmpty()) throw changed();
-            var runs = a.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
-            var eligible = historyPreload(batch, runs, question.path().historyFloor(), visible);
-            var parts = db.initialParts(eligible, 2049);
-            for (var row : batch) {
-                var q = row.question();
-                if (row.turn().seq() < question.path().historyFloor()) break pages;
-                var run = runs.get(row.ref());
-                if (!eligible.contains(row.ref()) && eligible(run, q, sources, visible)) break;
-                tip = q.parent();
-                sequence = row.turn().seq();
-                if (!eligible.contains(row.ref())) continue;
-                String reply = historyReply(row, run, parts.getOrDefault(row.ref(), List.of()));
-                if (reply.isEmpty() || sensitive(reply) || sensitive(q.text())) continue;
-                remaining -= q.text().length() + reply.length() + 16;
-                if (remaining < 0) break pages;
-                groups.add(List.of(Map.of("role", "user", "content", q.text()),
-                        Map.of("role", "assistant", "content", reply)));
-            }
-        }
-        Collections.reverse(groups);
-        return groups;
-    }
-
-    private List<Ref> historyPreload(List<ConversationHistory.Row> batch, Map<Ref,Run> runs, long floor,
-                                     java.util.function.Predicate<Set<String>> visible) {
-        var selected = new ArrayList<Ref>();
-        long fetched = 0;
-        for (var row : batch) {
-            if (row.turn().seq() < floor) break;
-            var run = runs.get(row.ref());
-            if (!eligible(run, row.question(), sources, visible)) continue;
-            if (!selected.isEmpty() && fetched + run.bytes() > 1024 * 1024) break;
-            selected.add(row.ref());
-            fetched += run.bytes();
-        }
-        return selected;
-    }
-
-    private String historyReply(ConversationHistory.Row row, Run run, List<Part> parts) {
-        var reply = new StringBuilder();
-        long next = 1;
-        for (var part : parts) {
-            if (part.seq() != next++ || !part.turn().equals(row.ref().turn())
-                    || !part.attempt().equals(row.ref().attempt())) throw changed();
-            var frame = a.fields(part.data());
-            if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
-        }
-        if (next != run.through() + 1) throw changed();
-        return reply.toString();
+        return new ConversationHistoryContext(a, id, sources, question, sequence, visible).load(db);
     }
 
     private void emit(Map<String,Object> event) {
@@ -281,20 +221,27 @@ public final class ConversationWorker {
             pending.append(event.get("delta"));
             if (pending.length() < 1024 && System.nanoTime() - lastFlush < 250_000_000L) return;
         }
-        if (!pending.isEmpty() || "text-end".equals(type)) {
-            String text = boundary.accept(pending.toString(), "text-end".equals(type));
-            if (!text.isEmpty()) writePart(Map.of("type","text-delta","delta",text));
-            pending.setLength(0);
-            lastFlush = System.nanoTime();
-        }
+        flushText("text-end".equals(type));
         if ("data-proposal".equals(type) || "data-status".equals(type)) {
-            if (outcomeEvent != null) throw invalid();
-            // Proposals are derived from checked Wizard structures. Their rendered diff is not prose.
-            if ("data-status".equals(type) && sensitive(a.encode(event))) throw invalid();
-            outcomeEvent = event;
+            retainOutcome(event, type);
         } else if (!"text-delta".equals(type)) {
             writePart(event);
         }
+    }
+
+    private void flushText(boolean end) {
+        if (pending.isEmpty() && !end) return;
+        String text = boundary.accept(pending.toString(), end);
+        if (!text.isEmpty()) writePart(Map.of("type", "text-delta", "delta", text));
+        pending.setLength(0);
+        lastFlush = System.nanoTime();
+    }
+
+    private void retainOutcome(Map<String,Object> event, String type) {
+        if (outcomeEvent != null) throw invalid();
+        // Proposals are derived from checked Wizard structures. Their rendered diff is not prose.
+        if ("data-status".equals(type) && sensitive(a.encode(event))) throw invalid();
+        outcomeEvent = event;
     }
 
     private String intent(Map<String,Object> data) {
@@ -336,44 +283,53 @@ public final class ConversationWorker {
             if (!"running".equals(run.state())) throw changed();
             boolean finish = "finish".equals(event.get("type"));
             if (finish && outcomeEvent == null) {
-                if (!answer.isEmpty()) {
-                    head = head.progress(head.lastSeq(), head.path().answered(answer),
-                            head.generation(), head.dependencies(), head.bytes());
-                }
-                ConversationTurns.terminate(a, db, h, head, "completed", null);
-                return null;
+                completeAnswer(db, h, head);
+            } else {
+                persistEvent(db, h, head, current, run, event, finish);
             }
-            long seq = run.through() + 1;
-            var outcome = run.outcome();
-            var data = new LinkedHashMap<>(finish ? outcomeEvent : event);
-            String type = (String) data.get("type");
-            if ("data-proposal".equals(type)) {
-                var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
-                        ((Number)ConversationCodec.object(data.get("data")).get("baseRevision")).longValue(),
-                        run.basis(), sources, selections);
-                data.put("proposalId", proposal.id());
-                head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
-                var named = head.nameIntent(intent(ConversationCodec.object(data.get("data"))));
-                if (named != head) {
-                    data.put("titleChanged", true);
-                    data.put("version", h.version() + 1);
-                    head = named;
-                }
-                outcome = "proposal";
-            } else if ("data-status".equals(type)) {
-                outcome = "input_required";
-            } else if (!Set.of("text-start", "text-end", "text-delta", "data-progress").contains(type)) throw invalid();
-            String encoded = a.encode(data);
-            long bytes = run.bytes() + encoded.getBytes(StandardCharsets.UTF_8).length;
-            if (bytes > ConversationTurns.ALLOWANCE || seq > 2048)
-                throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
-            db.append(id, new Part(current.turn(), current.id(), seq, encoded));
-            var updated = new Run(run.basis(), "running", seq, sources, outcome, null, bytes);
-            ConversationTurns.checkBudget(a, id, current.turn(), current.id(), updated);
-            db.save(id, new Attempt(current.turn(), current.id(), ConversationTurns.deadline(), a.encode(updated)));
-            if (finish) ConversationTurns.terminate(a, db, h, head, "completed", null);
             return null;
         });
         lastOwnershipCheck = System.nanoTime();
+    }
+
+    private void completeAnswer(Write db, Header header, Head head) {
+        if (!answer.isEmpty()) {
+            head = head.progress(head.lastSeq(), head.path().answered(answer),
+                    head.generation(), head.dependencies(), head.bytes());
+        }
+        ConversationTurns.terminate(a, db, header, head, "completed", null);
+    }
+
+    private void persistEvent(Write db, Header header, Head head, Attempt current, Run run,
+                              Map<String,Object> event, boolean finish) {
+        long seq = run.through() + 1;
+        var outcome = run.outcome();
+        var data = new LinkedHashMap<>(finish ? outcomeEvent : event);
+        String type = (String) data.get("type");
+        if ("data-proposal".equals(type)) {
+            var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
+                    ((Number)ConversationCodec.object(data.get("data")).get("baseRevision")).longValue(),
+                    run.basis(), sources, selections);
+            data.put("proposalId", proposal.id());
+            head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
+            var named = head.nameIntent(intent(ConversationCodec.object(data.get("data"))));
+            if (named != head) {
+                data.put("titleChanged", true);
+                data.put("version", header.version() + 1);
+                head = named;
+            }
+            outcome = "proposal";
+        } else if ("data-status".equals(type)) {
+            outcome = "input_required";
+        } else if (!Set.of("text-start", "text-end", "text-delta", "data-progress").contains(type)) throw invalid();
+        String encoded = a.encode(data);
+        long bytes = run.bytes() + encoded.getBytes(StandardCharsets.UTF_8).length;
+        if (bytes > ConversationTurns.ALLOWANCE || seq > 2048)
+            throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+        db.append(id, new Part(current.turn(), current.id(), seq, encoded));
+        var updated = new Run(run.basis(), "running", seq, sources, outcome, null, bytes);
+        ConversationTurns.checkBudget(a, id, current.turn(), current.id(), updated);
+        db.save(id, new Attempt(current.turn(), current.id(), ConversationTurns.deadline(), a.encode(updated)));
+        if (finish) ConversationTurns.terminate(a, db, header, head, "completed", null);
     }
 }

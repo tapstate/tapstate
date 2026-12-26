@@ -11,7 +11,7 @@ import java.util.Optional;
 import org.springframework.beans.factory.ObjectProvider;
 import tools.jackson.databind.ObjectMapper;
 
-/** Capture the request authority once, before async generation or a protected draft transaction. */
+/** Retain verified request authority and recheck Cloud sessions at protected read and write boundaries. */
 final class ConversationRequests {
     private final ObjectProvider<PipelineDraftService> drafts;
     private final AiProviderController providers;
@@ -27,31 +27,22 @@ final class ConversationRequests {
     }
 
     Optional<ConversationAccess> resolve(String id, HttpServletRequest request) {
-        return resolve(id, request, false);
-    }
-
-    private Optional<ConversationAccess> resolve(String id, HttpServletRequest request, boolean retained) {
         var credentialType = AuthenticatedCaller.credentialType();
         var service = drafts.getIfAvailable();
         if (credentialType == CredentialType.MACHINE_TOKEN || service == null) return Optional.empty();
         var workspace = providers.workspace(request);
         var original = AuthenticatedCaller.requestGuard();
-        Runnable session = retained && credentialType == CredentialType.CLOUD_SESSION
-                ? workspace.requireSession() : () -> {};
-        Runnable active = credentialType == CredentialType.CLOUD_SESSION
-                ? () -> { original.run(); workspace.requireActive().run(); session.run(); } : original;
+        Runnable active = credentialType == CredentialType.CLOUD_SESSION ? () -> {
+            original.run();
+            workspace.requireActive().run();
+            workspace.requireSession().run();
+        } : original;
         return ConversationAccess.open(id, workspace.owner(), AuthenticatedCaller.subject(), credentialType,
                 service, assistant, new ConversationJson(json), ApiExceptionHandler.localeFor(request), active);
     }
 
     ConversationAccess access(String id, HttpServletRequest request) {
         return resolve(id, request).orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
-    }
-
-    /** Retained operations recheck session revocation through their final protected commit. */
-    ConversationAccess retainedAccess(String id, HttpServletRequest request) {
-        return resolve(id, request, true)
-                .orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
     }
 
     ConversationAssistant.Generator generator(HttpServletRequest request) {

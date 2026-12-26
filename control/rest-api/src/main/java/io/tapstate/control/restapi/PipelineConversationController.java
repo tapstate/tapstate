@@ -9,12 +9,15 @@ import io.tapstate.control.core.ConversationReview;
 import io.tapstate.control.core.ConversationTurns;
 import io.tapstate.control.core.ConversationWorker;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
@@ -114,7 +117,7 @@ final class PipelineConversationController {
     @PostMapping(HEAD + "/turns")
     ResponseEntity<Object> submit(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @RequestBody ConversationTurns.Submit input) {
-        var a = requests.retainedAccess(id, request);
+        var a = requests.access(id, request);
         var admission = a.audit(AI_CONVERSATION_SUBMIT, () -> new ConversationTurns(a).accept(conversation, input));
         return dispatch(a, admission, request);
     }
@@ -136,7 +139,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> retry(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @RequestBody ConversationTurns.Action body) {
-        var a = requests.retainedAccess(id, request);
+        var a = requests.access(id, request);
         return dispatch(a, a.audit(AI_CONVERSATION_RETRY,
                 () -> new ConversationTurns(a).action(conversation, turn, body, true)), request);
     }
@@ -164,45 +167,65 @@ final class PipelineConversationController {
     @Verb("ai-conversation.read")
     @GetMapping(value=ATTEMPT + "/events", produces=MediaType.TEXT_EVENT_STREAM_VALUE)
     ResponseEntity<StreamingResponseBody> events(@PathVariable("id") String id, HttpServletRequest request,
-            jakarta.servlet.http.HttpServletResponse response,
+            HttpServletResponse response,
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @PathVariable("attempt") String attempt,
             @RequestHeader(name="Last-Event-ID", required=false) String after) {
-        var a = requests.retainedAccess(id, request);
-        var history = new ConversationHistory(a);
-        var first = history.delivery(conversation, turn, attempt, after);
+        var access = requests.access(id, request);
+        var stream = new EventStream(access, new ConversationHistory(access), conversation, turn, attempt);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().noTransform())
-                .contentType(MediaType.TEXT_EVENT_STREAM).body(output -> {
-            long end = System.nanoTime() + 20_000_000_000L;
-            String position = after;
-            var batch = first;
-            int delay = 100;
-            try {
-                while (true) {
-                    batch.requireActive().run();
-                    var frames = batch.frames();
-                    for (var part : frames.parts()) {
-                        position = history.eventId(turn, attempt, ((Number)part.get("partSeq")).longValue());
-                        output.write(("id: " + position + "\ndata: " + a.encode(part) + "\n\n").getBytes(StandardCharsets.UTF_8));
-                    }
-                    output.flush();
-                    response.flushBuffer();
-                    if (System.nanoTime() >= end) return;
-                    if (frames.nextCursor() == null) {
-                        if (!"running".equals(frames.state()) && !"accepted".equals(frames.state())) return;
-                        try { Thread.sleep(delay); }
-                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
-                        delay = frames.parts().isEmpty() ? Math.min(delay * 2, 1500) : 100;
-                    }
-                    batch = history.delivery(conversation, turn, attempt, position);
+                .contentType(MediaType.TEXT_EVENT_STREAM).body(stream.open(response, after));
+    }
+
+    private record EventStream(ConversationAccess access, ConversationHistory history,
+                               String conversation, String turn, String attempt) {
+        StreamingResponseBody open(HttpServletResponse response, String after) {
+            // Resolve the first page before returning a streaming response so request errors retain their status.
+            var first = history.delivery(conversation, turn, attempt, after);
+            return output -> {
+                try {
+                    stream(output, response, first, after);
+                } catch (TapstateException failure) {
+                    // A revoked stream cannot append an HTTP error body after the first flush.
+                    if (!response.isCommitted() || (failure.code() != ControlError.UNAUTHENTICATED
+                            && failure.code() != ControlError.AI_CONVERSATION_NOT_FOUND)) throw failure;
                 }
-            } catch (TapstateException failure) {
-                // After the first flush, end a revoked stream without appending an HTTP error body.
-                // A subsequent connection must independently authorize its requested cursor.
-                if (!response.isCommitted() || (failure.code() != ControlError.UNAUTHENTICATED
-                        && failure.code() != ControlError.AI_CONVERSATION_NOT_FOUND)) throw failure;
+            };
+        }
+
+        private void stream(OutputStream output, HttpServletResponse response, ConversationHistory.Batch batch,
+                            String position) throws IOException {
+            long end = System.nanoTime() + 20_000_000_000L;
+            int delay = 100;
+            while (true) {
+                batch.requireActive().run();
+                var frames = batch.frames();
+                for (var part : frames.parts()) {
+                    position = history.eventId(turn, attempt, ((Number)part.get("partSeq")).longValue());
+                    output.write(("id: " + position + "\ndata: " + access.encode(part) + "\n\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                }
+                output.flush();
+                response.flushBuffer();
+                if (System.nanoTime() >= end) return;
+                if (frames.nextCursor() == null) {
+                    if (!waitForMore(frames.state(), delay)) return;
+                    delay = frames.parts().isEmpty() ? Math.min(delay * 2, 1500) : 100;
+                }
+                batch = history.delivery(conversation, turn, attempt, position);
             }
-        });
+        }
+
+        private static boolean waitForMore(String state, int delay) {
+            if (!"running".equals(state) && !"accepted".equals(state)) return false;
+            try {
+                Thread.sleep(delay);
+                return true;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
     }
 
     @Verb("ai-conversation.review")
