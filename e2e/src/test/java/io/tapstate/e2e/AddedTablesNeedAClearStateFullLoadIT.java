@@ -4,6 +4,7 @@ import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.MongoFindGate;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.core.common.JsonReader;
@@ -276,13 +277,17 @@ class AddedTablesNeedAClearStateFullLoadIT {
 
     @Configuration(proxyBeanMethods = false)
     public static class ResumeRequests {
-        private static final Map<Integer, MongoFindGate> gates = new ConcurrentHashMap<>();
+        private record Request(MongoFindGate gate, CompletableFuture<Map<String, Object>> reading) {}
+        private static final Map<Integer, Request> gates = new ConcurrentHashMap<>();
 
         @Bean FilterRegistrationBean<Filter> gateResume() {
             var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
-                var gate = gates.get(request.getLocalPort());
-                if (gate == null) chain.doFilter(request, response);
-                else gate.doFilter(request, response, chain);
+                var held = gates.get(request.getLocalPort());
+                if (held == null) chain.doFilter(request, response);
+                else try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    held.gate().doFilter(request, response, chain);
+                    held.reading().complete(diagnostics.snapshot());
+                }
             });
             registration.addUrlPatterns("/api/pipelines/" + PIPELINE + ":resume");
             registration.setOrder(Integer.MIN_VALUE);
@@ -397,7 +402,8 @@ class AddedTablesNeedAClearStateFullLoadIT {
         // Freeze the request after the CACHE snapshot starts, before it reads its retained claim.
         var gate = new MongoFindGate(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName(), BOUND);
         int port = server.baseUrl().getPort();
-        ResumeRequests.gates.put(port, gate);
+        var request = new ResumeRequests.Request(gate, new CompletableFuture<>());
+        ResumeRequests.gates.put(port, request);
         var result = CompletableFuture.supplyAsync(() -> control.sourceResponse("POST",
                 "/api/pipelines/" + PIPELINE + ":resume", null, null, BOUND.plusSeconds(10)));
         try {
@@ -405,11 +411,19 @@ class AddedTablesNeedAClearStateFullLoadIT {
             edit.run();
             assertThat(intent(storage)).isEqualTo(original);
         } finally {
-            ResumeRequests.gates.remove(port, gate);
+            ResumeRequests.gates.remove(port, request);
             gate.release();
         }
         var response = result.get();
         assertThat(gate.timedOut()).isFalse();
+        var reading = request.reading().get(BOUND.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertThat(reading).containsEntry("complete", true).containsEntry("grouped_as_other", 0);
+        var totals = (Map<?, ?>) reading.get("mongo");
+        var groups = ((List<?>) reading.get("mongo_groups")).stream().map(row -> (Map<?, ?>) row)
+                .map(row -> row.get("collection") + "/" + row.get("command") + "=" + row.get("started")).toList();
+        System.out.println("Retained RESUME " + response.statusCode() + " " + totals + " " + groups);
+        assertThat(((Number) totals.get("started")).longValue()).isBetween(1L, 256L);
+        assertThat(((Number) totals.get("failures")).longValue()).isZero();
         return response;
     }
 
@@ -446,7 +460,7 @@ class AddedTablesNeedAClearStateFullLoadIT {
                 control.apply(Map.of(file, resources(other, target, true, tables).get(file)));
                 control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", other.toString()));
                 assertThat(control.contentHash(SOURCE)).isNotEqualTo(before);
-                response = postLifecycle(server, control, LifecycleVerb.RESUME);
+                response = resumeDuring(server, control, storage, original, () -> {});
             }
             assertThat(response.statusCode()).as("retained response: %s", response.body()).isEqualTo(discovery ? 409 : 500);
             assertThat(Document.parse(response.body())).containsEntry("code", discovery
