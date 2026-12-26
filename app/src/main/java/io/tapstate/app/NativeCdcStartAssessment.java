@@ -93,7 +93,7 @@ final class NativeCdcStartAssessment {
         var connector = selected.config().connectorId();
         if (pinned == null) {
             var retained = store.startRetainedArtifact(scope, selected, canonical,
-                    pipeline.sourceReference(canonical.sourceId()).nodeConfig());
+                    pipeline.sourceReference(canonical.sourceId()));
             if (retained.isPresent())
                 return retained.filter(value -> value.hash().equals(local.resolve(connector, value.hash()).contentHash()));
         }

@@ -5,6 +5,7 @@ import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
+import io.tapstate.control.core.ConnectorUsageQuery.Version;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineNode;
@@ -333,10 +334,21 @@ final class PipelineConnectorExecutions {
     }
 
     /** Read the exact published artifact without opening a connector or changing its retained notes. */
-    Optional<io.tapstate.control.core.ConnectorUsageQuery.Version> replacementVersion(PipelineIntentScope scope,
-            SourceRef reference, Runnable guard) {
-        var member = publishedMember(scope, reference.binding(), guard);
-        if (member == null) return Optional.empty();
+    List<Version> replacementVersions(ConnectorRunBindings state, Runnable guard) {
+        var scope = state.scope();
+        var consumers = srs.srs(business(scope), guard).consumers();
+        var members = LegacySharedCapture.active(scope, consumers).stream()
+                .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
+        var versions = new ArrayList<Version>();
+        members.forEach((node, readers) -> {
+            if (readers.size() == 1 && state.find(node, PipelineNode.Purpose.CAPTURE).isEmpty())
+                replacementVersion(scope, readers.getFirst(), guard).ifPresent(versions::add);
+        });
+        return versions;
+    }
+
+    private Optional<Version> replacementVersion(PipelineIntentScope scope, SrsConsumerMembership member, Runnable guard) {
+        String node = member.context().key().sourceId();
         var physical = member.context().key().miningChainId();
         var stores = srs.srs(business(scope), guard);
         // The edited Source key may no longer describe the published log. Follow the reader's physical chain.
@@ -346,7 +358,7 @@ final class PipelineConnectorExecutions {
                 .filter(value -> value.replacement() && value.mode() == CapturePreparation.Mode.SHARED_SRS
                         && physical.equals(value.chainId()) && business(scope).equals(value.scope())
                         && value.captureId().equals(SourceCaptureIdentity.sharedCapture(value.canonicalChainId())))
-                .filter(value -> LegacySharedCapture.member(scope, reference.binding(), value, stores.consumers())
+                .filter(value -> LegacySharedCapture.member(scope, node, value, stores.consumers())
                         .filter(current -> member.context().equals(current.context())).isPresent()).orElse(null);
         if (prepared == null) return Optional.empty();
         var fixed = notes.guardedBy(guard);
@@ -354,8 +366,8 @@ final class PipelineConnectorExecutions {
                 .flatMap(origin -> {
                     ConnectorNoteOrigin.requireReadable(origin);
                     return connectors.artifactVersion(origin.connectorId(), origin.artifactHash())
-                            .map(version -> new io.tapstate.control.core.ConnectorUsageQuery.Version(
-                                    reference.binding(), PipelineNode.Purpose.CAPTURE, origin.connectorId(), version,
+                            .map(version -> new Version(
+                                    node, PipelineNode.Purpose.CAPTURE, origin.connectorId(), version,
                                     origin.artifactHash(), prepared.captureId(), prepared.chainId()));
                 });
     }
@@ -699,19 +711,10 @@ final class PipelineConnectorExecutions {
         return retained == null ? null : retained.binding();
     }
 
-    /** A direct binding no longer carries the former capture's handoff discriminator. */
-    private SrsConsumerMembership publishedMember(PipelineIntentScope scope, String id, Runnable guard) {
-        var members = srs.srs(business(scope), guard).consumers().forPipeline(scope).stream()
-                .filter(member -> !member.detached() && id.equals(member.context().key().sourceId()))
-                .toList();
-        if (members.isEmpty()) return null;
-        if (members.size() != 1) throw rebuildRequired(scope);
-        return members.getFirst();
-    }
-
     private AttachedCapture publishedCapture(PipelineIntentScope scope, Node requested, RequiredNoteStore fixed,
             Runnable guard, boolean fromDirect) {
-        var member = publishedMember(scope, requested.id(), guard);
+        var member = LegacySharedCapture.published(scope, requested.id(),
+                srs.srs(business(scope), guard).consumers()).orElse(null);
         if (member == null) return null;
         var node = requested.sharedCoordinates();
         if (node.canonicalSharedChain() == null) throw rebuildRequired(scope);
@@ -720,18 +723,13 @@ final class PipelineConnectorExecutions {
         // An ordinary handoff writes its own versioned chain. Read the exact member, never guess an intent.
         if (retained == null && versionedChain(chain)) {
             retained = attachedCapture(scope, node, chain, fixed, guard);
-            // Neither the direct binding nor the note contains the old Source key. For a handoff with
-            // an unknown discriminator, only the original Source lifetime and revision can prove it.
-            if (fromDirect && retained != null && !LegacySharedCapture.matchesBase(chain,
-                    node.canonicalSharedChain(), retained.origin().artifactHash())
-                    && (member.sourceIdentity() == null
-                            || sourceIdentity.apply(node.sourceResourceId()).filter(member.sourceIdentity()::equals).isEmpty()))
-                throw rebuildRequired(scope);
+            if (retained != null)
+                LegacySharedCapture.requireBase(scope, member, node.canonicalSharedChain(), retained.origin().artifactHash(),
+                        () -> sourceIdentity.apply(node.sourceResourceId()));
         }
         if (retained == null || !member.context().equals(retained.context())) throw rebuildRequired(scope);
         if (!node.tables().isEmpty() && !node.tables().equals(member.tables())
-                && (fromDirect || requested.canonicalSharedChain() == null || retained.binding() != null
-                        || !member.tables().containsAll(node.tables())))
+                && (fromDirect || requested.canonicalSharedChain() == null || !member.tables().containsAll(node.tables())))
             throw rebuildRequired(scope);
         return retained;
     }
@@ -948,7 +946,7 @@ final class PipelineConnectorExecutions {
             throw settingsConflict(scope, authored);
     }
 
-    private static TapstateException rebuildRequired(PipelineIntentScope scope) {
+    static TapstateException rebuildRequired(PipelineIntentScope scope) {
         return new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", scope.pipelineId()), null);
     }
 

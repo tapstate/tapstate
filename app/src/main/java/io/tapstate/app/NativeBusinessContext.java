@@ -1117,7 +1117,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean io.tapstate.control.core.ConnectorUsageQuery pipelineConnectorUsage(NativeBusinessContext owner, PipelineConnectorExecutions executions) {
             return new PipelineConnectorUsage(owner.configuration.intents(), owner.configuration.drafts(),
-                    owner.original::requireBusiness, owner.configuration.artifacts(), executions);
+                    owner.original::requireBusiness, executions);
         }
 
         @Bean PipelineConnectorExecutions pipelineConnectorExecutions(NativeBusinessContext owner,

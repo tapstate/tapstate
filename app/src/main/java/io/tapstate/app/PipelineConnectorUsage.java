@@ -2,9 +2,6 @@ package io.tapstate.app;
 
 import io.tapstate.control.core.ConnectorUsageQuery;
 import io.tapstate.control.core.ControlError;
-import io.tapstate.core.model.PipelineNode;
-import io.tapstate.core.model.PipelineResource;
-import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -22,12 +19,10 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
     private final PipelineIntentStore intents;
     private final PipelineDraftStore drafts;
     private final Runnable active;
-    private final ArtifactStore artifacts;
     private final PipelineConnectorExecutions executions;
 
     PipelineConnectorUsage(PipelineIntentStore intents, PipelineDraftStore drafts, Runnable active,
-            ArtifactStore artifacts, PipelineConnectorExecutions executions) {
-        this.artifacts = artifacts;
+            PipelineConnectorExecutions executions) {
         this.executions = executions;
         this.intents = Objects.requireNonNull(intents);
         this.drafts = Objects.requireNonNull(drafts);
@@ -76,13 +71,7 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
             versions.add(new Version(value.nodeId(), value.purpose(), value.connectorId(),
                     value.version(), value.sha256(), value.captureId(), value.chainId()));
         if (state.effectiveIntentRevision() > 0) try {
-            var resource = artifacts.get(state.scope().pipelineId()).orElse(null);
-            if (resource instanceof PipelineResource pipeline) {
-                for (var ref : pipeline.sources()) {
-                    if (state.find(ref.binding(), PipelineNode.Purpose.CAPTURE).isPresent()) continue;
-                    executions.replacementVersion(state.scope(), ref, active).ifPresent(versions::add);
-                }
-            }
+            versions.addAll(executions.replacementVersions(state, active));
         } catch (TapstateException unavailable) {
             // Replacement evidence is optional. Keep the effective bindings, but never mask a lost business scope.
             active.run();

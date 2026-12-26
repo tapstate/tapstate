@@ -504,6 +504,15 @@ class ThreeLayerSharedCaptureIT {
                 Await.until("the new reader to stop on the recovered ring", BOUND,
                         () -> control.state("reader_d").filter(PipelineState.STOPPED::equals).isPresent(),
                         () -> control.failureCode("reader_d").toString());
+                var originalReader = resources.get("reader_d.tap.yml");
+                resources.put("reader_d.tap.yml", originalReader.replace("id: input, srs:", "id: input, as: renamed, srs:"));
+                control.apply(resources);
+                var refused = control.sourceRequest("POST", "/api/pipelines/reader_d:start", null, null, 500);
+                assertThat(((Map<?, ?>) io.tapstate.core.common.JsonReader.parse(refused.body())).get("code"))
+                        .isEqualTo(io.tapstate.spi.store.IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                assertThat(verifyReplacementUsage(control, replacement, null)).isEqualTo(captureHash);
+                resources.put("reader_d.tap.yml", originalReader);
+                control.apply(resources);
                 control.registerConnector("mongodb", ObservedMongoConnectorJar.build(
                         ConnectorJars.bytesFor("mongodb"), work.resolve("replacement-writes"), "9999.0"));
                 mongo.update(source, "orders", Map.of("id", 6L), Map.of("seq", 666L));
@@ -754,6 +763,7 @@ class ThreeLayerSharedCaptureIT {
         var versions = (List<?>) control.pipelineStatus("reader_d").get("connectorVersions");
         var source = (Map<?, ?>) versions.stream().filter(row -> "CAPTURE".equals(((Map<?, ?>) row).get("purpose")))
                 .findFirst().orElseThrow(() -> new AssertionError("Missing capture version: " + versions));
+        assertThat(source.get("nodeId")).isEqualTo("input");
         String hash = (String) source.get("sha256");
         assertThat(source.get("chainId")).isEqualTo(replacement);
         if (priorHash != null) {

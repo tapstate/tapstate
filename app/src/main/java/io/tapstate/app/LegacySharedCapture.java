@@ -10,6 +10,7 @@ import io.tapstate.spi.store.RequiredNoteStore;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.SourceBindingIdentity;
 import io.tapstate.spi.store.SrsConsumerKey;
 import io.tapstate.spi.store.SrsConsumerMembership;
 import io.tapstate.spi.store.SrsConsumerStore;
@@ -33,6 +34,29 @@ final class LegacySharedCapture {
 
     static boolean matchesBase(String chain, String base, String hash) {
         return base != null && (chain.equals(base) || chain.equals(SourceCaptureIdentity.versionedSharedChain(base, hash, null)));
+    }
+
+    static List<SrsConsumerMembership> active(PipelineIntentScope scope, SrsConsumerStore consumers) {
+        return consumers.forPipeline(scope).stream()
+                .filter(member -> !member.detached() && member.context().stateGeneration() == scope.stateGeneration()
+                        && scope.pipelineId().equals(member.context().key().pipelineId()))
+                .toList();
+    }
+
+    static Optional<SrsConsumerMembership> published(PipelineIntentScope scope, String node, SrsConsumerStore consumers) {
+        var members = active(scope, consumers).stream()
+                .filter(member -> node.equals(member.context().key().sourceId())).toList();
+        if (members.size() > 1) throw PipelineConnectorExecutions.rebuildRequired(scope);
+        return members.stream().findFirst();
+    }
+
+    // The discriminator of an ordinary handoff is not stored in the membership. Without the binding,
+    // only an independently reproducible chain or the original Source lifetime and revision prove the base.
+    static void requireBase(PipelineIntentScope scope, SrsConsumerMembership member, String base, String hash,
+            Supplier<Optional<SourceBindingIdentity>> current) {
+        if (!matchesBase(member.context().key().miningChainId(), base, hash)
+                && (member.sourceIdentity() == null || current.get().filter(member.sourceIdentity()::equals).isEmpty()))
+            throw PipelineConnectorExecutions.rebuildRequired(scope);
     }
 
     /** Recovery could publish a versioned member without a run binding. Only its private pin identifies that version. */

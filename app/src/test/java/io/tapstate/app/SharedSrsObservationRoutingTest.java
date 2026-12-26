@@ -225,9 +225,12 @@ class SharedSrsObservationRoutingTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,true,true,false", "true,false,true,false", "false,false,true,false",
-            "false,false,false,false", "true,false,false,false", "true,true,true,true", "false,false,true,true"})
-    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored, boolean upgrade, boolean versioned) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,true,true,none", "true,false,true,none", "false,false,true,none",
+            "false,false,false,none", "true,false,false,none", "true,true,true,recovery", "false,false,true,recovery",
+            "true,true,true,handoff", "false,false,true,handoff"})
+    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored, boolean upgrade, String version) {
+        boolean versioned = !version.equals("none");
+        boolean handoff = version.equals("handoff");
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         var saved = new SourceResource("input", null, "mongo", Map.of("preImage", true), SourceMode.CDC,
                 List.of(TableRef.literal("orders")), source.srs(), null);
@@ -240,7 +243,10 @@ class SharedSrsObservationRoutingTest {
                     SourceCaptureIdentity.sharedCapture(selection.chainId().value()),
                     SourceCaptureIdentity.physical(saved.connector(), saved.config()), UUID.randomUUID().toString());
             when(captures.read(BUSINESS, current.captureId())).thenReturn(Optional.of(current));
-            chain = SourceCaptureIdentity.versionedSharedChain(chain, "a".repeat(64), null);
+            chain = SourceCaptureIdentity.versionedSharedChain(chain, "a".repeat(64),
+                    handoff ? PipelineConnectorExecutions.discriminator(scope, 1) : null);
+        }
+        if (version.equals("recovery")) {
             var recovered = mock(PipelineCacheRecovery.class);
             when(recovered.targetScope()).thenReturn(scope);
             var recoveries = mock(CacheRecoveryStore.class);
@@ -252,6 +258,13 @@ class SharedSrsObservationRoutingTest {
                 UUID.randomUUID().toString());
         when(captures.read(BUSINESS, old.captureId())).thenReturn(Optional.of(old));
         var member = legacyMember(old);
+        if (handoff) {
+            var identity = new SourceBindingIdentity("input", UUID.randomUUID().toString(), 1);
+            when(configuration.retainedCaptureSourceBinding("input")).thenReturn(
+                    Optional.of(new SourceBindingSnapshot(saved, "c".repeat(64), identity)));
+            member = new SrsConsumerMembership(member.context(), member.revision(), false, member.tables(), member.commandFence(), identity);
+            when(consumers.forPipeline(scope)).thenReturn(List.of(member));
+        }
         var key = member.context().key();
         when(consumers.findMembership(key)).thenReturn(Optional.of(member));
         var log = mock(SrsLogStore.class);
@@ -265,7 +278,7 @@ class SharedSrsObservationRoutingTest {
         var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, "a".repeat(64), false);
         when(notes.originIfPresent(token)).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
                 saved.connector(), artifact, saved.config(), authored ? ref.nodeConfig() : Map.of())));
-        if (versioned) {
+        if (version.equals("recovery")) {
             var owner = RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"), PipelineNode.Purpose.CAPTURE, 2);
             var original = new RequiredNoteScope(owner, 1);
             when(notes.open(owner)).thenReturn(original);
