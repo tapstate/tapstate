@@ -369,7 +369,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                         config, preparation, session -> retainSession(session, requireActive));
                 var background = new BackgroundLoad(load, guarded, Optional::empty, health, "tapstate-native-load-" + run.sourceId());
                 provisional = new CaptureRun(Optional.of(new MiningChainId(run.miningChainId())), false, Optional.empty(), health, background);
-                opening = new PreparedSnapshot(provisional, background);
+                opening = new PreparedSnapshot(provisional, background, load);
                 preparedSnapshots.put(provisional, opening);
                 register(provisional, requireActive);
             }
@@ -584,10 +584,12 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private final class PreparedSnapshot {
         private final CaptureRun run;
         private final BackgroundLoad background;
+        private final SnapshotPhase.Load load;
 
-        private PreparedSnapshot(CaptureRun run, BackgroundLoad background) {
+        private PreparedSnapshot(CaptureRun run, BackgroundLoad background, SnapshotPhase.Load load) {
             this.run = run;
             this.background = background;
+            this.load = load;
         }
 
         private synchronized void start() {
@@ -600,8 +602,9 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             if (preparedSnapshots.get(run) != this) return false;
             try { run.close(); }
             finally {
-                // A deferred connector close remains owned by pendingCloses, never by a cancelled run.
-                unregister(run);
+                // The session has its own retry in pendingCloses. Only a failed batch needs
+                // the run as a cleanup handle. Neither may restore permission to start.
+                if (!load.hasOpenBatch()) unregister(run);
                 preparedSnapshots.remove(run, this);
             }
             return true;

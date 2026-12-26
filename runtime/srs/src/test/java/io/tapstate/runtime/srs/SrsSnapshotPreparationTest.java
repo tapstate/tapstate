@@ -491,6 +491,63 @@ class SrsSnapshotPreparationTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void failedOpeningRetriesItsBatchEvenWhenTheSessionDefersClose(boolean deferred) throws Exception {
+        var f = new Fixture();
+        var completion = new CompletableFuture<Void>();
+        var failure = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", "chain"), null);
+        f.firstBatchCloseFailure = new IllegalStateException("fixture batch cleanup failed");
+        Runnable guard = () -> {};
+        try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember())) {
+            try {
+                assertThatThrownBy(() -> unit.beginSnapshot(RUN, config(), 2, owner -> {
+                    var opened = new Port(f, owner);
+                    if (deferred) opened.closeCompletion = completion;
+                    return opened;
+                }, CaptureHandoff.of(row -> fail("a failed opening cannot deliver rows")), guard, freshFull(f),
+                        java.time.Instant.EPOCH, receipt -> { throw failure; })).isSameAs(failure);
+                assertThat(failure.getSuppressed()).hasSize(1);
+                Throwable cleanup = failure.getSuppressed()[0];
+                if (deferred) {
+                    assertThat(cleanup).isInstanceOf(SnapshotSession.PendingClose.class);
+                    assertThat(cleanup.getSuppressed()).hasSize(1);
+                    cleanup = cleanup.getSuppressed()[0];
+                }
+                assertThat(cleanup).isSameAs(f.firstBatchCloseFailure);
+                assertThat(f.batchCloseAttempts).isOne();
+                assertThat(f.closedSessions).isOne();
+            } finally { completion.complete(null); }
+            unit.stopOpenings(() -> {});
+            assertThat(f.batchCloseAttempts).isOne();
+            unit.stopOpenings(guard);
+            unit.stopOpenings(guard);
+            assertThat(f.batchCloseAttempts).isEqualTo(2);
+            assertThat(f.closedSessions).isEqualTo(deferred ? 2 : 1);
+            assertThat(registered(unit)).isEmpty();
+            assertThat(pendingCloseCount(unit)).isZero();
+        }
+    }
+
+    @Test void aFailedBatchCloseCannotRestoreStartupEligibility() throws Exception {
+        var f = new Fixture();
+        var delivered = new AtomicBoolean();
+        f.firstBatchCloseFailure = new IllegalStateException("fixture batch cleanup failed");
+        Runnable guard = () -> {};
+        try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember())) {
+            assertThatThrownBy(() -> unit.beginSnapshot(RUN, config(), 2, owner -> new Port(f, owner),
+                    CaptureHandoff.of(row -> delivered.set(true)), guard, freshFull(f), java.time.Instant.EPOCH,
+                    receipt -> assertThatThrownBy(() -> unit.stopOpenings(guard)).isSameAs(f.firstBatchCloseFailure)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThat(delivered).isFalse();
+            assertThat(f.batchCloseAttempts).isEqualTo(2);
+            assertThat(f.closedSessions).isOne();
+            assertThat(registered(unit)).isEmpty();
+            assertThat(pendingCloseCount(unit)).isZero();
+        }
+    }
+
     @Test void stoppingTheOpeningBeforeTheTailReturnsFencesEvenAnUnchangedGuard() throws Exception {
         var f = new Fixture();
         var delivered = new AtomicBoolean();
@@ -635,7 +692,12 @@ class SrsSnapshotPreparationTest {
                         @Override public Optional<SourcePosition> seam() { if (sameFailure != null) throw sameFailure; return Optional.of(new SourcePosition("sampled-seam")); }
                         @Override public boolean hasNext() { if (readFailure != null && table.equals("quiet")) throw readFailure; return rows.hasNext(); }
                         @Override public Envelope next() { return rows.next(); }
-                        @Override public void close() { if (sameFailure != null) throw sameFailure; if (failBatchClose) throw new IllegalStateException("fixture batch cleanup failed"); }
+                        @Override public void close() {
+                            f.batchCloseAttempts++;
+                            if (f.batchCloseAttempts == 1 && f.firstBatchCloseFailure != null) throw f.firstBatchCloseFailure;
+                            if (sameFailure != null) throw sameFailure;
+                            if (failBatchClose) throw new IllegalStateException("fixture batch cleanup failed");
+                        }
                     };
                 }
                 @Override public void close() {
@@ -663,6 +725,8 @@ class SrsSnapshotPreparationTest {
     private static final class Fixture implements SrsConsumerStore,SrsModelStore,SrsChainStore,SrsLogStore {
         final Map<String,SourceTable> actual = new HashMap<>(Map.of("orders",table("orders"),"quiet",table("quiet")));
         final AtomicBoolean active = new AtomicBoolean(true); int pinCalls,progressReads,headReads,exactReads,sourceReads,closedSessions;
+        int batchCloseAttempts;
+        RuntimeException firstBatchCloseFailure;
         long currentRevision = 4; boolean published = true,forbidHeads,nativeRings; SrsSnapshotPin pinned; SrsConsumerProgress original = progress(null,List.of());
         SrsChainState pendingChain;final Map<SrsModelKey,SrsModel> exactModels=new HashMap<>();
         SrsConsumerProgress progress(SrsSnapshotPin snapshot,List<String> complete) {
