@@ -28,6 +28,19 @@ final class PdkContainerValues {
         return changed == null ? source : changed;
     }
 
+    static Object[] array(Object[] source, Child child) {
+        Object[] result = source;
+        for (int index = 0; index < source.length; index++) {
+            Object next = child.apply(null, index, source[index]);
+            if (next != source[index]) {
+                // A converted element need not fit the source component class.
+                if (result == source) result = java.util.Arrays.copyOf(source, source.length, Object[].class);
+                result[index] = next;
+            }
+        }
+        return result;
+    }
+
     static Collection<?> collection(Collection<?> source, Child child) {
         List<Object> changed = source instanceof List<?> ? null : new ArrayList<>(source);
         int index = 0;

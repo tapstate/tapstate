@@ -101,6 +101,10 @@ final class PdkValueConversions {
         if (value instanceof Collection<?> collection) {
             return carryList(collection, original, schemaPath, context);
         }
+        if (value instanceof Object[] array) {
+            return PdkContainerValues.array(array, (key, index, child) -> carry(child, child, null,
+                    schemaPath + ".#" + index, context));
+        }
         if (value instanceof BigDecimal decimal) return RowDecimals.requireExact(decimal);
         if (value instanceof Number number) return SourceNumbers.carry(number);
         return value instanceof java.time.temporal.Temporal time ? carryTime(time, null, false, null) : value;
@@ -313,7 +317,12 @@ final class PdkValueConversions {
         if (value instanceof Collection<?> collection) {
             return new TapArrayValue(restoreList(collection, legacy));
         }
+        if (value instanceof Object[] array) return restoreArray(array, legacy);
         return value;
+    }
+
+    private static Object[] restoreArray(Object[] array, java.util.function.Function<ConvertedValue, Object> legacy) {
+        return PdkContainerValues.array(array, (key, index, child) -> restore(child, legacy));
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -396,6 +405,7 @@ final class PdkValueConversions {
         if (payload instanceof Collection<?> collection) {
             return restoreList(collection, legacy);
         }
+        if (payload instanceof Object[] array) return restoreArray(array, legacy);
         return payload;
     }
 

@@ -40,6 +40,9 @@ final class JoinKeys {
                     || ambiguous(carrier.value());
         }
         if (value instanceof Map<?, ?> map) return ambiguous(map.values());
+        if (value instanceof Object[] array) {
+            for (Object item : array) if (ambiguous(item)) return true;
+        }
         if (value instanceof java.util.Collection<?> items) {
             for (Object item : items) if (ambiguous(item)) return true;
         }

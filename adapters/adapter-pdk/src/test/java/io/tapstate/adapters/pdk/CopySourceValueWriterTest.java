@@ -146,6 +146,48 @@ class CopySourceValueWriterTest {
     }
 
     @Test
+    void rawReferenceArraysDeliverExactValuesAndKeepBinaryLeaves(@TempDir Path directory) throws Exception {
+        var wide = BigInteger.TEN.pow(38);
+        var clock = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var binary = new byte[] {1, 2};
+        var values = new Object[] {new Object[] {wide, clock}, binary};
+        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", new TapRawValue(values)));
+        try (var writer = writer(directory)) {
+            writer.write(List.of(TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())))
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+        var array = (Object[]) ((TapInsertRecordEvent) writes.getFirst()).getAfter().get("array");
+        assertThat((Object[]) array[0]).containsExactly(new BigDecimal(wide), clock);
+        assertThat(array[1]).isEqualTo(binary);
+        assertThat(((Object[]) values[0])[0]).isSameAs(wide);
+    }
+
+    @Test
+    void referenceArraysRejectLossyNumbersBeforeAnyCallback(@TempDir Path directory) {
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
+        try (var writer = writer(directory)) {
+            for (Number number : List.of(invalid, new BigDecimal(invalid))) {
+                var code = number instanceof BigInteger ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
+                var nested = new Object[] {Map.of("nested", new Number[] {number})};
+                var input = TapInsertRecordEvent.create().table("orders").after(Map.of("array", new TapRawValue(nested)));
+                assertThatThrownBy(() -> TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of()))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(code);
+                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                        });
+                var last = Envelope.insert(2L, "orders", Map.of("array", nested), null);
+                assertThatThrownBy(() -> writer.write(List.of(ordinary, last)).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                        .cause().isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(code);
+                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                        });
+            }
+        }
+        assertThat(writes).isEmpty();
+    }
+
+    @Test
     void rawContainersDeliverNativeClocksAtEveryDepth(@TempDir Path directory) throws Exception {
         var zone = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
         var list = List.of(zone.toLocalDateTime(), Map.of("zone", zone, "offset", zone.toOffsetDateTime()));

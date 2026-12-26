@@ -108,6 +108,27 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
     }
 
     @Test
+    void retainedReferenceArrayKeysRejectOnlyUnprovenNumbers() {
+        for (String kind : List.of("ExactNumber", "TapNumberValue")) {
+            var key = new Object[] {Map.of("nested", new ConvertedValue[] {
+                    new ConvertedValue(25d, null, kind, null, null)})};
+            var image = JoinStateEncoding.encodeRow(Map.of("id", key));
+            assertThat(JoinStateEncoding.decodeRow(image).get("id")).isInstanceOf(Object[].class);
+            JoinStateEncoding.requireCompatibleKeys("shop", List.of("other"), image);
+            if ("ExactNumber".equals(kind)) {
+                JoinStateEncoding.requireCompatibleKeys("shop", List.of("id"), image);
+            } else {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        JoinStateEncoding.requireCompatibleKeys("shop", List.of("id"), image))
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED);
+                            assertThat(failure.args()).containsExactly(Map.entry("pipeline", "shop"));
+                        });
+            }
+        }
+    }
+
+    @Test
     void ambiguousReplayedKeysFailBeforeRoutingOrChangingEitherMirror() {
         var old = new ConvertedValue(25d, null, "TapNumberValue", null, null);
         var current = new ConvertedValue(25d, null, "ExactNumber", null, null);

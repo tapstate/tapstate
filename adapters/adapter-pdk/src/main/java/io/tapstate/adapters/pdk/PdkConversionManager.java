@@ -118,13 +118,18 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         Object converted = filter.filter(path, value, nested);
         Object result = converted == null ? value : converted;
         boolean rawContainer = value instanceof TapRawValue raw
-                && (raw.getValue() instanceof Map<?, ?> || raw.getValue() instanceof Collection<?>);
+                && (raw.getValue() instanceof Map<?, ?> || raw.getValue() instanceof Collection<?>
+                        || raw.getValue() instanceof Object[]);
         if ((value instanceof TapMapValue || rawContainer) && result instanceof Map<?, ?> map) {
             return PdkContainerValues.map(map, (key, index, child) ->
                     from(child, PdkContainerValues.childPath(path, key, index), true, filter));
         }
         if ((value instanceof TapArrayValue || rawContainer) && result instanceof Collection<?> collection) {
             return PdkContainerValues.collection(collection, (key, index, child) ->
+                    from(child, path + ".#" + index, true, filter));
+        }
+        if ((value instanceof Object[] || rawContainer) && result instanceof Object[] array) {
+            return PdkContainerValues.array(array, (key, index, child) ->
                     from(child, path + ".#" + index, true, filter));
         }
         return result;
