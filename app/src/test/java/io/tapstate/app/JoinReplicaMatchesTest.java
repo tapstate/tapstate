@@ -614,11 +614,13 @@ class JoinReplicaMatchesTest {
         }
     }
 
-    @Test void interruptedUpsertReplaysBeforeTheCurrentResultCanSettle() {
+    @Test void interruptedUpsertReplaysBeforeTheCurrentResultCanSettle() throws Exception {
         var store = mock(MongoJoinResultStore.class);
         var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
         var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41));
-        var pending = new MongoJoinResultStore.Effect("op", "41", "key", row, 1, true);
+        var selected = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var key = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(selected));
+        var pending = new MongoJoinResultStore.Effect("op", "41", key, row, 1, true);
         when(store.pending()).thenReturn(Optional.of(pending));
         var interrupted = new IllegalStateException("lost commit");
         doThrow(interrupted).doNothing().when(store).committed("op");

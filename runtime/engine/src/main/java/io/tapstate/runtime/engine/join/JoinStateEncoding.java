@@ -244,8 +244,10 @@ public final class JoinStateEncoding {
             case "converted" -> {
                 var fields = (List<?>) raw;
                 if (fields.size() != 5) throw new IllegalArgumentException();
-                yield new ConvertedValue(read(fields.getFirst()), (String) fields.get(1), (String) fields.get(2),
+                var carrier = new ConvertedValue(read(fields.getFirst()), (String) fields.get(1), (String) fields.get(2),
                         (String) fields.get(3), (String) fields.get(4));
+                if (io.tapstate.spi.sink.internal.SourceNumbers.malformed(carrier)) throw new IllegalArgumentException();
+                yield carrier;
             }
             case "instant" -> {
                 var parts = (List<?>) raw;

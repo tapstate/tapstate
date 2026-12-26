@@ -4,6 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.schema.type.TapNumber;
+import io.tapdata.entity.schema.type.TapType;
+import io.tapdata.entity.schema.value.TapValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
@@ -53,6 +56,48 @@ class CopyWideIntegerTest {
                 assertThatThrownBy(() -> TapEventCodec.decodeChange(update, codecs, Map.of()))
                         .isInstanceOfSatisfying(TapstateException.class, CopyWideIntegerTest::refused);
             }
+        }
+    }
+
+    private record DriverInteger(BigInteger value) {}
+
+    private static final class DriverNumber extends TapValue<BigInteger, TapNumber> {
+        DriverNumber(BigInteger number) { value = number; }
+        @Override public TapType createDefaultTapType() { return new TapNumber(); }
+        @Override public Class<? extends TapType> tapTypeClass() { return TapNumber.class; }
+    }
+
+    @Test
+    void registeredNumberWrappersCannotBypassIntegerPrecisionAtCapture() {
+        codecs.registerToTapValue(DriverInteger.class, (value, type) -> new DriverNumber(((DriverInteger) value).value()));
+        var invalid = new DriverInteger(BigInteger.TEN.pow(34).add(BigInteger.ONE));
+        var row = Map.<String, Object>of("v", List.of(Map.of("n", invalid)));
+        var insert = TapInsertRecordEvent.create().table("items").after(row);
+        var update = TapUpdateRecordEvent.create().table("items").before(row).after(Map.of("v", 1));
+        assertThatThrownBy(() -> TapEventCodec.decodeSnapshotRow(insert, codecs, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, CopyWideIntegerTest::refused);
+        assertThatThrownBy(() -> TapEventCodec.decodeChange(insert, codecs, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, CopyWideIntegerTest::refused);
+        assertThatThrownBy(() -> TapEventCodec.decodeChange(update, codecs, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, CopyWideIntegerTest::refused);
+    }
+
+    @Test
+    void registeredNumberWrappersKeepAnExactWideIntegerForDelivery() {
+        codecs.registerToTapValue(DriverInteger.class, (value, type) -> new DriverNumber(((DriverInteger) value).value()));
+        var exact = BigInteger.TEN.pow(38);
+        var insert = TapInsertRecordEvent.create().table("items").after(Map.of("n", new DriverInteger(exact)));
+        for (var image : List.of(TapEventCodec.decodeSnapshotRow(insert, codecs, Map.of()),
+                TapEventCodec.decodeChange(insert, codecs, Map.of()))) {
+            assertThat(ConvertedValue.unwrap(image.after().get("n"))).isEqualTo(exact);
+            var carrier = (ConvertedValue) image.after().get("n");
+            assertThat(carrier.value()).isEqualTo(new ConvertedValue(exact, null, "WideInteger", null, null));
+            var target = new TapCodecsRegistry().registerFromTapValue(TapNumberValue.class,
+                    number -> "exact:" + number.numberValue());
+            assertThat(((TapInsertRecordEvent) TapEventCodec.encode(image, target)).getAfter())
+                    .containsExactly(Map.entry("n", "exact:" + exact));
+            assertThat(((TapInsertRecordEvent) TapEventCodec.encode(image, codecs)).getAfter())
+                    .containsExactly(Map.entry("n", new BigDecimal(exact)));
         }
     }
 

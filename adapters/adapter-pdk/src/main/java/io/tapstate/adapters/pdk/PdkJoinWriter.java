@@ -206,7 +206,7 @@ public final class PdkJoinWriter implements AutoCloseable {
             var nativeRow = targetRow(variant.image());
             if (!fields.stream().allMatch(field -> sameValue(encoded.get(field), nativeRow.get(field), Comparison.RESULT_KEY)))
                 continue;
-            if (!fields.stream().allMatch(field -> sameKeyPredicate(encoded.get(field), nativeRow.get(field)))) {
+            if (!fields.stream().allMatch(field -> sameCountedPredicate(encoded.get(field), nativeRow.get(field)))) {
                 // An ordered document predicate can leave an equivalent sibling untouched.
                 current.ambiguous = true;
                 if (current.sample != null && sameReadback(nativeRow, current)) {
@@ -230,6 +230,18 @@ public final class PdkJoinWriter implements AutoCloseable {
         if (own != min) throw refused("target key equivalence conflict");
         current.covered.or(possible);
         return Math.addExact(count, candidates);
+    }
+
+    private static boolean sameCountedPredicate(Object left, Object right) {
+        // A Double and a decimal can print alike but match disjoint target rows.
+        // Require exact binary equality to skip the sibling lookup in this case.
+        if (left instanceof Number a && right instanceof Number b
+                && (a instanceof Double) != (b instanceof Double) && !nonFinite(a) && !nonFinite(b)) {
+            var binary = a instanceof Double ? a : b;
+            var other = a instanceof Double ? b : a;
+            if (new BigDecimal(binary.doubleValue()).compareTo(new BigDecimal(other.toString())) != 0) return false;
+        }
+        return sameKeyPredicate(left, right);
     }
 
     // A narrower document predicate may not find reordered variants. A broader
@@ -403,6 +415,9 @@ public final class PdkJoinWriter implements AutoCloseable {
             } else if (keys.isEmpty()) {
                 // The filter can also return a containing array. An equal field must
                 // never borrow the requested row's representation for that other row.
+                // Reserve exact native occurrences before spending any narrower representation
+                // that could have widened to the same value on readback.
+                if (counted && peers.recordConfirmed(candidate -> matchesNative(candidate, raw, Comparison.DELIVERY), verify)) return;
                 if (peers.recordConfirmed(candidate -> matchesNative(candidate, raw, Comparison.CONFIRMED), verify)) return;
                 if (!matchesNative(stored, raw, Comparison.DELIVERY)) throw refused("unconfirmed target peer image");
                 peers.record(stored, verify);

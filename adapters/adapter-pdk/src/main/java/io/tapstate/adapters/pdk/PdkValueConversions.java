@@ -131,9 +131,8 @@ final class PdkValueConversions {
         Object originalPayload = original instanceof TapValue<?, ?> previous ? payloadValue(previous) : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
         boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
-        boolean rawWideInteger = tap instanceof TapRawValue && payload instanceof java.math.BigInteger integer
-                && integer.bitLength() >= Long.SIZE;
-        Object portable = (rawBox || rawWideInteger || exact) && payload instanceof Number number
+        boolean wideInteger = payload instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE;
+        Object portable = (rawBox || wideInteger || exact) && payload instanceof Number number
                 ? SourceNumbers.carry(number)
                 : portablePayload(payload, originalPayload, path, schemaPath, context);
         // A legacy TapNumberValue holding a Double can also be a rounded integer or decimal.
@@ -141,6 +140,8 @@ final class PdkValueConversions {
         String kind = exact || tap.getClass() == TapNumberValue.class && portable instanceof Double
                 ? EXACT_NUMBER : CANONICAL_KINDS.get(tap.getClass());
         if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
+        // Connector-defined number wrappers also need the exact PDK view on delivery.
+        if (wideInteger && "TapNumberValue".equals(kind)) kind = EXACT_NUMBER;
         // Older readers recursively unwrap unknown kinds. Their TapRawValue path would
         // otherwise hand the inner physical-number carrier to a connector as a raw object.
         if (tap instanceof TapRawValue && portable instanceof ConvertedValue inner && SourceNumbers.marked(inner)) {

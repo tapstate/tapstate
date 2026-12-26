@@ -237,6 +237,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private Change keyedChange(String instance, Map<String, Object> row, byte[] payload) {
+        return new Change(instance, selectedIdentity(row), payload, 1, true);
+    }
+
+    private String selectedIdentity(Map<String, Object> row) {
         JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
         var selected = new LinkedHashMap<String, Object>();
         for (var key : keys) {
@@ -244,7 +248,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
             selected.put(key, logicalValue(row.get(key)));
         }
-        return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
+        return digest(JoinStateEncoding.encodeRow(selected));
     }
 
     private void drainCandidates() {
@@ -271,8 +275,18 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         Map<String, Object> previous = null;
         if (effect.keyed()) {
             previous = store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null);
-            JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
-            JoinStateEncoding.requireCompatibleKeys(pipeline, keys, previous);
+            if (replaying) {
+                // The target predicate and the retained deletion image must still belong
+                // to the same contribution after a writer takeover.
+                if (!effect.identity().equals(selectedIdentity(row))
+                        || previous != null && !effect.identity().equals(selectedIdentity(previous)))
+                    throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                            Map.of("id", pipeline, "field", "join-results"), null);
+                if (previous != null) writer.requireSameKey(previous, row);
+            } else {
+                JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
+                JoinStateEncoding.requireCompatibleKeys(pipeline, keys, previous);
+            }
         } else store.clearPeers(effect.operation());
         writer.reconcile(row, effect.desired(), peers(effect, replaying), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
