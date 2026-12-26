@@ -1032,6 +1032,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         java.util.function.Supplier<SrsConsumerStore> consumers =
                 () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
+        // An interrupted handoff can predate Source-only subscriptions. Its candidate is not proof of membership.
+        if (shared && session.selection.prepared() && binding != null && !binding.equals(previous)
+                && !binding.chainId().equals(PipelineSourceConfig.chain(SourceRef.bare(definition.id()), definition))) {
+            var member = opportunity == null ? Optional.<LegacySharedCapture.Retained>empty()
+                    : LegacySharedCapture.attached(session.original.scope(), resolutionBeforePreparation, opportunity, consumers);
+            if (member.isEmpty())
+                throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
+                        "capture", binding.captureId(), "pipelines", pipeline.id()), null);
+            if (!member.orElseThrow().member().tables().equals(Set.copyOf(resolutionBeforePreparation.tables()))) throw refused();
+        }
         LegacySharedCapture.Retained legacy = null;
         if (shared && !switching) {
             if (binding == null && opportunity == null) {

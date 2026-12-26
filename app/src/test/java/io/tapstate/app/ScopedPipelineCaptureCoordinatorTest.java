@@ -2579,6 +2579,61 @@ class ScopedPipelineCaptureCoordinatorTest {
         openRecoveredRing(false, true, true, published);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"peer", "prior-generation", "other-table", "retained"})
+    void anUnpublishedAuthoredCandidateRequiresItsOwnMembership(String owner) {
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
+                mock(SrsLogStore.class), mock(SrsConsumerStore.class));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores, true)) {
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var ref = pipeline.sourceReference("input");
+            var chain = PipelineSourceConfig.authoredChain(ref, f.source);
+            assertThat(chain).isNotEqualTo(PipelineSourceConfig.chain(ref, f.source));
+            var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+            var artifact = f.connectors.resolve("fixture");
+            var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), ref.nodeConfig());
+            when(f.notes.origin(notes)).thenReturn(origin);
+            when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+            when(f.connectors.resolveRetained(f.notes, notes, origin)).thenReturn(artifact);
+            var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE,
+                    "fixture", "1.0", artifact.contentHash(), notes, SourceCaptureIdentity.sharedCapture(chain), chain, chain);
+            var executions = mock(PipelineConnectorExecutions.class);
+            when(executions.selection(eq(SCOPE), any())).thenReturn(
+                    new PipelineConnectorExecutions.Selection(1, List.of(binding), List.of(), true));
+            f.coordinator.withConnectorExecutions(executions);
+            if (owner.equals("retained")) {
+                var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
+                        () -> {}, false, PIPELINE, null, chain);
+                var logged = held.run().captureBindings().logged().get("input");
+                assertThat(logged.run().miningChainId()).isEqualTo(chain);
+                assertThat(logged.recoveryAfter()).containsEntry("orders", 9L);
+                return;
+            }
+            assertThatThrownBy(() -> ownedShared(f, false, run -> {
+                var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
+                var peer = new SrsConsumerContext(new SrsConsumerKey(chain, "peer", "input"), SCOPE.stateGeneration());
+                var peerFence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                        "peer"), PIPELINE.owner(), 1, 1, 1);
+                when(readers.attached(chain)).thenReturn(new SrsConsumerTopology(BUSINESS, chain, 1, List.of(
+                        new SrsConsumerMembership(peer, 1, false, Set.of("orders"), peerFence))));
+                if (!owner.equals("peer")) {
+                    var prior = owner.equals("prior-generation")
+                            ? new SrsConsumerContext(context.key(), SCOPE.stateGeneration() - 1) : context;
+                    when(readers.findMembership(context.key())).thenReturn(Optional.of(new SrsConsumerMembership(
+                            prior, 1, false, Set.of(owner.equals("other-table") ? "customers" : "orders"), PIPELINE)));
+                }
+                when(readers.find(context.key())).thenReturn(Optional.empty());
+                when(readers.attach(eq(context), eq(0L), eq(Set.of("orders")), eq(PIPELINE), nullable(SourceBindingIdentity.class)))
+                        .thenReturn(Optional.of(new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE)));
+                run.startCapture("flow", f.snapshot(), f.models());
+            }, () -> {}, false, null, null, chain)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(owner.equals("other-table")
+                            ? IoError.PIPELINE_INTENT_FENCED : IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+            verify(f.cache, never()).commitRoutes(any(), any(), any(), anyMap(), anyBoolean());
+        }
+    }
+
     private void openRecoveredRing(boolean versioned, boolean legacy, boolean interrupted, boolean published) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));

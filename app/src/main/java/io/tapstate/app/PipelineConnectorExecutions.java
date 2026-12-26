@@ -335,20 +335,21 @@ final class PipelineConnectorExecutions {
         var physical = member.context().key().miningChainId();
         var stores = srs.srs(business(scope), guard);
         // The edited Source key may no longer describe the published log. Follow the reader's physical chain.
-        var settings = PipelineSourceConfig.settings(reference, source);
         var prepared = stores.chains().load(physical).filter(chain -> physical.equals(chain.miningChainId()))
                 .flatMap(chain -> captures.guardedBy(guard).read(business(scope), chain.captureId())
                         .filter(value -> chain.captureId().equals(value.captureId())))
                 .filter(value -> value.replacement() && value.mode() == CapturePreparation.Mode.SHARED_SRS
                         && physical.equals(value.chainId()) && business(scope).equals(value.scope())
-                        && value.captureId().equals(SourceCaptureIdentity.sharedCapture(value.canonicalChainId()))
-                        && value.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), settings)))
+                        && value.captureId().equals(SourceCaptureIdentity.sharedCapture(value.canonicalChainId())))
                 .filter(value -> LegacySharedCapture.member(scope, reference.binding(), value, stores.consumers())
                         .filter(current -> member.context().equals(current.context())).isPresent()).orElse(null);
         if (prepared == null) return Optional.empty();
         var fixed = notes.guardedBy(guard);
         return fixed.originIfPresent(fixed.open(chainOwner(scope, prepared.canonicalChainId())))
-                .filter(origin -> ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(), settings, null))
+                .filter(origin -> {
+                    ConnectorNoteOrigin.requireReadable(origin);
+                    return origin.connectorId().equals(source.connector());
+                })
                 .flatMap(origin -> connectors.artifactVersion(source.connector(), origin.artifactHash())
                         .map(version -> new io.tapstate.control.core.ConnectorUsageQuery.Version(reference.binding(), PipelineNode.Purpose.CAPTURE,
                                 source.connector(), version, origin.artifactHash(), prepared.captureId(), prepared.chainId())));
@@ -483,19 +484,17 @@ final class PipelineConnectorExecutions {
         if (pending.phase() == Phase.REQUESTED || retryStopped) {
             // Select unbound captures once, including replacements without a serializable run binding.
             var attached = new LinkedHashMap<String, AttachedCapture>();
+            var retained = retryStopped ? pending.candidates() : List.<Binding>of();
             for (var node : nodes) {
-                if (node.purpose() != PipelineNode.Purpose.CAPTURE || state.find(node.id(), node.purpose()).isPresent()) continue;
-                var member = state.effectiveIntentRevision() > 0
-                        ? publishedCapture(scope, node, fixedNotes, guard)
-                        : node.canonicalSharedChain() == null ? null
-                        : intent.intentRevision() == 1
+                if (node.purpose() != PipelineNode.Purpose.CAPTURE || state.find(node.id(), node.purpose()).isPresent()
+                        || find(retained, node.id(), node.purpose()) != null) continue;
+                var member = intent.intentRevision() == 1
                         ? attachedCapture(scope, node, node.legacySharedChain(), fixedNotes, guard)
-                        : retainedCapture(scope, node, fixedNotes, guard);
+                        : publishedCapture(scope, node, fixedNotes, guard);
                 if (member != null) attached.put(node.id(), member);
             }
             if (!retryStopped && state.effective().isEmpty() && intent.intentRevision() > 1)
                 state = seedLegacyBindings(intent, nodes, state, bindings, fixedNotes, guard, attached);
-            var retained = retryStopped ? pending.candidates() : List.<Binding>of();
             var selected = selectCandidates(intent, nodes, state.effective(), retained, fixedNotes, claim, guard, attached);
             state = bindings.prepare(intent, selected);
         }
@@ -709,7 +708,8 @@ final class PipelineConnectorExecutions {
         var member = publishedMember(scope, requested.id(), guard);
         if (member == null) return null;
         var node = requested.sharedCoordinates();
-        if (node.canonicalSharedChain() == null) throw rebuildRequired(scope);
+        if (node.canonicalSharedChain() == null || !node.tables().isEmpty() && !node.tables().equals(member.tables()))
+            throw rebuildRequired(scope);
         var chain = member.context().key().miningChainId();
         var retained = retainedCapture(scope, node, fixed, guard);
         // An ordinary handoff writes its own versioned chain. Read the exact member, never guess an intent.
@@ -884,7 +884,8 @@ final class PipelineConnectorExecutions {
         var pipelines = topology.consumers().stream().map(member -> member.context().key().pipelineId())
                 .distinct().sorted().collect(java.util.stream.Collectors.joining(", "));
         throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT,
-                Map.of("source", node.sourceResourceId(), "capture", preparation.captureId(), "pipelines", pipelines), null);
+                Map.of("source", node.sourceResourceId(), "capture", preparation.captureId(),
+                        "pipelines", pipelines.isEmpty() ? scope.pipelineId() : pipelines), null);
     }
 
     private Optional<RequiredNoteOrigin> startupOrigin(RequiredNoteStore fixed, RequiredNoteScope token,

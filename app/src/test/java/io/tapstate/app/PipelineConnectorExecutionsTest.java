@@ -728,7 +728,8 @@ class PipelineConnectorExecutionsTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         verify(f.bindings, never()).prepare(any(), any());
-        verifyNoInteractions(f.consumers);
+        verify(f.consumers).forPipeline(SCOPE);
+        org.mockito.Mockito.verifyNoMoreInteractions(f.consumers);
 
         var enabled = new Fixture();
         var source = preImageSource(Map.of());
@@ -739,7 +740,7 @@ class PipelineConnectorExecutionsTest {
         prepareEmptySelection(enabled);
         enabled.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
         verify(enabled.bindings).prepare(eq(START), any());
-        verify(enabled.consumers).findMembership(new SrsConsumerKey(CHAIN, SCOPE.pipelineId(), source.id()));
+        verify(enabled.consumers).forPipeline(SCOPE);
         org.mockito.Mockito.verifyNoMoreInteractions(enabled.consumers);
     }
 
@@ -917,7 +918,8 @@ class PipelineConnectorExecutionsTest {
         f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
 
         verify(f.bindings).prepare(START, List.of(shared(source, source.canonicalSharedChain(), NEW_HASH)));
-        verifyNoInteractions(f.consumers);
+        verify(f.consumers).forPipeline(SCOPE);
+        org.mockito.Mockito.verifyNoMoreInteractions(f.consumers);
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1006,7 +1008,15 @@ class PipelineConnectorExecutionsTest {
         prepareEmptySelection(f);
         assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
                 .isInstanceOfSatisfying(TapstateException.class,
-                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                        failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                            assertThat(failure.args()).isEqualTo(Map.of("source", source.sourceResourceId(),
+                                    "capture", preparation.captureId(), "pipelines", SCOPE.pipelineId()));
+                            var rendered = io.tapstate.messages.MessageCatalog.bundled().render(
+                                    failure.code().code(), failure.args(), java.util.Locale.ENGLISH);
+                            assertThat(rendered.message()).contains(source.sourceResourceId(), preparation.captureId(), SCOPE.pipelineId());
+                            assertThat(rendered.solution()).contains("srs: false", "Source");
+                        });
         verify(f.bindings, never()).prepare(any(), any());
         verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
@@ -1028,6 +1038,31 @@ class PipelineConnectorExecutionsTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
         verify(f.bindings, never()).prepare(any(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void anUnboundReaderCannotLeaveItsOriginalAuthoredChain(boolean editKey) {
+        var f = new Fixture();
+        var settings = Map.<String, Object>of("preImage", true);
+        var previous = SourceCaptureIdentity.pipelineShared(CONNECTOR, settings, null, settings);
+        var resource = new SourceResource("input", null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs(editKey ? "edited" : null, "3d", null, null, true), null);
+        var reference = new SourceRef.Spec("input", true, editKey ? settings : Map.of());
+        var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, resource, List.of("orders")).orElseThrow();
+        var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, resource, resolution, false);
+        var member = f.member(node.id(), previous);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1067,7 +1102,8 @@ class PipelineConnectorExecutionsTest {
         when(f.capture.read(scope, previous.captureId())).thenReturn(Optional.of(previous));
         when(f.capture.inspectSharedOrigin(scope, node.id(), "source-hash", SCOPE.pipelineId(), "pipeline-hash"))
                 .thenReturn(Optional.of(origin(node, NEW_HASH)));
-        f.member(node.id(), versioned);
+        var reader = f.member(node.id(), versioned);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(reader));
         if (explicit) {
             var request = new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of());
             when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), request)));
@@ -1231,21 +1267,22 @@ class PipelineConnectorExecutionsTest {
         assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
-        f.member(node.id(), replacement.chainId());
+        f.publishedReplacement(node.id(), replacement);
         f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
         verify(f.bindings).prepare(START, List.of());
         verify(f.notes, never()).open(PipelineConnectorExecutions.chainOwner(SCOPE, replacement.chainId()));
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"key", "direct", "usage", "key-usage"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"key", "direct", "usage", "key-usage", "settings-usage"})
     void aReplacementWithoutACaptureBindingStillOwnsThePublishedReader(String edit) {
         boolean changeKey = edit.startsWith("key");
         var f = new Fixture();
         var settings = Map.<String, Object>of("preImage", true);
         var resource = new SourceResource("input", null, CONNECTOR, settings, SourceMode.CDC,
                 List.of(TableRef.literal("orders")), new Srs(changeKey ? "edited" : null, "3d", null, null, true), null);
-        var reference = new SourceRef.Spec("input", changeKey, settings);
+        var reference = new SourceRef.Spec("input", changeKey || edit.equals("settings-usage"),
+                edit.equals("settings-usage") ? Map.of("preImage", false) : settings);
         var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
         var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, resource, List.of("orders")).orElseThrow();
         var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, resource, resolution, false);
@@ -1273,6 +1310,13 @@ class PipelineConnectorExecutionsTest {
             var artifacts = mock(io.tapstate.spi.store.ArtifactStore.class);
             when(artifacts.get(pipeline.id())).thenReturn(Optional.of(pipeline));
             when(artifacts.get(resource.id())).thenReturn(Optional.of(resource));
+            if (edit.equals("settings-usage")) {
+                assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+                verify(f.bindings, never()).prepare(any(), any());
+                verify(f.consumers, never()).detach(any(), anyLong(), any());
+            }
             var published = state(1, List.of(privateBinding(TARGET, NEW_HASH)), null);
             when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(published));
             when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), published));
