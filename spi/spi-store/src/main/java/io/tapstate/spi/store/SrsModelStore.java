@@ -6,7 +6,7 @@ import java.util.Optional;
 
 /** Actual models are durable before events may refer to them; publication never overwrites a version. */
 public interface SrsModelStore {
-    /** Retained canonical model bodies for one chain remain within the existing one-mebibyte limit. */
+    /** Legacy constant retained for source compatibility. Publication no longer applies a chain byte cap. */
     long RETAINED_MODEL_BUDGET_BYTES = 1024L * 1024L;
 
     /** Result of a fenced reclaim pass, including the token observed inside the reclaim transaction when supported. */

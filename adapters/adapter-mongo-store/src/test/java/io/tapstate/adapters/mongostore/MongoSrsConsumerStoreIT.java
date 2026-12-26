@@ -984,14 +984,18 @@ class MongoSrsConsumerStoreIT {
             f.chains().requestTables(CHAIN, Set.of(table), f.captureFence());
             assertThat(f.chains().publishServingTables(CHAIN, 1, Set.of(table), f.captureFence())).isTrue();
 
-            try (var witness = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models")) {
+            try (var copies = models(f).openPublishedModels();
+                    var witness = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models")) {
                 var reader = new MongoSrsConsumerStore(witness.client, witness.database, SCOPE, () -> {}, null,
                         MongoSrsLease.selected());
                 var member = reader.attach(A, 0, Set.of(table), f.fenceA()).orElseThrow();
                 var run = SrsConsumerRun.of(positionScope(A), member);
                 assertThat(reader.startReadingAfter(A, member.revision(), 0, table, -1, f.fenceA())).isTrue();
                 var old = log.load(ring, 0).orElseThrow();
+                var key = new SrsModelKey(CHAIN, table, SCOPE.cacheIncarnation(), 1, 0);
+                copies.remember(models(f).require(key));
                 var first = verify(reader, run, table, ring, 0, old);
+                assertThat(first).isSameAs(copies.find(key).orElseThrow());
                 int firstProof = witness.confirmedCommands();
                 assertThat(firstProof).isPositive();
 
@@ -3191,6 +3195,11 @@ class MongoSrsConsumerStoreIT {
             assertThat(sample.chain()).isEqualTo(chain);
             assertThat(sample.progress()).isEqualTo(progress);
             assertThat(sample.published()).isEqualTo(published).isPresent();
+            var heads = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE).startupHeads(A, selection).orElseThrow();
+            assertThat(heads.chain()).isEqualTo(sample.chain());
+            assertThat(heads.progress()).isEqualTo(sample.progress());
+            assertThat(heads.bounds()).isEqualTo(sample.bounds());
+            assertThat(heads.published()).isEqualTo(io.tapstate.spi.store.SrsPublishedModels.keys(published));
             assertThat(sample.bounds()).containsOnlyKeys(ring("orders"));
             assertThat(sample.bounds().get(ring("orders")).largestSequence()).isEqualTo(4);
             assertThat(combined).doesNotContain("commitTransaction", "abortTransaction");
@@ -3613,12 +3622,15 @@ class MongoSrsConsumerStoreIT {
                     changed.executionGeneration(), changed.topologyRevision());
             var observedCommands = new java.util.ArrayList<String>();
             MongoCommandObservation.CURRENT.set(observedCommands::add);
-            try {
-                assertThat(store.verifyReadEvents(run, "orders", ring, List.of(beforeDdl, afterDdl))).isTrue();
+            try (var copies = models(f).openPublishedModels()) {
+                assertThat(copies.find(next.key())).isEmpty();
+                assertThat(store.verifyReadEvents(run, "orders", ring, List.of(beforeDdl, afterDdl), copies)).isTrue();
                 assertThat(observedCommands).contains("find");
+                var warm = copies.find(next.key()).orElseThrow();
+                assertThat(models(f).require(next.key())).isSameAs(warm);
                 if (leased) {
                     observedCommands.clear();
-                    assertThat(store.verifyReadEvents(run, "orders", ring, List.of(beforeDdl, afterDdl))).isTrue();
+                    assertThat(store.verifyReadEvents(run, "orders", ring, List.of(beforeDdl, afterDdl), copies)).isTrue();
                     assertThat(observedCommands).isEmpty();
                 }
             } finally {

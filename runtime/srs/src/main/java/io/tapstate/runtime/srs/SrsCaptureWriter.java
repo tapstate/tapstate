@@ -54,7 +54,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final java.util.Set<Subscription> sourceHandles = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicBoolean started = new AtomicBoolean();
-    private final Map<String, SrsModel> published = new LinkedHashMap<>();
+    private final SrsPublishedModels copies;
     private final Map<String, SrsTableCheckpoint> frontiers = new LinkedHashMap<>();
     private final Map<String, SrsWriteGate> gates = new LinkedHashMap<>();
     private final AtomicReference<FutureTask<Map<String, Map<Op, CdcEventCapability>>>> capabilityProbe = new AtomicReference<>();
@@ -111,6 +111,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 || !opened.captureId().equals(fence.key().resourceId())) throw unproven();
         this.chains = stores.chains().guardedBy(this::requireActive);
         this.models = stores.models().guardedBy(this::requireActive);
+        this.copies = models instanceof SrsPublishedModels.Provider provider ? provider.openPublishedModels() : null;
         this.log = stores.log();
         this.indexed = stores.batchCheckpoints().available();
         this.revision = opened.checkpointRevision();
@@ -163,14 +164,14 @@ public final class SrsCaptureWriter implements AutoCloseable {
         // epoch.
         String mismatch = validatePreparedTables(actual, comparison);
         if (mismatch != null) {
-            if (completeSelection && opened.pendingFreshFull() == null && published.isEmpty() && opened.checkpoint() != null
+            if (completeSelection && opened.pendingFreshFull() == null && frontiers.isEmpty() && opened.checkpoint() != null
                     && opened.checkpoint().tables().keySet().equals(actual.keySet()))
                 throw new SrsBaselineModelMismatch(opened.miningChainId(), mismatch);
             throw unavailable(mismatch);
         }
         var observations = new LinkedHashMap<SrsModelKey, SrsModelStore.InitialObservation>();
         for (var entry : actual.entrySet()) {
-            if (!published.containsKey(entry.getKey())) {
+            if (!frontiers.containsKey(entry.getKey())) {
                 var key = new SrsModelKey(opened.miningChainId(), entry.getKey(), scope.cacheIncarnation(), opened.epoch(), 0);
                 observations.put(key, new SrsModelStore.InitialObservation(
                         SrsRingbuffer.ringName(opened.miningChainId(), entry.getKey()), entry.getValue()));
@@ -199,7 +200,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     synchronized boolean differsFrom(Map<String, SourceTable> expected) {
         ready();
         return expected.entrySet().stream().anyMatch(entry -> {
-            var held = published.get(entry.getKey());
+            var held = preparedModel(entry.getKey());
             return held != null && !streamComparison.acceptsObservation(held.table(), entry.getValue());
         });
     }
@@ -208,7 +209,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
     synchronized SrsFreshFullReceipt replace(SrsFreshFullPreparation replacement, long epoch, String position,
             Map<String, SourceTable> actual, java.time.Instant at) {
         ready();
-        if (epoch != opened.epoch() + 1 || !actual.keySet().equals(published.keySet()) || !differsFrom(actual))
+        if (epoch != opened.epoch() + 1 || !actual.keySet().equals(frontiers.keySet()) || !differsFrom(actual))
             throw unproven();
         try {
             var receipt = replacement.publish(epoch, position, actual, at);
@@ -243,20 +244,40 @@ public final class SrsCaptureWriter implements AutoCloseable {
             var baseline = baselineModel(table);
             if (baseline != null) keys.add(baseline);
         }
-        var baselines = models.requireAll(keys);
+        // Compare inside the original read snapshot without retaining another copy of every body.
+        java.util.function.Function<SrsModel, Boolean> matches = model ->
+                comparison.acceptsObservation(model.table(), actual.get(model.key().table()));
+        var accepted = models instanceof SrsPublishedModels.Selection reader
+                ? reader.baselineSelection(keys, matches)
+                : models.requireAll(keys).entrySet().stream().collect(java.util.stream.Collectors.toMap(
+                        Map.Entry::getKey, entry -> matches.apply(entry.getValue())));
         String mismatch = null;
-        for (var entry : actual.entrySet()) {
-            String table = entry.getKey();
+        for (String table : actual.keySet()) {
             var baseline = baselineModel(table);
-            if (baseline != null
-                    && !comparison.acceptsObservation(
-                            baselines.get(baseline).table(), entry.getValue())) mismatch = table;
-            SrsModel held = published.get(table);
-            if (held != null && !comparison.acceptsObservation(held.table(), entry.getValue()))
+            if (baseline != null && !Boolean.TRUE.equals(accepted.get(baseline))) mismatch = table;
+            SrsModel held = preparedModel(table);
+            if (held != null && !comparison.acceptsObservation(held.table(), actual.get(table)))
                 throw unavailable(table);
             requireRecoverableRing(table);
         }
         return mismatch;
+    }
+
+    private SrsModel preparedModel(String table) {
+        var held = frontiers.get(table);
+        if (held == null) return null;
+        requireActive();
+        var key = held.model();
+        var saved = copies == null ? null : copies.find(key).orElse(null);
+        if (saved == null) {
+            saved = models.require(key);
+            requireActive();
+            if (!key.equals(saved.key()) || !SrsRingbuffer.ringName(chainId, table).equals(saved.ringName()))
+                throw unavailable(table);
+            if (copies != null) copies.remember(saved);
+        }
+        requireActive();
+        return saved;
     }
 
     private SrsModelKey baselineModel(String table) {
@@ -283,7 +304,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
 
     private void recordPreparedModel(String table, SrsModel saved) {
         var key = saved.key();
-        published.put(table, saved);
+        if (copies != null) copies.remember(saved);
         SrsTableCheckpoint prior =
                 opened.checkpoint() == null ? null : opened.checkpoint().tables().get(table);
         long sequence =
@@ -413,7 +434,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         Map<String, List<SrsItem>> selected = new LinkedHashMap<>();
         for (int i = 0; i < events.size(); i++) {
             Envelope event = events.get(i);
-            SrsModel model = published.get(event.src());
+            SrsTableCheckpoint model = frontiers.get(event.src());
             if (model == null) throw new TapstateException(CaptureError.EVENT_TABLE_NOT_SELECTED, Map.of("table", event.src()), null);
             // The connector's DDL origin is not a complete structural model or an ordered model boundary.
             if (event.op() == Op.DDL || event.op() == Op.READ) throw unavailable(event.src());
@@ -421,7 +442,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                     Map.of("chain", opened.miningChainId(), "table", event.src()), null);
             SourcePosition token = i == events.size() - 1 ? position.orElse(null) : null;
             selected.computeIfAbsent(event.src(), ignored -> new ArrayList<>()).add(new SrsItem(token, event.op(), event.ts(),
-                    event.before(), event.after(), model.key().modelVersion(), fence, opened.epoch(), event.rowDelta()));
+                    event.before(), event.after(), model.model().modelVersion(), fence, opened.epoch(), event.rowDelta()));
         }
         // Validate every table and model before admitting the first share of this source batch.
         for (var entry : selected.entrySet()) {
@@ -429,7 +450,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
             SrsWriteGate gate = gates.computeIfAbsent(entry.getKey(), table -> new SrsWriteGate(
                     new SrsRingbuffer(member.getRingbuffer(SrsRingbuffer.ringName(opened.miningChainId(), table)))));
             long last = CdcPhase.admitDurable(gate, entry.getKey(), entry.getValue(), this::requireActive);
-            frontiers.put(entry.getKey(), new SrsTableCheckpoint(published.get(entry.getKey()).key(), last));
+            frontiers.put(entry.getKey(), new SrsTableCheckpoint(frontiers.get(entry.getKey()).model(), last));
         }
         position.ifPresent(token -> {
             if (batchOrder >= Long.MAX_VALUE - 1) throw unproven();
@@ -487,7 +508,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
 
     private void ready() {
         requireActive();
-        if (!streamPrepared || !published.keySet().equals(opened.servingTables())) throw unproven();
+        if (!streamPrepared || !frontiers.keySet().equals(opened.servingTables())) throw unproven();
     }
     private void requireActive() {
         if (closed.get()) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
@@ -504,5 +525,6 @@ public final class SrsCaptureWriter implements AutoCloseable {
         closed.set(true);
         var probe = capabilityProbe.getAndSet(null);
         if (probe != null) probe.cancel(true);
+        if (copies != null) copies.close();
     }
 }

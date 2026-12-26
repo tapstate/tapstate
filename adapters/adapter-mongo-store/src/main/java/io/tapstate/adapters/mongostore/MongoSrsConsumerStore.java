@@ -46,6 +46,7 @@ import io.tapstate.spi.store.SrsFreshFull;
 import io.tapstate.spi.store.SrsFreshFullPreparation;
 import io.tapstate.spi.store.SrsFreshFullReceipt;
 import io.tapstate.spi.store.SrsModel;
+import io.tapstate.spi.store.SrsPublishedModels;
 import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SourceTable;
 import org.bson.Document;
@@ -80,7 +81,7 @@ import static io.tapstate.adapters.mongostore.MongoPipelineObservationRead.rows;
 import static io.tapstate.adapters.mongostore.MongoPipelineObservationRead.single;
 
 /** Membership, its cursor and minimal chain dependency facts change in one cache transaction. */
-public final class MongoSrsConsumerStore implements SrsConsumerStore {
+public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublishedModels.BatchReader, SrsPublishedModels.StartupReader {
     private static final String RING_NAME = "ringName";
     private static final String MEMBERSHIP_REVISION = "membershipRevision";
     private static final String PROGRESS_REVISION = "progressRevision";
@@ -1282,7 +1283,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         Objects.requireNonNull(context, "context");
         return inTransaction(session -> {
             requireStructure.run();
-            var captured = capturedStartup(session, context, Map.of(), false, StartupRead.SNAPSHOT_RESUME);
+            var captured = capturedStartup(session, context, Map.of(), false, StartupRead.SNAPSHOT_RESUME, null);
             if (!captured.fallback()) return captured.result().map(value -> value.snapshot().progress());
             validateStore(session, true);
             return progress(session, context, false);
@@ -1521,13 +1522,25 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
     @Override public Optional<StartupSnapshot> startupSnapshot(SrsConsumerContext context, Map<String, String> ringsByTable,
             boolean verifyControlClosure) {
+        return readStartup(context, ringsByTable, verifyControlClosure, null);
+    }
+
+    @Override public Optional<SrsPublishedModels.Heads> startupHeads(SrsConsumerContext context, Map<String, String> rings) {
+        var keys = new HashMap<String, SrsModelKey>();
+        return readStartup(context, rings, false, keys).map(sample -> new SrsPublishedModels.Heads(
+                sample.chain(), sample.progress(), keys.isEmpty() ? Optional.empty() : Optional.of(Map.copyOf(keys)), sample.bounds()));
+    }
+
+    private Optional<StartupSnapshot> readStartup(SrsConsumerContext context, Map<String, String> ringsByTable,
+            boolean verifyControlClosure, Map<String, SrsModelKey> keys) {
         var selected = Map.copyOf(ringsByTable);
         Function<ClientSession, Optional<StartupSnapshot>> read = session -> {
+            if (keys != null) keys.clear();
             requireStructure.run();
-            var captured = capturedStartup(session, context, selected, verifyControlClosure, StartupRead.SNAPSHOT);
+            var captured = capturedStartup(session, context, selected, verifyControlClosure, StartupRead.SNAPSHOT, keys);
             if (!captured.fallback()) return captured.result().map(CapturedStartup::snapshot);
             validateStore(session, true);
-            return startupSnapshotInSession(session, context, selected, verifyControlClosure);
+            return startupSnapshotInSession(session, context, selected, verifyControlClosure, keys);
         };
         return !selected.isEmpty() && MongoCaptureStartupRows.supportsReadSnapshot(client, database)
                 ? MongoCaptureStartupRows.readSnapshot(client, requireActive, read) : inTransaction(read);
@@ -1536,10 +1549,10 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     @Override public Optional<StartupPreparation> startupPreparation(SrsConsumerContext context, boolean verifyControlClosure) {
         return inTransaction(session -> {
             requireStructure.run();
-            var captured = capturedStartup(session, context, Map.of(), verifyControlClosure, StartupRead.PREPARATION);
+            var captured = capturedStartup(session, context, Map.of(), verifyControlClosure, StartupRead.PREPARATION, null);
             if (!captured.fallback()) return captured.result().map(value -> new StartupPreparation(value.snapshot(), value.topology()));
             validateStore(session, true);
-            return startupSnapshotInSession(session, context, Map.of(), verifyControlClosure).map(snapshot -> {
+            return startupSnapshotInSession(session, context, Map.of(), verifyControlClosure, null).map(snapshot -> {
                 var view = view(session, context.key().miningChainId());
                 return new StartupPreparation(snapshot, topology(view));
             });
@@ -1556,7 +1569,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private StartupCapture capturedStartup(ClientSession session, SrsConsumerContext context,
-            Map<String, String> selected, boolean verifyControlClosure, StartupRead read) {
+            Map<String, String> selected, boolean verifyControlClosure, StartupRead read, Map<String, SrsModelKey> keys) {
         boolean withTopology = read == StartupRead.PREPARATION;
         String chain = context.key().miningChainId();
         var filter = records.chain(chain);
@@ -1604,7 +1617,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         var view = withTopology ? validateRelations(chain, root, state, members, () -> cursors) : null;
         var progress = new SrsConsumerProgress(context, member.revision(), cursor.revision(), cursor.value(),
                 cursor.snapshot(), cursor.writerRun(), cursor.ringDoneThrough());
-        return new StartupCapture(false, Optional.of(new CapturedStartup(startupSnapshot(session, root, state, progress, selected, facts),
+        return new StartupCapture(false, Optional.of(new CapturedStartup(startupSnapshot(session, root, state, progress, selected, facts, keys),
                 view == null ? null : topology(view))));
     }
 
@@ -1622,14 +1635,20 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private StartupSnapshot startupSnapshot(ClientSession session, Document root, SrsChainState chain,
-            SrsConsumerProgress progress, Map<String, String> selected, MongoSrsReadFacts facts) {
+            SrsConsumerProgress progress, Map<String, String> selected, MongoSrsReadFacts facts, Map<String, SrsModelKey> keys) {
         if (selected.isEmpty() || chain.epoch() == 0 || !chain.servingTables().containsAll(selected.keySet()))
             return new StartupSnapshot(chain, progress, Optional.empty(), Map.of());
         var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
-        var published = models.startupModels(session, root, selected, chain.checkpoint(), facts);
+        Optional<Map<String, SrsModel>> published = Optional.empty();
+        if (keys == null) {
+            published = models.startupModels(session, root, selected, chain.checkpoint(), facts, Function.identity());
+        } else {
+            models.startupModels(session, root, selected, chain.checkpoint(), facts, SrsModel::key).ifPresent(keys::putAll);
+        }
+        var heads = keys == null ? SrsPublishedModels.keys(published).orElse(Map.of()) : keys;
         var bounds = new HashMap<String, SrsLogBounds>();
-        if (chain.pendingFreshFull() == null && published.isPresent()
-                && published.orElseThrow().values().stream().allMatch(model -> model.key().captureEpoch() == chain.epoch())) {
+        if (chain.pendingFreshFull() == null && !heads.isEmpty()
+                && heads.values().stream().allMatch(key -> key.captureEpoch() == chain.epoch())) {
             var log = new MongoSrsLogStore(client, SystemCollections.SRS_EVENTS.on(database),
                     SystemCollections.SRS_LOG_BOUNDS.on(database), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models);
             selected.forEach((table, ring) -> {
@@ -1640,7 +1659,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private Optional<StartupSnapshot> startupSnapshotInSession(ClientSession session, SrsConsumerContext context,
-            Map<String, String> selected, boolean verifyControlClosure) {
+            Map<String, String> selected, boolean verifyControlClosure, Map<String, SrsModelKey> keys) {
         var facts = new MongoSrsReadFacts(session, database, scope, true);
         String chainId = context.key().miningChainId();
         if (MongoSrsReadFacts.find(facts, session, database, SystemCollections.SRS_CHAINS,
@@ -1656,7 +1675,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         validateSnapshot(session, context, held.snapshot(), facts);
         var progress = new SrsConsumerProgress(context, original.member().revision(), held.revision(),
                 held.value(), held.snapshot(), held.writerRun(), held.ringDoneThrough());
-        return Optional.of(startupSnapshot(session, original.root(), original.state(), progress, selected, facts));
+        return Optional.of(startupSnapshot(session, original.root(), original.state(), progress, selected, facts, keys));
     }
 
     private void verifyPlanningControl(ClientSession session, SrsChainState state) {
@@ -1728,6 +1747,11 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     @Override public boolean supportsReadBatchVerification() { return true; }
 
     @Override public boolean verifyReadEvents(SrsConsumerRun run, String table, String ring, List<ReadEvent> events) {
+        return verifyReadEvents(run, table, ring, events, null);
+    }
+
+    @Override public boolean verifyReadEvents(SrsConsumerRun run, String table, String ring,
+            List<ReadEvent> events, SrsPublishedModels copies) {
         if (!scope.equals(run.cacheScope())) return false;
         var batch = List.copyOf(events);
         if (batch.isEmpty()) return true;
@@ -1750,23 +1774,27 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 var pin = singleSnapshotModel(session, held);
                 var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
                 var references = models.verifyReadBatch(session, held.root(), run.miningChainId(), table, ring, batch, pin);
-                if (!readLease.enabled()) return new BatchReadProof(Map.of(), 0);
-                var ranges = new HashMap<ReadModel, MongoSrsModelStore.ModelReference>();
+                var bodies = copies == null ? List.<SrsModel>of()
+                        : references.values().stream().map(MongoSrsModelStore.ModelReference::model).toList();
+                if (!readLease.enabled()) return new BatchReadProof(Map.of(), 0, bodies);
+                var ranges = new HashMap<ReadModel, ReadRange>();
                 for (var event : batch) {
                     var model = readModel(table, ring, event);
-                    ranges.put(model, references.get(model.key(run)));
+                    ranges.put(model, new ReadRange(references.get(model.key(run)).range(), null));
                 }
                 long remaining = MongoSrsLease.remainingMillis(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database),
                         session, run.originalClaim());
-                return new BatchReadProof(Map.copyOf(ranges), remaining);
+                return new BatchReadProof(Map.copyOf(ranges), remaining, bodies);
             });
             if (checked == null) {
                 readLease.drop();
                 return false;
             }
+            if (copies != null) checked.bodies().forEach(copies::remember);
             if (reuse && readLease.stands(before)) {
                 // Add the proved models without extending the deadline of any previously proved range.
-                var ranges = new HashMap<>(known.models());
+                var ranges = new HashMap<ReadModel, ReadRange>();
+                if (known.models().size() + checked.models().size() <= 256) ranges.putAll(known.models());
                 ranges.putAll(checked.models());
                 provenReads.compareAndSet(known, new ProvenReads(before, run, Map.copyOf(ranges)));
             } else {
@@ -1785,7 +1813,9 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         return new ReadModel(table, ring, event.epoch(), event.version(), event.capture());
     }
 
-    private record BatchReadProof(Map<ReadModel, MongoSrsModelStore.ModelReference> models, long remainingMillis) {}
+    // Batch readers consume only ranges. Single-event readers keep at most the current and one prior body.
+    private record ReadRange(MongoSrsModelStore.EventModelRange range, SrsModel model) {}
+    private record BatchReadProof(Map<ReadModel, ReadRange> models, long remainingMillis, List<SrsModel> bodies) {}
 
     @Override public Optional<SrsModel> verifyReadEvent(SrsConsumerRun run, String table, String ring, long sequence,
             long epoch, long version, WorkloadClaimFence capture) {
@@ -1801,7 +1831,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 && version >= 0 && version < Long.MAX_VALUE && capture != null;
         if (reuse && coordinates) {
             var proof = known.models().get(event);
-            if (proof != null && proof.range().covers(sequence)) return Optional.of(proof.model());
+            if (proof != null && proof.model() != null && proof.range().covers(sequence)) return Optional.of(proof.model());
         }
 
         long started = System.nanoTime();
@@ -1824,18 +1854,21 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
                 long remaining = readLease.enabled() ? MongoSrsLease.remainingMillis(
                         SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), session, run.originalClaim()) : 0;
-                var ranges = new HashMap<ReadModel, MongoSrsModelStore.ModelReference>();
+                var ranges = new HashMap<ReadModel, ReadRange>();
                 if (reuse) {
                     for (var prior : known.models().keySet()) {
+                        if (known.models().get(prior).model() == null) continue;
                         if (prior.equals(event) || !held.value().perTableSeq().containsKey(prior.table())) continue;
                         try {
-                            ranges.put(prior, models.requireEventReference(session, prior.key(run), prior.ring(), prior.capture()));
+                            var old = models.requireEventReference(session, prior.key(run), prior.ring(), prior.capture());
+                            ranges.put(prior, new ReadRange(old.range(), old.model()));
+                            break;
                         } catch (TapstateException unavailable) {
                             if (unavailable.code() != IoError.SRS_EVENT_MODEL_UNAVAILABLE) throw unavailable;
                         }
                     }
                 }
-                ranges.put(event, reference);
+                ranges.put(event, new ReadRange(reference.range(), reference.model()));
                 return Optional.of(new ReadProof(reference.model(), Map.copyOf(ranges), remaining));
             });
             if (checked.isEmpty()) {
@@ -1858,9 +1891,9 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
             return new SrsModelKey(run.miningChainId(), table, run.scope().cacheIncarnation(), epoch, version);
         }
     }
-    private record ReadProof(SrsModel model, Map<ReadModel, MongoSrsModelStore.ModelReference> models, long remainingMillis) {}
+    private record ReadProof(SrsModel model, Map<ReadModel, ReadRange> models, long remainingMillis) {}
     private record ProvenReads(MongoSrsLease.Lease lease, SrsConsumerRun run,
-                               Map<ReadModel, MongoSrsModelStore.ModelReference> models) {}
+                               Map<ReadModel, ReadRange> models) {}
 
     @Override public boolean beginWriterRun(SrsConsumerContext context,long membershipRevision,String runId,
             Map<String,List<String>> expected,WorkloadClaimFence fence) {

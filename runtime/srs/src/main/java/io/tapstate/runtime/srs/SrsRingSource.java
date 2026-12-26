@@ -76,6 +76,9 @@ public final class SrsRingSource {
                 })
                 .fillBufferFn((CheckedReader state, SourceBuilder.SourceBuffer<SrsItem> buffer) ->
                         state.reader().fill(state.verifier(), (item, seq) -> buffer.add(item), FILL_BATCH))
+                .destroyFn(state -> {
+                    if (state.verifier() instanceof SrsEventModelVerifier.ManagedBatch managed) managed.close();
+                })
                 .build();
     }
     private record CheckedReader(SrsRingReader reader,SrsEventModelVerifier verifier) {}

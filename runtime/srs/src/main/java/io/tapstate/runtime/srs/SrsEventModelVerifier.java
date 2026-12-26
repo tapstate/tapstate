@@ -6,6 +6,10 @@ public interface SrsEventModelVerifier {
     SrsEventModelVerifier NONE = (item, sequence) -> {};
     void verify(SrsItem item, long sequence);
 
+    interface ManagedBatch extends Batch, AutoCloseable {
+        @Override void close();
+    }
+
     interface Batch extends SrsEventModelVerifier {
         void verifyBatch(java.util.List<SrsItem> items, long firstSequence);
 

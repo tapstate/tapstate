@@ -1477,7 +1477,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         } else {
             chain = source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             if (chain.epoch() == 0 || !chain.servingTables().containsAll(rings.keySet())) throw awaiting(source);
-            var published = source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings);
+            var published = SrsPublishedModels.select(source.srs.models(), source.prepared.chainId(), rings);
             var current = consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             requirePublishedTables(session, source, chain, published, current);
             var start = session.snapshot ? StartFrom.latest() : readStart(pipeline, pipeline.sourceReference(source.id));
@@ -1521,10 +1521,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         var rings = new LinkedHashMap<String, String>();
         source.selected.tables().forEach(table -> rings.put(table, source.selected.ringName(table)));
-        var models = source.srs.models().publishedForNewSnapshot(ready.miningChainId(), rings)
+        var keys = SrsPublishedModels.select(source.srs.models(), ready.miningChainId(), rings)
                 .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-        var keys = new LinkedHashMap<String, SrsModelKey>();
-        models.forEach((table, model) -> keys.put(table, model.key()));
         var pin = new SrsSnapshotPin(ready.epoch(), source.handoff.cursor().sinkAcked().token(), keys);
         if (!source.srs.consumers().completeConnectorHandoff(source.handoff, context,
                 observed.membershipRevision(), observed.revision(), pin, claim(session.original))) throw refused();
@@ -1556,13 +1554,22 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
     }
 
+    private static SrsPublishedModels.Heads sampleHeads(SrsConsumerStore consumers, SrsConsumerContext context,
+            Map<String, String> rings) {
+        if (consumers instanceof SrsPublishedModels.StartupReader reader)
+            return reader.startupHeads(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        var sample = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        return new SrsPublishedModels.Heads(sample.chain(), sample.progress(),
+                SrsPublishedModels.keys(sample.published()), sample.bounds());
+    }
+
     // A remote owner publishes the new serving epoch before its model heads. Only re-read the
     // attached consumer snapshot, without reattaching, advancing offsets or requesting another start.
-    private SrsConsumerStore.StartupSnapshot awaitRemotePublication(Session session, Source source,
+    private SrsPublishedModels.Heads awaitRemotePublication(Session session, Source source,
             Map<String, String> rings, Runnable requireCurrent) {
         var consumers = source.srs.consumers();
         var context = source.consumer.context();
-        var sample = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+        var sample = sampleHeads(consumers, context, rings);
         if (requireCurrent == null || source.foreign == null || !source.retainedCapture
                 || !publishingModels(sample, rings.keySet())) return sample;
         var epoch = sample.chain().epoch();
@@ -1577,7 +1584,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 requireCurrent.run();
                 requireOpening(session);
                 if (System.nanoTime() - deadline >= 0) throw awaiting(source);
-                sample = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+                sample = sampleHeads(consumers, context, rings);
                 var refreshed = stores.preparations().load(source.prepared);
                 if (sample.chain().epoch() != epoch || sample.chain().checkpoint() == null
                         || sample.progress().membershipRevision() != source.consumer.membershipRevision()
@@ -1598,20 +1605,20 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private static boolean publishingModels(SrsConsumerStore.StartupSnapshot sample, Set<String> tables) {
+    private static boolean publishingModels(SrsPublishedModels.Heads sample, Set<String> tables) {
         var chain = sample.chain();
         return chain.checkpoint() != null && chain.checkpoint().position().order().epoch() < chain.epoch()
                 && chain.pendingFreshFull() == null && chain.servingTables().containsAll(tables)
                 && sample.published().filter(models -> models.keySet().containsAll(tables)
-                        && models.values().stream().anyMatch(model -> model.key().captureEpoch() < chain.epoch())).isPresent();
+                        && models.values().stream().anyMatch(model -> model.captureEpoch() < chain.epoch())).isPresent();
     }
 
     private void requirePublishedTables(Session session, Source source, SrsChainState chain,
-            Optional<Map<String, SrsModel>> published, SrsConsumerProgress progress) {
+            Optional<Map<String, SrsModelKey>> published, SrsConsumerProgress progress) {
         if (chain.epoch() == 0 || !chain.servingTables().containsAll(source.selected.tables())) throw awaiting(source);
         if (published.isEmpty()
                 || published.orElseThrow().values().stream()
-                        .anyMatch(model -> model.key().captureEpoch() != chain.epoch()))
+                        .anyMatch(model -> model.captureEpoch() != chain.epoch()))
             throw awaiting(source);
         if (source.owner == null && session.snapshot && source.expectedModels != null && needsInitialBaseline(progress))
             requireRemoteModels(session, source, chain, published.orElseThrow());
@@ -1622,7 +1629,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return progress.snapshot() == null && progress.ringDoneThrough().isEmpty();
     }
 
-    private void requireRemoteModels(Session session, Source source, SrsChainState chain, Map<String, SrsModel> published) {
+    private void requireRemoteModels(Session session, Source source, SrsChainState chain, Map<String, SrsModelKey> published) {
         // Only the capture owner can replace a log. Keep the cursor empty for a later owner-side retry.
         var config = captureConfig(session, source);
         Runnable guard = () -> requireSession(session);
@@ -1630,7 +1637,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var comparison = notes.preparedModelComparison(config, stores.notes(), connectors, guard);
         for (var table : source.selected.tables()) {
             // A pending full pins the original cut even if the current head has advanced.
-            var model = chain.pendingFreshFull() == null ? published.get(table) : pendingModel(source, chain, table);
+            var model = chain.pendingFreshFull() == null
+                    ? source.srs.models().require(published.get(table)) : pendingModel(source, chain, table);
             if (model == null) throw awaiting(source);
             var expected = source.expectedModels.get(table);
             if (expected == null || !comparison.acceptsObservation(model.table(), expected)) throw modelUnproven(source);

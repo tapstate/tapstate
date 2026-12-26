@@ -5,6 +5,9 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.runtime.srs.SrsReadCursorPublisherFactory;
 import io.tapstate.spi.store.SrsConsumerRun;
+import io.tapstate.spi.store.SrsPublishedModels;
+import io.tapstate.runtime.srs.SrsEventModelVerifier;
+import io.tapstate.runtime.srs.SrsItem;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -32,16 +35,27 @@ final class ScopedSrsReadCursorPublisherFactory implements SrsReadCursorPublishe
         if (ring == null || ring.isBlank()) throw new IllegalArgumentException("blank original ring");
         var bound = ScopedSrsConsumerAccess.bind(member,run);
         if (bound.store().supportsReadBatchVerification()) {
-            return (io.tapstate.runtime.srs.SrsEventModelVerifier.Batch) (items, firstSequence) -> {
-                bound.requireClaim(null);
-                var events = new java.util.ArrayList<io.tapstate.spi.store.SrsConsumerStore.ReadEvent>(items.size());
-                long sequence = firstSequence;
-                for (var item : items) {
-                    events.add(new io.tapstate.spi.store.SrsConsumerStore.ReadEvent(
-                            sequence++, item.epoch(), item.schemaVer(), item.captureFence()));
+            var copies = bound.models() instanceof SrsPublishedModels.Provider provider
+                    ? provider.openPublishedModels() : null;
+            return new SrsEventModelVerifier.ManagedBatch() {
+                @Override public void close() {
+                    if (copies != null) copies.close();
                 }
-                if (!bound.store().verifyReadEvents(run, table, ring, events)) throw ScopedSrsConsumerAccess.refused(run);
-                bound.requireClaim(null);
+
+                @Override public void verifyBatch(java.util.List<SrsItem> items, long firstSequence) {
+                    bound.requireClaim(null);
+                    var events = new java.util.ArrayList<io.tapstate.spi.store.SrsConsumerStore.ReadEvent>(items.size());
+                    long sequence = firstSequence;
+                    for (var item : items) {
+                        events.add(new io.tapstate.spi.store.SrsConsumerStore.ReadEvent(
+                                sequence++, item.epoch(), item.schemaVer(), item.captureFence()));
+                    }
+                    boolean valid = copies != null && bound.store() instanceof SrsPublishedModels.BatchReader reader
+                            ? reader.verifyReadEvents(run, table, ring, events, copies)
+                            : bound.store().verifyReadEvents(run, table, ring, events);
+                    if (!valid) throw ScopedSrsConsumerAccess.refused(run);
+                    bound.requireClaim(null);
+                }
             };
         }
         if(bound.store().supportsReadEventVerification())return (item,sequence)->{

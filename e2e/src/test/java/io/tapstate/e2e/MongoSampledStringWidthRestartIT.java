@@ -110,6 +110,55 @@ class MongoSampledStringWidthRestartIT {
         }
     }
 
+    @Test
+    void oneSmallTableStreamsWhenOtherSelectedModelsExceedOneMiBTogether() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var mongo = mongo();
+                var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();
+                var client = MongoClients.create(mongo.getReplicaSetUrl());
+                var cacheClient = MongoClients.create(storage.cacheUri())) {
+            var source = client.getDatabase("sampled_width_source");
+            var target = client.getDatabase("sampled_width_target").getCollection(TABLE);
+            var models = SystemCollections.SRS_MODELS.on(cacheClient.getDatabase(storage.cacheDatabase()));
+            var wide = new Document("_id", 1);
+            for (int i = 0; i < 128; i++) wide.append("field" + i + "x".repeat(2200), i);
+            var tables = List.of("wide1", "wide2", "wide3", "wide4");
+            tables.forEach(name -> source.getCollection(name).insertOne(new Document(wide)));
+            var orders = source.getCollection(TABLE);
+            orders.insertOne(new Document("_id", 1).append("name", "snapshot"));
+            String uri = mongo.getReplicaSetUrl(source.getName());
+            var files = new java.util.HashMap<>(workspace(uri, mongo.getReplicaSetUrl("sampled_width_target")));
+            files.compute("source.tap.yml", (name, yaml) -> yaml.replace("[orders]", "[orders, wide1, wide2, wide3, wide4]") + "srs: { enabled: true }\n");
+            try (var server = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.apply(files);
+                control.discoverSchema(SOURCE, "mongodb", Map.of("uri", uri, "database", source.getName()));
+                Await.until("all selected peers to publish before starting the small table",
+                        () -> models.countDocuments(new Document("_id.table", new Document("$in", tables))) >= tables.size(),
+                        () -> "models=" + models.countDocuments() + ", source=" + control.srsDetails(SOURCE, ""));
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the small table snapshot with wide peers",
+                        () -> target.countDocuments(new Document("_id", 1).append("name", "snapshot")) == 1,
+                        () -> "models=" + models.countDocuments() + ", failure=" + control.failure(PIPELINE));
+                var active = models.find(new Document("_id.table", TABLE)).first();
+                assertThat(active).isNotNull();
+                var chain = active.get("_id", Document.class).getString("chain");
+                long bytes = 0;
+                for (var body : models.find(new Document("_id.chain", chain)))
+                    bytes += body.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+                assertThat(bytes).isGreaterThan(1_048_576);
+                orders.insertOne(new Document("_id", 2).append("name", "cdc"));
+                Await.until("the committed change after the small table snapshot",
+                        () -> target.countDocuments(new Document("_id", 2).append("name", "cdc")) == 1,
+                        () -> "state=" + control.state(PIPELINE) + ", failure=" + control.failure(PIPELINE));
+                assertThat(target.countDocuments()).isEqualTo(2);
+            }
+        }
+    }
+
     private static MongoDBContainer mongo() {
         var mongo = new MongoDBContainer(DockerImageName.parse(System.getProperty("tapstate.e2e.mongo-image", "mongo:7.0")))
                 .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"));
