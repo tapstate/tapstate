@@ -103,10 +103,9 @@ class JoinReplicaSinkTest {
                 doThrow(cleanup).when(second).close();
                 var matches = prepared.matches();
                 var otherStore = mock(MongoJoinResultStore.class);
-                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(
-                        new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null),
-                        new JoinReplicaFullLoad("shop", matches, otherStore,
-                                List.of(), second, Runnable::run, null));
+                var primary = new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null);
+                var peer = new JoinReplicaFullLoad("shop", matches, otherStore, List.of(), second, Runnable::run, null);
+                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(primary, peer);
                 var outputs = List.of(factory.current().getFirst(), new JoinReplicaSink.Output(sink, "peer"));
                 var multi = new JoinReplicaSink("wide", plan, List.of("id"), factory.inputs(), factory.stores(), outputs);
                 try (var writer = multi.getEx()) {
