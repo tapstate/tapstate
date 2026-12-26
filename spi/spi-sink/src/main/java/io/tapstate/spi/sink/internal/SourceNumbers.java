@@ -36,6 +36,15 @@ public final class SourceNumbers {
         return decimal;
     }
 
+    /** A direct integer projection can read an exact source integer or its decimal replica image. */
+    public static boolean preserveInteger(Object value) {
+        if (value instanceof BigInteger) return true;
+        return value instanceof BigDecimal decimal
+                && (decimal.compareTo(BigDecimal.valueOf(Long.MIN_VALUE)) < 0
+                        || decimal.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) > 0)
+                && decimal.stripTrailingZeros().scale() <= 0;
+    }
+
     public static Number logical(Number value) {
         if (value instanceof Byte || value instanceof Short || value instanceof Integer
                 || value instanceof BigInteger n && n.bitLength() < Long.SIZE) {

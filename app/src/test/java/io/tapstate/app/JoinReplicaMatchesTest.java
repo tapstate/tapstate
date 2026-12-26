@@ -232,19 +232,30 @@ class JoinReplicaMatchesTest {
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
         assertThat(matches.prepare()).isTrue();
+        var exact = new ConvertedValue(25L, null, "ExactNumber", null, null);
+        var boxed = new ConvertedValue(List.of(exact), null, "TapArrayValue", null, null);
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        assertOneCountedGroup(matches, List.of(List.of(25L), boxed, List.of(narrow), List.of(25),
+                List.of(new java.math.BigDecimal("25.00")), List.of(25d),
+                List.of(new ConvertedValue(25L, null, "BigInteger", null, null))));
+        assertOneCountedGroup(matches, List.of(List.of(0.1d), List.of(new java.math.BigDecimal("0.10")),
+                List.of(new ConvertedValue((double) 0.1f, null, "Float32", null, null))));
+        var stamp = java.time.Instant.parse("2026-11-01T05:30:12.123Z");
+        assertOneCountedGroup(matches, List.of(List.of(stamp),
+                List.of(new ConvertedValue(stamp, null, "ZonedDateTime", "America/New_York", null)),
+                List.of(new ConvertedValue(stamp, null, "RawOffsetDateTime", "-04:00", null))));
+    }
+
+    private static void assertOneCountedGroup(JoinReplicaMatches matches, List<?> values) {
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
                 mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
                 new io.tapstate.runtime.engine.join.MapJoinStores());
-        var exact = new ConvertedValue(25L, null, "ExactNumber", null, null);
-        var boxed = new ConvertedValue(List.of(exact), null, "TapArrayValue", null, null);
-        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
-        var values = List.of(List.of(25L), boxed, List.of(narrow));
         for (int i = 0; i < values.size(); i++) {
             assertThat(load.fact("order" + i, Map.of("code", "C8", "payload", Map.of("qty", values.get(i))))).isTrue();
         }
         var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
-        verify(store, times(3)).stage(changes.capture());
+        verify(store, times(values.size())).stage(changes.capture());
         var staged = changes.getAllValues();
         assertThat(staged).extracting(change -> change.identity().split(":")[0])
                 .containsOnly(staged.getFirst().identity().split(":")[0]);
@@ -292,6 +303,29 @@ class JoinReplicaMatchesTest {
         assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity).doesNotHaveDuplicates();
         assertThat(changes.getAllValues()).extracting(change -> change.identity().split(":")[0])
                 .containsOnly(changes.getValue().identity().split(":")[0]);
+    }
+
+    @Test void keyedDecimalProjectionKeepsScaleOutsideTheLogicalKey() {
+        var plan = SqlFrontEnd.derive("SELECT o.hub, o.hub AS amount FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var store = mock(MongoJoinResultStore.class);
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("hub"),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                new io.tapstate.runtime.engine.join.MapJoinStores());
+        var values = List.of(new java.math.BigDecimal("7.0"), new java.math.BigDecimal("7.00"));
+        for (var value : values) assertThat(load.fact("41", Map.of("hub", value, "code", "C8"))).isTrue();
+        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(store, times(2)).stage(changes.capture());
+        assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity)
+                .containsOnly(changes.getValue().identity());
+        for (int i = 0; i < values.size(); i++) {
+            var projected = io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(changes.getAllValues().get(i).row());
+            var event = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    Envelope.insert(1, "physical", projected, null), new io.tapdata.entity.codec.TapCodecsRegistry());
+            assertThat(event.getAfter()).containsEntry("hub", values.get(i)).containsEntry("amount", values.get(i));
+        }
     }
 
     @Test void nonFiniteKeysUseTheSameEqualityForMatchingAndReverseReferences() {

@@ -1144,7 +1144,8 @@ public final class JoinDriver {
                 var raw = ConvertedValue.unwrap(value);
                 // An unsigned source column can exceed the signed range of its INT64 declaration.
                 var projected = field.type() == io.tapstate.core.common.TapstateType.INT64
-                        && raw instanceof java.math.BigInteger ? raw : Expressions.coerce(raw, field.type());
+                        && io.tapstate.spi.sink.internal.SourceNumbers.preserveInteger(raw)
+                        ? raw : Expressions.coerce(raw, field.type());
                 row.put(field.name(), Objects.equals(raw, projected) ? value : projected);
             } else {
                 row.put(field.name(), Expressions.coerce(value, field.type()));

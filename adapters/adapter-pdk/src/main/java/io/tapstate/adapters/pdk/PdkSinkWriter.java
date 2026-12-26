@@ -639,6 +639,8 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private static Object deleteScalar(Object value) {
+        if (value instanceof java.time.ZonedDateTime zoned) return zoned.toInstant();
+        if (value instanceof java.time.OffsetDateTime offset) return offset.toInstant();
         if (value instanceof java.util.Date date
                 && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
             return date.toInstant();

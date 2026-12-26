@@ -7,6 +7,7 @@ import io.tapstate.adapters.pdk.PdkJoinWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.runtime.engine.join.JoinStateEncoding;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.IoError;
 
 import java.security.MessageDigest;
@@ -144,7 +145,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         boolean accepted = matches.enumerate(image, result -> {
             var row = result.projection();
             byte[] keyed = null;
-            Map<String, Object> keyedRow = null;
             Change counted = null;
             for (int index = 0; index < targets.size(); index++) {
                 var target = targets.get(index);
@@ -155,11 +155,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     }
                     groups.get(index).add(counted);
                 } else {
-                    if (keyed == null) {
-                        keyedRow = canonical(row);
-                        keyed = JoinStateEncoding.encodeRow(keyedRow);
-                    }
-                    groups.get(index).add(target.keyedChange(instance, keyedRow, keyed));
+                    if (keyed == null) keyed = JoinStateEncoding.encodeRow(row);
+                    groups.get(index).add(target.keyedChange(instance, row, keyed));
                 }
             }
         });
@@ -197,14 +194,30 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     // group uses these logical leaves. Keep each original image for dispatch.
     private static Object countedIdentity(Object value) {
         var raw = value;
-        while (raw instanceof ConvertedValue carrier) raw = carrier.value();
+        while (raw instanceof ConvertedValue carrier) {
+            // Match the decimal spelling of a delivered Float, not its widened binary value.
+            raw = carrier.value() instanceof Double && SourceNumbers.marked(carrier)
+                    ? SourceNumbers.restore(carrier) : carrier.value();
+        }
+        if (raw instanceof java.time.Instant) return raw;
         if (raw instanceof Map<?, ?> map) {
             var result = new LinkedHashMap<Object, Object>();
             map.forEach((key, child) -> result.put(key, countedIdentity(child)));
             return result;
         }
         if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::countedIdentity).toList();
-        if (raw instanceof java.math.BigDecimal decimal) return decimal.stripTrailingZeros();
+        // The target compares all finite numbers by value, including bare BSON
+        // dimension leaves and their carried counterparts in a fact.
+        if (raw instanceof Number number) {
+            if (number instanceof Double d && !Double.isFinite(d)
+                    || number instanceof Float f && !Float.isFinite(f)) return number.doubleValue();
+            if (number instanceof Long) return number;
+            if (number instanceof Integer || number instanceof Short || number instanceof Byte) return number.longValue();
+            var decimal = new java.math.BigDecimal(number.toString()).stripTrailingZeros();
+            if (decimal.scale() <= 0 && !SourceNumbers.preserveInteger(decimal))
+                return decimal.longValue();
+            return decimal;
+        }
         return PdkJoinWriter.contributionValue(value);
     }
 
@@ -213,7 +226,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         for (var key : keys) {
             if (row.get(key) == null)
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
-            selected.put(key, PdkJoinWriter.contributionValue(row.get(key)));
+            var value = row.get(key);
+            selected.put(key, value instanceof java.math.BigDecimal decimal
+                    ? decimal.stripTrailingZeros() : PdkJoinWriter.contributionValue(value));
         }
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }

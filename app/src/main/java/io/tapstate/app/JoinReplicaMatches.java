@@ -11,6 +11,7 @@ import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsReplicaRows;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
@@ -315,13 +316,14 @@ final class JoinReplicaMatches {
                     // Physical BSON dimensions supply native integers, unlike the carried fact log.
                     if (field.type() == TapstateType.INT64 && value instanceof Integer integer
                             && !column.ref().source().equals(plan.factSource().name())) {
-                        value = io.tapstate.spi.sink.internal.SourceNumbers.carry(integer);
+                        value = SourceNumbers.carry(integer);
                     }
+                    row.put(field.name(), project(value, field.type()));
                 } else {
                     if (logical == null) logical = logicalRows(sources);
                     value = Expressions.evaluate(field.from(), logical);
+                    row.put(field.name(), Expressions.coerce(value, field.type()));
                 }
-                row.put(field.name(), project(value, field.type()));
             }
             stage.accept(new Result(List.copyOf(path), Collections.unmodifiableMap(row)));
             return;
@@ -377,11 +379,11 @@ final class JoinReplicaMatches {
     }
 
     private static Object project(Object value, TapstateType type) {
-        if (!(value instanceof ConvertedValue carrier)) return Expressions.coerce(value, type);
-        var raw = carrier.value();
+        var raw = value;
         // Peel the scalar wrappers without discarding the origins of document members.
         while (raw instanceof ConvertedValue inner) raw = inner.value();
-        if (type == TapstateType.INT64 && raw instanceof java.math.BigInteger) return carrier;
+        if (type == TapstateType.INT64 && SourceNumbers.preserveInteger(raw)) return value;
+        if (!(value instanceof ConvertedValue carrier)) return Expressions.coerce(value, type);
         var projected = Expressions.coerce(raw, type);
         // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
         if (raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))

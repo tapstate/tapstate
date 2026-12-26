@@ -6,6 +6,7 @@ import io.tapstate.adapters.mongostore.MongoJoinResultStore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.runtime.engine.join.JoinStoresBinding;
@@ -156,7 +157,9 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 return deliver(records);
             } catch (TapstateException failure) {
                 if (failure.code() != IoError.JOIN_RESULT_KEY_CONFLICT
-                        && failure.code() != IoError.JOIN_STATE_REBUILD_REQUIRED) throw failure;
+                        && failure.code() != IoError.JOIN_STATE_REBUILD_REQUIRED
+                        && failure.code() != RowValueError.INTEGER_NOT_EXACT
+                        && failure.code() != RowValueError.DECIMAL_NOT_EXACT) throw failure;
                 // The sink processor records failed stages before Jet discards the typed cause.
                 refusal = failure;
                 return CompletableFuture.failedFuture(failure);

@@ -13,6 +13,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowValueError;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
@@ -138,11 +139,27 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.MIXED);
     }
 
-    private enum JoinScenario { REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, MIXED }
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pendingNumericRefusalReachesTheTerminalCheckpoint(boolean decimal) throws Exception {
+        replicaJoin(decimal ? JoinScenario.PENDING_DECIMAL : JoinScenario.PENDING_INTEGER);
+    }
+
+    @Test void physicalDimensionIntegersKeepTheirFullRange() throws Exception {
+        replicaJoin(JoinScenario.UNSIGNED);
+    }
+
+    private enum JoinScenario {
+        REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, MIXED,
+        UNSIGNED, PENDING_INTEGER, PENDING_DECIMAL;
+
+        boolean pendingNumber() { return this == PENDING_INTEGER || this == PENDING_DECIMAL; }
+    }
 
     private void replicaJoin(JoinScenario scenario) throws Exception {
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
+        boolean unsigned = scenario == JoinScenario.UNSIGNED;
         withFixture(f -> {
             var run = f.run;
             var cache = run.cacheScope();
@@ -180,16 +197,24 @@ class PreparedSrsSnapshotIT {
                     new io.tapstate.core.sql.SourceColumn("amount", io.tapstate.core.common.TapstateType.INT64, false),
                     new io.tapstate.core.sql.SourceColumn("stamp", io.tapstate.core.common.TapstateType.DATETIME, false));
             var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
-                    keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
-                            : mixed ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
+                    scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : mixed || unsigned ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : "SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
                     List.of(new io.tapstate.core.sql.SourceTable("t1", columns), new io.tapstate.core.sql.SourceTable("t2", columns)));
             var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var authority = new io.tapstate.adapters.mongostore.JoinTargetAllocation(issuer.getPublic(), "principal");
             var target = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
             var totals = new ArrayList<Long>();
+            var delivered = new ArrayList<Object>();
             org.mockito.Mockito.doAnswer(invocation -> {
                 invocation.getArgument(3, Runnable.class).run();
+                if (scenario.pendingNumber() || unsigned) {
+                    var event = Envelope.insert(1L, "physical", invocation.getArgument(0), null);
+                    var encoded = (io.tapdata.entity.event.dml.TapInsertRecordEvent)
+                            io.tapstate.adapters.pdk.TapEventCodec.encode(event, new io.tapdata.entity.codec.TapCodecsRegistry());
+                    delivered.add(encoded.getAfter().get("code"));
+                }
                 totals.add(invocation.getArgument(1, Long.class));
                 if (mixed && totals.size() == 2) throw new IllegalStateException("interrupt second delivery");
                 return null;
@@ -205,7 +230,12 @@ class PreparedSrsSnapshotIT {
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             var left = new Document("_id", 1).append("code", 7);
             var right = new Document("_id", 2).append("code", keyed ? 8 : 7);
-            if (mixed) {
+            var min = new java.math.BigDecimal("9223372036854775808");
+            var max = new java.math.BigDecimal("18446744073709551615");
+            if (unsigned) {
+                left.append("amount", new org.bson.types.Decimal128(min));
+                right.append("amount", new org.bson.types.Decimal128(max));
+            } else if (mixed) {
                 left.append("amount", 7L);
                 right.append("amount", 7);
             }
@@ -219,7 +249,9 @@ class PreparedSrsSnapshotIT {
             long expires = Instant.now().plusSeconds(120).getEpochSecond();
             var signer = java.security.Signature.getInstance("Ed25519");
             signer.initSign(issuer.getPrivate());
-            var table = new io.tapstate.spi.sink.TargetTable("physical", List.of(
+            var table = new io.tapstate.spi.sink.TargetTable("physical", scenario.pendingNumber() ? List.of(
+                    new io.tapstate.spi.sink.TargetField("code", "integer", true),
+                    new io.tapstate.spi.sink.TargetField("amount", "decimal", false)) : List.of(
                     keyed ? new io.tapstate.spi.sink.TargetField("stamp", "datetime", true)
                             : new io.tapstate.spi.sink.TargetField("code", "integer", false)));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
@@ -272,6 +304,13 @@ class PreparedSrsSnapshotIT {
                 assertThat(load.fact("41", io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
                         later, codecs, Map.of()).after())).isTrue();
                 assertThat(totals).as("a distinct instant must retract the earlier one").containsExactly(1L, 1L, 1L, 1L, 0L);
+                load.close();
+                return;
+            }
+            if (unsigned) {
+                assertThat(load.fact("41", Map.of("id", 41L, "code", 7L))).isTrue();
+                assertThat(totals).containsExactly(1L, 1L);
+                assertThat(delivered).containsExactlyInAnyOrder(min, max);
                 load.close();
                 return;
             }
@@ -384,12 +423,22 @@ class PreparedSrsSnapshotIT {
                 assertThat(totals).isEmpty();
                 return;
             }
-            if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT) {
+            if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT || scenario.pendingNumber()) {
                 var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
-                var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L, "code", legacy));
+                var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
+                        Map.of("id", 41L, "code", scenario.pendingNumber() ? 7L : legacy));
+                var output = new LinkedHashMap<String, Object>();
+                output.put("code", 7L);
+                if (scenario.pendingNumber()) {
+                    var invalid = java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE);
+                    output.put("amount", new io.tapstate.core.event.ConvertedValue(
+                            scenario == JoinScenario.PENDING_INTEGER ? invalid : new java.math.BigDecimal(invalid),
+                            null, "TapRawValue", null, null));
+                }
                 results.beginFact("41", image);
                 var effect = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
-                        "41", "key", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 7L)), 1, false));
+                        "41", "key", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output),
+                        1, scenario.pendingNumber()));
                 assertThat(privateState.fact("41")).isNull();
                 var beforeTakeover = results.checkpoint();
                 load.close();
@@ -398,7 +447,7 @@ class PreparedSrsSnapshotIT {
                 signer.update(renewed.prepare(destination.contract(), "allocation", expires));
                 renewed.submit(destination.contract(), signer.sign());
                 var takeover = submitted.get();
-                if (scenario == JoinScenario.OPEN_FACT) {
+                if (scenario == JoinScenario.OPEN_FACT || scenario.pendingNumber()) {
                     var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
                             .withOrder(SourceOrder.snapshotRow(1));
                     verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
@@ -569,8 +618,16 @@ class PreparedSrsSnapshotIT {
             states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
             var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
                     .get("terminalFailure", Document.class);
-            assertThat(terminal.getString("code")).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
-            assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("pipeline", pipeline));
+            if (scenario.pendingNumber()) {
+                var expected = scenario == JoinScenario.PENDING_INTEGER
+                        ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT;
+                assertThat(terminal.getString("code")).isEqualTo(expected.code());
+                assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("targetType", "Decimal128"));
+                assertThat(terminal.toString()).doesNotContain(java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE).toString());
+            } else {
+                assertThat(terminal.getString("code")).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("pipeline", pipeline));
+            }
         } finally {
             member.shutdown();
         }

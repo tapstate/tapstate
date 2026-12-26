@@ -52,11 +52,17 @@ class JoinProjectionTest {
         var selected = new JoinPlan(List.of(new OutputField("renamed", TapstateType.INT64, false, amount)),
                 plan.from(), Map.of("o", List.of("id", "customer_id", "amount"), "c", List.of("id")));
         var driver = new JoinDriver(selected, List.of("id"), "joined", stores);
-        for (var integer : List.of(java.math.BigInteger.ONE.shiftLeft(63),
+        for (var integer : List.of(java.math.BigInteger.valueOf(Long.MIN_VALUE).subtract(java.math.BigInteger.ONE),
+                java.math.BigInteger.ONE.shiftLeft(63),
                 java.math.BigInteger.ONE.shiftLeft(64).subtract(java.math.BigInteger.ONE))) {
             var wide = new ConvertedValue(integer, null, "WideInteger", null, null);
             var row = driver.rowEvent(Map.of("id", 1L, "amount", wide), 1L, false).after();
             assertThat(row).containsEntry("renamed", wide);
+            var decimal = new java.math.BigDecimal(integer);
+            for (var value : List.of(decimal, new ConvertedValue(decimal, null, "ExactNumber", null, null))) {
+                assertThat(driver.rowEvent(Map.of("id", 1L, "amount", value), 1L, false).after())
+                        .containsEntry("renamed", value);
+            }
         }
     }
 

@@ -867,6 +867,51 @@ class PdkSinkPortTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void deleteReplayComparesClockOwnersByInstantAndPreservesTheSourceClock(boolean offset, @TempDir Path dir)
+            throws Exception {
+        var zone = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123-04:00[America/New_York]");
+        Object owner = offset ? zone.toOffsetDateTime() : zone;
+        var input = io.tapdata.entity.event.dml.TapDeleteRecordEvent.create().table("orders")
+                .before(Map.of("number", 101L, "stamp", owner));
+        var replay = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of())
+                .withDeleteOwnerFields(List.of("stamp"));
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true), new TargetField("stamp", "timestamp", false)),
+                List.of(), null, List.of("number"));
+        var stored = new java.util.LinkedHashMap<String, Object>();
+        stored.put("number", 101L);
+        var writes = new AtomicInteger();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writes.incrementAndGet();
+            var deletion = (io.tapdata.entity.event.dml.TapDeleteRecordEvent) events.getFirst();
+            assertThat(deletion.getBefore()).containsEntry("stamp", owner);
+            stored.clear();
+            result.accept(new WriteListResult<>(0L, 0L, 1L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+                var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                response.setResults(stored.isEmpty() ? List.of() : List.of(stored));
+                consumer.accept(response);
+            });
+            stored.put("stamp", java.sql.Timestamp.from(zone.withLaterOffsetAtOverlap().toInstant()));
+            assertThatThrownBy(() -> await(writer, List.of(replay))).cause()
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                                "connector", "mongodb-atlas", "table", "live_orders",
+                                "detail", "delete replay cannot verify original owner"));
+                    });
+            assertThat(writes).hasValue(0);
+            stored.put("stamp", offset ? java.util.Date.from(zone.toInstant()) : java.sql.Timestamp.from(zone.toInstant()));
+            assertThat(await(writer, List.of(replay)).acknowledgedRows()).isOne();
+            assertThat(writes).hasValue(1);
+        }
+    }
+
     @Test
     void deleteReplayChecksOwnershipAndAddsAnAtomicPredicateOnlyForThatWrite(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
