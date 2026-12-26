@@ -667,10 +667,9 @@ public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedMode
         if (collectedBounds != null && batched == null) return Optional.empty();
         Map<SrsModelKey, SrsModel> selected;
         if (batched == null) {
-            try (var rows = SystemCollections.SRS_MODELS.on(database).find(session, new Document("_id", new Document("$in", ids)))
-                    .batchSize(64).iterator()) {
-                selected = referenceModels(rows, keys, facts);
-            }
+            var rows = MongoSrsReadFacts.modelBatch(session, database, ids, requireActive);
+            if (rows.isEmpty()) return Optional.empty();
+            selected = referenceModels(rows.orElseThrow().iterator(), keys, facts);
         } else {
             selected = referenceModels(batched.models().iterator(), keys, facts);
         }

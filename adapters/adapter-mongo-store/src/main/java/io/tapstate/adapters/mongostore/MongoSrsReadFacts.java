@@ -209,6 +209,27 @@ final class MongoSrsReadFacts {
         return java.util.Objects.equals(expected, actual);
     }
 
+    // An oversized batch switches to point proofs in the original session. Never reject a large model.
+    static Optional<List<Document>> modelBatch(ClientSession session, MongoDatabase database,
+            List<?> ids, Runnable requireActive) {
+        var models = SystemCollections.SRS_MODELS.on(database);
+        var filter = new Document("_id", new Document("$in", ids));
+        var result = new ArrayList<Document>();
+        var codec = models.getCodecRegistry().get(Document.class);
+        int remaining = 2 * 1024 * 1024;
+        try (var cursor = models.find(session, filter, org.bson.RawBsonDocument.class)
+                .limit(ids.size() + 1).batchSize(4).iterator()) {
+            while (cursor.hasNext()) {
+                requireActive.run();
+                var row = cursor.next();
+                remaining -= row.getByteBuffer().remaining();
+                if (remaining < 0) return Optional.empty();
+                result.add(row.decode(codec));
+            }
+        }
+        return Optional.of(result);
+    }
+
     /** Seeds only a complete batch of exact IDs; aliases and missing rows fall back to point proofs. */
     boolean prefetchExactIds(SystemCollections table, Collection<?> ids, Runnable requireActive) {
         requireSession(session, database);
@@ -226,7 +247,15 @@ final class MongoSrsReadFacts {
         if (remaining.isEmpty()) return true;
         var requested = java.util.List.copyOf(remaining.values());
         var found = new HashMap<Lookup, Optional<Document>>();
-        try (var cursor = table.on(database).find(session, new Document("_id", new Document("$in", requested)))
+        if (table == SystemCollections.SRS_MODELS) {
+            var models = modelBatch(session, database, requested, requireActive);
+            if (models.isEmpty()) return false;
+            for (var row : models.orElseThrow()) {
+                var key = lookup(table, new Document("_id", row.get("_id")), false);
+                if (remaining.remove(key) == null) return false;
+                found.put(key, Optional.of(row));
+            }
+        } else try (var cursor = table.on(database).find(session, new Document("_id", new Document("$in", requested)))
                 .limit(remaining.size() + 1).batchSize(64).iterator()) {
             while (cursor.hasNext()) {
                 requireActive.run();

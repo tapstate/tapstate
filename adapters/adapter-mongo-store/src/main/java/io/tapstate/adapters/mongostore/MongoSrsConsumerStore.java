@@ -1528,7 +1528,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublish
     @Override public Optional<SrsPublishedModels.Heads> startupHeads(SrsConsumerContext context, Map<String, String> rings) {
         var keys = new HashMap<String, SrsModelKey>();
         return readStartup(context, rings, false, keys).map(sample -> new SrsPublishedModels.Heads(
-                sample.chain(), sample.progress(), keys.isEmpty() ? Optional.empty() : Optional.of(Map.copyOf(keys)), sample.bounds()));
+                sample.chain(), sample.progress(), keys.isEmpty() ? Optional.empty() : Optional.of(Map.copyOf(keys)), sample.bounds(), Map.of()));
     }
 
     private Optional<StartupSnapshot> readStartup(SrsConsumerContext context, Map<String, String> ringsByTable,

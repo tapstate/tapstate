@@ -476,6 +476,33 @@ class MongoSrsModelStoreIT {
             }
         });
     }
+    @Test void wideCheckpointsFallBackToPointProofsWithoutRejectingAnyBody() {
+        withBusiness(f -> {
+            var keys = new java.util.HashSet<SrsModelKey>();
+            var rings = new java.util.HashMap<String, String>();
+            for (int i = 0; i < 9; i++) {
+                String table = "wide" + i;
+                var key = new SrsModelKey(CHAIN, table, SCOPE.cacheIncarnation(), 7, 0);
+                var ring = "srs.chain-a." + table;
+                f.models().publishInitial(key, ring, new SourceTable(table,
+                        List.of(new SourceField("id", "x".repeat(280_000))), List.of("id"), List.of()), f.fence());
+                keys.add(key);
+                rings.put(table, ring);
+            }
+            assertThat(f.models().snapshotSelection(CHAIN, rings, SrsModel::key).orElseThrow().values())
+                    .containsExactlyInAnyOrderElementsOf(keys);
+            try (var session = f.client().startSession()) {
+                session.startTransaction();
+                var root = SystemCollections.SRS_CHAINS.on(f.database()).find(session, new Document("_id", CHAIN)).first();
+                var facts = new MongoSrsReadFacts(session, f.database(), SCOPE, root, false);
+                assertThat(f.models().currentReferences(session, root, keys, false, facts)).isEmpty();
+                for (var key : keys)
+                    assertThat(f.models().requireReference(session, key, facts).model().key()).isEqualTo(key);
+                session.commitTransaction();
+            }
+        });
+    }
+
     @Test void aSingleModelAboveOneMiBCanBeReadAfterReopening() {
         withBusiness(f -> {
             var oversized = paddedOrders(1_048_576);

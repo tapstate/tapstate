@@ -23,7 +23,8 @@ public interface SrsPublishedModels extends AutoCloseable {
     }
 
     record Heads(SrsChainState chain, SrsConsumerProgress progress,
-            Optional<Map<String, SrsModelKey>> published, Map<String, SrsLogBounds> bounds) {}
+            Optional<Map<String, SrsModelKey>> published, Map<String, SrsLogBounds> bounds,
+            Map<String, SrsModel> bodies) {}
 
     interface StartupReader {
         Optional<Heads> startupHeads(SrsConsumerContext context, Map<String, String> rings);
