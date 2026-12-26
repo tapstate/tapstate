@@ -294,8 +294,9 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.tableLogPreparation(SOURCE, capture, TABLE)).isEmpty();
     }
 
-    @Test
-    void unboundReplicaFollowsOnlyThisReadersCurrentMembership() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void unboundReplicaFollowsOnlyThisReadersCurrentMembership(boolean versioned) {
         var f = new Fixture();
         var source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
                 SourceMode.CDC, List.of(TableRef.literal(TABLE)), f.source.srs(), null);
@@ -308,6 +309,24 @@ class NativeSrsManagementTest {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String chain = PipelineSourceConfig.authoredChain(ref, source);
+        if (versioned) {
+            var recovery = mock(io.tapstate.spi.store.CacheRecoveryStore.class);
+            when(f.config.cacheRecoveries()).thenReturn(recovery);
+            when(recovery.readForCaptureStartup(pipeline.id())).thenReturn(Optional.of(
+                    new io.tapstate.spi.store.PipelineCacheRecovery(java.util.UUID.randomUUID().toString(), null, scope)));
+            var notes = mock(io.tapstate.spi.store.RequiredNoteStore.class);
+            when(f.config.requiredNotes()).thenReturn(notes);
+            var token = new io.tapstate.spi.store.RequiredNoteScope(io.tapstate.spi.store.RequiredNoteOwner.forNode(
+                    1, new PipelineNode(pipeline.id(), ref.binding()), PipelineNode.Purpose.CAPTURE, 2), 1);
+            when(notes.open(token.owner())).thenReturn(token);
+            var origin = io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
+                    source.connector(), "a".repeat(64), source.config());
+            when(notes.originIfPresent(token)).thenReturn(Optional.of(origin));
+            chain = SourceCaptureIdentity.versionedSharedChain(chain, origin.artifactHash(), null);
+            var retained = new io.tapstate.spi.store.RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, chain), 1);
+            when(notes.open(retained.owner())).thenReturn(retained);
+            when(notes.originIfPresent(retained)).thenReturn(Optional.of(origin));
+        }
         String capture = SourceCaptureIdentity.sharedCapture(chain);
         String base = PipelineSourceConfig.chain(ref, source);
         var shared = SourceCaptureIdentity.sharedCapture(base);
@@ -360,8 +379,8 @@ class NativeSrsManagementTest {
         final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
         final NativeSrsManagement management;
 
+        final MongoConfigurationDomain config = mock(MongoConfigurationDomain.class);
         Fixture() {
-            var config = mock(MongoConfigurationDomain.class);
             var bound = mock(StorageRuntime.Bound.class);
             var cache = mock(MongoCacheDomain.class);
             var binding = new StorageBinding(new StorageSetupScope("cluster", "installation", "setup", 1),
@@ -371,6 +390,7 @@ class NativeSrsManagementTest {
             when(bound.preparation()).thenReturn(CACHE);
             when(bound.cache()).thenReturn(cache);
             when(cache.srsReplicaControls(eq(CACHE.businessScope()), any())).thenReturn(controls);
+            when(config.cacheRecoveries()).thenReturn(mock(io.tapstate.spi.store.CacheRecoveryStore.class));
             when(config.srsReplicaSettings()).thenReturn(settings);
             when(config.capturePreparations()).thenReturn(preparations);
             var intents = mock(PipelineIntentStore.class);

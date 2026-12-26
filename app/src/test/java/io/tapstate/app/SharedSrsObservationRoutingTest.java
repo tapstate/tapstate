@@ -40,6 +40,7 @@ class SharedSrsObservationRoutingTest {
         var bindings = mock(ConnectorBindingStore.class);
         when(bindings.load(any())).thenReturn(Optional.empty());
         when(intents.connectorBindings()).thenReturn(bindings);
+        when(configuration.cacheRecoveries()).thenReturn(mock(CacheRecoveryStore.class));
         when(configuration.intents()).thenReturn(intents);
         when(configuration.artifacts()).thenReturn(memory.artifacts());when(configuration.pipelineStates()).thenReturn(mappings);
         when(mappings.read("flow")).thenReturn(Optional.of(new PipelineStateMapping("flow",2,PipelineStateMapping.Phase.ACTIVE,null)));
@@ -224,8 +225,9 @@ class SharedSrsObservationRoutingTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,true,true", "true,false,true", "false,false,true", "false,false,false", "true,false,false"})
-    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored, boolean upgrade) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,true,true,false", "true,false,true,false", "false,false,true,false",
+            "false,false,false,false", "true,false,false,false", "true,true,true,true", "false,false,true,true"})
+    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored, boolean upgrade, boolean versioned) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         var saved = new SourceResource("input", null, "mongo", Map.of("preImage", true), SourceMode.CDC,
                 List.of(TableRef.literal("orders")), source.srs(), null);
@@ -233,6 +235,18 @@ class SharedSrsObservationRoutingTest {
         var flow = new PipelineResource("flow", null, List.of(ref), null, null, null, null, null);
         var selection = SourceCaptureResolution.forPipeline(flow, saved, model).orElseThrow().forNativeScope(flow, saved);
         String chain = authored ? PipelineSourceConfig.authoredChain(ref, saved) : PipelineSourceConfig.chain(ref, saved);
+        if (versioned) {
+            var current = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, selection.chainId().value(),
+                    SourceCaptureIdentity.sharedCapture(selection.chainId().value()),
+                    SourceCaptureIdentity.physical(saved.connector(), saved.config()), UUID.randomUUID().toString());
+            when(captures.read(BUSINESS, current.captureId())).thenReturn(Optional.of(current));
+            chain = SourceCaptureIdentity.versionedSharedChain(chain, "a".repeat(64), null);
+            var recovered = mock(PipelineCacheRecovery.class);
+            when(recovered.targetScope()).thenReturn(scope);
+            var recoveries = mock(CacheRecoveryStore.class);
+            when(configuration.cacheRecoveries()).thenReturn(recoveries);
+            when(recoveries.readForCaptureStartup(scope.pipelineId())).thenReturn(Optional.of(recovered));
+        }
         var old = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
                 SourceCaptureIdentity.sharedCapture(chain), SourceCaptureIdentity.physical(saved.connector(), saved.config()),
                 UUID.randomUUID().toString());
@@ -251,6 +265,13 @@ class SharedSrsObservationRoutingTest {
         var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, "a".repeat(64), false);
         when(notes.originIfPresent(token)).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
                 saved.connector(), artifact, saved.config(), authored ? ref.nodeConfig() : Map.of())));
+        if (versioned) {
+            var owner = RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"), PipelineNode.Purpose.CAPTURE, 2);
+            var original = new RequiredNoteScope(owner, 1);
+            when(notes.open(owner)).thenReturn(original);
+            var pinned = notes.originIfPresent(token);
+            when(notes.originIfPresent(original)).thenReturn(pinned);
+        }
         var local = mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class);
         when(local.resolve("mongo")).thenReturn(upgrade ? new io.tapstate.adapters.pdk.ConnectorRef(
                 List.of(), "unused", "2.0", null, null, "b".repeat(64), false) : artifact);

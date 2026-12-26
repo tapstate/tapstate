@@ -695,7 +695,8 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             try {
                 cleanupFailedStart();
                 if (ports.connectorExecutions() != null)
-                    ports.connectorExecutions().abandon(pass.intent(), command, this::require);
+                    ports.connectorExecutions().abandon(pass.intent(), command, this::require,
+                            capture == null ? java.util.List.of() : capture.newReplacementMembers());
             } catch (RuntimeException | Error cleanup) { if (cleanup != failed) failed.addSuppressed(cleanup); }
         }
     }

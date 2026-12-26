@@ -167,6 +167,29 @@ class PipelineRecoveryInspectorTest {
         stopped();
     }
 
+    @Test void aPredecessorDoesNotOverrideTheTargetSourceArtifact() {
+        sharedReader(Map.of());
+        var previous = new PipelineIntentScope("cluster", 1, "old-cache", "flow", 1);
+        var source = (SourceResource) store.artifacts().get("src").orElseThrow();
+        var pipeline = (PipelineResource) store.artifacts().get("flow").orElseThrow();
+        var base = PipelineSourceConfig.chain(pipeline, source);
+        var chain = io.tapstate.core.model.canonical.SourceCaptureIdentity.versionedSharedChain(base, hashes.get("mysql"), null);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(previous, chain), 1);
+        var bound = new ConnectorRunBindings.Binding("src", PipelineNode.Purpose.CAPTURE, "mysql", "1.0",
+                hashes.get("mysql"), token, io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain), chain, base);
+        when(intents.connectorBindings().previousForRecovery(SCOPE))
+                .thenReturn(Optional.of(new ConnectorRunBindings(previous, 1, List.of(bound), null)));
+        var notes = mock(RequiredNoteStore.class);
+        when(configuration.requiredNotes()).thenReturn(notes);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture("mysql", hashes.get("mysql"), source.config()));
+        when(configuration.capturePreparations().inspectSharedOrigin(any(), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(Optional.of(ConnectorNoteOrigin.capture("mysql", "d".repeat(64), source.config())));
+        assertThatThrownBy(() -> inspector.inspect(AUTH, SELECT)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_ORIGIN_MISMATCH));
+        verifyNoInteractionsExceptReads();
+    }
+
     @Test void recoveryUsesLocalSettingsButBindsChecksToAuthoredArtifacts() {
         var original = pipeline(OnFullLoad.CLEAR, null);
         var pipeline = new PipelineResource(original.id(), original.metadata(),

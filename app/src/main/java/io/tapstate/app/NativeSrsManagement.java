@@ -196,13 +196,21 @@ final class NativeSrsManagement implements SrsManagementViews {
                 }
                 var capture = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
                 var authored = PipelineSourceConfig.authoredChain(node, source);
-                if (capture == null && !authored.equals(chain)) {
-                    var previous = configuration.capturePreparations().read(scope(), SourceCaptureIdentity.sharedCapture(authored));
-                    if (previous.isPresent()) {
+                if (capture == null) {
+                    var previous = authored.equals(chain) ? Optional.<CapturePreparation>empty()
+                            : configuration.capturePreparations().read(scope(), SourceCaptureIdentity.sharedCapture(authored));
+                    var recovery = configuration.cacheRecoveries().readForCaptureStartup(pipeline.id());
+                    if (previous.isPresent() || recovery.isPresent()) {
                         var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
                                 .orElseThrow().forNativeScope(pipeline, source);
-                        if (LegacySharedCapture.find(port.scope(pipeline.id()), selected, previous.orElseThrow(),
-                                () -> srs.get().consumers()).isPresent()) chain = authored;
+                        var scope = port.scope(pipeline.id());
+                        Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
+                        var held = previous.flatMap(recorded -> LegacySharedCapture.find(scope, selected, recorded, consumers))
+                                .or(() -> recovery.filter(summary -> summary.targetScope().equals(scope))
+                                        .flatMap(summary -> LegacySharedCapture.recovered(scope, selected,
+                                                id -> configuration.capturePreparations().read(scope(), id),
+                                                consumers, configuration.requiredNotes())));
+                        if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
                     }
                 }
                 if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)

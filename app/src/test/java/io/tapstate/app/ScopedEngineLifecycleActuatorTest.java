@@ -1785,7 +1785,7 @@ class ScopedEngineLifecycleActuatorTest {
                 new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_CAPTURE, waitingAt));
         assertThat(prepared).isEmpty();
         verify(fixedCapture, never()).prepareCaptureStart(anyString(), any(), any());
-        verify(bindings, never()).abandon(any(), any(), any());
+        verify(bindings, never()).abandon(any(), any(), any(), any());
         verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
     }
     @Test void aStartupErrorReleasesTheAttemptedResourcesBeforeRethrowingTheSameError() {

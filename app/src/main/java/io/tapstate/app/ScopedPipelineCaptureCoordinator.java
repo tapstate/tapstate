@@ -246,11 +246,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var legacy = held == null
                 ? LegacySharedCapture.find(scope, resolution, id -> configured.read(stores.scope(), id), consumers)
                 : Optional.<LegacySharedCapture.Retained>empty();
+        if (held == null && legacy.isEmpty() && stores.recoveryPinned().test(scope))
+            legacy = LegacySharedCapture.recovered(scope, resolution, id -> configured.read(stores.scope(), id),
+                    consumers, stores.notes().guardedBy(guard));
         var prepared = legacy.map(LegacySharedCapture.Retained::preparation).or(() -> MongoCaptureCancellation.readForStartup(configured, stores.preparations(), stores.scope(),
                 held == null ? SourceCaptureIdentity.sharedCapture(canonical) : held.captureId()));
         if (prepared.isEmpty()) return result;
         var original = prepared.orElseThrow();
-        boolean grandfathered = LegacySharedCapture.legacyCoordinate(resolution, original);
+        boolean grandfathered = legacy.isPresent() || LegacySharedCapture.legacyCoordinate(resolution, original);
         if (grandfathered && legacy.isEmpty() && LegacySharedCapture.find(scope, resolution, original, consumers).isEmpty())
             throw refused();
         var authoredChain = PipelineSourceConfig.authoredChain(reference, source);
@@ -272,6 +275,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     return PipelineConnectorExecutions.noteScopeUnavailable();
                 }) : notes.origin(token);
         if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
+        authored |= LegacySharedCapture.matchesBase(original.canonicalChainId(), resolution.priorAuthoredChain(), origin.artifactHash());
         var artifact = connectors.resolveRetained(notes, token, origin);
         if (!origin.artifactHash().equals(artifact.contentHash())
                 || !io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(),
@@ -494,6 +498,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         private final ExecutionFence original;
         private final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure = new AtomicReference<>();
         private final RetainedStart retained;
+        private final List<SrsConsumerMembership> newMembers = new ArrayList<>();
+        @Override public List<SrsConsumerMembership> newReplacementMembers() { return List.copyOf(newMembers); }
         Run(PipelineIntentScope commandScope,WorkloadClaimFence command,ExecutionFence original,RetainedStart retained) {
             this.commandScope=commandScope; this.command=command; this.original=original;
             this.retained=retained;
@@ -752,7 +758,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 pipeline.settings() == null || pipeline.settings().readMode() == null
                         ? ReadMode.SNAPSHOT_AND_CDC
                         : pipeline.settings().readMode();
-        var session = new Session(run.original, inputs.preparation(), execution.clock().instant(), mode, run.openingFailure);
+        var session = new Session(run.original, inputs.preparation(), execution.clock().instant(), mode, run.openingFailure, run.newMembers);
         if (replicas != null && mode == ReadMode.SNAPSHOT_AND_CDC) session.nestChildren = List.copyOf(children);
         session.replaysKeyedCopies = replayableKeyedCopy(pipeline);
         if (connectorExecutions != null)
@@ -1183,9 +1189,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused));
             return;
         }
-        source.admittedStartup = (retained || newHistory) && source.owner != null && !source.positionEditsRestricted
+        // Only a first attachment is provisional. Committed route changes and resumed readers own their positions.
+        boolean provisional = session.selection.intentRevision() > 0 && source.prepared.replacement() && source.artifact == null
+                && !session.changedRoutes.contains(source.id);
+        source.admittedStartup = !provisional && (retained || newHistory) && source.owner != null && !source.positionEditsRestricted
                 && stores.sources().supportsAdmittedCaptureStartup();
-        if (newHistory && !source.admittedStartup) {
+        if (newHistory && !source.admittedStartup && !provisional) {
             var first = consumers.attach(context, 0, tables, fence, sourceIdentity);
             if (first.isPresent()) {
                 source.consumer = SrsConsumerRun.of(session.original.scope(), first.orElseThrow());
@@ -1204,6 +1213,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     && member.tables().equals(tables) && member.commandFence().equals(fence)
                     && (sourceIdentity == null || member.sourceIdentity() != null))
                     .or(() -> consumers.attach(context, held.map(SrsConsumerMembership::revision).orElse(0L), tables, fence, sourceIdentity));
+            if (provisional && held.filter(member -> !member.detached()).isEmpty())
+                attached.ifPresent(session.newMembers::add);
         }
         var relation = attached.orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         source.consumer = SrsConsumerRun.of(session.original.scope(), relation);
@@ -2398,8 +2409,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         PipelineConnectorExecutions.Selection selection = PipelineConnectorExecutions.Selection.EMPTY;
         boolean replaysKeyedCopies;
         final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure;
+        final List<SrsConsumerMembership> newMembers;
         Set<String> changedRoutes = Set.of();
-        Session(ExecutionFence original,PipelinePreparationInputs inputs,Instant began,ReadMode mode,AtomicReference<io.tapstate.core.common.FailureFact> openingFailure) { this.openingFailure=openingFailure; this.original=original;this.inputs=inputs;this.began=began;this.mode=mode;this.bounded=mode==ReadMode.SNAPSHOT_ONLY;this.snapshot=mode!=ReadMode.CDC_ONLY; }
+        Session(ExecutionFence original,PipelinePreparationInputs inputs,Instant began,ReadMode mode,AtomicReference<io.tapstate.core.common.FailureFact> openingFailure, List<SrsConsumerMembership> newMembers) { this.newMembers=newMembers; this.openingFailure=openingFailure; this.original=original;this.inputs=inputs;this.began=began;this.mode=mode;this.bounded=mode==ReadMode.SNAPSHOT_ONLY;this.snapshot=mode!=ReadMode.CDC_ONLY; }
         String label(String source,String table) {
             return PipelineTableSelection.label(source, table, sources.values().stream().map(item -> item.selected.tables()));
         }

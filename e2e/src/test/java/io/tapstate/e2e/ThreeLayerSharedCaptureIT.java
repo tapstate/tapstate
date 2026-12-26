@@ -457,6 +457,31 @@ class ThreeLayerSharedCaptureIT {
                     assertThat(membership(cache,id,"input").get("_id",Document.class)).containsEntry("chain",replacement);
                 }
                 resources.put("target_d.tap.yml", target("target_d", targetDUri));
+                mongo.update(source, "orders", Map.of("id", 7L), Map.of("seq", 777L));
+                awaitRows(mongo, source, b, BOUND);
+                awaitRows(mongo, source, a, BOUND);
+                // Model a retired first event on this replacement after both readers acknowledged it.
+                var ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName(replacement, "orders");
+                var bounds = cache.getCollection("srs_log_bounds");
+                var key = new Document("_id", "srs-log-bounds:" + ring);
+                var beforeTrim = bounds.find(key).first();
+                assertThat(beforeTrim.getLong("largestSequence")).isNotNegative();
+                var trimmed = new Document("trimmedThrough", 0L).append("maxTrimmedEventTime", 1L)
+                        .append("trimmedTimeComplete", true);
+                assertThat(bounds.updateOne(key, new Document("$set", trimmed)).getMatchedCount()).isOne();
+                resources.put("expired.tap.yml", pipeline("expired", List.of("input"), "target_d", List.of("orders"), true)
+                        .replace("snapshot_and_cdc", "cdc_only, start_from: '1970-01-01T00:00:00Z'"));
+                control.apply(resources);
+                control.lifecycle("expired", LifecycleVerb.START);
+                Await.until("expired reader to fail", BOUND,
+                        () -> control.state("expired").filter(PipelineState.FAILED::equals).isPresent(),
+                        () -> control.state("expired").toString());
+                assertThat(control.failureCode("expired")).contains(io.tapstate.runtime.srs.CaptureError.SRS_TIME_START_TRIMMED.code());
+                assertThat(cache.getCollection("srs_consumers").countDocuments(
+                        new Document("pipelineId", "expired").append("detached", false))).isZero();
+                assertThat(bounds.replaceOne(new Document(key).append("largestSequence", beforeTrim.getLong("largestSequence"))
+                        .append("maxTrimmedEventTime", 1L), beforeTrim).getMatchedCount()).isOne();
+                resources.remove("expired.tap.yml");
                 resources.put("reader_d.tap.yml", pipeline("reader_d", List.of("input"), "target_d", List.of("orders"), true));
                 control.apply(resources);
                 control.lifecycle("reader_d", LifecycleVerb.START);

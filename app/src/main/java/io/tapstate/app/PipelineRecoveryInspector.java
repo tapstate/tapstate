@@ -125,24 +125,24 @@ final class PipelineRecoveryInspector {
                 var connector = connectors.resolve(source.connector(), hash);
                 boolean equivalent = normalized != ref && ConnectorNoteOrigin.inheritsNodeSettings(
                         source.connector(), connector, effective, ref.nodeConfig());
-                RequiredNoteOrigin origin;
+                var origin = configuration.capturePreparations().inspectSharedOrigin(
+                        new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation()),
+                        ref.binding(), CanonicalHash.of(source), pipeline.id(), CanonicalHash.of(authored)).orElse(null);
                 boolean attached = bound != null && bound.chainId() != null;
-                if (attached) {
-                    var notes = configuration.requiredNotes().guardedBy(active);
-                    origin = notes.origin(bound.notes());
-                    if (!hash.equals(bound.sha256()) || !hash.equals(origin.artifactHash()))
-                        throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
-                    connectors.resolveRetained(notes, bound.notes(), origin);
-                } else {
-                    origin = configuration.capturePreparations().inspectSharedOrigin(
-                            new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation()),
-                            ref.binding(), CanonicalHash.of(source), pipeline.id(), CanonicalHash.of(authored)).orElse(null);
-                }
-                if (origin != null && !ConnectorNoteOrigin.matches(origin, source.connector(), hash, effective, ref.nodeConfig())
-                        && !(equivalent && ConnectorNoteOrigin.matches(origin, source.connector(), hash, effective, Map.of())))
+                var notes = attached ? configuration.requiredNotes().guardedBy(active) : null;
+                var prior = attached ? notes.origin(bound.notes()) : null;
+                if (attached && !hash.equals(bound.sha256()))
                     throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
-                if (!attached && !ref.nodeConfig().isEmpty() && !equivalent
-                        || origin != null && !ConnectorNoteOrigin.sourcePreImageMatches(origin, connector, effective, ref.nodeConfig())) {
+                boolean compatible = attached || ref.nodeConfig().isEmpty() || equivalent;
+                for (var proof : new RequiredNoteOrigin[]{prior, origin}) {
+                    if (proof == null) continue;
+                    if (!ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, ref.nodeConfig())
+                            && !(equivalent && ConnectorNoteOrigin.matches(proof, source.connector(), hash, effective, Map.of())))
+                        throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
+                    compatible &= ConnectorNoteOrigin.sourcePreImageMatches(proof, connector, effective, ref.nodeConfig());
+                }
+                if (attached) connectors.resolveRetained(notes, bound.notes(), prior);
+                if (!compatible) {
                     String chain = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
                     throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
                             "capture", io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain),

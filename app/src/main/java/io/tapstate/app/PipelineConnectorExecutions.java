@@ -201,8 +201,6 @@ final class PipelineConnectorExecutions {
                     || binding == null && replacement == null && !selection.current().isEmpty()
                     || binding != null && (!binding.connectorId().equals(node.connectorId())
                             || !java.util.Objects.equals(chain, binding.chainId()))) throw fenced();
-            if (binding != null || !java.util.Objects.equals(chain, node.canonicalSharedChain()))
-                node = node.forBinding(binding);
             var owner = chain == null ? node.privateOwner(scope) : chainOwner(scope, chain);
             var token = fixed.open(binding == null ? owner : binding.notes().owner());
             if (binding != null && !token.equals(binding.notes())) throw noteScopeUnavailable();
@@ -211,6 +209,9 @@ final class PipelineConnectorExecutions {
             if (chain != null && !token.owner().equals(owner)) throw noteScopeUnavailable();
             var origin = fixed.origin(token);
             String hash = binding == null ? origin.artifactHash() : binding.sha256();
+            if (binding != null) node = node.forBinding(binding);
+            else if (chain != null && !LegacySharedCapture.matchesBase(chain, node.canonicalSharedChain(), hash))
+                node = node.subscription();
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())) {
                 throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
             }
@@ -252,24 +253,9 @@ final class PipelineConnectorExecutions {
         var fixed = notes.guardedBy(guard);
         var privateScope = fixed.open(source.privateOwner(scope));
         var required = fixed.origin(privateScope);
-        var normalized = source.subscription();
-        if (normalized != source) {
-            var retained = attachedCapture(scope, source, source.canonicalSharedChain(), fixed, guard);
-            if (retained == null) {
-                var versioned = SourceCaptureIdentity.versionedSharedChain(
-                        source.canonicalSharedChain(), required.artifactHash(), null);
-                retained = attachedCapture(scope, source, versioned, fixed, guard);
-            }
-            if (retained != null) {
-                if (!required.equals(retained.origin())) {
-                    if (!ConnectorNoteOrigin.matches(required, source.connectorId(), retained.origin().artifactHash(),
-                            source.settings(), normalized.nodeConfig())) throw settingsConflict(scope, source);
-                    requireInheritedSettings(scope, source, normalized, retained.artifact(), required);
-                }
-                return retained.binding();
-            }
-            source = normalized;
-        }
+        var retained = retainedCapture(scope, source, required, fixed, guard);
+        if (retained != null) return retained.binding();
+        source = source.subscription();
         var original = captures.guardedBy(guard).inspectSharedOrigin(business(scope), source.id(), sourceHash, scope.pipelineId(), pipelineHash);
         if (original.isEmpty() && source.sourceSharedChain() != null
                 && !source.sourceSharedChain().equals(source.canonicalSharedChain())) throw settingsConflict(scope, source);
@@ -280,9 +266,6 @@ final class PipelineConnectorExecutions {
                 ref.contentHash(), source.settings(), source.nodeConfig())
                 && ConnectorNoteOrigin.sourcePreImageMatches(original.orElseThrow(), ref, source.settings(), source.nodeConfig()))
             return null;
-        String chain = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), ref.contentHash(), null);
-        var attached = attachedCapture(scope, source, chain, fixed, guard);
-        if (attached != null && attached.origin().artifactHash().equals(ref.contentHash())) return attached.binding();
         throw settingsConflict(scope, source);
     }
 
@@ -378,10 +361,19 @@ final class PipelineConnectorExecutions {
         }
         var fixedNotes = notes.guardedBy(guard);
         if (pending.phase() == Phase.REQUESTED || retryStopped) {
+            // Select unbound captures once, including replacements without a serializable run binding.
+            var attached = new LinkedHashMap<String, AttachedCapture>();
+            for (var node : nodes) {
+                if (node.canonicalSharedChain() == null || state.find(node.id(), node.purpose()).isPresent()) continue;
+                var member = intent.intentRevision() == 1
+                        ? attachedCapture(scope, node, node.legacySharedChain(), fixedNotes, guard)
+                        : retainedCapture(scope, node, fixedNotes, guard);
+                if (member != null) attached.put(node.id(), member);
+            }
             if (!retryStopped && state.effective().isEmpty() && intent.intentRevision() > 1)
-                state = seedLegacyBindings(intent, nodes, state, bindings, fixedNotes, guard);
+                state = seedLegacyBindings(intent, nodes, state, bindings, fixedNotes, guard, attached);
             var retained = retryStopped ? pending.candidates() : List.<Binding>of();
-            var selected = selectCandidates(intent, nodes, state.effective(), retained, fixedNotes, claim, guard);
+            var selected = selectCandidates(intent, nodes, state.effective(), retained, fixedNotes, claim, guard, attached);
             state = bindings.prepare(intent, selected);
         }
         stagePrivateCandidates(nodes, state, fixedNotes);
@@ -398,10 +390,12 @@ final class PipelineConnectorExecutions {
     }
 
     private ConnectorRunBindings seedLegacyBindings(PipelineIntentSnapshot intent, List<Node> nodes,
-            ConnectorRunBindings state, ConnectorBindingStore bindings, RequiredNoteStore fixed, Runnable guard) {
+            ConnectorRunBindings state, ConnectorBindingStore bindings, RequiredNoteStore fixed, Runnable guard,
+            Map<String, AttachedCapture> attached) {
         var previous = new ArrayList<Binding>();
         for (var node : nodes) {
-            var retained = legacy(intent.scope(), node, fixed, guard);
+            var retained = node.canonicalSharedChain() == null ? legacy(intent.scope(), node, fixed, guard)
+                    : attached.containsKey(node.id()) ? attached.get(node.id()).binding() : null;
             if (retained != null) previous.add(retained);
         }
         return previous.isEmpty() ? state : bindings.seed(intent, previous);
@@ -409,15 +403,16 @@ final class PipelineConnectorExecutions {
 
     private List<Binding> selectCandidates(PipelineIntentSnapshot intent, List<Node> nodes,
             List<Binding> effective, List<Binding> retained, RequiredNoteStore fixed, WorkloadClaimFence claim,
-            Runnable guard) {
+            Runnable guard, Map<String, AttachedCapture> attached) {
         var scope = intent.scope();
         var selected = new ArrayList<Binding>();
         for (var node : nodes) {
             var old = find(effective, node.id(), node.purpose());
             var pinned = find(retained, node.id(), node.purpose());
-            var candidate = pinned == null
-                    ? select(scope, intent.intentRevision(), node, old, fixed, guard)
-                    : retryBinding(scope, node, old, pinned, fixed, claim, guard);
+            var existing = node.canonicalSharedChain() == null ? null : attached.get(node.id());
+            var candidate = pinned != null ? retryBinding(scope, node, old, pinned, fixed, claim, guard)
+                    : old == null && existing != null ? existing.binding()
+                    : select(scope, intent.intentRevision(), node, old, fixed, guard);
             if (candidate != null) selected.add(candidate);
         }
         if (!selected.containsAll(retained)) throw rebuildRequired(scope);
@@ -492,7 +487,8 @@ final class PipelineConnectorExecutions {
         }
     }
 
-    void abandon(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {
+    void abandon(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard,
+            List<SrsConsumerMembership> newMembers) {
         originWaits.remove(intent.scope().pipelineId());
         if (!(connectors instanceof LocalConnectorArtifacts)) return;
         var bindings = store(guard);
@@ -500,6 +496,17 @@ final class PipelineConnectorExecutions {
         if (state == null || state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()
                 || state.handoff().phase() == Phase.PUBLISHED) return;
         detach(intent.scope(), state.handoff().candidates(), state.effective(), claim, guard);
+        if (!newMembers.isEmpty()) {
+            var consumers = srs.srs(business(intent.scope()), guard).consumers();
+            for (var member : newMembers) {
+                var context = member.context();
+                if (!context.key().pipelineId().equals(intent.scope().pipelineId())
+                        || context.stateGeneration() != intent.scope().stateGeneration()
+                        || !claim.equals(member.commandFence())) throw fenced();
+                if (consumers.find(context.key()).filter(member::equals).isPresent()
+                        && consumers.detach(context, member.revision(), claim).isEmpty()) throw fenced();
+            }
+        }
         bindings.abort(intent.scope(), intent.intentRevision());
     }
 
@@ -567,11 +574,38 @@ final class PipelineConnectorExecutions {
                 return binding(node, origin.artifactHash(), token, null, null);
             }).orElse(null);
         }
-        var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
-        if (retained == null) retained = attachedCapture(scope, node, chain, fixed, guard);
-        if (retained == null && !chain.equals(node.subscriptionChain()))
-            retained = attachedCapture(scope, node.subscription(), node.subscriptionChain(), fixed, guard);
+        var retained = retainedCapture(scope, node, fixed, guard);
         return retained == null ? null : retained.binding();
+    }
+
+    private AttachedCapture retainedCapture(PipelineIntentScope scope, Node node, RequiredNoteStore fixed, Runnable guard) {
+        var required = recoveryPinned.test(scope) ? LegacySharedCapture.recoveryOrigin(scope, node.id(), fixed).orElse(null) : null;
+        return retainedCapture(scope, node, required, fixed, guard);
+    }
+
+    /** Only an attached member can select an older coordinate. Recovery notes identify its exact version. */
+    private AttachedCapture retainedCapture(PipelineIntentScope scope, Node node, RequiredNoteOrigin required,
+            RequiredNoteStore fixed, Runnable guard) {
+        var legacy = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
+        if (legacy != null) return legacy;
+        var normalized = node.subscription();
+        for (var candidate : normalized == node ? List.of(node) : List.of(node, normalized)) {
+            var base = candidate.canonicalSharedChain();
+            var retained = attachedCapture(scope, candidate, base, fixed, guard);
+            if (retained == null && required != null) {
+                String chain = SourceCaptureIdentity.versionedSharedChain(base, required.artifactHash(), null);
+                retained = attachedCapture(scope, candidate, chain, fixed, guard);
+            }
+            if (retained == null) continue;
+            requireInheritedSettings(scope, node, candidate, retained.artifact(), retained.origin());
+            if (required != null && !required.equals(retained.origin())) {
+                if (!ConnectorNoteOrigin.matches(required, node.connectorId(), retained.origin().artifactHash(),
+                        node.settings(), normalized.nodeConfig())) throw settingsConflict(scope, node);
+                requireInheritedSettings(scope, node, normalized, retained.artifact(), required);
+            }
+            return retained;
+        }
+        return null;
     }
 
     private record AttachedCapture(Binding binding, RequiredNoteOrigin origin, ConnectorRef artifact) {}
@@ -639,22 +673,6 @@ final class PipelineConnectorExecutions {
             if (node.canonicalSharedChain() != null && node.sourceSharedChain() != null && node.nodeConfig() != null)
                 requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
             return selectArtifactBinding(scope, revision, node, null, old.sha256(), fixed, guard);
-        }
-        if (old == null && node.legacySharedChain() != null) {
-            var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
-            if (retained != null) return retained.binding();
-        }
-        if (old == null && revision > 1 && node.canonicalSharedChain() != null) {
-            // A replacement has no run binding. Preserve the verified member across catalog upgrades.
-            for (var candidate : node == authored ? List.of(node) : List.of(authored, node)) {
-                String chain = candidate.canonicalSharedChain();
-                var prepared = captures.guardedBy(guard).read(business(scope), SourceCaptureIdentity.sharedCapture(chain));
-                if (prepared.filter(CapturePreparation::replacement).isEmpty()) continue;
-                var attached = attachedCapture(scope, candidate, chain, fixed, guard);
-                if (attached == null) continue;
-                requireInheritedSettings(scope, authored, candidate, attached.artifact(), attached.origin());
-                return attached.binding();
-            }
         }
         if (old != null && old.chainId() != null) {
             requireRetainedCapture(scope, authored, old, fixed);

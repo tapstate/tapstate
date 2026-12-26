@@ -1,6 +1,10 @@
 package io.tapstate.app;
 
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.spi.store.RequiredNoteOrigin;
+import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.RequiredNoteStore;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -16,6 +20,37 @@ final class LegacySharedCapture {
     record Retained(CapturePreparation preparation, SrsConsumerMembership member) {}
 
     private LegacySharedCapture() {}
+
+    static Optional<RequiredNoteOrigin> recoveryOrigin(PipelineIntentScope scope, String source, RequiredNoteStore notes) {
+        var owner = RequiredNoteOwner.forNode(scope.bindingVersion(), new PipelineNode(scope.pipelineId(), source),
+                PipelineNode.Purpose.CAPTURE, scope.stateGeneration());
+        return notes.originIfPresent(notes.open(owner));
+    }
+
+    static boolean matchesBase(String chain, String base, String hash) {
+        return base != null && (chain.equals(base) || chain.equals(SourceCaptureIdentity.versionedSharedChain(base, hash, null)));
+    }
+
+    /** Recovery could publish a versioned member without a run binding. Only its private pin identifies that version. */
+    static Optional<Retained> recovered(PipelineIntentScope scope, SourceCaptureResolution source,
+            Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers, RequiredNoteStore notes) {
+        var pin = recoveryOrigin(scope, source.sourceId(), notes);
+        if (pin.isEmpty()) return Optional.empty();
+        var hash = pin.orElseThrow().artifactHash();
+        for (String base : new String[]{source.priorAuthoredChain(), source.chainId().value()}) {
+            if (base == null) continue;
+            String chain = SourceCaptureIdentity.versionedSharedChain(base, hash, null);
+            var retained = read.apply(SourceCaptureIdentity.sharedCapture(chain))
+                    .filter(prepared -> chain.equals(prepared.canonicalChainId()))
+                    .flatMap(prepared -> attached(scope, source, prepared, consumers));
+            if (retained.isPresent()) {
+                var owner = PipelineConnectorExecutions.chainOwner(scope, chain);
+                if (!notes.originIfPresent(notes.open(owner)).equals(pin)) throw ThreeLayerStorePort.refused();
+                return retained;
+            }
+        }
+        return Optional.empty();
+    }
 
     static Optional<Retained> find(PipelineIntentScope scope, SourceCaptureResolution source,
             Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {

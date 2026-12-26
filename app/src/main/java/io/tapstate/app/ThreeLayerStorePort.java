@@ -354,12 +354,20 @@ final class ThreeLayerStorePort implements StorePort {
                 .map(CapturePreparation::captureId);
     }
 
+    private Optional<LegacySharedCapture.Retained> retainedShared(PipelineIntentScope scope, SourceCaptureResolution canonical,
+            java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
+        return LegacySharedCapture.find(scope, canonical, read, consumers).or(() ->
+                configuration.cacheRecoveries().readForCaptureStartup(scope.pipelineId())
+                        .filter(recovery -> recovery.targetScope().equals(scope))
+                        .flatMap(recovery -> LegacySharedCapture.recovered(scope, canonical, read, consumers, startPlanningNotes())));
+    }
+
     record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
 
     Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
             SourceCaptureResolution canonical, Map<String, Object> requested) {
         active();
-        var previous = LegacySharedCapture.find(scope, canonical,
+        var previous = retainedShared(scope, canonical,
                 capture -> configuration.startPlanningCapture(scope, business(), capture),
                 () -> startPlanningSrs().consumers());
         String chain = previous.map(value -> value.preparation().canonicalChainId()).orElse(canonical.chainId().value());
@@ -370,12 +378,13 @@ final class ThreeLayerStorePort implements StorePort {
                         () -> startPlanningSrs().consumers())));
         if (retained.isEmpty() || !selected.chainId().value().equals(retained.orElseThrow().preparation().chainId()))
             return Optional.empty();
-        var settings = chain.equals(canonical.priorAuthoredChain()) ? requested : canonical.config().nodeConfig();
         var notes = startPlanningNotes();
         var owner = PipelineConnectorExecutions.chainOwner(scope, chain);
         return notes.originIfPresent(notes.open(owner)).filter(origin ->
                 io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
-                        origin.artifactHash(), selected.config().settings(), settings))
+                        origin.artifactHash(), selected.config().settings(),
+                        LegacySharedCapture.matchesBase(chain, canonical.priorAuthoredChain(), origin.artifactHash())
+                                ? requested : canonical.config().nodeConfig()))
                 .map(origin -> new StartArtifact(origin.artifactHash(), retained.orElseThrow()));
     }
 
@@ -422,7 +431,7 @@ final class ThreeLayerStorePort implements StorePort {
             ConnectorRunBindings.Binding binding,
             java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
         if (binding == null) {
-            var legacy = LegacySharedCapture.find(original, canonical, read, () -> stores.get().consumers());
+            var legacy = retainedShared(original, canonical, read, () -> stores.get().consumers());
             if (legacy.isPresent()) return legacy.map(LegacySharedCapture.Retained::preparation);
         }
         String capture = captureId(binding, canonical);

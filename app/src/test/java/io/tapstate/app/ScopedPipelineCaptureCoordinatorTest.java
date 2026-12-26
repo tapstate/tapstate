@@ -2388,7 +2388,10 @@ class ScopedPipelineCaptureCoordinatorTest {
             var logged = held.run().captureBindings().logged().get("input");
             assertThat(logged.run().miningChainId()).isEqualTo(chain);
             assertThat(logged.run().context().stateGeneration()).isEqualTo(SCOPE.stateGeneration());
-            if (!legacy) verify(f.configuration, never()).issueFirstCreate(any());
+            if (!legacy) {
+                assertThat(logged.recoveryAfter()).containsExactly(entry("orders", 9L));
+                verify(f.configuration, never()).issueFirstCreate(any());
+            }
         }
     }
 
@@ -2436,8 +2439,11 @@ class ScopedPipelineCaptureCoordinatorTest {
         var membership=new SrsConsumerMembership(context,revision,false,Set.of("orders"),PIPELINE);
         var chains=mock(SrsChainStore.class);var models=mock(SrsModelStore.class);var consumers=consumerStore();
         var chain=new AtomicReference<>(new SrsChainState(physical,captureId,"1h",0,Set.of("orders"),Set.of(),0,null,null,1,revision));
-        var cursor=new ConsumerOffset(context.key().consumerId(),Map.of("orders",-1L),null,List.of(),null,0,Map.of(),ConsumerProgressKind.SRS);
-        var progress=new AtomicReference<>(new SrsConsumerProgress(context,revision,0,cursor,null));
+        boolean recovered = recoveredChain != null && legacyFence != null;
+        var cursor=new ConsumerOffset(context.key().consumerId(),Map.of("orders", recovered ? 9L : -1L),null,List.of(),null,0,Map.of(),ConsumerProgressKind.SRS);
+        var progress=new AtomicReference<>(recovered
+                ? new SrsConsumerProgress(context, revision, 1, cursor, null, null, Map.of("orders", 9L))
+                : new SrsConsumerProgress(context,revision,0,cursor,null));
         when(f.configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
         when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
         when(f.configuration.inspectSharedHistory(eq(prepared),anyString(),anyString(),anyString(),anyString())).thenReturn(new CaptureSharedHistory(prepared,true));
@@ -2939,6 +2945,45 @@ class ScopedPipelineCaptureCoordinatorTest {
             assertThatThrownBy(converge::run).isInstanceOf(RingNotOpenYet.class);
             plan.run();
             verify(f.connectors).resolveRetained(f.notes, token, origin);
+        }
+    }
+
+    @Test void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember() {
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
+                mock(SrsLogStore.class), mock(SrsConsumerStore.class));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb", stores, true)) {
+            when(f.sources.srs(any(), any())).thenReturn(stores);
+            var sample = new SourceTable("orders", List.of(new SourceField("current", "STRING(100)")), List.of(), List.of());
+            f.memory.schemas().save(new DiscoveredSourceModel("input", "mongodb", 1, new SourceModel(List.of(sample))));
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var ref = pipeline.sourceReference("input");
+            var origin = ConnectorNoteOrigin.capturePipeline("mongodb", f.connectors.resolve("mongodb"), f.source.config(), ref.nodeConfig());
+            var chain = SourceCaptureIdentity.versionedSharedChain(PipelineSourceConfig.authoredChain(ref, f.source), origin.artifactHash(), null);
+            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+            var privateNotes = new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
+                    PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1);
+            when(f.notes.originIfPresent(privateNotes)).thenReturn(Optional.of(origin));
+            when(f.notes.originIfPresent(token)).thenReturn(Optional.of(origin));
+            when(f.notes.origin(token)).thenReturn(origin);
+            when(f.connectors.resolveRetained(any(), any(), eq(origin))).thenCallRealMethod();
+            var prepared = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
+                    SourceCaptureIdentity.sharedCapture(chain), SourceCaptureIdentity.physical("mongodb", f.source.config()),
+                    UUID.randomUUID().toString());
+            when(f.configuration.read(BUSINESS, prepared.captureId())).thenReturn(Optional.of(prepared));
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
+            var member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE);
+            when(stores.consumers().findMembership(context.key())).thenReturn(Optional.of(member));
+            when(stores.consumers().find(context.key())).thenReturn(Optional.of(member));
+            var key = new SrsModelKey(chain, "orders", "cache", 1, 0);
+            var snapshot = new SrsSnapshotPin(1, "seam", Map.of("orders", key));
+            var progress = new SrsConsumerProgress(context, 1, 1, f.streamingProgress.get().cursor(), snapshot);
+            when(stores.consumers().progress(context)).thenReturn(Optional.of(progress));
+            var pinned = new SourceTable("orders", List.of(new SourceField("previous", "STRING(100)")), List.of(), List.of());
+            when(stores.models().require(key)).thenReturn(new SrsModel(key, SrsRingbuffer.ringName(chain, "orders"), pinned, 0));
+            var pass = mock(PipelineConvergencePass.class);
+            when(pass.scope()).thenReturn(SCOPE);
+            var plan = f.coordinator.retainedPlanningModels(pass, f.snapshot(), f.models(), guard -> false);
+            assertThat(plan.modelForBinding("input", f.source).tables()).containsExactly(pinned);
         }
     }
 
