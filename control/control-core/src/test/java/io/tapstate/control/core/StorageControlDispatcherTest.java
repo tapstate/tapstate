@@ -28,11 +28,13 @@ class StorageControlDispatcherTest {
         final StorageSetupServiceTest.Fixture setup = new StorageSetupServiceTest.Fixture();
         final ConfigurationImportServiceTest.Fixture imports = new ConfigurationImportServiceTest.Fixture();
         final Recoveries recoveries = new Recoveries();
+        TapstateException inspectionFailure;
         StorageControlDispatcher.Snapshot snapshot = new StorageControlDispatcher.Snapshot(StorageBinding.Mode.OP, SCOPE.clusterId(), SCOPE.operationId(), 1, 1, 1, 7,
                 "COMPLETE", StorageControlDispatcher.BusinessPhase.READY, Map.of(StorageSetupService.Layer.CONFIG, StorageControlDispatcher.Health.AVAILABLE,
                 StorageSetupService.Layer.CACHE, StorageControlDispatcher.Health.AVAILABLE, StorageSetupService.Layer.MASTER, StorageControlDispatcher.Health.AVAILABLE), List.of("storage.recovery.plan"), false);
         final StorageRecoveryService recovery = new StorageRecoveryService(recoveries, new StorageRecoveryService.Inspector() {
             @Override public StorageRecoveryCommands.Manifest inspect(CacheAuthScope scope, StorageRecoveryCommands.Selection selection) {
+                if (inspectionFailure != null) throw inspectionFailure;
                 if (selection.extent() == StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET) {
                     var inventory = new ClusterHistoryResetInventory(Map.of("private-cache-name", List.of("cache_identity")),
                             Set.of("cluster_recovery_queue"), "b".repeat(64));
@@ -333,6 +335,55 @@ class StorageControlDispatcherTest {
         assertMalformed(() -> dispatcher.dispatch("storage.test",access,Map.of("operationId",SCOPE.operationId(),"generation",1,"candidate",bad,"layer","CONFIG")));
         assertThat(f.setup.audit).isEmpty(); assertThat(f.setup.target.tests).isZero();
     }
+    @Test void onlyPipelinePlanningReportsVerifiedSharedCaptureIdentifiers() {
+        var f = new Fixture();
+        var request = Map.<String, Object>of("scope", "PIPELINE", "pipelineIds", List.of("orders"));
+        var fields = Map.<String, Object>of("source", "input", "capture", "capture-" + "a".repeat(64), "pipelines", "orders");
+        var cause = new IllegalArgumentException("private-cause");
+        var code = IoError.SHARED_CAPTURE_SETTINGS_CONFLICT;
+        f.inspectionFailure = new TapstateException(code, fields, cause);
+        assertThatThrownBy(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(), request))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isSameAs(code);
+                    assertThat(error.args()).isEqualTo(fields);
+                    assertThat(error.getCause()).isNull();
+                });
+        var names = Map.<String, Object>of("source", "source: west", "capture", fields.get("capture"), "pipelines", "orders west");
+        f.inspectionFailure = new TapstateException(code, names, cause);
+        assertMasked(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(), request));
+        for (var ids : List.of(List.of("orders west"), List.of("orders", "orders west"))) {
+            assertThatThrownBy(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(),
+                    Map.of("scope", "PIPELINE", "pipelineIds", ids)))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isSameAs(code);
+                        assertThat(error.args()).isEqualTo(names);
+                        assertThat(error.getCause()).isNull();
+                    });
+        }
+        for (String key : List.of("source", "capture", "pipelines", "detail")) {
+            var unsafe = new LinkedHashMap<>(fields);
+            unsafe.put(key, "mongodb://user:sentinel-password@host/config");
+            f.inspectionFailure = new TapstateException(code, unsafe, cause);
+            assertMasked(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(), request));
+        }
+        f.inspectionFailure = new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, fields, cause);
+        assertMasked(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(), request));
+        f.inspectionFailure = new TapstateException(code, fields, cause);
+        assertMasked(() -> f.dispatcher().dispatch("storage.recovery.plan", f.admin(),
+                Map.of("scope", "CLUSTER", "pipelineIds", List.of())));
+        var caller = StorageControlAccess.ordinary(StorageBinding.Mode.OP, SCOPE, f.admin().cache(),
+                TapstatePrincipal.humanJwt(new VerifiedToken("admin", Scope.ADMIN)), null, () -> { throw f.inspectionFailure; });
+        assertMasked(() -> f.dispatcher().dispatch("storage.status", caller, Map.of()));
+    }
+
+    private static void assertMasked(Runnable operation) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isSameAs(ControlError.STORAGE_UNAVAILABLE);
+            assertThat(error.args()).isEmpty();
+            assertThat(error.getCause()).isNull();
+        });
+    }
+
     @Test void configuredDriverDiagnosticsCannotLeakUriUserinfoOrBecomeAuthenticationFailures() {
         var f = new Fixture();
         var caller = StorageControlAccess.ordinary(StorageBinding.Mode.OP,SCOPE,new CacheAuthScope(SCOPE.clusterId(),1,StorageBinding.Mode.OP,"incarnation",1),

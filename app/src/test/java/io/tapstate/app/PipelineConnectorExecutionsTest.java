@@ -957,7 +957,10 @@ class PipelineConnectorExecutionsTest {
         } else {
             assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
                     .isInstanceOfSatisfying(TapstateException.class,
-                            failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                            failure -> {
+                                assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                                assertThat(failure.args()).containsEntry("capture", retained.captureId());
+                            });
             verify(f.bindings, never()).prepare(any(), any());
         }
         verify(f.consumers, never()).detach(any(), anyLong(), any());
@@ -1103,7 +1106,7 @@ class PipelineConnectorExecutionsTest {
         var sink = privateBinding(TARGET, NEW_HASH);
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(2, List.of(sink), null)));
         assertThat(f.executions.replacementVersion(SCOPE, reference, resource, ACTIVE)).isEmpty();
-        f.member(recovery.chainId());
+        f.publishedReplacement(node.id(), recovery);
         var stopped = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
                 Map.of("input", recovery.chainId()), ACTIVE);
         assertThat(stopped.source("input").contentHash()).isEqualTo(OLD_HASH);
@@ -1111,6 +1114,29 @@ class PipelineConnectorExecutionsTest {
             assertThat(version.sha256()).isEqualTo(OLD_HASH);
             assertThat(version.chainId()).isEqualTo(recovery.chainId());
         });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aPublishedLegacyReaderRestartsWithItsOriginalSingleMap(boolean keyed) {
+        var f = new Fixture();
+        var settings = Map.<String, Object>of("preImage", true);
+        var resource = new SourceResource("input", null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs(keyed ? "orders" : null, "3d", null, null, true), null);
+        var reference = new SourceRef.Spec("input", true, settings);
+        var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, resource, List.of("orders")).orElseThrow();
+        var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, resource, resolution, false);
+        var binding = shared(node, node.legacySharedChain(), OLD_HASH);
+        var origin = origin(node, OLD_HASH);
+        when(f.notes.origin(binding.notes())).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, binding.notes(), origin)).thenReturn(ref(OLD_HASH));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(binding),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, List.of(binding));
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
     }
 
     @Test
@@ -1211,6 +1237,66 @@ class PipelineConnectorExecutionsTest {
         verify(f.notes, never()).open(PipelineConnectorExecutions.chainOwner(SCOPE, replacement.chainId()));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"key", "direct", "usage", "key-usage"})
+    void aReplacementWithoutACaptureBindingStillOwnsThePublishedReader(String edit) {
+        boolean changeKey = edit.startsWith("key");
+        var f = new Fixture();
+        var settings = Map.<String, Object>of("preImage", true);
+        var resource = new SourceResource("input", null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs(changeKey ? "edited" : null, "3d", null, null, true), null);
+        var reference = new SourceRef.Spec("input", changeKey, settings);
+        var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, resource, List.of("orders")).orElseThrow();
+        var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, resource, resolution, false);
+        var chain = SourceCaptureIdentity.pipelineShared(CONNECTOR, settings, null, Map.of());
+        var capture = SourceCaptureIdentity.sharedCapture(chain);
+        var previous = new CapturePreparation(PipelineConnectorExecutions.business(SCOPE), CapturePreparation.Mode.SHARED_SRS,
+                "srs-recovery-" + "c".repeat(64), capture, SourceCaptureIdentity.physical(CONNECTOR, settings),
+                UUID.randomUUID().toString(), chain, UUID.randomUUID().toString());
+        when(f.capture.read(previous.scope(), capture)).thenReturn(Optional.of(previous));
+        f.publishedReplacement(node.id(), previous);
+        var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+        var old = new ConnectorRef(List.of(), "unused", "1.0", null, preImageRef().spec(), OLD_HASH, false);
+        var original = ConnectorNoteOrigin.capturePipeline(CONNECTOR, old, settings, Map.of());
+        when(f.notes.origin(notes)).thenReturn(original);
+        when(f.connectors.resolveRetained(f.notes, notes, original)).thenReturn(old);
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(old);
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(preImageRef());
+        when(f.notes.prepareOrigin(any(), any())).thenAnswer(call -> call.getArgument(1));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(privateBinding(TARGET, OLD_HASH)),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        if (edit.endsWith("usage")) {
+            when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(original));
+            var artifacts = mock(io.tapstate.spi.store.ArtifactStore.class);
+            when(artifacts.get(pipeline.id())).thenReturn(Optional.of(pipeline));
+            when(artifacts.get(resource.id())).thenReturn(Optional.of(resource));
+            var published = state(1, List.of(privateBinding(TARGET, NEW_HASH)), null);
+            when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(published));
+            when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), published));
+            var usage = new PipelineConnectorUsage(f.intents, mock(io.tapstate.spi.store.PipelineDraftStore.class),
+                    ACTIVE, artifacts, f.executions);
+            assertThat(usage.forPipeline(pipeline.id())).anySatisfy(version -> {
+                assertThat(version.chainId()).isEqualTo(previous.chainId());
+                assertThat(version.sha256()).isEqualTo(OLD_HASH);
+            });
+            assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+            return;
+        }
+        if (changeKey) {
+            assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+            verify(f.bindings, never()).prepare(any(), any());
+        } else {
+            f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
+            verify(f.bindings).prepare(START, List.of(privateBinding(node, OLD_HASH)));
+        }
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
     private static ConnectorRef preImageRef() {
         return new ConnectorRef(List.of(), "unused", "2.0.11", null,
                 "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", NEW_HASH, false);
@@ -1264,6 +1350,7 @@ class PipelineConnectorExecutionsTest {
         final RequiredNoteStore notes = mock(RequiredNoteStore.class);
         final LocalConnectorArtifacts connectors = mock(LocalConnectorArtifacts.class);
         final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
+        final io.tapstate.spi.store.SrsChainStore chains = mock(io.tapstate.spi.store.SrsChainStore.class);
         final PipelineConnectorExecutions executions;
 
         Fixture() {
@@ -1288,9 +1375,19 @@ class PipelineConnectorExecutionsTest {
             var srs = mock(SrsStoreViews.class);
             var stores = mock(SrsStores.class);
             when(stores.consumers()).thenReturn(consumers);
+            when(stores.chains()).thenReturn(chains);
             when(srs.srs(PipelineConnectorExecutions.business(SCOPE), ACTIVE)).thenReturn(stores);
             executions = new PipelineConnectorExecutions(intents, capture, notes, srs, connectors, scope -> recovered,
                     captureWait);
+        }
+
+        void publishedReplacement(String node, CapturePreparation previous) {
+            var reader = member(node, previous.chainId());
+            when(consumers.forPipeline(SCOPE)).thenReturn(List.of(reader));
+            var chainState = mock(io.tapstate.spi.store.SrsChainState.class);
+            when(chainState.captureId()).thenReturn(previous.captureId());
+            when(chainState.miningChainId()).thenReturn(previous.chainId());
+            when(chains.load(previous.chainId())).thenReturn(Optional.of(chainState));
         }
 
         SrsConsumerMembership member(String chain) {
