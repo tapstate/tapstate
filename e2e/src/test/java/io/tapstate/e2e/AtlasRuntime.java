@@ -128,7 +128,7 @@ final class AtlasRuntime implements AutoCloseable {
             var body = (Map<?, ?>) JsonReader.parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             if (body.get("type") instanceof String type && body.get("dedupeKey") instanceof String key) {
                 if ("cluster.product.pipeline_activated".equals(type)) activationRequests.incrementAndGet();
-                if ("cluster.product.task_run_success".equals(type)) {
+                if ("cluster.product.pipeline_run_completed".equals(type)) {
                     if (rejectSuccessfulRuns) {
                         rejectedRunTimes.put(key, body.get("occurredAt"));
                         respond(exchange, 503, Map.of());
