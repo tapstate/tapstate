@@ -1143,6 +1143,244 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    enum RemoteOpening { PUBLISHED, REVOKED, REPLACED, REATTACHED, TIMEOUT, ORDINARY_START }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(RemoteOpening.class)
+    void onlyRecoveryWaitsForTheRemoteReaderToPublishItsCurrentModel(RemoteOpening outcome) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var issued = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
+            var preparation = issued.preparation();
+            when(f.configuration.issueForStartup(any(), anyString())).thenReturn(issued);
+            when(f.sources.supportsAdmittedCaptureStartup()).thenReturn(true);
+            when(f.sources.withCaptureStartup(eq(BUSINESS), any())).thenCallRealMethod();
+            var stores = f.sources.srs(BUSINESS, () -> {});
+            var context = f.streamingContext;
+            var ring = SrsRingbuffer.ringName(SHARED_CHAIN, "orders");
+            var rings = Map.of("orders", ring);
+            var previous = stores.models().publishedForNewSnapshot(SHARED_CHAIN, rings).orElseThrow().get("orders");
+            var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 3), "saved"),
+                    Map.of("orders", new SrsTableCheckpoint(previous.key(), 3)));
+            var chain = new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 2, Set.of("orders"), Set.of("orders"),
+                    1, checkpoint, Instant.EPOCH, 1, 1);
+            var cursor = new ConsumerOffset(context.key().consumerId(), Map.of("orders", 3L), null,
+                    List.of(), null, 0, Map.of(), ConsumerProgressKind.SRS);
+            var progress = new SrsConsumerProgress(context, 1, 1, cursor, null, null, Map.of("orders", 3L));
+            var next = new SrsModel(new SrsModelKey(SHARED_CHAIN, "orders", "cache", 2, 0), ring,
+                    new SourceTable("orders", List.of(), List.of(), List.of()), 0);
+            var sampled = new AtomicInteger();
+            var fence = WorkloadClaimFence.from(f.capture);
+            when(f.cache.load(preparation)).thenAnswer(call -> {
+                var claim = outcome == RemoteOpening.REPLACED && sampled.get() > 0
+                        ? new WorkloadClaimFence(fence.key(), fence.owner(), fence.claimGeneration() + 1,
+                                fence.executionGeneration(), fence.topologyRevision()) : fence;
+                return new CaptureCacheState(preparation, claim, Optional.of(chain));
+            });
+            when(stores.consumers().startupSnapshot(eq(context), eq(Map.of()), anyBoolean())).thenReturn(
+                    Optional.of(new SrsConsumerStore.StartupSnapshot(chain, progress, Optional.empty(), Map.of())));
+            when(stores.consumers().startupSnapshot(context, rings)).thenAnswer(call -> {
+                var model = sampled.incrementAndGet() == 1 || outcome == RemoteOpening.TIMEOUT ? previous : next;
+                var receipt = outcome == RemoteOpening.REATTACHED && sampled.get() > 1
+                        ? new SrsConsumerProgress(context, 2, 1, cursor, null, null, Map.of("orders", 3L)) : progress;
+                return Optional.of(new SrsConsumerStore.StartupSnapshot(chain, receipt,
+                        Optional.of(Map.of("orders", model)), Map.of()));
+            });
+            when(f.ownership.ttl()).thenReturn(Duration.ofMillis(outcome == RemoteOpening.TIMEOUT ? 250 : 3000));
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            var stale = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            var start = run.prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(), () -> {
+                if (outcome == RemoteOpening.REVOKED && sampled.get() > 0) throw stale;
+            });
+            switch (outcome) {
+                case PUBLISHED -> {
+                    start.run();
+                    var logged = run.captureBindings().logged().get("input");
+                    assertThat(logged.snapshotEpoch()).isEqualTo(2);
+                    assertThat(logged.recoveryAfter()).containsExactly(entry("orders", 3L));
+                    verify(f.authorization, atLeastOnce()).requireCapture(BUSINESS, fence);
+                }
+                case REVOKED -> assertThatThrownBy(start::run).isSameAs(stale);
+                case REPLACED, REATTACHED -> assertThatThrownBy(start::run).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+                case TIMEOUT -> assertThatThrownBy(start::run).isInstanceOf(RingNotOpenYet.class);
+                case ORDINARY_START -> {
+                    assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOf(RingNotOpenYet.class);
+                    assertThat(sampled).hasValue(1);
+                }
+            }
+            if (outcome != RemoteOpening.PUBLISHED) assertThat(run.isCapturing("flow")).isFalse();
+            verify(f.ownership).acquireInitial(any());
+            verify(stores.consumers(), never()).startReadingAfterAndGet(any(), anyLong(), anyLong(), anyMap(), any());
+        }
+    }
+
+    enum OpeningOutcome { READY, REVOKED, TIMEOUT, REVOKED_AT_TIMEOUT, CLAIM_CHANGED }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(OpeningOutcome.class)
+    void recoveryJoinsTheSavedSourceOpeningOnlyWhileAuthorized(OpeningOutcome outcome) throws Exception {
+        boolean revoked = outcome == OpeningOutcome.REVOKED || outcome == OpeningOutcome.REVOKED_AT_TIMEOUT;
+        boolean timeout = outcome == OpeningOutcome.TIMEOUT || outcome == OpeningOutcome.REVOKED_AT_TIMEOUT;
+        try (var f = new Fixture(ReadMode.CDC_ONLY); var calls = Executors.newFixedThreadPool(2)) {
+            var maintenance = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            maintenance.shutdownNow();
+            assertThat(maintenance.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var held = ownedShared(f, false, run -> {}, () -> {});
+            var opening = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var attaching = new CountDownLatch(1);
+            var active = new AtomicBoolean(true);
+            var revalidated = new AtomicBoolean();
+            var stale = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            holdSourceOpening(f, f.source, held, opening, release);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
+            try {
+                assertThat(opening.await(3, TimeUnit.SECONDS)).as("saved Source opened its reader").isTrue();
+                var cached = f.cache.load(held.preparation());
+                when(f.cache.load(held.preparation())).thenAnswer(call -> {
+                    attaching.countDown();
+                    if (outcome == OpeningOutcome.CLAIM_CHANGED && revalidated.get()) {
+                        var old = cached.claim();
+                        var changed = new WorkloadClaimFence(old.key(), old.owner(), old.claimGeneration() + 1,
+                                old.executionGeneration(), old.topologyRevision());
+                        return new CaptureCacheState(held.preparation(), changed, cached.chain());
+                    }
+                    return cached;
+                });
+                var owner = ownerOf(f, held);
+                if (timeout) when(f.ownership.ttl()).thenReturn(Duration.ofMillis(500));
+                var start = held.run().prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(), () -> {
+                    // Force a second maintenance tick between opening and attachment.
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                            .as("maintenance cannot reserve the reader ahead of the waiting recovery").isNull();
+                    if (!active.get()) throw stale;
+                    revalidated.set(true);
+                });
+                var binding = calls.submit(start);
+                assertThat(attaching.await(3, TimeUnit.SECONDS)).isTrue();
+                // An observer can take the coordinator monitor while the opening is still in flight.
+                assertThat(calls.submit(() -> held.run().isCapturing("flow")).get(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(binding.isDone()).isFalse();
+                if (revoked) active.set(false);
+                if (!timeout) release.countDown();
+                if (revoked) {
+                    assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCause(stale);
+                    assertThat(held.run().isCapturing("flow")).isFalse();
+                } else if (outcome == OpeningOutcome.CLAIM_CHANGED) {
+                    assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).cause()
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+                    assertThat(revalidated).isTrue();
+                    assertThat(held.run().isCapturing("flow")).isFalse();
+                } else if (timeout) {
+                    assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCauseInstanceOf(RingNotOpenYet.class);
+                    assertThat(revalidated).isTrue();
+                    assertThat(held.run().isCapturing("flow")).isFalse();
+                } else {
+                    binding.get(3, TimeUnit.SECONDS);
+                    assertThat(revalidated).isTrue();
+                    assertThat(held.run().captureBindings().original()).isEqualTo(ORIGINAL);
+                    assertThat(held.run().captureBindings().logged().get("input").captureId())
+                            .isEqualTo(held.preparation().captureId());
+                }
+                if (timeout) {
+                    release.countDown();
+                    awaitOwnerOperations(f);
+                }
+                synchronized (f.coordinator) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                            .as("maintenance resumes after recovery completes or is fenced").isNotNull();
+                }
+                awaitOwnerOperations(f);
+                verify(f.ownership).acquireInitial(any());
+                verify(held.tail(), never()).close();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    private static void holdSourceOpening(Fixture f, SourceResource definition, OwnedShared held,
+            CountDownLatch opening, CountDownLatch release) {
+        var artifact = f.connectors.resolve("fixture");
+        when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+        when(f.configuration.issueForSource(eq(BUSINESS), eq(definition.id()), anyString(), anyString(), any()))
+                .thenReturn(new CaptureCreationResult.AlreadyIssued(held.preparation()));
+        when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+        when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+        doAnswer(call -> {
+            opening.countDown();
+            assertThat(release.await(8, TimeUnit.SECONDS)).isTrue();
+            return held.tail();
+        }).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "admitSourceLog",
+                definition, SourceCaptureResolution.of(definition));
+    }
+
+    @Test void recoveryKeepsTheFirstReaderFreeWhileWaitingForAnotherSource() throws Exception {
+        try (var f = new Fixture(ReadMode.CDC_ONLY); var calls = Executors.newSingleThreadExecutor()) {
+            var timer = (ScheduledExecutorService) org.springframework.test.util.ReflectionTestUtils
+                    .getField(f.coordinator, "maintenance");
+            timer.shutdownNow();
+            assertThat(timer.awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+            var first = ownedShared(f);
+            retainForPeer(f, first, PipelineState.RUNNING);
+            first.run().stopCapture("flow", false);
+            var owner = ownerOf(f, first);
+            assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "opener")).isNotNull();
+
+            var other = new SourceResource("other", null, "fixture", f.source.config(), SourceMode.CDC,
+                    f.source.tables(), new Srs("other", null, null, null, true), null);
+            f.memory.artifacts().create(other);
+            f.definitions.add(other);
+            f.memory.artifacts().save(new PipelineResource("flow", null,
+                    List.of(SourceRef.spec("input", true), SourceRef.spec("other", true)), null, null, null,
+                    new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null));
+            var second = prepareMismatchedTail(f, "other",
+                    SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "other", Map.of()));
+            var opening = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var attaching = new CountDownLatch(1);
+            holdSourceOpening(f, other, second, opening, release);
+            synchronized (f.coordinator) {
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", ownerOf(f, second));
+            }
+            try {
+                assertThat(opening.await(3, TimeUnit.SECONDS)).isTrue();
+                var cached = f.cache.load(second.preparation());
+                when(f.cache.load(second.preparation())).thenAnswer(call -> {
+                    attaching.countDown();
+                    return cached;
+                });
+                var fenced = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+                var start = second.run().prepareRecoveryCaptureStart("flow", f.snapshot(), f.models(), List.of(),
+                        () -> { throw fenced; });
+                var binding = calls.submit(start);
+                assertThat(attaching.await(3, TimeUnit.SECONDS)).isTrue();
+                synchronized (f.coordinator) {
+                    assertThat(binding.isDone()).isFalse();
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead"))
+                            .as("the first reader is reserved for this startup").isNull();
+                }
+                release.countDown();
+                assertThatThrownBy(() -> binding.get(3, TimeUnit.SECONDS)).hasCause(fenced);
+                synchronized (f.coordinator) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "scheduleMaintenance", owner);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(owner, "retentionRead")).isNotNull();
+                }
+                awaitOwnerOperations(f);
+                verify(first.tail(), never()).close();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
     @Test void aBlockedMaintenanceChainReadDoesNotDelayCaptureBindings() throws Exception {
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofMillis(100));
                 var callers = Executors.newSingleThreadExecutor()) {
