@@ -141,6 +141,7 @@
     "io.tapstate.e2e.PublishedExamplesIT#examples/a-null-joined-column-fails-with-an-expression-code/spec.e2e.yml": 55.551,
     "io.tapstate.e2e.PublishedExamplesIT#examples/a-parent-that-changes-its-key-takes-its-rows-with-it/spec.e2e.yml": 59.022,
     "io.tapstate.e2e.PublishedExamplesIT#examples/a-postgres-change-stream-carries-rows-written-after-start/spec.e2e.yml": 53.906,
+    "io.tapstate.e2e.PublishedExamplesIT#examples/a-root-read-by-its-source-id-lands-in-that-sources-table/spec.e2e.yml": null,
     "io.tapstate.e2e.PublishedExamplesIT#examples/a-row-keeps-its-sequence-across-the-crossing/spec.e2e.yml": 37.506,
     "io.tapstate.e2e.PublishedExamplesIT#examples/a-script-emits-two-distinct-rows/spec.e2e.yml": 38.836,
     "io.tapstate.e2e.PublishedExamplesIT#examples/a-source-that-cannot-say-where-a-row-pointed-is-refused/spec.e2e.yml": 61.118,
