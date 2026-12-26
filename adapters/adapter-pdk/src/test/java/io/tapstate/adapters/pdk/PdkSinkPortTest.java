@@ -100,7 +100,8 @@ class PdkSinkPortTest {
                 target.calls.clear();
                 try (var writer = target.writer(List.of())) {
                     writer.reconcile(two, 2, variants(one, 2), () -> {});
-                    assertThat(target.calls).containsExactly("lookup");
+                    if (pair.getFirst() instanceof Map<?, ?>) assertThat(target.calls).containsExactly("lookup", "lookup");
+                    else assertThat(target.calls).containsExactly("lookup");
                     writer.reconcile(one, 0, variants(two, 2), () -> {});
                     assertThat(target.rows).containsExactly(second, second);
                 }
@@ -205,7 +206,8 @@ class PdkSinkPortTest {
                 return Map.of("id", image.get("id"), "value", Map.of("qty", List.of(qty.longValue())));
             };
             writer.reconcile(wide, 2, variants(row, 2), () -> {});
-            assertThat(target.calls).containsExactly("lookup");
+            // The second predicate must return the same visible group before replacing both widths.
+            assertThat(target.calls).containsExactly("lookup", "lookup");
             writer.reconcile(wide, 0, variants(row, 2), () -> {});
             assertThat(target.rows).containsExactly(narrow, narrow);
         }

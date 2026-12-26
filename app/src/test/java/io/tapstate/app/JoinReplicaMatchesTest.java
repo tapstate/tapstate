@@ -235,7 +235,29 @@ class JoinReplicaMatchesTest {
                     assertThat(failure.code().code()).isEqualTo("TS0480006");
                     assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-association-key"));
                 });
+        var row = Map.<String, Object>of("id", 1L, "code.t", clock);
+        var evidence = new RowDelta("id", List.of("code.t"), List.of());
+        var sparse = Envelope.update(9, "customers", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
+        var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9, Map.of(), row, 1,
+                run.originalClaim(), 2, evidence);
+        var stores = mock(SrsStores.class);
+        var log = mock(SrsLogStore.class);
+        when(prepared.stores()).thenReturn(stores);
+        when(stores.log()).thenReturn(log);
+        when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
+                new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, logged)));
+        when(store.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("customers", 2, 0)));
+        for (Runnable attempt : List.<Runnable>of(changes::interrupted, () -> changes.accept(sparse.withRowDelta(evidence)),
+                () -> changes.accept(sparse))) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(attempt::run)
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code().code()).isEqualTo("TS0480006");
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "shop"), Map.entry("field", "join-association-key"));
+                    });
+        }
         verifyNoInteractions(load);
+        verify(store, never()).nextCoveredFact(any());
         verify(store, never()).finishEvent(any());
     }
 

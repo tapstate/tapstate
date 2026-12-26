@@ -526,7 +526,7 @@ public final class MongoJoinResultStore {
     }
 
     private long combinedCount(Change change, Binary row, Document previous) {
-        boolean keyed = checked(previous).getBoolean("keyed");
+        boolean keyed = checkedContribution(previous).getBoolean("keyed");
         if (change.keyed() && keyed) throw keyConflict();
         if (change.keyed() || keyed || !sameCountedRow(row, previous)) throw refused();
         return Math.addExact(previous.getLong("count"), change.count());
@@ -561,7 +561,7 @@ public final class MongoJoinResultStore {
         if (!state.containsKey("fact")) throw refused();
         var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
                 .append("active", false)).first();
-        return row == null ? null : checked(row);
+        return row == null ? null : checkedContribution(row);
     }
 
     /** Discard only unissued candidates. Settled effects remain discoverable on the next scan. */
@@ -592,7 +592,7 @@ public final class MongoJoinResultStore {
             var row = new Binary(change.row());
             try (var cursor = results.find(session, group).batchSize(1).iterator()) {
                 while (cursor.hasNext()) {
-                    var contribution = checked(cursor.next());
+                    var contribution = checkedContribution(cursor.next());
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
                     if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
                     if (change.fact().equals(contribution.get("fact"))) {
@@ -664,14 +664,14 @@ public final class MongoJoinResultStore {
             var group = new Document("run", run).append("active", true).append("value", range);
             var first = results.find(session, group).sort(new Document("value", 1)).first();
             if (first == null) return Optional.empty();
-            var key = checked(first).getString("value");
+            var key = checkedContribution(first).getString("value");
             var image = first.get("row", Binary.class);
             if (!Arrays.equals(countedIdentity.apply(image.getData()),
                     countedIdentity.apply(head.get("row", Binary.class).getData()))) throw refused();
             long count = 0;
             try (var rows = results.find(session, group.append("value", key)).batchSize(1).iterator()) {
                 while (rows.hasNext()) {
-                    var row = checked(rows.next());
+                    var row = checkedContribution(rows.next());
                     if (row.getBoolean("keyed") || !sameCountedRow(image, row)) throw refused();
                     count = Math.addExact(count, row.getLong("count"));
                 }
@@ -693,7 +693,7 @@ public final class MongoJoinResultStore {
             try (var rows = results.find(session, filter).sort(new Document("value", 1))
                     .limit(256).batchSize(1).iterator()) {
                 while (rows.hasNext()) {
-                    var row = checked(rows.next());
+                    var row = checkedContribution(rows.next());
                     var identity = row.getString("value");
                     if (!page.isEmpty() && identity.equals(page.getLast().identity())) continue;
                     var image = row.get("row", Binary.class).getData();
@@ -716,7 +716,7 @@ public final class MongoJoinResultStore {
             if (head.getBoolean("target") || head.getLong("count") == 0L) return Optional.empty();
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             var previous = results.find(session, new Document("_id", id)).first();
-            if (previous == null || head.get("row").equals(checked(previous).get("row"))) return Optional.empty();
+            if (previous == null || head.get("row").equals(checkedContribution(previous).get("row"))) return Optional.empty();
             return Optional.of(previous.get("row", Binary.class).getData());
         });
     }
@@ -810,7 +810,7 @@ public final class MongoJoinResultStore {
         long total = 0;
         try (var rows = results.find(session, group.append("active", true)).batchSize(1).iterator()) {
             while (rows.hasNext()) {
-                var row = checked(rows.next());
+                var row = checkedContribution(rows.next());
                 if (!sameCountedRow(image, row) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
                 if (first == null) first = row.get("_id");
                 total = Math.addExact(total, row.getLong("count"));
@@ -951,7 +951,7 @@ public final class MongoJoinResultStore {
     private Document stale(ClientSession session, Document state) {
         var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
                 .append("active", true).append("attempt", new Document("$ne", state.get("attempt")))).first();
-        return row == null ? null : checked(row);
+        return row == null ? null : checkedContribution(row);
     }
 
     public Checkpoint confirmPrivate(String fact, boolean present) {
@@ -1145,6 +1145,14 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         return checked(progress.find(session, new Document("_id", run)).first());
+    }
+
+    private Document checkedContribution(Document row) {
+        checked(row);
+        if (!(row.get("row") instanceof Binary) || !(row.get("value") instanceof String)
+                || !(row.get("keyed") instanceof Boolean keyed) || !(row.get("count") instanceof Long count)
+                || count < 1 || keyed && count != 1) throw access.unreadable("join-results");
+        return row;
     }
 
     private Document checked(Document row) {

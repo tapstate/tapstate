@@ -229,8 +229,18 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.ARRAY_ORDER, dir);
     }
 
-    @Test void unreadableContributionSurvivesTakeoverWithoutDispatch(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
-        replicaJoin(JoinScenario.UNREADABLE, dir);
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"UNREADABLE", "MISSING_IMAGE", "BAD_IMAGE", "BAD_COUNT", "ZERO_COUNT"})
+    void unreadableContributionSurvivesTakeoverWithoutDispatch(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"FLOAT_FIRST", "DOUBLE_FIRST"})
+    void countedFloatsRetainBothContributionsAcrossWidenedReadback(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
     }
 
     @Test void nestedAssociationMatchesWideIntegersAndTheirDecimalReplica() throws Exception {
@@ -246,20 +256,21 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"ORDERED_KEY", "REVERSE_KEY"})
+    @EnumSource(value = JoinScenario.class, names = {"ORDERED_KEY", "REVERSE_KEY", "WIDTH_KEY", "REVERSE_WIDTH_KEY"})
     void aNativeOrderedKeyCannotAbandonThePriorDocument(JoinScenario scenario, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"ORDERED_COUNT", "REVERSE_COUNT"})
+    @EnumSource(value = JoinScenario.class, names = {"ORDERED_COUNT", "REVERSE_COUNT", "WIDTH_COUNT", "REVERSE_WIDTH_COUNT"})
     void aCountedPredicateOnlyReplacesMatchingDocuments(JoinScenario scenario, @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
     }
 
     private enum JoinScenario {
         NATIVE_MAP, ARRAY_PEERS, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY, ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT,
-        KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
+        WIDTH_KEY, REVERSE_WIDTH_KEY, WIDTH_COUNT, REVERSE_WIDTH_COUNT, FLOAT_FIRST, DOUBLE_FIRST,
+        MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
         OLD_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, MIXED,
@@ -267,6 +278,9 @@ class PreparedSrsSnapshotIT {
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL;
 
+        boolean damaged() {
+            return this == UNREADABLE || this == MISSING_IMAGE || this == BAD_IMAGE || this == BAD_COUNT || this == ZERO_COUNT;
+        }
         boolean lookupFails() { return this == TARGET_LOOKUP || this == EMPTY; }
         boolean pendingNumber() { return this == PENDING_INTEGER || this == PENDING_DECIMAL || legacyContainer(); }
         boolean legacyContainer() { return this == ARRAY_INTEGER || this == ARRAY_DECIMAL; }
@@ -284,15 +298,18 @@ class PreparedSrsSnapshotIT {
         boolean wideMatch = scenario == JoinScenario.WIDE_MATCH;
         boolean association = scenario == JoinScenario.NESTED_MATCH || wideMatch;
         boolean localClock = scenario == JoinScenario.LOCAL_CLOCK;
-        boolean orderedKey = scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
-        boolean orderedCount = scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
-        boolean order = localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
+        boolean widened = scenario == JoinScenario.FLOAT_FIRST || scenario == JoinScenario.DOUBLE_FIRST;
+        boolean widthKey = scenario == JoinScenario.WIDTH_KEY || scenario == JoinScenario.REVERSE_WIDTH_KEY;
+        boolean widthCount = scenario == JoinScenario.WIDTH_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
+        boolean orderedKey = widthKey || scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
+        boolean orderedCount = widthCount || scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
+        boolean order = widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
                 || scenario == JoinScenario.ARRAY_PEERS;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
         boolean mixed = scenario == JoinScenario.MIXED;
         boolean unsigned = scenario == JoinScenario.UNSIGNED;
-        boolean collision = scenario == JoinScenario.COLLISION || scenario == JoinScenario.UNREADABLE;
+        boolean collision = scenario == JoinScenario.COLLISION || scenario.damaged();
         boolean full = scenario == JoinScenario.CAPACITY;
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
@@ -508,7 +525,7 @@ class PreparedSrsSnapshotIT {
             if (directory != null) {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
                         io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
-                                calls, scenario.lookupFails(), nativeKey, orderedKey || orderedCount,
+                                calls, scenario.lookupFails(), nativeKey, orderedKey || orderedCount, widened,
                                 delivery ? List.of("code", "amount") : List.of("code"),
                                 withdrawals));
             } else {
@@ -640,6 +657,37 @@ class PreparedSrsSnapshotIT {
                 }
                 return;
             }
+            if (widened) {
+                try (load) {
+                    var values = new ArrayList<Number>(List.of(0.1f, (double) 0.1f));
+                    if (scenario == JoinScenario.DOUBLE_FIRST) java.util.Collections.reverse(values);
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    for (int i = 0; i < values.size(); i++) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", values.get(i)));
+                        var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                        assertThat(load.fact(Integer.toString(41 + i), image)).isTrue();
+                        assertThat(targetRows).hasSize(i + 1);
+                    }
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 0.1f), Map.of("code", (double) 0.1f));
+                    var adjacent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("code", 7L, "amount", 0.1d));
+                    var separate = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(adjacent, codecs, Map.of()).after();
+                    assertThat(load.fact("43", separate)).isTrue();
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 0.1f), Map.of("code", (double) 0.1f),
+                            Map.of("code", 0.1d));
+                    calls.clear();
+                    assertThat(load.fact("43", separate)).isTrue();
+                    assertThat(calls).containsOnly("lookup");
+                    assertThat(load.fact("43", null)).isTrue();
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 0.1f), Map.of("code", (double) 0.1f));
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", values.getLast()));
+                    assertThat(load.fact("42", null)).isTrue();
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
             if (order) {
                 try (load) {
                     var doc = new LinkedHashMap<String, Object>();
@@ -685,8 +733,12 @@ class PreparedSrsSnapshotIT {
                                 .containsExactlyInAnyOrder("[a, b]", "[b, a]");
                         return;
                     }
-                    if (orderedCount) reversed.putAll(doc);
-                    boolean reverse = scenario == JoinScenario.REVERSE_COUNT;
+                    if (widthCount) {
+                        reversed.clear();
+                        reversed.put("a", 25L);
+                        reversed.put("b", 1L);
+                    } else if (orderedCount) reversed.putAll(doc);
+                    boolean reverse = scenario == JoinScenario.REVERSE_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
                     var firstDoc = reverse ? reversed : doc;
                     var secondDoc = reverse ? doc : reversed;
                     for (var value : List.of(firstDoc, secondDoc)) {
@@ -696,13 +748,21 @@ class PreparedSrsSnapshotIT {
                                 io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after())).isTrue();
                         assertThat(targetRows).hasSize(value == firstDoc ? 1 : 2);
                     }
+                    if (widthCount) {
+                        calls.clear();
+                        var same = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", secondDoc));
+                        assertThat(load.fact("42", io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                                same, codecs, Map.of()).after())).isTrue();
+                        assertThat(calls).containsExactly("lookup", "lookup");
+                    }
                     assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", doc), Map.of("code", reversed));
                     assertThat(targetRows.stream().map(row -> ((Map<?, ?>) row.get("code")).keySet().toString()).toList())
-                            .containsExactlyInAnyOrder("[a, b]", "[b, a]");
+                            .containsExactlyInAnyOrder("[a, b]", widthCount ? "[a, b]" : "[b, a]");
                     assertThat(load.fact("41", null)).isTrue();
                     assertThat(targetRows).containsExactly(Map.of("code", secondDoc));
                     assertThat(((Map<?, ?>) targetRows.getFirst().get("code")).keySet().stream().toList())
-                            .isEqualTo(reverse ? List.of("a", "b") : List.of("b", "a"));
+                            .isEqualTo(reverse || widthCount ? List.of("a", "b") : List.of("b", "a"));
                     assertThat(load.fact("42", null)).isTrue();
                     assertThat(targetRows).isEmpty();
                 }
@@ -722,7 +782,12 @@ class PreparedSrsSnapshotIT {
                         var reversed = new LinkedHashMap<String, Object>();
                         reversed.put("b", 2L);
                         reversed.put("a", 1L);
-                        boolean reverse = scenario == JoinScenario.REVERSE_KEY;
+                        if (widthKey) {
+                            reversed.clear();
+                            reversed.put("a", 1);
+                            reversed.put("b", 2);
+                        }
+                        boolean reverse = scenario == JoinScenario.REVERSE_KEY || scenario == JoinScenario.REVERSE_WIDTH_KEY;
                         var firstDoc = reverse ? reversed : doc;
                         var secondDoc = reverse ? doc : reversed;
                         Object original = orderedKey ? firstDoc : "[a, b]";
@@ -991,10 +1056,17 @@ class PreparedSrsSnapshotIT {
                     results.settle(prior.operation());
                     results.confirmPrivate("40", true);
                 }
-                if (scenario == JoinScenario.UNREADABLE) {
+                if (scenario.damaged()) {
                     var variant = new Document("value", "same:a").append("active", true);
-                    assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(variant,
-                            new Document("$set", new Document("version", 9))).getModifiedCount()).isOne();
+                    var damage = switch (scenario) {
+                        case MISSING_IMAGE -> new Document("$unset", new Document("row", 1));
+                        case BAD_IMAGE -> new Document("$set", new Document("row", "private-row"));
+                        case BAD_COUNT -> new Document("$set", new Document("count", "private-count"));
+                        case ZERO_COUNT -> new Document("$set", new Document("count", 0L));
+                        default -> new Document("$set", new Document("version", 9));
+                    };
+                    assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(variant, damage)
+                            .getModifiedCount()).isOne();
                 }
                 boolean freshInput = offsetKey || scenario == JoinScenario.OVERSIZED;
                 if (!freshInput) results.beginFact("41", image);
@@ -1060,7 +1132,7 @@ class PreparedSrsSnapshotIT {
                         assertThat(calls).containsExactly("lookup");
                         assertThat(targetRows).containsExactly(Map.of("code", "private-target-record"));
                     }
-                    if (selectedInput || scenario == JoinScenario.UNREADABLE) {
+                    if (selectedInput || scenario.damaged()) {
                         assertThat(targetRows).isEmpty();
                         assertThat(calls).isEmpty();
                     }
@@ -1238,7 +1310,8 @@ class PreparedSrsSnapshotIT {
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-association-key"));
                 assertThat(terminal.toString()).doesNotContain("07:45:12", "+05:45");
-            } else if (scenario == JoinScenario.UNREADABLE) {
+            } else if (scenario.damaged()) {
+                assertThat(terminal.toString()).doesNotContain("private-row", "private-count");
                 assertThat(terminal.getString("code")).isEqualTo("TS0480004");
                 assertThat(terminal.get("params", Document.class)).containsOnly(
                         Map.entry("id", pipeline), Map.entry("field", "join-results"));

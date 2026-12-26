@@ -5,6 +5,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.runtime.engine.join.JoinStores;
 import io.tapstate.runtime.srs.RowKeyV1;
@@ -51,23 +52,24 @@ final class JoinReplicaChanges {
             // An interrupted event bypasses the normal input edges on takeover.
             prepared.inputs().forEach((alias, input) -> {
                 if (!input.stream().equals(event.stream())) return;
-                requireRecoveryKeys(alias, record.before());
-                requireRecoveryKeys(alias, record.after());
-                // A pending effect can run before the predecessor is reconstructed. Only
-                // attested assignments give dotted names their nested-path meaning.
-                var delta = record.rowDelta();
-                if (delta != null && !delta.completeImages() && record.after() != null) {
-                    for (var path : delta.assignments()) {
-                        int dot = path.indexOf('.');
-                        var value = record.after().get(path);
-                        if (dot > 0 && value != null) requireRecoveryKeys(alias, Map.of(path.substring(0, dot), value));
-                    }
-                }
+                requireEventKeys(alias, record.before(), record.after(), record.rowDelta());
             });
             var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
             return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
                     null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
         });
+    }
+
+    private void requireEventKeys(String alias, Map<String, Object> before, Map<String, Object> after, RowDelta delta) {
+        requireRecoveryKeys(alias, before);
+        requireRecoveryKeys(alias, after);
+        // Only attested assignments give dotted names their nested-path meaning.
+        if (delta == null || delta.completeImages() || after == null) return;
+        for (var path : delta.assignments()) {
+            int dot = path.indexOf('.');
+            var value = after.get(path);
+            if (dot > 0 && value != null) requireRecoveryKeys(alias, Map.of(path.substring(0, dot), value));
+        }
     }
 
     private void requireRecoveryKeys(String alias, Map<String, Object> row) {
@@ -97,12 +99,17 @@ final class JoinReplicaChanges {
         });
         boolean fact = aliases.remove(factAlias);
         var matches = prepared.matches();
-        for (var alias : aliases) {
-            requireRecoveryKeys(alias, change.before());
-            requireRecoveryKeys(alias, change.after());
+        var delta = change.rowDelta();
+        if (delta == null && change.op() == Op.UPDATE
+                && (fact || change.after().keySet().stream().anyMatch(path -> path.indexOf('.') > 0))) {
+            // The source projection can omit assignment evidence. Read the exact retained event once.
+            var original = retained(input, event.sequence());
+            if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
+            delta = original.rowDelta();
         }
+        for (var alias : aliases) requireEventKeys(alias, change.before(), change.after(), delta);
         matches.awaitApplied(aliases, order.seq(), guard);
-        if (fact) replaceFact(input, event, change);
+        if (fact) replaceFact(input, event, change, delta);
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
             boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
                     (key, row) -> settle(key, row, null));
@@ -122,7 +129,7 @@ final class JoinReplicaChanges {
         store.finishEvent(event);
     }
 
-    private void replaceFact(JoinReplicaPreparation.Input input, Event event, Envelope change) {
+    private void replaceFact(JoinReplicaPreparation.Input input, Event event, Envelope change, RowDelta delta) {
         var before = change.before();
         // A move or deletion can retract the old projection before the new row is considered.
         requireRecoveryKeys(factAlias, before);
@@ -134,14 +141,6 @@ final class JoinReplicaChanges {
         String old = before == null ? null : identity.apply(before);
         if (change.op() == Op.UPDATE && old != null) {
             var base = state.fact(old);
-            var delta = change.rowDelta();
-            if (delta == null) {
-                // The generic source projection can omit assignment evidence. Consult the exact
-                // retained event, never a later source lookup or a different consumer's cursor.
-                var original = retained(input, event.sequence());
-                if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
-                delta = original.rowDelta();
-            }
             if (delta != null && !delta.completeImages()) {
                 if (base == null || !sameKey(base.get(delta.stableKey()), row.get(delta.stableKey())))
                     throw unavailable();

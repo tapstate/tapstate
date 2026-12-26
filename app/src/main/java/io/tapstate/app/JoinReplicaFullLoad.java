@@ -198,7 +198,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private static byte[] identityImage(Map<String, Object> row, byte[] payload) {
         Map<String, Object> identity = null;
         for (var field : row.entrySet()) {
-            var value = logicalValue(field.getValue());
+            var value = logicalValue(field.getValue(), true);
             if (value != field.getValue()) {
                 if (identity == null) identity = new LinkedHashMap<>(row);
                 identity.put(field.getKey(), value);
@@ -207,25 +207,25 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return identity == null ? payload : countedImage(identity);
     }
 
-    // Logical keys and counted projections share one comparison. Keep the original
-    // image for dispatch.
-    private static Object logicalValue(Object value) {
+    // A counted Float can return as its exact Double expansion. Group only that
+    // expansion with it. Selected keys still compare the original decimal spelling.
+    private static Object logicalValue(Object value, boolean counted) {
         var raw = value;
         while (raw instanceof ConvertedValue carrier) {
-            // Match the decimal spelling of a delivered Float, not its widened binary value.
-            raw = carrier.value() instanceof Double number
+            raw = !counted && carrier.value() instanceof Double number
                     && (SourceNumbers.marked(carrier) || "TapFloatValue".equals(carrier.valueKind()))
                     ? number.floatValue() : carrier.value();
         }
+        if (counted && raw instanceof Float number) raw = number.doubleValue();
         if (raw instanceof java.time.Instant) return raw;
         if (raw instanceof Map<?, ?> map) {
             // Target readback compares JSON objects by field name, independently of insertion order.
             var result = new java.util.TreeMap<String, Object>();
-            map.forEach((key, child) -> result.put((String) key, logicalValue(child)));
+            map.forEach((key, child) -> result.put((String) key, logicalValue(child, counted)));
             return result;
         }
-        if (raw instanceof Object[] array) return java.util.Arrays.stream(array).map(JoinReplicaFullLoad::logicalValue).toArray();
-        if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::logicalValue).toList();
+        if (raw instanceof Object[] array) return java.util.Arrays.stream(array).map(child -> logicalValue(child, counted)).toArray();
+        if (raw instanceof List<?> list) return list.stream().map(child -> logicalValue(child, counted)).toList();
         // The target compares all finite numbers by value, including bare BSON
         // dimension leaves and their carried counterparts in a fact.
         if (raw instanceof Number number) {
@@ -247,7 +247,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         for (var key : keys) {
             if (row.get(key) == null)
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
-            selected.put(key, logicalValue(row.get(key)));
+            selected.put(key, logicalValue(row.get(key), false));
         }
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }

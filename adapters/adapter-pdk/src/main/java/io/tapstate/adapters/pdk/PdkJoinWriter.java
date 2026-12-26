@@ -106,8 +106,11 @@ public final class PdkJoinWriter implements AutoCloseable {
             connector.underLoader(() -> {
                 fence.run();
                 var encoded = targetRow(projection);
-                long required = Math.addExact(desired, variants(encoded, peers, false));
-                var current = read(projection, encoded, peers, false);
+                var current = new Group();
+                long siblings = variants(encoded, peers, current, false);
+                read(projection, encoded, peers, false, current);
+                if (current.sample != null) siblings = variants(encoded, peers, current, false);
+                long required = Math.addExact(desired, siblings);
                 if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
                     throw refused("another row occupies the selected key");
@@ -132,7 +135,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                     }
                     for (var peer = peers.next(null); peer != null; peer = peers.next(peer.identity()))
                         insert(peer.image(), peer.count());
-                    if (required != desired) variants(encoded, peers, true);
+                    if (required != desired) variants(encoded, peers, current, true);
                     insert(projection, desired);
                     fence.run();
                     connector.requireActive();
@@ -160,7 +163,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                 var previous = targetRow(prior);
                 var replacement = targetRow(next);
                 for (var key : keys) {
-                    if (previous.get(key) == null || !samePredicateValue(previous.get(key), replacement.get(key)))
+                    if (previous.get(key) == null || !sameKeyPredicate(previous.get(key), replacement.get(key)))
                         throw refused("target key equivalence conflict");
                 }
                 return null;
@@ -180,21 +183,39 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     // A target may expose all integers as Long or all offsets as one instant. Rebuild
     // the group from its frozen contributions, never by guessing types from readback.
-    private long variants(Map<String, Object> encoded, Peers peers, boolean write) throws Throwable {
+    private long variants(Map<String, Object> encoded, Peers peers, Group current, boolean write) throws Throwable {
         if (!keys.isEmpty() || !(peers instanceof CountedPeers counted)) return 0;
         long count = 0;
+        int index = 0;
+        // The intent freezes this ordered scan. One bit per representation is sufficient
+        // to replay only covered images, without holding their payloads in memory.
         for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
+            int position = index++;
+            if (write) {
+                if (current.covered.get(position)) insert(variant.image(), variant.count());
+                continue;
+            }
             var nativeRow = targetRow(variant.image());
-            if (!fields.stream().allMatch(field -> samePredicateValue(encoded.get(field), nativeRow.get(field)))) continue;
+            if (!fields.stream().allMatch(field -> sameValue(encoded.get(field), nativeRow.get(field), Comparison.COUNTED)))
+                continue;
+            if (!fields.stream().allMatch(field -> sameKeyPredicate(encoded.get(field), nativeRow.get(field)))) {
+                // An ordered document predicate can leave an equivalent sibling untouched.
+                current.ambiguous = true;
+                if (current.sample == null || !covers(nativeRow, current)) continue;
+            }
+            current.covered.set(position);
             count = Math.addExact(count, variant.count());
-            if (write) insert(variant.image(), variant.count());
         }
         return count;
     }
 
     // A narrower document predicate may not find reordered variants. A broader
     // lookup returns them as peers, whose images are verified before deletion.
-    private static boolean samePredicateValue(Object left, Object right) {
+    private static boolean sameKeyPredicate(Object left, Object right) {
+        // Exact scalar equality does not attest how a target compares fields inside a document.
+        if (left instanceof Map<?, ?> || left instanceof List<?> || left instanceof Object[])
+            return sameDelivery(left, right);
+        if (left instanceof Float || right instanceof Float) return sameDelivery(left, right);
         return sameValue(left, right, Comparison.PREDICATE);
     }
 
@@ -203,7 +224,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         return sameValue(left, right, Comparison.DELIVERY);
     }
 
-    private enum Comparison { DELIVERY, PREDICATE, READBACK }
+    private enum Comparison { DELIVERY, PREDICATE, READBACK, COUNTED, CONFIRMED }
 
     private static boolean sameValue(Object left, Object right, Comparison comparison) {
         if (left == right) return true;
@@ -235,8 +256,13 @@ public final class PdkJoinWriter implements AutoCloseable {
             return true;
         }
         if (comparison == Comparison.DELIVERY) return Objects.deepEquals(left, right);
-        if (comparison == Comparison.READBACK && left instanceof Float original && right instanceof Double stored
-                && Double.compare(original.doubleValue(), stored) == 0) return true;
+        if (left instanceof Float original && right instanceof Double stored)
+            return Double.compare(original.doubleValue(), stored) == 0;
+        if (comparison == Comparison.CONFIRMED) return Objects.deepEquals(left, right);
+        if (comparison == Comparison.COUNTED) {
+            if (left instanceof Float number) left = number.doubleValue();
+            if (right instanceof Float number) right = number.doubleValue();
+        }
         if (same(left, right)) return true;
         if (left instanceof java.time.LocalDateTime || right instanceof java.time.LocalDateTime) return false;
         return timestampValue(left) instanceof Instant instant && instant.equals(timestampValue(right));
@@ -245,10 +271,28 @@ public final class PdkJoinWriter implements AutoCloseable {
     private static final class Group {
         long total;
         long exact;
+        boolean ambiguous;
+        Map<String, Object> sample;
+        long sampleCount;
+        final java.util.BitSet covered = new java.util.BitSet(0);
     }
 
-    private Group read(Map<String, Object> projection, Map<String, Object> encoded,
-            Peers peers, boolean verify) throws Throwable {
+    private boolean covers(Map<String, Object> variant, Group current) throws Throwable {
+        var comparison = new Group();
+        query(variant, raw -> {
+            if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
+            if (fields.stream().anyMatch(field -> variant.get(field) == null && raw.get(field) != null)) return;
+            comparison.total++;
+            if (fields.stream().allMatch(field -> sameDelivery(current.sample.get(field), raw.get(field))))
+                comparison.exact++;
+        });
+        if (comparison.exact == 0) return false;
+        if (comparison.total != current.total || comparison.exact != current.sampleCount)
+            throw refused("target key equivalence conflict");
+        return true;
+    }
+
+    private void query(Map<String, Object> encoded, Consumer<Map<String, Object>> accept) throws Throwable {
         var match = DataMap.create();
         var predicate = keys.isEmpty() ? fields : keys;
         for (String field : predicate) {
@@ -256,66 +300,83 @@ public final class PdkJoinWriter implements AutoCloseable {
             if (value != null) match.put(field, value);
             else if (!keys.isEmpty()) throw refused("null target key");
         }
-        var group = new Group();
         var filter = TapAdvanceFilter.create().match(match).batchSize(64);
         connector.requireActive();
         connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, table, result -> {
             if (result.getError() != null) throw refused("incomplete target lookup");
-            for (var raw : result.getResults()) {
-                if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
-                var stored = new LinkedHashMap<String, Object>();
-                boolean structuresMatch = true;
-                for (String field : fields) {
-                    var value = raw.get(field);
-                    var expected = projection.get(field);
-                    if (expected instanceof ConvertedValue || expected instanceof Map<?, ?> || expected instanceof List<?>
-                            || expected instanceof Object[] || keys.isEmpty()
-                            && (value instanceof Map<?, ?> || value instanceof List<?> || value instanceof Object[])) {
-                        // Decoding without the source schema can collapse a native identifier and
-                        // its text. Compare the actual driver values before retaining a preimage.
-                        boolean matches = !keys.isEmpty() || peers instanceof CountedPeers
-                                ? sameValue(encoded.get(field), value, Comparison.READBACK) : same(encoded.get(field), value);
-                        if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
-                            stored.put(field, expected);
-                            continue;
-                        }
-                        // An unmatched native key must not get a second chance as decoded text.
-                        if (keys.contains(field)) throw refused("target key equivalence conflict");
-                        structuresMatch = false;
-                        if (keys.isEmpty() && value != null) {
-                            stored.put(field, peerValue(field, value, expected, encoded.get(field)));
-                            continue;
-                        }
-                    }
-                    if (expected instanceof Instant) {
-                        // The lookup already applied the destination offset. Interpret its
-                        // local carrier through the PDK without applying a second zone.
-                        value = timestampValue(value);
-                    } else if (value != null && (expected instanceof Bytes
-                            || expected instanceof Map<?, ?> || expected instanceof List<?>)) {
-                        var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
-                        value = ConvertedValue.unwrap(decoded.get(field));
-                    }
-                    stored.put(field, value);
-                }
-                if (predicate.stream().anyMatch(field -> projection.get(field) == null && stored.get(field) != null))
-                    continue;
-                group.total++;
-                if (structuresMatch && fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) {
-                    group.exact++;
-                } else if (keys.isEmpty()) {
-                    // The filter can also return a containing array. An equal field must
-                    // never borrow the requested row's representation for that other row.
-                    if (peers.recordConfirmed(candidate -> matchesNative(candidate, raw), verify)) continue;
-                    if (!matchesNative(stored, raw)) throw refused("unconfirmed target peer image");
-                    peers.record(stored, verify);
-                } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
-                    throw refused("target key equivalence conflict");
-                }
-            }
+            for (var raw : result.getResults()) accept.accept(raw);
         });
         connector.requireActive();
         if (!connector.isAlive()) throw refused("target lookup interrupted");
+    }
+
+    private Group read(Map<String, Object> projection, Map<String, Object> encoded,
+            Peers peers, boolean verify) throws Throwable {
+        return read(projection, encoded, peers, verify, new Group());
+    }
+
+    private Group read(Map<String, Object> projection, Map<String, Object> encoded,
+            Peers peers, boolean verify, Group group) throws Throwable {
+        var predicate = keys.isEmpty() ? fields : keys;
+        boolean counted = keys.isEmpty() && peers instanceof CountedPeers;
+        var comparison = counted ? Comparison.COUNTED : Comparison.READBACK;
+        query(encoded, raw -> {
+            if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
+            var stored = new LinkedHashMap<String, Object>();
+            boolean structuresMatch = true;
+            for (String field : fields) {
+                var value = raw.get(field);
+                var expected = projection.get(field);
+                if (expected instanceof ConvertedValue || expected instanceof Map<?, ?> || expected instanceof List<?>
+                        || expected instanceof Object[] || counted && expected instanceof Number
+                        || keys.isEmpty() && (value instanceof Map<?, ?> || value instanceof List<?> || value instanceof Object[])) {
+                    // Decoding without the source schema can collapse a native identifier and
+                    // its text. Compare the actual driver values before retaining a preimage.
+                    boolean matches = !keys.isEmpty() || counted
+                            ? sameValue(encoded.get(field), value, comparison) : same(encoded.get(field), value);
+                    if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
+                        stored.put(field, expected);
+                        continue;
+                    }
+                    // An unmatched native key must not get a second chance as decoded text.
+                    if (keys.contains(field)) throw refused("target key equivalence conflict");
+                    structuresMatch = false;
+                    if (keys.isEmpty() && value != null) {
+                        stored.put(field, peerValue(field, value, expected, encoded.get(field)));
+                        continue;
+                    }
+                }
+                if (expected instanceof Instant) {
+                    // The lookup already applied the destination offset. Interpret its
+                    // local carrier through the PDK without applying a second zone.
+                    value = timestampValue(value);
+                } else if (value != null && (expected instanceof Bytes
+                        || expected instanceof Map<?, ?> || expected instanceof List<?>)) {
+                    var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
+                    value = ConvertedValue.unwrap(decoded.get(field));
+                }
+                stored.put(field, value);
+            }
+            if (predicate.stream().anyMatch(field -> projection.get(field) == null && stored.get(field) != null))
+                return;
+            group.total++;
+            if (structuresMatch && fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) {
+                group.exact++;
+                if (group.ambiguous) {
+                    if (group.sample == null) group.sample = new LinkedHashMap<>(raw);
+                    if (fields.stream().allMatch(field -> sameDelivery(group.sample.get(field), raw.get(field))))
+                        group.sampleCount++;
+                }
+            } else if (keys.isEmpty()) {
+                // The filter can also return a containing array. An equal field must
+                // never borrow the requested row's representation for that other row.
+                if (peers.recordConfirmed(candidate -> matchesNative(candidate, raw, Comparison.CONFIRMED), verify)) return;
+                if (!matchesNative(stored, raw, Comparison.DELIVERY)) throw refused("unconfirmed target peer image");
+                peers.record(stored, verify);
+            } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
+                throw refused("target key equivalence conflict");
+            }
+        });
         return group;
     }
 
@@ -327,10 +388,10 @@ public final class PdkJoinWriter implements AutoCloseable {
         return bytes.equals(ConvertedValue.unwrap(decoded.get(field)));
     }
 
-    private boolean matchesNative(Map<String, Object> candidate, Map<String, Object> raw) {
+    private boolean matchesNative(Map<String, Object> candidate, Map<String, Object> raw, Comparison mode) {
         if (!candidate.keySet().containsAll(fields)) return false;
         var encoded = targetRow(candidate);
-        return fields.stream().allMatch(field -> sameDelivery(encoded.get(field), raw.get(field)));
+        return fields.stream().allMatch(field -> sameValue(encoded.get(field), raw.get(field), mode));
     }
 
     // A lookup can also match a containing array. Keep its own shape and nested

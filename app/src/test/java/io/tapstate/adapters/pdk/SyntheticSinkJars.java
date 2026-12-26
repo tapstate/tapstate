@@ -99,7 +99,7 @@ public final class SyntheticSinkJars {
 
     /** Read and write actual target images through the transactional Join callback. */
     public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
-            List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, List<String> fields,
+            List<String> calls, boolean lookupFails, boolean nativeKey, boolean ordered, boolean widenFloat, List<String> fields,
             List<Map<String, Object>> withdrawals) {
         var spec = """
                 {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
@@ -118,7 +118,9 @@ public final class SyntheticSinkJars {
                     calls.add("lookup");
                     if (lookupFails) throw new IllegalStateException("query refused for private-password");
                     var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                    result.setResults(ordered ? rows.stream()
+                    result.setResults(widenFloat ? rows.stream().map(row -> row.get("code") instanceof Float number
+                            ? Map.<String, Object>of("code", number.doubleValue()) : row).toList()
+                            : ordered ? rows.stream()
                             .filter(row -> sameDocument(row.get("code"), filter.getMatch().get("code"))).toList()
                             : nativeKey ? rows.stream()
                             .filter(row -> row.get("code").equals(filter.getMatch().get("code"))).toList() : List.copyOf(rows));
