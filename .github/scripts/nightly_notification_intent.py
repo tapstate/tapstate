@@ -50,13 +50,6 @@ def result(lane, run, batch_id, sha, conclusion):
             'run_id': run, 'attempt': 1, 'tested_sha': sha, 'conclusion': conclusion}
 
 
-def matches_report_plan(saved, sha):
-    if saved is None or saved[1] != sha or not isinstance(saved[0], dict):
-        return False
-    health_run = saved[0].get('health_run')
-    return type(health_run) is int and health_run > 0
-
-
 def daily_context(repo, slot, sha, health_run):
     return {'repository': repo, 'tested_sha': sha, 'batch_id': slot, 'attempt': 1,
             'purpose': 'daily', 'scope': 'both',
@@ -89,7 +82,7 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_
         if slot != inputs['daily-slot'] or terminal['tested_sha'] != tested_sha:
             raise ValueError('Notification does not match the admitted daily source')
         named = batch.record(repo, batch.plan_name(slot, inputs['generation']))
-        if not matches_report_plan(named, tested_sha):
+        if named is None or named[1] != tested_sha or not batch.valid_dispatch_plan(named[0]):
             raise ValueError('Notification has no matching dispatch intent')
         context = daily_context(repo, slot, tested_sha, named[0]['health_run'])
         conclusion = terminal['suite_conclusion'] or 'unknown'
@@ -192,7 +185,7 @@ def exhausted_group_message(repo, slot, destinations, *, readback_run=None, expe
             or 'basic' not in unexecuted or 'basic' in aggregates):
         raise ValueError('Basic failure report requires verified exhaustion without Basic test entry')
     plan = batch.record(repo, batch.plan_name(slot, generation))
-    if not matches_report_plan(plan, sha) or plan[0].get('scope') not in ('both', 'basic'):
+    if plan is None or plan[1] != sha or not batch.valid_dispatch_plan(plan[0], scopes=('both', 'basic')):
         raise ValueError('Basic failure report does not match the admitted daily source')
     context = daily_context(repo, slot, sha, plan[0]['health_run'])
     outcome = result('basic', run_id, slot, sha, 'failure')

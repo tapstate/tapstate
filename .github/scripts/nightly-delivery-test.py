@@ -1080,11 +1080,9 @@ class BasicGroupCardTest(DeliveryFixture):
         sha, slot = self.context['tested_sha'], self.context['batch_id']
         older = '2026-12-03'
         exhaustion = {'last_generation': 3, 'unexecuted': ['basic'], 'aggregates': {}, 'basic_report_run': 3}
-        terminal = {'id': 3, 'status': 'completed', 'tested_sha': sha, 'daily_slot': slot,
-                    'display_title': 'basic/1', 'scope': 'both', 'suite_conclusion': 'success'}
         variants = (None, 123, {'scope': 'both'}, {'scope': 'both', 'health_run': True})
         cases = [(exhausted, value) for exhausted in (False, True) for value in variants]
-        for exhausted, corrupt in [*cases, (True, {'health_run': 6})]:
+        for exhausted, corrupt in [*cases, (False, {'health_run': 6}), (True, {'health_run': 6})]:
             with self.subTest(exhausted=exhausted, corrupt=corrupt):
                 generation = 3 if exhausted else 1
                 records = {
@@ -1098,9 +1096,6 @@ class BasicGroupCardTest(DeliveryFixture):
                 now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
                 with patch.object(notifier.batch, 'record', side_effect=lambda _, key: records.get(key)), \
                         patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
-                        patch.object(notifier.batch, 'track_batch', return_value=terminal), \
-                        patch.object(counts, 'identity'), \
-                        patch.object(notifier, 'prepare_group', return_value=self.planned()[0]), \
                         patch.object(notifier, 'send_group') as send, \
                         redirect_stdout(io.StringIO()) as output:
                     with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
@@ -1108,6 +1103,49 @@ class BasicGroupCardTest(DeliveryFixture):
                 send.assert_called_once()
                 self.assertEqual(older, send.call_args.args[1]['batch_id'])
                 self.assertIn(f'{slot}: ValueError', output.getvalue())
+
+
+    def test_over_nested_tag_json_fails_only_its_date(self):
+        sha, slot = self.context['tested_sha'], self.context['batch_id']
+        older = '2026-12-03'
+        bad_name = f'{notifier.batch.EXHAUSTED}/{slot}'
+        raw_nested = '[' * 1000 + '0' + ']' * 1000
+        records = {
+            notifier.batch.START_REF: {'first_slot': older},
+            f'{notifier.batch.EXHAUSTED}/{older}': {
+                'last_generation': 3, 'unexecuted': ['basic'], 'aggregates': {}, 'basic_report_run': 3},
+            notifier.batch.plan_name(older, 3): {'scope': 'both', 'health_run': 6},
+        }
+
+        def api(_, path):
+            if path.startswith('git/ref/tags/'):
+                name = path.removeprefix('git/ref/tags/')
+                if name not in records and name != bad_name:
+                    raise subprocess.CalledProcessError(1, 'gh api')
+                return {'ref': f'refs/tags/{name}', 'object': {'type': 'tag', 'sha': name}}
+            name = path.removeprefix('git/tags/')
+            return {'tag': name, 'object': {'type': 'commit', 'sha': sha},
+                    'message': raw_nested if name == bad_name else json.dumps(records[name])}
+
+        def decode(raw):
+            if raw == raw_nested:
+                raise RecursionError('decoder nesting limit')
+            return json.loads(raw)
+
+        decoder = Mock(wraps=json)
+        decoder.loads.side_effect = decode
+        now = datetime.fromisoformat(f'{slot}T08:00:00+08:00')
+        with patch.object(notifier.chain, 'api', side_effect=api), \
+                patch.object(notifier.chain, 'has_http_status', return_value=True), \
+                patch.object(notifier.batch, 'json', decoder), \
+                patch.object(notifier.batch, 'recorded_slots', return_value=set()), \
+                patch.object(notifier, 'send_group') as send, \
+                redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(ValueError, f'attention for {slot}$'):
+                notifier.reconcile_group('o/r', {'repository': {}}, 'webhook', self.destinations, now)
+        send.assert_called_once()
+        self.assertEqual(older, send.call_args.args[1]['batch_id'])
+        self.assertIn(f'{slot}: ValueError', output.getvalue())
 
     def test_exhausted_report_uses_its_own_reservation_and_never_backfills_legacy_tags(self):
         slot, sha = self.context['batch_id'], self.context['tested_sha']
