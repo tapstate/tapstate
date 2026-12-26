@@ -1,8 +1,10 @@
 """Exercise the pinned Oracle compiler transfer without contacting a repository."""
 import hashlib
 import importlib.util
+import io
 import platform
 import runpy
+from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
@@ -39,17 +41,32 @@ def run_transfer(args, **kwargs):
     return SimpleNamespace(returncode=0, stdout='200', stderr='')
 
 
-def failed_transfer(mode, args, **kwargs):
-    output = run_transfer(args, **kwargs)
+def simulated_response(mode, args):
+    filename = args[-1].rsplit('/', 1)[1]
     if mode == 'timeout':
         raise subprocess.TimeoutExpired(transfer_stderr, 25, stderr=transfer_stderr)
-    body = b'corrupt' if mode == 'corrupt' else response_body.encode()
+    body = response_body.encode()
+    if mode == '200':
+        body = payloads[filename]
+    elif mode == 'corrupt':
+        body = b'corrupt'
     Path(args[args.index('--output') + 1]).write_bytes(body)
-    if mode == 'corrupt':
-        return output
+    if mode in ('200', 'corrupt'):
+        return SimpleNamespace(returncode=0, stdout='200', stderr=transfer_stderr)
     if mode == 'curl-timeout':
         return SimpleNamespace(returncode=28, stdout='000', stderr=transfer_stderr)
+    if mode == 'tls':
+        return SimpleNamespace(returncode=60, stdout='000', stderr=transfer_stderr)
+    if mode == 'incomplete-404':
+        return SimpleNamespace(returncode=18, stdout='404', stderr=transfer_stderr)
+    if mode == 'incomplete-200':
+        return SimpleNamespace(returncode=18, stdout='200', stderr=transfer_stderr)
     return SimpleNamespace(returncode=0, stdout=mode, stderr=transfer_stderr)
+
+
+def failed_transfer(mode, args, **kwargs):
+    run_transfer(args, **kwargs)
+    return simulated_response(mode, args)
 
 
 def run_cli_fixture(mode, source, target):
@@ -71,7 +88,9 @@ if sys.argv[1:2] == ['--cli-fixture']:
 def check_cli_failures(source, root):
     diagnostics = {
         '404': f'Central mirror transfer failed for {compiler_pom} (HTTP 404, curl exit 0)',
-        '429': f'Central mirror transfer failed for {compiler_pom} (HTTP 429, curl exit 0)',
+        **{status: f'Central mirror transfer failed for {compiler_pom} (HTTP {status}, curl exit 0)'
+           for status in ('401', '403', '429', '503')},
+        'tls': f'Central mirror transfer failed for {compiler_pom} (HTTP 000, curl exit 60)',
         'timeout': 'Central mirror transfer timed out',
         'curl-timeout': 'Central mirror transfer timed out',
         'corrupt': f'SHA-256 mismatch for {compiler_pom}',
@@ -88,6 +107,69 @@ def check_cli_failures(source, root):
         assert not list((target / paths).iterdir()), mode
 
 
+def check_executable_fallback(source, root):
+    mirror_pom = releases.URL + (paths / compiler_pom).as_posix()
+    mirror_executable = releases.URL + (paths / executable).as_posix()
+    central_executable = 'https://repo.maven.apache.org/maven2/' + (paths / executable).as_posix()
+
+    fallback_failures = {
+        '404': ('404', 0),
+        'tls': ('000', 60),
+        'incomplete-200': ('200', 18),
+        '429': ('429', 0),
+        '503': ('503', 0),
+    }
+    for mode, expected in (
+        ('200', None),
+        ('corrupt', f'SHA-256 mismatch for {executable} from Maven Central fallback'),
+        ('timeout', 'Maven Central fallback transfer timed out'),
+        ('curl-timeout', 'Maven Central fallback transfer timed out'),
+        *((mode, f'Maven Central fallback transfer failed for {executable} (HTTP {status}, curl exit {code})')
+          for mode, (status, code) in fallback_failures.items()),
+    ):
+        def transfer(args, **kwargs):
+            if args[-1] != central_executable:
+                if args[-1] == mirror_executable:
+                    return failed_transfer('404', args, **kwargs)
+                return run_transfer(args, **kwargs)
+            assert args[args.index('--proto') + 1] == '=https'
+            assert '--location' not in args and '--insecure' not in args and '-k' not in args
+            assert kwargs['timeout'] == 25
+            return simulated_response(mode, args)
+
+        target = root / ('fallback-' + mode)
+        with patch.object(releases.subprocess, 'run', side_effect=transfer) as curl:
+            if expected is None:
+                with redirect_stdout(io.StringIO()) as stdout:
+                    releases.prepare_oracle_protoc(source, target)
+                assert stdout.getvalue() == (
+                    f'Prepared {coordinate} with SHA-256 verified inputs: '
+                    f'{compiler_pom} (Central mirror), {executable} (Maven Central fallback).\n'
+                )
+                assert (target / paths / executable).read_bytes() == payloads[executable]
+                assert (target / paths / compiler_pom).read_bytes() == payloads[compiler_pom]
+                origins = (target / paths / '_remote.repositories').read_text().splitlines()
+                assert set(origins) == {f'{filename}>central=' for filename in payloads}
+                assert {file.name for file in releases.releases(target, 'central')} == {compiler_pom}
+                with redirect_stdout(io.StringIO()) as stdout:
+                    releases.prepare_oracle_protoc(source, target)
+                assert stdout.getvalue() == (
+                    f'Prepared {coordinate} with SHA-256 verified inputs: '
+                    f'{compiler_pom} (local reuse), {executable} (local reuse).\n'
+                )
+            else:
+                try:
+                    releases.prepare_oracle_protoc(source, target)
+                except releases.ProtocPreparationError as error:
+                    assert str(error) == f'{coordinate}: {expected} after Central mirror HTTP 404', mode
+                    assert not list((target / paths).iterdir())
+                else:
+                    raise AssertionError('Compiler fallback incorrectly passed: ' + mode)
+        assert [call.args[0][-1] for call in curl.call_args_list] == [
+            mirror_pom, mirror_executable, central_executable,
+        ]
+
+
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary)
     source = root / 'pom.xml'
@@ -98,15 +180,19 @@ with tempfile.TemporaryDirectory() as temporary:
         patch.object(releases.platform, 'machine', return_value='x86_64'),
         patch.object(releases, 'ORACLE_PROTOC_FILES', pinned),
     ):
-        for mode, expected in (('404', 'HTTP 404'), ('429', 'HTTP 429'),
-                               ('timeout', 'timed out'), ('corrupt', 'SHA-256 mismatch')):
+        check_executable_fallback(source, root)
+        for mode, expected in (
+            ('401', 'HTTP 401'), ('403', 'HTTP 403'), ('429', 'HTTP 429'), ('503', 'HTTP 503'),
+            ('timeout', 'timed out'), ('curl-timeout', 'timed out'), ('tls', 'curl exit 60'),
+            ('incomplete-404', 'curl exit 18'), ('corrupt', 'SHA-256 mismatch'),
+        ):
             def fail(args, **kwargs):
                 if args[-1].endswith('/' + executable):
                     return failed_transfer(mode, args, **kwargs)
                 return run_transfer(args, **kwargs)
 
             target = root / mode
-            with patch.object(releases.subprocess, 'run', side_effect=fail):
+            with patch.object(releases.subprocess, 'run', side_effect=fail) as curl:
                 try:
                     releases.prepare_oracle_protoc(source, target)
                 except releases.ProtocPreparationError as error:
@@ -115,19 +201,32 @@ with tempfile.TemporaryDirectory() as temporary:
                     assert not list((target / paths).iterdir())
                 else:
                     raise AssertionError('Compiler preparation incorrectly passed: ' + mode)
+            assert curl.call_count == 2, mode
 
         target = root / 'verified'
         with patch.object(releases.subprocess, 'run', side_effect=run_transfer) as transfer:
-            releases.prepare_oracle_protoc(source, target)
+            with redirect_stdout(io.StringIO()) as stdout:
+                releases.prepare_oracle_protoc(source, target)
+            assert stdout.getvalue() == (
+                f'Prepared {coordinate} with SHA-256 verified inputs: '
+                f'{compiler_pom} (Central mirror), {executable} (Central mirror).\n'
+            )
             releases.prepare_oracle_protoc(source, target)
             assert transfer.call_count == 2
         origins = (target / paths / '_remote.repositories').read_text().splitlines()
         assert set(origins) == {f'{filename}>central=' for filename in payloads}
         assert {file.name for file in releases.releases(target, 'central')} == {'protoc-3.19.1.pom'}
 
+        with (
+            patch.object(releases.platform, 'machine', return_value='aarch64'),
+            patch.object(releases.subprocess, 'run') as transfer,
+        ):
+            releases.prepare_oracle_protoc(source, root / 'other-platform')
+            assert not transfer.called and not (root / 'other-platform').exists()
+
         source.write_text(pom.replace('>3.19.1<', '>3.19.2<'))
         with patch.object(releases.subprocess, 'run') as transfer:
             releases.prepare_oracle_protoc(source, root / 'other-version')
             assert not transfer.called and not (root / 'other-version').exists()
 
-print('Oracle compiler preparation: safe CLI and transfer failures, verified reuse and version scoping passed')
+print('Oracle compiler preparation: safe CLI failures, scoped fallback, verified reuse and input scoping passed')
