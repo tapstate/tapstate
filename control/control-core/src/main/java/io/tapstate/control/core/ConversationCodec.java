@@ -1,7 +1,14 @@
 package io.tapstate.control.core;
 
+import io.tapstate.control.core.ConversationState.Head;
+import io.tapstate.control.core.ConversationState.Run;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.AiConversationStore.Attempt;
+import io.tapstate.spi.store.AiConversationStore.Header;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /** The same JSON encoding is used for persisted records, signed proofs and HTTP draft normalization. */
 public interface ConversationCodec {
@@ -9,6 +16,30 @@ public interface ConversationCodec {
     String canonical(Object data);
     <T> T readValue(String data, Class<T> type);
     void checkMutation(PipelineDraft base, Map<String,Object> view, Map<String,Object> body, String actor);
+
+    // Cursor and proof parsing have separate client-error contracts. Only persisted
+    // payloads use the storage diagnostic shared by foreground reads and lease recovery.
+    default Head readHead(Header header) {
+        return stored(header.id(), header.data(), Head.class, head -> head.path() != null
+                && head.generation() != null && head.generation().state() != null);
+    }
+
+    default Run readRun(Attempt attempt) {
+        return stored(attempt.turn() + "/" + attempt.id(), attempt.data(), Run.class,
+                run -> run.state() != null && run.basis() != null && run.dependencies() != null);
+    }
+
+    private <T> T stored(String id, String data, Class<T> type, Predicate<T> valid) {
+        T value;
+        try { value = readValue(data, type); }
+        catch (IllegalArgumentException cause) { throw unreadable(id, cause); }
+        if (value == null || !valid.test(value)) throw unreadable(id, null);
+        return value;
+    }
+
+    private static TapstateException unreadable(String id, Throwable cause) {
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", id, "field", "data"), cause);
+    }
 
     @SuppressWarnings("unchecked")
     static Map<String,Object> object(Object value) {

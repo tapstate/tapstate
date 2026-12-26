@@ -595,17 +595,14 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
-    /** Proves a direct projection. A nullable input also needs a guard against an explicit null. */
+    /** A joined object can be absent. A previous projection may also have materialized it as null. */
     public static Optional<List<String>> directObjectProjection(String expr, String field, boolean nullable) {
         var result = VALUE.compile(expr);
         if (result.hasError()) return Optional.empty();
         var root = checked(result).getExpr();
-        if (root.getKind() == CelExpr.ExprKind.Kind.CALL) {
-            if (!guardsObjectProjection(root.call(), field, nullable)) return Optional.empty();
-            root = root.call().args().get(1);
-        } else if (nullable) {
-            return Optional.empty();
-        }
+        if (root.getKind() != CelExpr.ExprKind.Kind.CALL
+                || !guardsObjectProjection(root.call(), field, nullable)) return Optional.empty();
+        root = root.call().args().get(1);
         if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return Optional.empty();
         var keys = new LinkedHashSet<String>();
         for (var entry : root.map().entries()) {

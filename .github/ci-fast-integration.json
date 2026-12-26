@@ -258,6 +258,8 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "reviewedSaveCannotCommitAfterItsSelectedSourceIsDeletedAtFinalAuthorization"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "firstConversationCreationCannotSurviveConcurrentDraftDeletionAndRecreation"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "firstConversationCreationStopsIfTheDraftIsDeleted"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "concurrentFirstConversationsUseTheSameDraftBinding"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "lostCommitAcknowledgementRetriesTheSameTransactionWithoutAdmittingAnotherQuestion"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "expiredAttemptIsSettledOnceAndDeletedPartsAreReclaimedByBoundedBatches"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "readingTwentyRepliesUsesOneBoundedFindPerHistoryCollectionAndNeverWrites"},

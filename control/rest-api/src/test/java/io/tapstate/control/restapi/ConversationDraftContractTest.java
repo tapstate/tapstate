@@ -81,11 +81,10 @@ class ConversationDraftContractTest {
         java.util.function.Function<String, PipelineDraft.Wizard> mapped = expr -> new PipelineDraft.Wizard(
                 wizard.root(), wizard.related(), List.of(new PipelineDraft.Transform("project", "map",
                 Map.of("customer", expr))), wizard.output());
-        var valid = mapped.apply("={'name': after.customer.name}");
-        assertThat(AssistantModelEvidence.outputFields(wizard, valid, context))
-                .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
-        assertThat(AssistantModelEvidence.outputFields(wizard, valid, Map.of())).isEmpty();
+        var unguarded = mapped.apply("={'name': after.customer.name}");
+        assertThat(AssistantModelEvidence.outputFields(wizard, unguarded, context)).isEmpty();
         var guarded = mapped.apply("=has(after.customer) ? {'name': after.customer.name} : dyn(null)");
+        assertThat(AssistantModelEvidence.outputFields(wizard, guarded, Map.of())).isEmpty();
         assertThat(AssistantModelEvidence.outputFields(wizard, guarded, context))
                 .containsExactly(Map.of("path", "customer", "before", List.of("id", "name"), "after", List.of("name")));
         var refinement = new PipelineDraft.Transform("refine", "map",

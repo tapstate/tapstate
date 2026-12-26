@@ -65,6 +65,41 @@ class PipelineAssistantControllerTest {
         assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(invented, List.of(), List.of(), append), context)).isFalse();
     }
 
+    @Test void validatedProposalWithholdsFieldsFromAnUnguardedOptionalChild() throws Exception {
+        var mapper = JsonMapper.builder().build();
+        var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var draft = AssistantWizardJson.object(fixture.get("draft"));
+        var base = PipelineDraftJson.read(mapper, draft, "orders-sync", 1, "author");
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+        org.mockito.Mockito.when(service.find("orders-sync")).thenReturn(Optional.of(base));
+        org.mockito.Mockito.when(service.preview("orders-sync", 1)).thenReturn(compiler.compile(base));
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders-sync"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenAnswer(call -> compiler.compile(call.getArgument(1)));
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(draft.get("wizard")));
+        var fields = List.of("id", "customer_id", "order_id", "name").stream()
+                .map(name -> Map.of("name", name, "type", "int")).toList();
+        var tables = List.of("orders", "customers", "order_items").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", fields)).toList();
+        Map<String,Object> context = Map.of("proposalEnabled", true,
+                "sources", List.of(Map.of("sourceId", "orders_mysql", "tables", tables)));
+        var assistant = controller(service);
+        String projection = "{'name': after.customer.name}";
+        for (String expr : List.of(projection, "has(after.customer) ? " + projection + " : dyn(null)")) {
+            var rule = Map.of("outputField", "customer", "ruleType", "compute", "value", "=" + expr);
+            candidate.put("transforms", List.of(Map.of("id", "project", "type", "map", "enabled", true,
+                    "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))))));
+            var result = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+            assertThat(result).containsEntry("valid", true);
+            var paths = AssistantWizardJson.list(result.get("outputFields")).stream()
+                    .map(row -> AssistantWizardJson.object(row).get("path")).toList();
+            assertThat(paths).contains("items");
+            if (expr.equals(projection)) assertThat(paths).doesNotContain("customer");
+            else assertThat(paths).contains("customer");
+        }
+    }
+
     @Test void durableValidatedCandidateExposesOnlyTheAuthoritativeModelQueryIdentity() {
         var base = draft();
         var service = org.mockito.Mockito.mock(PipelineDraftService.class);

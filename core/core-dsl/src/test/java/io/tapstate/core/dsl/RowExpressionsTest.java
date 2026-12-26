@@ -30,7 +30,7 @@ class RowExpressionsTest {
                 nullable.replace("after.customer !=", "after.other !="), nullable.replace("&&", "||"))) {
             assertThat(RowExpressions.directObjectProjection(unsafe, "customer", true)).as(unsafe).isEmpty();
         }
-        for (String uncertain : java.util.List.of(
+        for (String uncertain : java.util.List.of(projection,
                 "has(after.other) ? " + projection + " : dyn(null)",
                 "has(before.customer) ? " + projection + " : dyn(null)",
                 "has(after.customer.name) ? " + projection + " : dyn(null)",

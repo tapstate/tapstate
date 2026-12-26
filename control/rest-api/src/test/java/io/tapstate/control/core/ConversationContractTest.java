@@ -4,6 +4,7 @@ import io.tapstate.control.restapi.ConversationJson;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.AiConversationStore;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.AiConversationStore.Scope;
 import io.tapstate.spi.store.AiConversationStore.*;
 import io.tapstate.spi.store.PipelineDraft;
@@ -719,6 +720,26 @@ class ConversationContractTest {
         if (!"before-attempt".equals(boundary)) {
             verify(drafts).saveReviewed(db, original, replacement, "author", false);
             verify(db).save(eq("c"), any(Attempt.class));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"private-payload", "null", "{}"})
+    void unreadableLeasePayloadIsCodedBeforeRecoveryCanSettleIt(String damaged) {
+        var head = Head.empty(null, "digest").progress(1, Path.empty().advance("turn", "main", null),
+                new Generation("turn", "1", "running"), Set.of(), 80);
+        var run = new Run(new Basis("one", "none"), "running", 5, Set.of(), "answer", null, 42);
+        var header = new Header("chat", "create", 4, 1, access.encode(head));
+        var attempt = new Attempt("turn", "1", 90, access.encode(run));
+        for (var lost : List.of(new Expired(new Header("chat", "create", 4, 1, damaged), attempt),
+                new Expired(header, new Attempt("turn", "1", 90, damaged)))) {
+            assertThatThrownBy(() -> ConversationRecovery.interrupt(access.json(), lost, 90))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(error.args()).containsEntry("field", "data").containsKey("id");
+                        assertThat(error.getMessage()).doesNotContain("private-payload");
+                        if ("private-payload".equals(damaged)) assertThat(error.getCause()).isInstanceOf(IllegalArgumentException.class);
+                    });
         }
     }
 

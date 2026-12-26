@@ -20,9 +20,9 @@ public final class ConversationRecovery {
 
     static Interruption interrupt(ConversationCodec json, Expired expired, long now) {
         Header h = expired.header();
-        Head head = json.readValue(h.data(), Head.class);
+        Head head = json.readHead(h);
         Attempt old = expired.attempt();
-        Run run = json.readValue(old.data(), Run.class);
+        Run run = json.readRun(old);
         var active = head.generation();
         if (!active.active() || !old.turn().equals(active.turnId()) || !old.id().equals(active.attemptId())
                 || !run.state().equals(active.state()) || old.leaseUntil() <= 0 || old.leaseUntil() > now) throw changed();
