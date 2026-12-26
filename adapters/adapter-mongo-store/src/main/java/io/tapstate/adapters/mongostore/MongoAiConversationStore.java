@@ -1,5 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.ErrorCategory;
+import com.mongodb.MongoWriteException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
@@ -534,7 +536,12 @@ final class MongoAiConversationStore implements AiConversationStore {
             if (!next.header().id().equals(h.id()) || next.header().version() != h.version() + 1
                     || !next.attempt().turn().equals(attempt.turn()) || !next.attempt().id().equals(attempt.id())
                     || next.attempt().leaseUntil() != 0 || next.releaseBytes() < 0) throw invalid();
-            append(h.id(), next.terminal());
+            try { append(h.id(), next.terminal()); }
+            catch (MongoWriteException error) {
+                if (error.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) throw error;
+                // A conflicting terminal sequence must enter the same bounded recovery as corrupt payloads.
+                throw unreadable(expired, SEQ);
+            }
             save(h.id(), next.attempt());
             reserve(h.id(), -1, -next.releaseBytes());
             update(next.header(), h.version());

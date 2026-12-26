@@ -13,7 +13,7 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 /** Selects and assembles the bounded, authorized history for one provider call. */
 final class ConversationHistoryContext {
     // Ineligible attempts cost reads even when they contribute no text to the provider request.
-    private static final int MAX_HISTORY_PAGES = 4;
+    private int remainingTurnReads = 4;
     private final ConversationAccess access;
     private final String conversationId;
     private final Set<String> sources;
@@ -38,9 +38,10 @@ final class ConversationHistoryContext {
     }
 
     List<List<Map<String,String>>> load(Read db) {
-        for (int page = 0; tip != null && page < MAX_HISTORY_PAGES; page++) {
-            var batch = ConversationHistory.branch(access, db, conversationId, tip, sequence, 64);
-            if (batch.isEmpty()) throw changed();
+        while (tip != null && remainingTurnReads > 0) {
+            // A jump over superseded turns can cost both a range query and a point lookup.
+            var batch = ConversationHistory.branch(access, db, conversationId, tip, sequence, 64, this::takeRead);
+            if (batch.isEmpty()) break;
             var runs = access.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
             var selected = preload(batch, runs);
             var parts = db.initialParts(selected, 2049);
@@ -48,6 +49,12 @@ final class ConversationHistoryContext {
         }
         Collections.reverse(groups);
         return groups;
+    }
+
+    private boolean takeRead() {
+        if (remainingTurnReads == 0) return false;
+        remainingTurnReads--;
+        return true;
     }
 
     static boolean eligible(Run run, Question question, Set<String> sources, Predicate<Set<String>> visible) {
@@ -103,7 +110,7 @@ final class ConversationHistoryContext {
         for (var part : parts) {
             if (part.seq() != next++ || !part.turn().equals(row.ref().turn())
                     || !part.attempt().equals(row.ref().attempt())) throw changed();
-            var frame = access.fields(part.data());
+            var frame = access.json().readPart(part);
             if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
         }
         if (next != run.through() + 1) throw changed();

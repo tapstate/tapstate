@@ -24,7 +24,7 @@ public final class ConversationReview {
     static Map<String,Object> candidate(ConversationAccess a, Read db, String id, Proposal p) {
         var parts = db.parts(id, p.turn(), p.attempt(), p.part() - 1, p.part(), 1);
         if (parts.size() != 1) throw changed();
-        var event = a.fields(parts.getFirst().data());
+        var event = a.json().readPart(parts.getFirst());
         if (!p.id().equals(event.get("proposalId")) || !"data-proposal".equals(event.get("type"))) throw changed();
         return ConversationCodec.object(ConversationCodec.object(event.get("data")).get("candidateWizard"));
     }
@@ -71,7 +71,7 @@ public final class ConversationReview {
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();
         String connections = visible.connectionDigest(original.dependencies(), a);
-        if (!ConversationDependencies.proposalDigest(connections, result, a).equals(original.bindingDigest())) throw changed();
+        if (!ConversationDependencies.proposalDigest(connections, result, a.assistant().inputEvidence(result, context), a).equals(original.bindingDigest())) throw changed();
         a.json().checkMutation(base, ConversationCodec.object(result.get("candidateWizard")), input.draft(), a.actor());
         // Discovery can change independently of the Source configuration. Recheck the
         // selected tables, keys and columns at the write boundary without a model call.

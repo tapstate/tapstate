@@ -132,12 +132,23 @@ class BuilderConversationIT {
             var reviewed = review(device, path, current, mutation);
             // A selector outside the reviewed model cannot change its connection or used tables.
             fixture.includeAuditTable();
+            for (int refinement = 0; refinement < 2; refinement++) {
+                var refined = post(device, path + "/turns", submit(get(device, path), "Keep the same customer name and phone."), 202);
+                String refinedAttempt = attempt(path, refined);
+                reader.read(device, refinedAttempt);
+                var refinedSnapshot = get(device, refinedAttempt);
+                assertThat(refinedSnapshot.toString()).contains("data-proposal").doesNotContain("TS0210045");
+                mutation = draft(fixture, refinedSnapshot);
+                reviewed = review(device, path, get(device, path), mutation);
+            }
+            var finalReviewed = reviewed;
+            var finalMutation = mutation;
             String action = key();
             try (var writers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
                 var barrier = new java.util.concurrent.CyclicBarrier(2);
                 java.util.concurrent.Callable<HttpResponse<String>> write = () -> {
                     barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
-                    return save(http, fixture, reviewed, mutation, action);
+                    return save(http, fixture, finalReviewed, finalMutation, action);
                 };
                 var one = writers.submit(write);
                 var two = writers.submit(write);
@@ -157,7 +168,7 @@ class BuilderConversationIT {
             assertThat(replay.statusCode()).isEqualTo(200);
             assertThat(object(JsonReader.parse(replay.body()))).containsAllEntriesOf(receipt);
             assertThat(get(device, ROOT + "/draft")).containsEntry("revision",3L);
-            assertThat(fixture.provider().calls()).isEqualTo(2);
+            assertThat(fixture.provider().calls()).isEqualTo(4);
             var delete = get(author, path);
             author.sourceRequest("DELETE", path, null, tag(delete), 204);
             device.sourceRequest("GET", path, null, null, 404);

@@ -248,7 +248,7 @@ class ConversationContractTest {
         var tables = java.util.stream.IntStream.range(0, 2300).mapToObj(i -> "table" + i + "x".repeat(245))
                 .collect(java.util.stream.Collectors.toSet());
         var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", tables));
-        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), anyMap())).thenReturn(Map.of());
         when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(dependencies);
         var draft = mock(PipelineDraft.class);
         when(draft.revision()).thenReturn(1L);
@@ -299,7 +299,7 @@ class ConversationContractTest {
     void wireBudgetSelectionIsDurableAndRetainsItsOriginalGoal(boolean followup) throws Exception {
         var fixture = new QuotaFixture();
         var catalog = List.of(Map.of("sourceId", "unused", "tables", List.of(Map.of("name", "orders"))));
-        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList()))
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), anyMap()))
                 .thenReturn(Map.of("proposalEnabled", true, "sources", catalog));
         when(fixture.assistant.dependencies(any(), anyMap())).thenAnswer(call -> {
             Map<String, Object> context = call.getArgument(1);
@@ -366,7 +366,7 @@ class ConversationContractTest {
         var tables = java.util.stream.IntStream.range(0, 4000).mapToObj(i -> "table" + i + "x".repeat(245))
                 .collect(java.util.stream.Collectors.toSet());
         var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", tables));
-        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList())).thenReturn(Map.of());
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), anyMap())).thenReturn(Map.of());
         when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(dependencies);
         var draft = mock(PipelineDraft.class);
         when(draft.revision()).thenReturn(1L);
@@ -660,7 +660,7 @@ class ConversationContractTest {
         var basis = new Basis(DraftVersionTag.format(summary), scoped.digest(List.of(path.historyFloor(), path.requirements())));
         String connections = scoped.visibility().connectionDigest(dependencies, scoped);
         var proposal = new Proposal("p", "t", "1", 1, 1, basis, dependencies, List.of(),
-                ConversationDependencies.proposalDigest(connections, Map.of(), scoped), Map.of());
+                ConversationDependencies.proposalDigest(connections, Map.of(), Map.of(), scoped), Map.of());
         var head = Head.empty(null, "first").progress(1, path.result(proposal, false),
                 new Generation("t", "1", "completed"), dependencies, 0);
         var header = new Header("c", "key", 2, 100L, scoped.encode(head));
@@ -920,14 +920,17 @@ class ConversationContractTest {
         assertThat(dependencies).containsExactly("source");
     }
 
-    @Test void historyBoundsReadsAcrossFailedTurnsAndKeepsRecentCompletePairs() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void historyBoundsReadsAcrossFailedTurnsAndKeepsRecentCompletePairs(boolean edited) {
         var db = mock(Read.class);
         var worker = new ConversationWorker(access, new ConversationTurns.Accepted("c", "next", "1", "accepted", 1));
         var runs = new java.util.HashMap<Ref,Attempt>();
         var turns = new java.util.ArrayList<Turn>();
         for (int n = 512; n > 0; n--) {
             String id = "t" + n;
-            var q = new Question("Question " + n, "digest", n == 1 ? null : "t" + (n-1), "1", Path.empty(), n,
+            String parent = edited && n == 512 ? "t400" : n == 1 ? null : "t" + (n - 1);
+            var q = new Question("Question " + n, "digest", parent, "1", Path.empty(), n,
                     null, List.of(), null, null);
             turns.add(new Turn(id, n, "k" + n, access.encode(q)));
             var run = new Run(new Basis("1",""), n == 512 ? "completed" : "failed", 2, Set.of(), "answer", null, 30);
@@ -938,6 +941,7 @@ class ConversationContractTest {
             int count = call.getArgument(2);
             return turns.stream().filter(t -> t.seq() < before).limit(count).toList();
         });
+        when(db.turn("c", "t400")).thenReturn(Optional.of(turns.get(512 - 400)));
         when(db.attempts(anyList())).thenReturn(runs);
         when(db.initialParts(anyList(), anyInt())).thenReturn(Map.of(new Ref("c", "t512", "1"), List.of(
                 new Part("t512", "1", 1, access.encode(Map.of("type", "text-delta", "delta", "latest"))),
@@ -945,7 +949,8 @@ class ConversationContractTest {
         var next = new Question("next", "digest", "t512", "1", Path.empty(), 513, null, List.of(), null, null);
         assertThat(worker.history(db, next, 513, access.visibility())).containsExactly(List.of(
                 Map.of("role", "user", "content", "Question 512"), Map.of("role", "assistant", "content", "latest")));
-        verify(db, atMost(4)).turns(eq("c"), anyLong(), anyInt());
+        verify(db, times(edited ? 1 : 0)).turn(anyString(), anyString());
+        verify(db, atMost(edited ? 3 : 4)).turns(eq("c"), anyLong(), anyInt());
         verify(db, atMost(4)).attempts(anyList());
     }
 

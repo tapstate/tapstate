@@ -189,8 +189,8 @@ final class AssistantModelEvidence {
         if (input.parentId().equals(candidate.root().id())) {
             var prior = saved.root();
             var next = candidate.root();
-            return prior.id().equals(next.id()) && prior.sourceId().equals(next.sourceId())
-                    && prior.table().equals(next.table()) && prior.key().equals(next.key())
+            return prior.id().equals(next.id()) && Objects.equals(prior.sourceId(), next.sourceId())
+                    && Objects.equals(prior.table(), next.table()) && prior.key().equals(next.key())
                     && sameOrigins(inventory.get(new Name(next.sourceId(), next.table())),
                             prior.preTransforms(), next.preTransforms(), parentFields);
         }

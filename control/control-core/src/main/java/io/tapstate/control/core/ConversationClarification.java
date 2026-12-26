@@ -51,7 +51,7 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
         for (var part : db.parts(id, turn, attempt, 0, through, 2049)) {
             if (part.seq() != ++sequence || !turn.equals(part.turn()) || !attempt.equals(part.attempt()))
                 throw changed();
-            var frame = a.fields(part.data());
+            var frame = a.json().readPart(part);
             if ("text-delta".equals(frame.get("type"))) question.append(text(frame.get("delta")));
             if ("data-status".equals(frame.get("type"))) feedback = object(frame.get("data"));
         }

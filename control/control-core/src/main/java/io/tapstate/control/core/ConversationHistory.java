@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -302,8 +303,13 @@ public final class ConversationHistory {
     record Row(Turn turn, Question question, Ref ref) {}
 
     static List<Row> branch(ConversationAccess a, Read db, String id, String tip, long before, int limit) {
+        return branch(a, db, id, tip, before, limit, () -> true);
+    }
+
+    static List<Row> branch(ConversationAccess a, Read db, String id, String tip, long before,
+                            int limit, BooleanSupplier takeRead) {
         var result = new ArrayList<Row>();
-        while (tip != null && result.size() < limit) {
+        while (tip != null && result.size() < limit && takeRead.getAsBoolean()) {
             var batch = db.turns(id, before, limit - result.size());
             int start = result.size();
             for (Turn row : batch) {
@@ -313,7 +319,7 @@ public final class ConversationHistory {
                 tip = q.parent();
                 before = row.seq();
             }
-            if (start == result.size()) {
+            if (start == result.size() && takeRead.getAsBoolean()) {
                 Turn target = db.turn(id, tip).orElseThrow(ConversationState::missing);
                 if (target.seq() >= before) throw changed();
                 Question q = a.question(target);
@@ -385,7 +391,7 @@ public final class ConversationHistory {
         if (last < offset.through()) {
             for (var p : preload != null ? preload : db.parts(ref.conversation(), turn, attempt, last, offset.through(), 64)) {
                 if (p.seq() != ++last || !turn.equals(p.turn()) || !attempt.equals(p.attempt())) throw changed();
-                var entry = access.fields(p.data());
+                var entry = access.json().readPart(p);
                 entry.put("partSeq", last);
                 parts.add(entry);
             }

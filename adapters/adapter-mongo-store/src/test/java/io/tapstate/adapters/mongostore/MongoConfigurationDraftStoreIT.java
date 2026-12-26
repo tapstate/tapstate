@@ -1528,6 +1528,70 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @Test
+    void conflictingTerminalSequenceDoesNotStarveHealthyExpirationsOrDeletion() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var scope = new AiConversationStore.Scope("local", "owner", "orders");
+            store.create(scope, () -> {}, tx -> {
+                for (String id : List.of("damaged", "healthy", "deleted")) {
+                    tx.create(new AiConversationStore.Header(id, id, 1, 1, "private-title"));
+                    if (id.equals("deleted")) {
+                        tx.append(id, new AiConversationStore.Turn("deleted-turn", 1, "deleted-key", "private-question"));
+                        tx.delete(tx.header(id).orElseThrow());
+                    } else {
+                        tx.reserve(id, 1, 8192);
+                        tx.save(id, new AiConversationStore.Attempt("turn", "1", id.equals("damaged") ? 10 : 20,
+                                "{\"through\":1}"));
+                        tx.append(id, new AiConversationStore.Part("turn", "1", 1, "private-reply"));
+                    }
+                }
+                return null;
+            });
+            var parts = SystemCollections.AI_PARTS.on(database);
+            var damagedPartKey = new Document("conversation", "damaged");
+            var originalPart = parts.find(damagedPartKey).first();
+            parts.updateOne(damagedPartKey, new Document("$set", new Document("seq", 2L)));
+            var damagedPart = parts.find(damagedPartKey).first();
+            var attempts = SystemCollections.AI_ATTEMPTS.on(database);
+            var damagedAttempt = attempts.find(damagedPartKey).first();
+            var visited = new java.util.ArrayList<String>();
+            java.util.function.Function<AiConversationStore.Expired, AiConversationStore.Interruption> interrupt = expired -> {
+                var h = expired.header();
+                visited.add(h.id());
+                assertThat(expired.attempt().data()).isEqualTo("{\"through\":1}");
+                return new AiConversationStore.Interruption(
+                        new AiConversationStore.Header(h.id(), h.createKey(), h.version() + 1, 90, "done"),
+                        new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
+                        new AiConversationStore.Part("turn", "1", 2, "finish"), 4096);
+            };
+            assertThatThrownBy(() -> store.maintain(90, interrupt)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(failure.args()).containsEntry("id", damagedAttempt.getObjectId("_id").toHexString())
+                        .containsEntry("field", "seq");
+                assertThat(failure.getMessage()).doesNotContain("private-reply", "private-title", "private-question");
+            });
+            assertThat(visited).containsExactly("damaged");
+            for (int i = 0; i < 5; i++) {
+                try { store.maintain(90, interrupt); }
+                catch (TapstateException failure) { unreadable(failure); }
+            }
+            assertThat(visited).contains("healthy");
+            assertThat(attempts.find(damagedPartKey).first()).isEqualTo(damagedAttempt);
+            assertThat(parts.find(damagedPartKey).first()).isEqualTo(damagedPart);
+            assertThat(attempts.find(new Document("conversation", "healthy")).first()).containsEntry("leaseUntil", 0L);
+            assertThat(parts.countDocuments(new Document("conversation", "healthy"))).isEqualTo(2);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isZero();
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "deleted")).first())
+                    .containsEntry("cleaned", true);
+            parts.replaceOne(damagedPartKey, originalPart);
+            for (int i = 0; i < 5; i++) store.maintain(90, interrupt);
+            assertThat(attempts.find(damagedPartKey).first()).containsEntry("leaseUntil", 0L);
+            assertThat(parts.countDocuments(damagedPartKey)).isEqualTo(2);
+        });
+    }
+
+    @Test
     void unreadablePayloadInTheInterruptionCallbackDoesNotBlockAHealthyLease() {
         withConfiguration((domain, database) -> {
             domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));

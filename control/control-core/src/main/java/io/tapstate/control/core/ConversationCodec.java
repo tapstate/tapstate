@@ -6,9 +6,11 @@ import io.tapstate.control.core.ConversationState.Run;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.AiConversationStore.Attempt;
 import io.tapstate.spi.store.AiConversationStore.Header;
+import io.tapstate.spi.store.AiConversationStore.Part;
 import io.tapstate.spi.store.AiConversationStore.Turn;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Predicate;
 
@@ -35,6 +37,15 @@ public interface ConversationCodec {
     default Run readRun(Attempt attempt) {
         return stored(attempt.turn() + "/" + attempt.id(), attempt.data(), Run.class,
                 run -> run.state() != null && run.basis() != null && run.dependencies() != null);
+    }
+
+    @SuppressWarnings("unchecked")
+    default Map<String, Object> readPart(Part part) {
+        String id = part.turn() + "/" + part.attempt() + "/" + part.seq();
+        return stored(id, part.data(), LinkedHashMap.class, frame ->
+                frame.get("type") instanceof String type && !type.isBlank()
+                && (!"text-delta".equals(type) || frame.get("delta") instanceof String)
+                && (!type.startsWith("data-") || frame.get("data") != null));
     }
 
     private <T> T stored(String id, String data, Class<T> type, Predicate<T> valid) {

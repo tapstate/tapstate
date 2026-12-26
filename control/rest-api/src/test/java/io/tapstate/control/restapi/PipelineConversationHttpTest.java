@@ -221,6 +221,21 @@ class PipelineConversationHttpTest {
                 "authorized-reply", "Restricted order question");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"private-payload", "null", "{}", "{\"type\":\"text-delta\"}"})
+    void unreadablePartIsCodedAcrossHistoryAndSnapshot(String data) throws Exception {
+        String id = scopedHistory();
+        var broken = List.of(new Part("t", "1", 1, data));
+        doReturn(Map.of(new Ref(id, "t", "1"), broken)).when(fixture.db).initialParts(anyList(), anyInt());
+        doReturn(broken).when(fixture.db).parts(eq(id), eq("t"), eq("1"), anyLong(), anyLong(), anyInt());
+        for (String operation : List.of("messages", "snapshot")) {
+            var failure = request(client(), get(historyEndpoint(id, operation)), 500);
+            assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+            assertThat(json.writeValueAsString(failure)).doesNotContain("private-payload",
+                    "Restricted order question", "authorized-reply");
+        }
+    }
+
     private String historyEndpoint(String id, String operation) {
         return ROOT + switch (operation) {
             case "list" -> "";
@@ -439,6 +454,11 @@ class PipelineConversationHttpTest {
 
     private MockHttpServletRequestBuilder reviewedCustomerUpdate(MockMvc client, String path, Map<String,Object> initial,
                                                                   List<PipelineDraft.Transform> transforms) throws Exception {
+        return reviewedCustomerUpdate(client, path, initial, transforms, () -> {}, 200);
+    }
+
+    private MockHttpServletRequestBuilder reviewedCustomerUpdate(MockMvc client, String path, Map<String,Object> initial,
+            List<PipelineDraft.Transform> transforms, Runnable beforeReview, int reviewStatus) throws Exception {
         var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "customer_id")),
                 PipelineDraft.Shape.OBJECT, "customer", List.of("id"), List.of());
         var child = new PipelineDraft.Related("customer", "root", "src", "customers", relation, List.of());
@@ -452,11 +472,18 @@ class PipelineConversationHttpTest {
         mutation.put("wizard", AssistantWizardJson.wire(candidate, AssistantWizardJson.object(mutation.get("wizard"))));
         var fresh = request(client, get(path), 200);
         var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
-        var proof = request(client, body(post(proposal + ":review"), review), 200);
+        beforeReview.run();
+        var proof = request(client, body(post(proposal + ":review"), review), reviewStatus);
+        if (reviewStatus != 200) {
+            assertThat(proof).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code()).doesNotContainKey("reviewToken");
+            return null;
+        }
         return reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
     }
 
-    @Test void losingARenamedRootColumnAfterReviewInvalidatesTheSave() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void losingARenamedRootColumnAfterReviewInvalidatesTheSave(boolean beforeReview) throws Exception {
         var client = client();
         var initial = create(client);
         String path = ROOT + "/" + initial.get("id");
@@ -468,14 +495,50 @@ class PipelineConversationHttpTest {
         when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
         var rename = new PipelineDraft.Transform("rename", "map", Map.of("grand_total", "$total"));
-        var put = reviewedCustomerUpdate(client, path, initial, List.of(rename));
         var withoutTotal = new SchemaReport.Table("orders", List.of(id, customer), keys, List.of());
-        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
+        Runnable withdraw = () -> when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
                 new SchemaReport("src", "mysql", List.of(withoutTotal, customers), 2)));
+        var put = reviewedCustomerUpdate(client, path, initial, List.of(rename),
+                beforeReview ? withdraw : () -> {}, beforeReview ? 412 : 200);
+        if (beforeReview) {
+            verify(fixture.db, never()).replaceDraft(any());
+            return;
+        }
+        withdraw.run();
         when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
         assertThat(request(client, put, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
         verify(fixture.db, never()).replaceDraft(any());
         request(client, get(path + "/actions/apply-model"), 404);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"source", "table"})
+    void anIncompleteSavedRootDoesNotBreakACompletedProposal(String missing) throws Exception {
+        var id = new SchemaReport.Field("id", "int");
+        var orders = new SchemaReport.Table("orders", List.of(id, new SchemaReport.Field("customer_id", "int")),
+                List.of("id"), List.of());
+        var customers = new SchemaReport.Table("customers", List.of(id), List.of("id"), List.of());
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "customer_id")),
+                PipelineDraft.Shape.OBJECT, "customer", List.of("id"), List.of());
+        var child = new PipelineDraft.Related("customer", "root", "src", "customers", relation, List.of());
+        var prior = draft.wizard().root();
+        var incompleteRoot = new PipelineDraft.Root(prior.id(), missing.equals("source") ? null : prior.sourceId(),
+                missing.equals("table") ? null : prior.table(), prior.key(), prior.preTransforms());
+        var incomplete = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                new PipelineDraft.Wizard(incompleteRoot, List.of(child), List.of(), draft.wizard().output()),
+                null, null, null, draft.createdAt(), draft.updatedAt(), "author");
+        when(drafts.get("orders")).thenReturn(Optional.of(incomplete));
+        var proposed = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                new PipelineDraft.Wizard(prior, List.of(child), List.of(), draft.wizard().output()),
+                null, null, null, draft.createdAt(), draft.updatedAt(), "author");
+        var view = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(json, proposed).get("wizard")));
+        view.put("destinationTable", "order_documents");
+        var browser = client();
+        var head = create(browser);
+        propose(browser, ROOT + "/" + head.get("id"), head, view);
+        verify(fixture.db, never()).replaceDraft(any());
     }
 
     @Test void wideOutputReviewDoesNotDependOnTheSizeOfTheBeforeAndAfterDisplay() throws Exception {

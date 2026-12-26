@@ -34,9 +34,10 @@ public final class ConversationDependencies {
         return new Snapshot(Map.copyOf(sources));
     }
 
-    // The comparison baseline changes when refining a proposal. Only the verified output
-    // of the candidate and the connections used to derive it must survive revalidation.
-    static String proposalDigest(String connections, Map<String,Object> candidate, ConversationAccess access) {
+    // Revalidate the used input schemas as well as verified output fields. A missing rename
+    // source can compile as a no-op without changing the direct child comparison.
+    static String proposalDigest(String connections, Map<String,Object> candidate,
+                                 Map<String,Object> inputs, ConversationAccess access) {
         var outputs = new java.util.TreeMap<String, Object>();
         if (candidate.get("outputFields") instanceof java.util.List<?> fields) {
             for (var field : fields) {
@@ -44,7 +45,7 @@ public final class ConversationDependencies {
                 outputs.put((String) row.get("path"), row.get("after"));
             }
         }
-        return access.digest(java.util.List.of(connections, outputs));
+        return access.digest(java.util.List.of(connections, outputs, inputs));
     }
 
     /** In-memory only. A table grant can survive replacement of the connection behind its ID. */

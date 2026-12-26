@@ -184,10 +184,29 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         if (remaining.values().stream().anyMatch(names -> !names.isEmpty())) throw ConversationState.missing();
     }
 
-    @Override public Map<String, Object> authorizedContext(PipelineDraft base,
+    Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs) {
         return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, refs, Map.of());
+    }
+
+    @Override public Map<String,Object> inputEvidence(Map<String,Object> validated, Map<String,Object> context) {
+        var selected = wireSelectedTables(AssistantWizardJson.wire(
+                AssistantWizardJson.object(validated.get("candidateWizard")), Map.of()));
+        var evidence = new java.util.TreeMap<String,Object>();
+        for (var item : AssistantWizardJson.list(context.get(SOURCES))) {
+            var source = AssistantWizardJson.object(item);
+            String id = AssistantWizardJson.text(source.get(SOURCE_ID));
+            var used = selected.getOrDefault(id, Set.of());
+            var tables = new java.util.TreeMap<String,Object>();
+            for (var row : AssistantWizardJson.list(source.get(TABLES))) {
+                var table = AssistantWizardJson.object(row);
+                String name = AssistantWizardJson.text(table.get("name"));
+                if (used.contains(name)) tables.put(name, table);
+            }
+            if (!tables.isEmpty()) evidence.put(id, tables);
+        }
+        return evidence;
     }
 
     @Override public Map<String, Object> reviewContext(PipelineDraft base, Map<String, Object> candidate,
@@ -195,7 +214,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return authorizedContext(base, List.of(), Map.of(), candidate, original.selections(), original.discovery());
     }
 
-    private Map<String, Object> authorizedContext(PipelineDraft base,
+    @Override public Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs, Map<String, DiscoveryBinding> discovery) {
         if (AssistantWizardSafety.sensitive(wizard(base))) throw ConversationState.invalid();
