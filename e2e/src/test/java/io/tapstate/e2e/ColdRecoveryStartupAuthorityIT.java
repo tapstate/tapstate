@@ -46,7 +46,7 @@ class ColdRecoveryStartupAuthorityIT {
         var lane = ColdClusterRecoveryIT.InitialRead.create(directory, directory, "unissued", "cdc_only");
         // The saved Source can run its own log while this Direct pipeline has no startup authority.
         Files.writeString(lane.reads().resolve("witness-pipeline"), lane.id());
-        Consumer<RealProcessServer> archiveStaleOffsets = process -> archivePreviousBootWitness(lane, process.pid());
+        Consumer<RealProcessServer> archiveStaleWitnesses = process -> archivePreviousBootWitnesses(lane.reads(), process.pid());
         try (var files = new FileEndpoints(); var storage = PreparedNativeStore.create();
                 var client = MongoClients.create(storage.cacheUri())) {
             var cache = client.getDatabase(storage.cacheDatabase());
@@ -57,7 +57,7 @@ class ColdRecoveryStartupAuthorityIT {
             var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
             Document unknown;
             Document takeoverCoordinator;
-            try (var trace = new StartupTrace(true); var cluster = trace.start(storage, archiveStaleOffsets)) {
+            try (var trace = new StartupTrace(true); var cluster = trace.start(storage, archiveStaleWitnesses)) {
                 var hit = trace.awaitHeld();
                 var issued = item(queue, lane.id());
                 assertThat(issued).containsEntry("cause", "FULL_CLUSTER_RESTART")
@@ -65,7 +65,7 @@ class ColdRecoveryStartupAuthorityIT {
                         .containsEntry("originalExecution", original).containsEntry("successor", original + 1);
                 assertThat(profile(cache)).isEqualTo(originalProfile + 1);
                 assertThat(trace.started(lane.id())).isZero();
-                assertThat(Files.exists(offsetWitness(lane, hit.process().pid()))).isFalse();
+                assertThat(Files.exists(offsetWitness(lane.reads(), hit.process().pid()))).isFalse();
                 Document firstCoordinator = coordinator(cache);
                 String victim = NODES.stream().filter(node -> cluster.process(node) == hit.process()).findFirst().orElseThrow();
                 String holder = firstCoordinator.getString("ownerNodeId");
@@ -86,7 +86,7 @@ class ColdRecoveryStartupAuthorityIT {
                 stop(cluster);
             }
             awaitExpiry(cache);
-            try (var trace = new StartupTrace(false); var cluster = trace.start(storage, archiveStaleOffsets)) {
+            try (var trace = new StartupTrace(false); var cluster = trace.start(storage, archiveStaleWitnesses)) {
                 Await.until("a fresh profile to pass cold bootstrap", WAIT,
                         () -> profile(cache) > originalProfile + 1 && profileReady(cache), () -> String.valueOf(profile(cache)));
                 assertThat(profile(cache)).isEqualTo(originalProfile + 2);
@@ -311,7 +311,7 @@ class ColdRecoveryStartupAuthorityIT {
     private static void assertNoStartup(StartupTrace trace, PartitionableCluster cluster,
             ColdClusterRecoveryIT.InitialRead lane, FileEndpoints files) {
         assertThat(trace.started(lane.id())).isZero();
-        assertThat(NODES).noneMatch(node -> Files.exists(offsetWitness(lane, cluster.process(node).pid())));
+        assertThat(NODES).noneMatch(node -> Files.exists(offsetWitness(lane.reads(), cluster.process(node).pid())));
         assertThat(files.count(lane.targetAddress(), TABLE)).isEqualTo(1);
     }
 
@@ -321,25 +321,31 @@ class ColdRecoveryStartupAuthorityIT {
                 () -> "submissions = " + trace.started(lane.id()));
     }
 
-    private static void archivePreviousBootWitness(ColdClusterRecoveryIT.InitialRead lane, long pid) {
-        var witness = offsetWitness(lane, pid);
+    static void archivePreviousBootWitnesses(Path reads, long pid) {
+        var previous = List.of("offsets-", "reads-", "other-offsets-", "other-reads-").stream()
+                .map(prefix -> reads.resolve(prefix + pid + ".tsv"))
+                .filter(Files::exists)
+                .toList();
+        if (previous.isEmpty()) {
+            return;
+        }
         try {
-            if (Files.exists(witness)) {
-                // The new process is still suspended, so this file belongs to a previous boot.
-                var archive = Files.createTempDirectory(lane.reads(), "previous-boot-");
-                Files.move(witness, archive.resolve(witness.getFileName()));
+            var archiveRoot = Files.createDirectories(reads.resolveSibling(reads.getFileName() + "-previous-boots"));
+            var archive = Files.createTempDirectory(archiveRoot, "boot-");
+            for (Path ledger : previous) {
+                Files.move(ledger, archive.resolve(ledger.getFileName()));
             }
         } catch (IOException failed) {
             throw new UncheckedIOException(failed);
         }
     }
 
-    private static Path offsetWitness(ColdClusterRecoveryIT.InitialRead lane, long pid) {
-        return lane.reads().resolve("offsets-" + pid + ".tsv");
+    static Path offsetWitness(Path reads, long pid) {
+        return reads.resolve("offsets-" + pid + ".tsv");
     }
 
     private static boolean sawOffset(ColdClusterRecoveryIT.InitialRead lane, long pid, long expected) {
-        var log = offsetWitness(lane, pid);
+        var log = offsetWitness(lane.reads(), pid);
         try {
             return Files.exists(log) && Files.readAllLines(log).stream()
                     .anyMatch(line -> line.endsWith("\toffsets\t" + TABLE + "\t" + expected));
@@ -379,9 +385,10 @@ class ColdRecoveryStartupAuthorityIT {
             return start(storage, process -> {});
         }
 
-        PartitionableCluster start(PreparedNativeStore storage, Consumer<RealProcessServer> beforeAttach) {
+        /** Runs the callback while JDWP holds the new JVM, before debugger attachment can resume it. */
+        PartitionableCluster start(PreparedNativeStore storage, Consumer<RealProcessServer> whileSuspended) {
             return PartitionableCluster.startPreparedWithBreakpoints(storage, NODES, process -> {
-                beforeAttach.accept(process);
+                whileSuspended.accept(process);
                 attach(process);
             });
         }
