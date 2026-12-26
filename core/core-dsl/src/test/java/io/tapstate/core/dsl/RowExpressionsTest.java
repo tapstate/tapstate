@@ -9,6 +9,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The public CEL compilation surface shared by the validate layer (diagnostic strings) and the
@@ -17,6 +18,18 @@ import java.util.Map;
  * time is the same one that evaluates at runtime — the two can never drift.
  */
 class RowExpressionsTest {
+    @Test
+    void memberProjectionDistinguishesArrayFieldsFromElementBindings() {
+        var arrays = Set.of("items");
+        assertThat(RowExpressions.readsAfterColumnMember("[{'name': after.items.name}]", arrays)).isTrue();
+        assertThat(RowExpressions.readsAfterColumnMember("after.items.map(item, item.name)", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("after.items.map(after, after.items.name)", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("string(after.items.name)", arrays)).isTrue();
+        assertThat(RowExpressions.readsAfterColumnMember("after.customer.name", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("before.items.name", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("after.items", arrays)).isFalse();
+    }
+
     @Test
     void directObjectProjectionRecognizesOnlyTheMatchingPresenceGuardAndNullFallback() {
         String projection = "{'name': after.customer.name, 'phone': after.customer.phone}";

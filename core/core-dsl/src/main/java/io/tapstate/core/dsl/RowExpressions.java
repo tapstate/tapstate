@@ -595,6 +595,16 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
+    /** Finds member reads of after-image columns, excluding locally bound macro variables. */
+    public static boolean readsAfterColumnMember(String expression, Set<String> columns) {
+        return CelNavigableAst.fromAst(valueAst(expression)).getRoot().allNodes()
+                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT)
+                .anyMatch(node -> {
+                    String column = directAfterColumn(node.expr().select().operand());
+                    return column != null && columns.contains(column) && !isComprehensionVariable(node, AFTER);
+                });
+    }
+
     /** A joined object can be absent. A previous projection may also have materialized it as null. */
     public static Optional<List<String>> directObjectProjection(String expr, String field, boolean nullable) {
         var result = VALUE.compile(expr);

@@ -24,14 +24,20 @@ public interface ConversationCodec {
     // Cursor and proof parsing have separate client-error contracts. Only persisted
     // payloads use the storage diagnostic shared by foreground reads and lease recovery.
     default Head readHead(Header header) {
-        return stored(header.id(), header.data(), Head.class, head -> head.path() != null
+        return stored(header.id(), header.data(), Head.class, head -> readablePath(head.path())
+                && head.titleDependencies() != null && head.dependencies() != null
                 && head.generation() != null && head.generation().state() != null);
     }
 
     default Question readQuestion(Turn turn) {
         return stored(turn.id(), turn.data(), Question.class, question -> question.text() != null
                 && question.digest() != null && question.selected() != null
-                && question.path() != null && question.references() != null);
+                && readablePath(question.path()) && question.references() != null);
+    }
+
+    private static boolean readablePath(ConversationState.Path path) {
+        return path != null && path.branch() != null && path.requirements() != null
+                && (path.proposal() == null || (path.proposal().dependencies() != null && path.proposal().basis() != null));
     }
 
     default Run readRun(Attempt attempt) {

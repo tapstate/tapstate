@@ -237,6 +237,22 @@ class PipelineConversationHttpTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"titleDependencies", "dependencies", "requirements"})
+    void incompleteHeaderUsesStorageDiagnosticForListAndDetail(String field) throws Exception {
+        String id = (String) create(client()).get("id");
+        String data = json.writeValueAsString(ConversationState.Head.empty("private-payload", "digest"));
+        String damaged = data.replace("\"" + field + "\":[]", "\"" + field + "\":null");
+        assertThat(damaged).isNotEqualTo(data);
+        fixture.db.update(new Header(id, "create", 2, 1, damaged), 1);
+        for (String path : List.of(ROOT, ROOT + "/" + id)) {
+            var failure = request(client(), get(path), 500);
+            assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+            assertThat(AssistantWizardJson.object(failure.get("params"))).containsEntry("field", "data");
+            assertThat(json.writeValueAsString(failure)).doesNotContain("private-payload");
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"middle", "final", "empty", "identity"})
     void incompleteCommittedReplyUsesStorageDiagnosticAcrossHistoryAndSnapshot(String damage) throws Exception {
         String id = scopedHistory();
@@ -776,6 +792,44 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
+    @Test void anAnsweredAmbiguityRetainsCompanionTablesOnPlainContinuation() throws Exception {
+        blankWizard("src", "alternate");
+        var tables = List.of("orders", "order_items").stream()
+                .map(table -> new SchemaReport.Table(table, List.of(new SchemaReport.Field("id", "int")), List.of("id"), List.of())).toList();
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(new SchemaReport("src", "mysql", tables, 1)));
+        enableModel();
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            if (contexts.size() == 1) {
+                var combined = candidate();
+                combined.put("transforms", List.of(Map.of("id", "merge", "name", "union", "type", "union",
+                        "enabled", true, "config", Map.of("union", Map.of("from", List.of("src.order_items"))))));
+                return Optional.of(combined);
+            }
+            call.getArgument(4, AiProviderClient.Output.class).accept("I will retain both tables.");
+            return Optional.empty();
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        assertThat(send(first, path, submission(head, "ask"))).contains("ambiguous-table", "companionTables", "order_items");
+        var selection = submission(request(first, get(path), 200), "choose");
+        selection.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(first, path, selection)).contains("I will retain both ", "completed");
+        var reopened = client();
+        assertThat(send(reopened, path, submission(request(reopened, get(path), 200), "continue")))
+                .contains("I will retain both ", "completed").doesNotContain(ControlError.AI_CONVERSATION_CHANGED.code());
+        assertThat(contexts).hasSize(3);
+        assertThat(contexts.getLast().get("sources").toString()).contains("orders", "order_items").doesNotContain("alternate");
+        var authorized = request(reopened, get(path), 200);
+        restrictOrdersSource(List.of(io.tapstate.core.model.TableRef.literal("order_items")));
+        assertThat(request(reopened, get(path), 200)).doesNotContainKey("generation");
+        request(reopened, body(post(path + "/turns"), submission(authorized, "revoked")), 404);
+        assertThat(contexts).hasSize(3);
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void addingASecondOrdersSourceRetainsTheConfirmedRootThroughReview(boolean textOnly) throws Exception {
@@ -1118,6 +1172,48 @@ class PipelineConversationHttpTest {
         followup.put("text", "Use the current order id");
         followup.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
         assertThat(send(reopened, path, followup)).contains("completed");
+        assertThat(contexts.getLast().toString()).doesNotContain("Obsolete request for private totals");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"withdraw", "replace"})
+    void aCombinedRequirementChangeCannotReplyToTheObsoleteClarification(String action) throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            call.getArgument(4, AiProviderClient.Output.class).accept("I will use the current request.");
+            return Optional.empty();
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var obsolete = submission(head, "obsolete");
+        obsolete.put("text", "Obsolete request for private totals");
+        var original = request(first, body(post(path + "/turns"), obsolete), 202);
+        assertThat(stream(first, path + "/turns/" + original.get("turnId"), null)).contains("select-tables");
+        var confirm = submission(request(first, get(path), 200), "confirm-obsolete");
+        confirm.remove("text");
+        confirm.put("decision", Map.of("type", "confirm", "sourceTurnId", original.get("turnId"), "attemptId", "1"));
+        request(first, body(post(path + "/turns"), confirm), 200);
+        Object replacement = original.get("turnId");
+        if ("replace".equals(action)) {
+            var newer = submission(request(first, get(path), 200), "replacement");
+            newer.put("text", "Current request for order identifiers");
+            replacement = request(first, body(post(path + "/turns"), newer), 202).get("turnId");
+            assertThat(stream(first, path + "/turns/" + replacement, null)).contains("select-tables");
+        }
+        var change = submission(request(first, get(path), 200), "combined-change");
+        change.put("text", "Use only the current order identifiers");
+        change.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        change.put("decision", Map.of("type", action, "sourceTurnId", replacement, "attemptId", "1", "requirementId", original.get("turnId")));
+        assertThat(send(first, path, change)).contains("I will use the current ", "completed");
+        assertThat(contexts.getLast().toString()).doesNotContain("Obsolete request for private totals");
+        var reopened = client();
+        assertThat(send(reopened, path, submission(request(reopened, get(path), 200), "continue")))
+                .contains("I will use the current ", "completed");
         assertThat(contexts.getLast().toString()).doesNotContain("Obsolete request for private totals");
         verify(fixture.db, never()).replaceDraft(any());
     }

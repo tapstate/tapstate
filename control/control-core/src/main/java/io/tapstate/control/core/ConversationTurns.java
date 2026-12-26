@@ -124,6 +124,9 @@ public final class ConversationTurns {
 
     private String checkReply(Read db, String id, Submit input, Path parent, String message,
                               Predicate<Set<String>> visible) {
+        // The same submission may change a requirement and ask a fresh question.
+        // Its text cannot answer a prompt based on the superseded requirement.
+        if (input.decision() != null && !"confirm".equals(input.decision().type())) return null;
         String replyTo = input.replyToTurnId() == null && !message.isEmpty()
                 ? parent.pendingClarification() : input.replyToTurnId();
         if (replyTo == null) return null;

@@ -127,7 +127,8 @@ public final class ConversationWorker {
         Map<String,Object> clarification = Map.of();
         var scope = question.references();
         String request = question.replyToTurnId();
-        if (scope.isEmpty() && !head.path().answer().isEmpty()) {
+        boolean answered = scope.isEmpty() && !head.path().answer().isEmpty();
+        if (answered) {
             request = head.path().clarification();
             scope = head.path().answer();
         }
@@ -141,7 +142,9 @@ public final class ConversationWorker {
         if (request != null) {
             var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
             clarification = prior.context();
-            scope = prior.scope(scope);
+            // A completed answer already includes the chosen table and its companions.
+            // Reauthorize its prompt, but do not treat the expanded scope as a new choice.
+            if (!answered) scope = prior.scope(scope);
         }
         // A new table after a text reply extends the branch. It does not answer the old prompt again.
         if (request == null) scope = head.path().withSelections(scope);

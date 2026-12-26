@@ -595,6 +595,9 @@ final class MongoAiConversationStore implements AiConversationStore {
             if (!next.header().id().equals(h.id()) || next.header().version() != h.version() + 1
                     || !next.attempt().turn().equals(attempt.turn()) || !next.attempt().id().equals(attempt.id())
                     || next.attempt().leaseUntil() != 0 || next.releaseBytes() < 0) throw invalid();
+            // The authenticated live row must cover settlement before any terminal writes.
+            if (activeCount(row) < 1) throw unreadable(row, ACTIVE);
+            if (number(row, BYTES) < next.releaseBytes()) throw unreadable(row, BYTES);
             try { append(h.id(), next.terminal()); }
             catch (MongoWriteException error) {
                 if (error.getError().getCategory() != ErrorCategory.DUPLICATE_KEY) throw error;

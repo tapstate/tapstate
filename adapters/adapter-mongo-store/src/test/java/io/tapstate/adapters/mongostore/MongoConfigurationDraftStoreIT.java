@@ -1839,6 +1839,55 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
+    @ParameterizedTest
+    @CsvSource({"active,missing", "active,nonnumeric", "active,underflow",
+            "bytes,missing", "bytes,nonnumeric", "bytes,underflow"})
+    void damagedLiveCountersCannotStarveHealthyExpiryOrDeletion(String field, String damage) {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var scope = new AiConversationStore.Scope("space", "account", "orders");
+            store.create(scope, () -> {}, tx -> {
+                for (var name : List.of("damaged", "healthy", "pending")) {
+                    tx.create(new AiConversationStore.Header(name, name, 1, 1, "title"));
+                    tx.reserve(name, 1, 8192);
+                    tx.save(name, new AiConversationStore.Attempt("turn", "1",
+                            name.equals("damaged") ? 10 : 20, "running"));
+                    if (name.equals("pending")) tx.delete(tx.header(name).orElseThrow());
+                }
+                return null;
+            });
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var selected = new Document("_id", "damaged");
+            var original = heads.find(selected).first();
+            Object invalid = field.equals("active") ? (Object) Integer.valueOf(0) : Long.valueOf(0);
+            heads.updateOne(selected, damage.equals("missing")
+                    ? new Document("$unset", new Document(field, ""))
+                    : new Document("$set", new Document(field, damage.equals("nonnumeric") ? "private-counter" : invalid)));
+            var damaged = heads.find(selected).first();
+            var failures = new java.util.ArrayList<TapstateException>();
+            for (int i = 0; i < 12; i++) {
+                try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) { failures.add(failure); }
+            }
+            assertThat(failures).isNotEmpty().allSatisfy(failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(failure.args()).containsEntry("id", "damaged").containsEntry("field", field);
+                assertThat(failure.args().toString()).doesNotContain("private-counter");
+            });
+            var attempts = SystemCollections.AI_ATTEMPTS.on(database);
+            assertThat(attempts.find(new Document("conversation", "healthy")).first()).containsEntry("leaseUntil", 0L);
+            assertThat(heads.find(new Document("_id", "pending")).first()).containsEntry("cleaned", true);
+            assertThat(heads.find(selected).first()).isEqualTo(damaged);
+            assertThat(attempts.find(new Document("conversation", "damaged")).first()).containsEntry("leaseUntil", 10L);
+            assertThat(SystemCollections.AI_PARTS.on(database).countDocuments(new Document("conversation", "damaged"))).isZero();
+            heads.replaceOne(selected, original);
+            for (int i = 0; i < 4; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(attempts.find(new Document("conversation", "damaged")).first()).containsEntry("leaseUntil", 0L);
+            assertThat(heads.find(selected).first()).containsEntry("active", 0).containsEntry("bytes", 8192L);
+        });
+    }
+
     @Test
     void prematureCleanedFlagCannotDiscardPendingDeletionOrStarveMaintenance() {
         withConfiguration((domain, database) -> {

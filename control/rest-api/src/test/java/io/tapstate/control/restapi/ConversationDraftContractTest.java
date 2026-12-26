@@ -139,6 +139,14 @@ class ConversationDraftContractTest {
                 table("customers", List.of("id"), "int", "name")))));
         assertThat(AssistantModelEvidence.supports(mapped, inputs)).isTrue();
         assertThat(AssistantModelEvidence.supports(candidate, inputs)).isFalse();
+        for (var steps : List.of(
+                List.of(new PipelineDraft.Transform("guarded", "map",
+                        Map.of("items", "=has(after.items) ? " + objectProjection + " : dyn(null)"))),
+                List.of(new PipelineDraft.Transform("paid", "filter", Map.of("expr", "after.id > 0")),
+                        candidate.transforms().getFirst()))) {
+            var unsafe = new PipelineDraft.Wizard(wizard.root(), wizard.related(), steps, wizard.output());
+            assertThat(AssistantModelEvidence.supports(unsafe, inputs)).as(steps.toString()).isFalse();
+        }
         // Array mapping remains valid, but its element projection is outside this evidence recognizer.
         assertThat(AssistantModelEvidence.outputFields(wizard, mapped, context)).isEmpty();
         assertThat(AssistantModelEvidence.outputFields(wizard, wizard, context))
