@@ -56,6 +56,7 @@ class BuilderConversationIT {
             assertThat(get(device, path)).containsEntry("version", first.get("version"));
             assertThat(fixture.provider().calls()).isEqualTo(beforeInvalid);
             assertThat(fixture.provider().requests()).noneMatch(r -> r.contains("private-sample"));
+            verifyConversationLimits(fixture, device, first, path);
             var input = submit(first, "Build an order document with customer and line items.");
             fixture.provider().reset();
             fixture.provider().holdNext();
@@ -230,6 +231,13 @@ class BuilderConversationIT {
         var stored = get(device, deniedJoin);
         assertThat(stored.get("parts").toString()).contains("needs-input",
                 io.tapstate.control.core.ControlError.AI_INVALID_PROPOSAL.code()).doesNotContain("data-proposal");
+        assertThat(author.pipelineDraft(pipeline)).hasValue(original);
+        var deletion = post(author, collection, Map.of("createKey", System.currentTimeMillis() + ":" + key()), 201);
+        String removal = collection + "/" + deletion.get("id");
+        provider.deleteFieldNext();
+        var drop = post(author, removal + "/turns", submit(deletion, "Remove the refresh_token field."), 202);
+        assertThat(reader.read(device, attempt(removal, drop)))
+                .contains("data-proposal", "refresh_token", "completed").doesNotContain("failed");
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
         fixture.addSecondCustomerSource();
         var additional = submit(get(device, path), "Check the other customer source before applying.");
@@ -411,7 +419,34 @@ class BuilderConversationIT {
                 .contains("completed").doesNotContain("failed");
         assertThat(provider.requests().getLast()).contains("One shipment per customer.", "Which table should I select?",
                 "Use this customer table.", "originalRequest");
+        assertThat(get(author, many)).containsEntry("nextAction", "none").doesNotContainKey("clarificationTurnId");
+        provider.answerNext("Each shipment belongs to the selected customer.");
+        var continuation = post(author, many + "/turns", submit(get(device, many), "Explain the output grain."), 202);
+        assertThat(reader.read(device, attempt(many, continuation))).contains("completed").doesNotContain("select-tables");
+        assertThat(provider.requests().getLast()).contains("Explain the output grain.", "orders_src", "customers")
+                .doesNotContain("alternate");
+        assertThat(provider.calls()).isEqualTo(prior + 2);
         assertThat(author.pipelineDraft(pipeline)).hasValue(original);
+    }
+
+    private static void verifyConversationLimits(BuilderIntegrationFixture fixture, ControlPlane device,
+                                                 Map<String,Object> first, String path) {
+        var before = get(device, path);
+        var provider = fixture.provider();
+        int calls = provider.calls();
+        String id = (String) first.get("id");
+        var input = submit(first, "Describe the order model.");
+        fixture.withUsage(id, "active", 4, () -> {
+            var refusal = device.sourceRequest("POST", path + "/turns", input, null, 429);
+            assertThat(refusal.body()).contains("TS0480074", "reply").doesNotContain("TS0210031");
+            assertThat(get(device, path)).isEqualTo(before);
+        });
+        fixture.withUsage(id, "bytes", 256L << 20, () -> {
+            var refusal = device.sourceRequest("POST", path + "/turns", input, null, 409);
+            assertThat(refusal.body()).contains("TS0480075", "history").doesNotContain("TS0210031");
+            assertThat(get(device, path)).isEqualTo(before);
+        });
+        assertThat(provider.calls()).isEqualTo(calls);
     }
 
     private static void verifyContestedDeletionAndPageBudget(BuilderIntegrationFixture fixture, ControlPlane device)

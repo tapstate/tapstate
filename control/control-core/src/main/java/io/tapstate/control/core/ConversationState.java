@@ -2,8 +2,8 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
 import java.util.List;
-import java.util.Map;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -14,9 +14,10 @@ public final class ConversationState {
     private static final Set<String> SECRET_NAMES = Set.of("password", "passwd", "secret", "token",
             "apikey", "authorization", "cookie", "privatekey", "credential", "credentials");
     private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
-            "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\\s*(?:[\"']\\s*)?[:=]");
+            "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++)\\s*+(?:[\"']\\s*+)?[:=]");
+    private static final Pattern URI_AUTHORITY = Pattern.compile("://([^/\\s]++)");
     private static final Pattern CREDENTIAL = Pattern.compile(
-            "(?i)(?:\\bbearer\\s+\\S+|://[^/\\s]+:[^/\\s]+@|-----BEGIN [A-Z ]*PRIVATE KEY|\\bsk-[\\w-]{16,})");
+            "(?i)(?:\\bbearer\\s+\\S+|-----BEGIN [A-Z ]*PRIVATE KEY|\\bsk-[\\w-]{16,})");
 
     public record Basis(String tag, String requirements) {}
     public record Generation(String turnId, String attemptId, String state) {
@@ -31,18 +32,31 @@ public final class ConversationState {
     }
     public record Requirement(String id, String sourceTurnId, String attemptId) {}
     public record Path(String branch, String tip, long depth, List<Requirement> requirements,
-                       Proposal proposal, String clarification, long historyFloor) {
-        public static Path empty() { return new Path("main", null, 0, List.of(), null, null, 0); }
+                       Proposal proposal, String clarification, long historyFloor, List<Reference> answer) {
+        public Path {
+            answer = answer == null ? List.of() : List.copyOf(answer);
+        }
+        public static Path empty() { return new Path("main", null, 0, List.of(), null, null, 0, List.of()); }
+
+        // A text reply can acknowledge a selection without yet producing a proposal.
+        // Keep its source question for authorization and the remaining unselected alternatives.
+        public String pendingClarification() { return answer.isEmpty() ? clarification : null; }
+
+        Path answered(List<Reference> selected) {
+            if (clarification == null || selected.isEmpty()) throw changed();
+            return new Path(branch, tip, depth, requirements, proposal, clarification, historyFloor, selected);
+        }
         public Path advance(String id, String branchId, String replyTo) {
-            if (replyTo != null && !replyTo.equals(clarification)) throw changed();
+            if (replyTo != null && !replyTo.equals(pendingClarification())) throw changed();
             // Admission alone cannot satisfy a clarification. Cancellation and retry keep its source turn.
-            return new Path(branchId, id, depth + 1, requirements, proposal, clarification, historyFloor);
+            return new Path(branchId, id, depth + 1, requirements, proposal, clarification, historyFloor, answer);
         }
         public Path result(Proposal candidate, boolean needsInput) {
             boolean resolved = candidate != null && candidate.turn().equals(tip);
-            String outstanding = needsInput ? tip : resolved ? null : clarification;
+            String outstanding = resolved ? null : clarification;
+            if (needsInput) outstanding = tip;
             return new Path(branch, tip, depth, requirements, candidate == null ? proposal : candidate,
-                    outstanding, historyFloor);
+                    outstanding, historyFloor, needsInput || resolved ? List.of() : answer);
         }
         public Path decide(String action, Requirement updated, long seq) {
             var remaining = new java.util.ArrayList<>(requirements);
@@ -58,7 +72,7 @@ public final class ConversationState {
                 }
                 default -> throw invalid();
             }
-            return new Path(branch, tip, depth, List.copyOf(remaining), proposal, clarification, seq);
+            return new Path(branch, tip, depth, List.copyOf(remaining), proposal, clarification, seq, answer);
         }
     }
     public record Head(String title, String titleSource, Set<String> titleDependencies, String creationDigest,
@@ -104,7 +118,8 @@ public final class ConversationState {
 
     public static String nextAction(Head head, String status) {
         if (head.generation().active()) return "none";
-        if (head.path().clarification() != null) return "provide_input";
+        if (head.path().pendingClarification() != null) return "provide_input";
+        if (!head.path().answer().isEmpty() && "pending".equals(status)) return "regenerate";
         if ("stale".equals(status)) return "regenerate";
         return "pending".equals(status) ? "review" : "none";
     }
@@ -116,7 +131,7 @@ public final class ConversationState {
         return title;
     }
 
-    static boolean credentialName(String value) {
+    public static boolean credentialName(String value) {
         String normalized = value.toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
         return SECRET_NAMES.contains(normalized) || normalized.endsWith("password")
                 || normalized.endsWith("secret") || normalized.endsWith("token")
@@ -125,6 +140,13 @@ public final class ConversationState {
 
     public static boolean sensitive(String value) {
         if (CREDENTIAL.matcher(value).find()) return true;
+        var authorities = URI_AUTHORITY.matcher(value);
+        while (authorities.find()) {
+            // Scan each authority once, even when the password contains additional colons.
+            String authority = authorities.group(1);
+            int separator = authority.indexOf(':', 1);
+            if (separator > 0 && authority.lastIndexOf('@') > separator + 1) return true;
+        }
         var labels = CREDENTIAL_LABEL.matcher(value);
         while (labels.find()) if (credentialName(labels.group(1))) return true;
         return false;

@@ -83,6 +83,39 @@ class PipelineAssistantControllerTest {
                 Map.of("revision", 1L, "nodeIds", List.of("dst_orders"))).doesNotContainKeys("outputShape", "modelShape");
     }
 
+    @Test void durableMapDeletionDoesNotAuthorizeCredentialsInOtherRulesOrNestedValues() {
+        var base = draft();
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiler.compile(base));
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class)))
+                .thenAnswer(call -> compiler.compile(call.getArgument(1, PipelineDraft.class)));
+        var mapper = JsonMapper.builder().build();
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
+        Map<String,Object> context = Map.of("proposalEnabled", true, "sources", List.of(Map.of("sourceId", "src",
+                "tables", List.of(Map.of("name", "orders", "primaryKey", List.of("id"), "fields", List.of(
+                        Map.of("name", "id", "type", "int"), Map.of("name", "refresh_token", "type", "string")))))));
+        var assistant = controller(service);
+        var drop = Map.of("outputField", "refresh_token", "ruleType", "delete");
+        var rules = new java.util.ArrayList<Map<String,String>>();
+        rules.add(drop);
+        candidate.put("transforms", List.of(Map.of("id", "redact", "type", "map", "enabled", true,
+                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", rules)))));
+        assertThat(assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH)).containsEntry("valid", true);
+        for (var unsafe : List.of(
+                Map.of("outputField", "client_secret", "ruleType", "literal", "value", "\"example\""),
+                Map.of("outputField", "info", "ruleType", "literal", "value", "{\"client_secret\":\"example\"}"),
+                Map.of("outputField", "description", "ruleType", "literal", "value", "\"client_secret=example\""))) {
+            rules.add(unsafe);
+            var rejected = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+            assertThat(rejected).containsEntry("valid", false).doesNotContainKey("candidateWizard");
+            assertThat(rejected.toString()).doesNotContain("example");
+            rules.removeLast();
+        }
+    }
+
     @Test void durableDestinationEditPreservesAnAuthoredFallbackWithoutAuthorizingNewOnes() throws Exception {
         var mapper = JsonMapper.builder().build();
         var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")

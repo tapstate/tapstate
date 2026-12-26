@@ -52,9 +52,11 @@ class PipelineDraftController {
     private final ObjectMapper json;
     private final ObjectProvider<DraftNodeModels> models;
     private final MessageCatalog catalog;
+    private final ConversationRequests conversations;
 
     PipelineDraftController(ObjectProvider<PipelineDraftService> service, ObjectMapper json,
-            ObjectProvider<DraftNodeModels> models, MessageCatalog catalog) {
+            ObjectProvider<DraftNodeModels> models, MessageCatalog catalog, ConversationRequests conversations) {
+        this.conversations = Objects.requireNonNull(conversations, "conversations");
         this.models = models;
         this.service = Objects.requireNonNull(service, "service");
         this.json = Objects.requireNonNull(json, "json");
@@ -114,9 +116,6 @@ class PipelineDraftController {
                 PipelineDraftJson.write(json, created));
     }
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    private PipelineConversationController conversations;
-
     @Verb("pipeline-draft.replace")
     @PutMapping("/pipelines/{id}/draft")
     ResponseEntity<Map<String, Object>> replace(@PathVariable("id") String id,
@@ -125,7 +124,7 @@ class PipelineDraftController {
             @RequestHeader(name = "X-AI-Action-Key", required = false) String action,
             @RequestBody Map<String, Object> body, HttpServletRequest request) {
         if (review == null && action == null) return replace(id, ifMatch, body);
-        if (review == null || action == null || conversations == null)
+        if (review == null || action == null)
             throw io.tapstate.control.core.ConversationState.invalid();
         var a = conversations.retainedAccess(id, request);
         long revision = DraftEntityTag.parsePrecondition(id, ifMatch).revision();

@@ -152,10 +152,10 @@ public final class CloudSessionService {
     public void requireActiveSession(String cookie) {
         var now = clock.instant();
         boolean active = parse(cookie).flatMap(parts -> sessions.find(identity, parts.jwtId())
-                .filter(record -> identity.equals(record.identity()) && !record.revoked()
-                        && record.idleExpiresAt().isAfter(now)
-                        && record.createdAt().isAfter(now.minus(absoluteTtl))
-                        && secrets.matches(parts.secret(), record.secretHash())))
+                .filter(session -> identity.equals(session.identity()) && !session.revoked()
+                        && session.idleExpiresAt().isAfter(now)
+                        && session.createdAt().isAfter(now.minus(absoluteTtl))
+                        && secrets.matches(parts.secret(), session.secretHash())))
                 .isPresent();
         if (!active) throw new TapstateException(ControlError.UNAUTHENTICATED, Map.of(), null);
     }

@@ -192,6 +192,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     @Override public Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs) {
+        if (AssistantWizardSafety.sensitive(wizard(base))) throw ConversationState.invalid();
         var inventory = new LinkedHashSet<>(io.tapstate.control.core.ConversationClarification.inventory(necessaryClarification, refs));
         // Only the authorized server-side proposal may extend discovery. Its tables are
         // evidence for validation, not new user selections resolving ambiguous names.
@@ -249,17 +250,16 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         return ids.isEmpty() || dependencyVisibility().test(ids);
     }
 
-    @Override public Set<String> visibleSources() {
-        SourceProjectionService projection = sources.getIfAvailable();
-        if (projection == null) return Set.of();
-        return projection.list().stream().map(source -> source.id()).collect(java.util.stream.Collectors.toUnmodifiableSet());
-    }
-
     @Override public Map<String, Object> validateAuthorized(PipelineDraft base, Map<String, Object> candidate,
             Map<String, Object> authorizedContext, Locale locale) {
         Map<String, Object> validated = validate(base, base.pipelineId(), base.revision(), candidate, authorizedContext, locale);
         if (!Boolean.TRUE.equals(validated.get(VALID))) return validated;
-        var wire = AssistantWizardJson.wire(AssistantWizardJson.object(validated.get("candidateWizard")), wizard(base));
+        var original = wizard(base);
+        var wire = AssistantWizardJson.wire(AssistantWizardJson.object(validated.get("candidateWizard")), original);
+        if (AssistantWizardSafety.sensitive(original) || AssistantWizardSafety.sensitive(wire)) {
+            return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,
+                    base.pipelineId(), locale)));
+        }
         var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
         input.put(WIZARD, wire);
         var normalized = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());

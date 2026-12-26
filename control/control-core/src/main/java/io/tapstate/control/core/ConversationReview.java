@@ -1,7 +1,6 @@
 package io.tapstate.control.core;
 
 import io.tapstate.spi.store.PipelineDraft;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -91,7 +90,7 @@ public final class ConversationReview {
             }
             Head head = pending(db, h, input.expectedVersion(), proposal, false, visible);
             dispose(db, h, head, "rejected");
-            db.record(id, action, a.encode(new Receipt(digest, "rejected", db.draft().revision(),
+            db.recordReceipt(id, action, a.encode(new Receipt(digest, "rejected", db.draft().revision(),
                     DraftVersionTag.format(db.draft()))));
             return null;
         });
@@ -162,7 +161,7 @@ public final class ConversationReview {
                     || !proof.basis().equals(a.basis(db, head.path()))) throw changed();
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);
             dispose(db, h, head, "applied");
-            db.record(id, action, a.encode(new Receipt(digest, "applied", saved.revision(), DraftVersionTag.format(saved))));
+            db.recordReceipt(id, action, a.encode(new Receipt(digest, "applied", saved.revision(), DraftVersionTag.format(saved))));
             return new ApplyResult(saved, null);
         });
     }

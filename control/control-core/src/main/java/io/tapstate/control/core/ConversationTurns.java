@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static io.tapstate.control.core.ConversationState.*;
 import static io.tapstate.control.core.ConversationAccess.*;
@@ -14,7 +15,7 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 /** Admission and explicit user actions. Dispatch is separate and only follows a committed admission. */
 public final class ConversationTurns {
     static final long LEASE_MS = 90_000;
-    static final long ALLOWANCE = 1024 * 1024;
+    static final long ALLOWANCE = 1024L * 1024;
     private final ConversationAccess access;
 
     public ConversationTurns(ConversationAccess access) { this.access = access; }
@@ -88,46 +89,58 @@ public final class ConversationTurns {
             String turn = uuid();
             var parent = parent(db, id, input, head);
             var path = parent.advance(turn, input.editedTurnId() == null ? parent.branch() : uuid(), input.replyToTurnId());
-            String replyTo = input.replyToTurnId() == null && !message.isEmpty()
-                    ? parent.clarification() : input.replyToTurnId();
-            if (replyTo != null) {
-                var prior = ConversationClarification.read(access, db, id, replyTo, visible,
-                        new java.util.HashSet<>());
-                if (!prior.choices().isEmpty()) {
-                    prior.scope(input.references());
-                    if (input.decision() != null) throw invalid();
-                }
-            }
+            String replyTo = checkReply(db, id, input, parent, message, visible);
             long seq = head.lastSeq() + 1;
             var decision = input.decision();
             if (decision != null) path = apply(db, id, path, parent, decision, seq, visible);
             var q = new Question(message, digest, parent.tip(), "1", path, h.version() + 1,
                     decision == null ? null : decision.type(), input.references(),
                     input.editedTurnId() == null ? null : "previous." + head.path().tip(), replyTo);
-            boolean local = message.isEmpty();
-            String state = local ? "completed" : "accepted";
-            long size = bytes(access.encode(q));
-            var combined = new java.util.LinkedHashSet<>(head.dependencies());
-            combined.addAll(referenced);
-            Set<String> dependencies = Set.copyOf(combined);
-            var run = new Run(access.basis(db, path), state, local ? 2 : 0, dependencies,
-                    local ? "answer" : null, null, 0);
-            String decisionPart = local ? access.encode(Map.of("type", "data-decision",
-                    "data", Map.of("action", decision.type(), "sourceTurnId", decision.sourceTurnId()))) : null;
-            String finishPart = local ? access.encode(Map.of("type", "finish", "state", state)) : null;
-            if (local) size += bytes(access.encode(run)) + bytes(decisionPart) + bytes(finishPart);
-            else checkBudget(access, id, turn, "1", run);
-            db.reserve(id, local ? 0 : 1, size + (local ? 0 : ALLOWANCE));
-            db.append(id, new Turn(turn, seq, clientKey, access.encode(q)));
-            db.save(id, new Attempt(turn, "1", local ? 0 : deadline(), access.encode(run)));
-            if (local) {
-                db.append(id, new Part(turn, "1", 1, decisionPart));
-                db.append(id, new Part(turn, "1", 2, finishPart));
-            }
-            Head updated = head.progress(seq, path, new Generation(turn, "1", state), dependencies, head.bytes() + size);
-            Header next = access.update(db, h, updated, true);
-            return new Admission(new Accepted(id, turn, "1", state, next.version()), !local);
+            return storeQuestion(db, h, head, turn, input, q, referenced);
         });
+    }
+
+    private String checkReply(Read db, String id, Submit input, Path parent, String message,
+                              Predicate<Set<String>> visible) {
+        String replyTo = input.replyToTurnId() == null && !message.isEmpty()
+                ? parent.pendingClarification() : input.replyToTurnId();
+        if (replyTo == null) return null;
+        var prior = ConversationClarification.read(access, db, id, replyTo, visible, new java.util.HashSet<>());
+        if (!prior.choices().isEmpty()) {
+            prior.scope(input.references());
+            if (input.decision() != null) throw invalid();
+        }
+        return replyTo;
+    }
+
+    private Admission storeQuestion(Write db, Header h, Head head, String turn, Submit input,
+                                    Question q, Set<String> referenced) {
+        String id = h.id();
+        long seq = head.lastSeq() + 1;
+        var path = q.path();
+        boolean local = q.text().isEmpty();
+        String state = local ? "completed" : "accepted";
+        String question = access.encode(q);
+        long size = bytes(question);
+        var combined = new java.util.LinkedHashSet<>(head.dependencies());
+        combined.addAll(referenced);
+        Set<String> dependencies = Set.copyOf(combined);
+        var run = new Run(access.basis(db, path), state, local ? 2 : 0, dependencies,
+                local ? "answer" : null, null, 0);
+        String attempt = access.encode(run);
+        List<String> parts = local ? List.of(
+                access.encode(Map.of("type", "data-decision", "data",
+                        Map.of("action", q.decision(), "sourceTurnId", input.decision().sourceTurnId()))),
+                access.encode(Map.of("type", "finish", "state", state))) : List.of();
+        if (local) size += bytes(attempt) + parts.stream().mapToLong(ConversationTurns::bytes).sum();
+        else checkBudget(access, id, turn, "1", run);
+        db.reserve(id, local ? 0 : 1, size + (local ? 0 : ALLOWANCE));
+        db.append(id, new Turn(turn, seq, input.clientTurnId(), question));
+        db.save(id, new Attempt(turn, "1", local ? 0 : deadline(), attempt));
+        for (int i = 0; i < parts.size(); i++) db.append(id, new Part(turn, "1", i + 1L, parts.get(i)));
+        Head updated = head.progress(seq, path, new Generation(turn, "1", state), dependencies, head.bytes() + size);
+        Header next = access.update(db, h, updated, true);
+        return new Admission(new Accepted(id, turn, "1", state, next.version()), !local);
     }
 
     private Admission replay(Read db, String id, String clientKey, String digest, boolean local) {
@@ -228,7 +241,7 @@ public final class ConversationTurns {
             // manufacture unbounded action records for a transition that never happened.
             if (retry || gen.active()) {
                 String receipt = access.encode(new Receipt(digest, result));
-                db.record(id, key, receipt);
+                db.recordReceipt(id, key, receipt);
                 var recorded = access.head(h);
                 db.update(new Header(h.id(), h.createKey(), h.version(), h.activity(), access.encode(
                         recorded.progress(recorded.lastSeq(), recorded.path(), recorded.generation(),
@@ -268,7 +281,7 @@ public final class ConversationTurns {
         if ("completed".equals(state)) {
             var turn = db.turn(h.id(), gen.turnId()).orElseThrow(ConversationState::missing);
             var q = a.question(turn);
-            path = q.path().result(path.proposal(), "input_required".equals(run.outcome()));
+            path = path.result(path.proposal(), "input_required".equals(run.outcome()));
             String selected = a.encode(new Question(q.text(), q.digest(), q.parent(), q.selected(), path,
                     q.acceptedVersion(), q.decision(), q.references(), q.previousBranchId(), q.replyToTurnId()));
             replacement = new Turn(turn.id(), turn.seq(), turn.clientKey(), selected);

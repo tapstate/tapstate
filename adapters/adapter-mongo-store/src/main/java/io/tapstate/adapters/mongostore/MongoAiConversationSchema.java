@@ -25,7 +25,7 @@ final class MongoAiConversationSchema {
     private MongoAiConversationSchema() {}
 
     static Document begin(Document schema, String cluster, String key, String operation) {
-        int base = base(schema);
+        int base = installedBaseVersion(schema);
         if (schema.containsKey(FIELD)) throw refused();
         return new Document("installedVersion", VERSION).append(BASE, base)
                 .append(FIELD, new Document("formatVersion", 1).append("clusterId", cluster)
@@ -33,7 +33,7 @@ final class MongoAiConversationSchema {
                         .append("phase", PREPARING).append("cursor", 0));
     }
 
-    static int base(Document schema) {
+    static int installedBaseVersion(Document schema) {
         if (schema == null || !(schema.get("installedVersion") instanceof Integer version)) throw refused();
         if (version != VERSION) {
             if (schema.containsKey(BASE) || schema.containsKey(FIELD)) throw refused();
@@ -45,7 +45,7 @@ final class MongoAiConversationSchema {
     }
 
     static boolean ready(Document schema, String cluster, String key) {
-        base(schema);
+        installedBaseVersion(schema);
         if (!schema.containsKey(FIELD)) return false;
         var m = schema.get(FIELD, Document.class);
         if (!m.keySet().equals(Set.of("formatVersion","clusterId","keyId","operationId","phase","cursor"))

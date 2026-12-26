@@ -1,0 +1,355 @@
+package io.tapstate.control.restapi;
+
+import io.tapstate.control.core.*;
+import io.tapstate.spi.store.*;
+import io.tapstate.spi.store.AiConversationStore.*;
+import java.util.*;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import tools.jackson.databind.json.JsonMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+
+/** Exercises servlet bindings and durable conversation services with a deterministic storage boundary. */
+class PipelineConversationHttpTest {
+    private static final String ROOT = "/pipelines/orders/ai/conversations";
+    private final JsonMapper json = JsonMapper.builder().build();
+    private final ConversationStoreFixture fixture;
+    private final PipelineDraftStore drafts = mock(PipelineDraftStore.class);
+    private final SourceProjectionService sources = mock(SourceProjectionService.class);
+    private final PipelineDraft draft = PipelineAssistantControllerTest.draft();
+    private final AiProviderClient model = mock(AiProviderClient.class);
+    private final AiProviderController providers = mock(AiProviderController.class);
+    private final SourceSchemaQueryService schemas = mock(SourceSchemaQueryService.class);
+    private final PipelineConversationController controller;
+    private final PipelineDraftController draftController;
+
+    PipelineConversationHttpTest() {
+        fixture = new ConversationStoreFixture(new PipelineDraftSummary("orders", PipelineDraft.Mode.WIZARD,
+                "Orders", null, 1, null, null, null, draft.createdAt(), draft.updatedAt(), "author"));
+        when(fixture.store.localAccount("author")).thenReturn(Optional.of("immutable-account"));
+        when(drafts.conversations()).thenReturn(Optional.of(fixture.store));
+        when(drafts.get("orders")).thenReturn(Optional.of(draft));
+        var beans = new DefaultListableBeanFactory();
+        beans.registerSingleton("drafts", new PipelineDraftService(drafts));
+        when(sources.conversationVisibility()).thenReturn(ids -> true);
+        beans.registerSingleton("sources", sources);
+        beans.registerSingleton("schemas", schemas);
+        for (String source : List.of("src", "alternate")) {
+            when(schemas.find(source)).thenReturn(Optional.of(new SchemaReport(source, "mysql",
+                    List.of(new SchemaReport.Table("orders", List.of(new SchemaReport.Field("id", "int")),
+                            List.of("id"), List.of())), 1)));
+        }
+        when(providers.workspace(any())).thenReturn(new AiProviderController.Workspace("local", () -> {}));
+        when(providers.assistantRoute("local", model)).thenThrow(AiProviderService.error(ControlError.AI_NOT_CONFIGURED));
+        var service = beans.getBeanProvider(PipelineDraftService.class);
+        var assistant = new PipelineAssistantController(service, beans.getBeanProvider(SourceProjectionService.class),
+                beans.getBeanProvider(SourceSchemaQueryService.class), providers, model, json);
+        var requests = new ConversationRequests(service, providers, assistant, json);
+        controller = new PipelineConversationController(requests);
+        draftController = new PipelineDraftController(service, json, beans.getBeanProvider(DraftNodeModels.class),
+                io.tapstate.messages.MessageCatalog.bundled(), requests);
+        var token = new VerifiedToken("author", io.tapstate.control.core.Scope.WRITE);
+        var original = new CredentialAuthentication(token, Optional.empty(), Optional.empty(), () -> {});
+        SecurityContextHolder.getContext().setAuthentication(new TapstateAuthentication(TapstatePrincipal.humanJwt(token), original));
+    }
+
+    private void enableModel() {
+        var settings = new AiProviderSettings("openai-compatible", "https://api.example.test/v1", "test", "test");
+        doReturn(new AiProviderController.Route(settings, model)).when(providers).assistantRoute("local", model);
+    }
+
+    @AfterEach void clearAuthentication() { SecurityContextHolder.clearContext(); }
+
+    private MockMvc client() {
+        return MockMvcBuilders.standaloneSetup(controller, draftController)
+                .setControllerAdvice(new ApiExceptionHandler(io.tapstate.messages.MessageCatalog.bundled())).build();
+    }
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> request(MockMvc client, MockHttpServletRequestBuilder request, int status) throws Exception {
+        var response = client.perform(request).andReturn().getResponse();
+        assertThat(response.getStatus()).as(response.getContentAsString()).isEqualTo(status);
+        assertThat(response.getHeader("Cache-Control")).contains("no-store");
+        return response.getContentAsString().isEmpty() ? Map.of() : json.readValue(response.getContentAsString(), Map.class);
+    }
+    private MockHttpServletRequestBuilder body(MockHttpServletRequestBuilder request, Object body) {
+        return request.contentType("application/json").content(json.writeValueAsString(body));
+    }
+    private Map<String, Object> create(MockMvc client) throws Exception {
+        return request(client, body(post(ROOT), Map.of("createKey", System.currentTimeMillis() + ":" + UUID.randomUUID())), 201);
+    }
+    private Map<String, Object> submission(Map<String, Object> head, String key) {
+        var result = new LinkedHashMap<String, Object>();
+        result.put("clientTurnId", key); result.put("expectedVersion", head.get("version"));
+        result.put("branchId", head.get("branchId")); result.put("capability", "pipeline-assist");
+        result.put("revision", 1); result.put("draftETag", head.get("draftETag"));
+        result.put("text", "Design one record per order");
+        return result;
+    }
+
+    private Map<String, Object> candidate() {
+        var wizard = AssistantWizardJson.object(PipelineDraftJson.write(json, draft).get("wizard"));
+        var view = AssistantWizardJson.view(wizard);
+        view.put("destinationTable", "order_documents");
+        return view;
+    }
+
+    private String stream(MockMvc client, String turn, String after) throws Exception {
+        var builder = get(turn + "/attempts/1/events");
+        if (after != null) builder.header("Last-Event-ID", after);
+        var result = client.perform(builder).andReturn();
+        result.getAsyncResult(10_000);
+        var response = result.getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getHeader("Cache-Control")).contains("no-store");
+        return response.getContentAsString();
+    }
+
+    private String propose(MockMvc client, String path, Map<String, Object> head) throws Exception {
+        enableModel();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            call.getArgument(4, AiProviderClient.Output.class).accept("One document per order.");
+            return Optional.of(candidate());
+        });
+        var submitted = request(client, body(post(path + "/turns"), submission(head, "model")), 202);
+        String turn = path + "/turns/" + submitted.get("turnId");
+        assertThat(stream(client, turn, null)).contains("data-proposal", "order_documents", "completed");
+        assertThat(stream(client, turn, submitted.get("turnId") + ".1.1"))
+                .doesNotContain("id: " + submitted.get("turnId") + ".1.1\n").contains("data-proposal");
+        var fresh = request(client, get(path), 200);
+        assertThat(fresh).containsEntry("nextAction", "review").containsEntry("titleSource", "automatic");
+        var proposal = AssistantWizardJson.object(fresh.get("proposal"));
+        assertThat(proposal).containsEntry("status", "pending");
+        return path + "/proposals/" + proposal.get("id");
+    }
+
+    @Test void aReviewedModelBindsTheExactDraftAndRepeatingThePutOnlyReadsItsReceipt() throws Exception {
+        var first = client();
+        assertThat(request(first, get("/pipelines/orders/ai/capabilities"), 200))
+                .containsEntry("persistentConversations", true).containsEntry("protectedApply", true);
+        var initial = create(first);
+        String path = ROOT + "/" + initial.get("id");
+        String proposal = propose(first, path, initial);
+        var second = client();
+        var fresh = request(second, get(path), 200);
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
+        mutation.put("wizard", AssistantWizardJson.wire(candidate(), AssistantWizardJson.object(mutation.get("wizard"))));
+        var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
+        var proof = request(second, body(post(proposal + ":review"), review), 200);
+        String tag = (String) proof.get("draftETag");
+        String token = (String) proof.get("reviewToken");
+        assertThat(tag).isEqualTo(initial.get("draftETag"));
+        var changed = new LinkedHashMap<>(mutation);
+        changed.put("name", "Different model");
+        request(second, reviewedPut(tag, token, changed), 412);
+        verify(fixture.db, never()).replaceDraft(any());
+        when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
+        assertThat(request(second, reviewedPut(tag, token, mutation), 200)).containsEntry("revision", 2);
+        assertThat(request(first, reviewedPut(tag, token, mutation), 200)).containsEntry("status", "applied");
+        assertThat(request(first, get(path + "/actions/apply-model"), 200)).containsEntry("status", "applied")
+                .doesNotContainKey("digest");
+        verify(fixture.db).replaceDraft(argThat(saved -> saved.revision() == 2
+                && "order_documents".equals(saved.wizard().output().config().get("table"))));
+        verify(model).proposeBudgeted(any(), anyList(), anyString(), anyMap(), any());
+    }
+
+    private MockHttpServletRequestBuilder reviewedPut(String tag, String token, Map<String, Object> document) {
+        return body(put("/pipelines/orders/draft").header("If-Match", tag)
+                .header("X-AI-Review", token).header("X-AI-Action-Key", "apply-model"), document);
+    }
+
+    @Test void rejectionIsIdempotentAcrossClientsAndNeverMutatesTheDraft() throws Exception {
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        String proposal = propose(first, path, head);
+        var fresh = request(first, get(path), 200);
+        var rejection = Map.of("expectedVersion", fresh.get("version"), "actionKey", "dismiss");
+        request(first, body(post(proposal + ":reject"), rejection), 204);
+        request(client(), body(post(proposal + ":reject"), rejection), 204);
+        var receipt = request(first, get(path + "/actions/dismiss"), 200);
+        assertThat(receipt).containsEntry("status", "rejected").doesNotContainKey("digest");
+        assertThat(request(first, get(path), 200)).containsEntry("nextAction", "none");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    private void blankWizard(String... sourceIds) {
+        var wizard = new PipelineDraft.Wizard(null, List.of(), List.of(), draft.wizard().output());
+        var blank = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null, wizard,
+                null, null, null, draft.createdAt(), draft.updatedAt(), "author");
+        when(drafts.get("orders")).thenReturn(Optional.of(blank));
+        when(sources.list()).thenReturn(Arrays.stream(sourceIds).map(id ->
+                new SourceView(id, null, "mysql", Map.of(), List.of(), null, null, null, null, null, id)).toList());
+    }
+
+    private String send(MockMvc client, String path, Map<String, Object> input) throws Exception {
+        var submitted = request(client, body(post(path + "/turns"), input), 202);
+        return stream(client, path + "/turns/" + submitted.get("turnId"), null);
+    }
+
+    @Test void anExplicitSourceSurvivesAPlainAnswerButDoesNotCrossAnEarlierBranchPoint() throws Exception {
+        blankWizard("src", "alternate");
+        enableModel();
+        var inventories = new ArrayList<String>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            Map<String, Object> context = call.getArgument(3);
+            inventories.add(json.writeValueAsString(context.get("sources")));
+            String prompt = call.getArgument(2);
+            var output = call.getArgument(4, AiProviderClient.Output.class);
+            if (prompt.equals("Use these orders")) {
+                output.accept("I will use the selected source.");
+                return Optional.empty();
+            }
+            output.accept("One document per order.");
+            return Optional.of(candidate());
+        });
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        assertThat(send(client, path, submission(initial, "ask")))
+                .contains("ambiguous-table", "src", "alternate").doesNotContain("data-proposal");
+        var waiting = request(client, get(path), 200);
+        var choice = submission(waiting, "select");
+        choice.put("text", "Use these orders");
+        choice.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        var accepted = request(client, body(post(path + "/turns"), choice), 202);
+        assertThat(stream(client, path + "/turns/" + accepted.get("turnId"), null)).contains("completed");
+        var resumed = request(client(), get(path), 200);
+        assertThat(resumed).containsEntry("nextAction", "none").doesNotContainKey("clarificationTurnId");
+        assertThat(send(client, path, submission(resumed, "continue")))
+                .contains("data-proposal").doesNotContain("ambiguous-table");
+        assertThat(inventories.getLast()).contains("src", "orders").doesNotContain("alternate");
+        var edit = submission(request(client, get(path), 200), "edit");
+        edit.put("editedTurnId", accepted.get("turnId"));
+        edit.put("parentTurnId", waiting.get("clarificationTurnId"));
+        assertThat(send(client, path, edit)).contains("ambiguous-table").doesNotContain("data-proposal");
+        assertThat(inventories.getLast()).contains("alternate");
+        assertThat(request(client, get(path + "/messages"), 200).toString()).doesNotContain("I will use the selected source.");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void largeInventoryAsksBeforeDispatchAndInvalidCandidatesKeepTheOriginalGoal() throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        assertThat(send(first, path, submission(head, "ask"))).contains("select-tables");
+        verifyNoInteractions(model);
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            var view = candidate();
+            if (contexts.size() == 1) view.put("destinationSourceId", "unavailable");
+            return Optional.of(view);
+        });
+        var selection = submission(request(first, get(path), 200), "choose");
+        selection.put("text", "Use the selected order table");
+        selection.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(first, path, selection)).contains("needs-input", "diagnostics").doesNotContain("data-proposal");
+        var correction = submission(request(first, get(path), 200), "correction");
+        correction.put("text", "Keep the original destination");
+        assertThat(send(first, path, correction)).contains("data-proposal");
+        var clarification = AssistantWizardJson.object(contexts.getLast().get("necessaryClarification"));
+        assertThat(clarification).containsEntry("originalRequest", "Design one record per order")
+                .containsEntry("text", "Use the selected order table");
+        assertThat(contexts.getLast().get("sources").toString()).doesNotContain("alternate", "other");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void aNewClientRestoresManualTitlesAndStaleRenameCannotOverwriteThem() throws Exception {
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var renamed = request(first, body(patch(path).header("If-Match", "\"1\""), Map.of("title", "Order documents")), 200);
+        assertThat(renamed).containsEntry("titleSource", "manual");
+        var second = client();
+        assertThat(request(second, get(path), 200)).containsEntry("title", "Order documents");
+        assertThat(request(second, body(patch(path).header("If-Match", "\"1\""), Map.of("title", "Stale edit")), 412))
+                .containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+        assertThat(request(second, get(path), 200)).containsEntry("title", "Order documents");
+        request(second, delete(path).header("If-Match", "\"2\""), 204);
+        request(first, get(path), 404);
+    }
+
+    @Test void acceptedTurnSurvivesRouteRefusalAndReplayDoesNotDispatchAgain() throws Exception {
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var body = submission(head, "question-1");
+        var accepted = request(first, body(post(path + "/turns"), body), 202);
+        var replay = request(client(), body(post(path + "/turns"), body), 202);
+        assertThat(replay).isEqualTo(accepted);
+        verify(providers).assistantRoute("local", model);
+        String turn = path + "/turns/" + accepted.get("turnId");
+        var restored = request(client(), get(turn + "/attempts/1"), 200);
+        assertThat(restored).containsEntry("state", "failed");
+        assertThat(json.writeValueAsString(restored)).contains(ControlError.AI_NOT_CONFIGURED.code());
+        var fresh = request(first, get(path), 200);
+        assertThat(json.writeValueAsString(fresh.get("generation"))).contains("failed");
+        verify(fixture.db).append(anyString(), any(Turn.class));
+        verify(fixture.db).append(anyString(), any(Part.class));
+        request(first, body(post(path + "/turns"), submission(head, "question-2")), 412);
+        verify(fixture.db).append(anyString(), any(Turn.class));
+        var action = Map.of("actionKey", "retry-1", "expectedAttempt", "1", "expectedVersion", fresh.get("version"));
+        var retried = request(first, body(post(turn + ":retry"), action), 202);
+        assertThat(retried).containsEntry("attemptId", "2");
+        assertThat(request(client(), body(post(turn + ":retry"), action), 202)).isEqualTo(retried);
+        verify(providers, times(2)).assistantRoute("local", model);
+        var receipt = request(client(), get(path + "/actions/retry-1"), 200);
+        assertThat(receipt).doesNotContainKey("digest");
+        assertThat(json.writeValueAsString(receipt)).contains("attemptId", "2");
+        assertThat(request(first, get(turn + "/attempts/2"), 200)).containsEntry("state", "failed");
+        var terminal = request(first, get(path), 200);
+        request(first, body(post(turn + ":stop"), Map.of("actionKey", "stop-1", "expectedAttempt", "2", "expectedVersion", terminal.get("version"))), 200);
+        verify(fixture.db).recordReceipt(anyString(), eq("retry-1"), anyString());
+        verify(fixture.db).append(anyString(), any(Turn.class));
+    }
+
+    @Test void editingAnAcceptedQuestionCreatesABranchAndRejectsTheOldComposer() throws Exception {
+        var first = client();
+        var initial = create(first);
+        String path = ROOT + "/" + initial.get("id");
+        var original = submission(initial, "original");
+        original.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        var accepted = request(first, body(post(path + "/turns"), original), 202);
+        verify(schemas).find("src");
+        var head = request(first, get(path), 200);
+        var edit = submission(head, "edit");
+        edit.put("editedTurnId", accepted.get("turnId"));
+        edit.put("text", "One order with customer details");
+        request(first, body(post(path + "/turns"), edit), 202);
+        var edited = request(client(), get(path), 200);
+        assertThat(edited.get("branchId")).isNotEqualTo(initial.get("branchId"));
+        var stale = submission(edited, "stale-branch");
+        stale.put("branchId", initial.get("branchId"));
+        request(first, body(post(path + "/turns"), stale), 412);
+        verify(fixture.db, times(2)).append(anyString(), any(Turn.class));
+        verify(providers, times(2)).assistantRoute("local", model);
+        request(first, get(path + "/actions/unknown"), 404);
+    }
+
+    @Test void unsafeOrUnrecognizedSubmissionsLeaveTheConversationUntouched() throws Exception {
+        var first = client();
+        var initial = create(first);
+        String path = ROOT + "/" + initial.get("id");
+        for (var text : List.of("password=private-value", "Use {broken-json", "")) {
+            var input = submission(initial, "refused");
+            input.put("text", text);
+            assertThat(request(first, body(post(path + "/turns"), input), 400)).containsEntry("code", ControlError.MALFORMED_REQUEST.code());
+        }
+        assertThat(request(client(), get(path), 200)).containsEntry("version", initial.get("version"));
+        verify(fixture.db, never()).append(anyString(), any(Turn.class));
+        verify(providers, never()).assistantRoute("local", model);
+        request(first, body(patch(path).header("If-Match", "invalid"), Map.of("title", "Safe title")), 400);
+        assertThat(request(client(), get(path), 200)).containsEntry("version", initial.get("version"));
+    }
+
+}

@@ -55,7 +55,7 @@ public interface AiConversationStore {
         void save(String conversation, Attempt attempt);
         void append(String conversation, Part part);
         /** Persist and charge the receipt once; callers must not reserve its bytes separately. */
-        void record(String conversation, String key, String receipt);
+        void recordReceipt(String conversation, String key, String receipt);
         void reserve(String conversation, int attempts, long bytes);
         PipelineDraftMutation replaceDraft(PipelineDraft draft);
     }

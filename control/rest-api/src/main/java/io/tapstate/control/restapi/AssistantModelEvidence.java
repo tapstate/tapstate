@@ -79,7 +79,7 @@ final class AssistantModelEvidence {
     static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context, PipelineDraft.Wizard saved) {
         Set<String> ambiguous = new HashSet<>();
         var inventory = inventory(context, ambiguous);
-        return inventory != null && validJoins(wizard, context, inventory, ambiguous, saved);
+        return validJoins(wizard, context, inventory, ambiguous, saved);
     }
 
     private static Map<Name,Table> inventory(Map<String,Object> context, Set<String> ambiguous) {
@@ -95,7 +95,7 @@ final class AssistantModelEvidence {
                 for (var field : list(table.get("fields"))) {
                     var info = object(field);
                     String type = text(info.get("type")).strip().toLowerCase(java.util.Locale.ROOT);
-                    if (fields.put(text(info.get("name")), type) != null) return null;
+                    if (fields.put(text(info.get("name")), type) != null) return Map.of();
                 }
                 inventory.put(new Name(text(source.get("sourceId")), name), new Table(list(table.get("primaryKey")), fields));
             }
@@ -122,38 +122,39 @@ final class AssistantModelEvidence {
             if (child == null || nodes.putIfAbsent(input.id(),child.processed(input.preTransforms())) != null) return false;
             if (ambiguous.contains(input.table()) && !selected(context,input.sourceId(),input.table())) return false;
         }
-        for (var input : wizard.related()) {
-            var relation = input.relation();
-            var parent = nodes.get(input.parentId());
-            var child = nodes.get(input.id());
-            if (parent == null || relation.on().isEmpty()) return false;
-            if (relation.orOn() != null && !relation.orOn().isEmpty()
-                    && !authoredBinding(saved, wizard, input)) return false;
-            if (!relation.key().isEmpty() && !child.key(relation.key())) return false;
-            if (relation.arrayKey().stream().anyMatch(field -> !child.preserves(field))) return false;
-            if (relation.shape().holdsRows()) {
-                // An explicit array key overrides the primary key during assembly.
-                if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey())
-                        && !authoredBinding(saved, wizard, input)) return false;
-                // Older saved row collections can carry just the assembly key.
-                var key = relation.key().isEmpty() && authoredBinding(saved, wizard, input)
-                        ? relation.arrayKey() : relation.key();
-                if (!child.key(key) || !parent.coversKey(relation.on().stream()
-                        .map(PipelineDraft.FieldPair::parentField).toList())) return false;
-            } else if (!child.coversKey(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
-                return false;
-            }
-            var joinFields = new ArrayList<>(relation.on());
-            if (relation.orOn() != null) relation.orOn().forEach(alternative -> alternative.forEach(
-                    (childField, parentField) -> joinFields.add(new PipelineDraft.FieldPair(childField, parentField))));
-            for (var pair : joinFields) {
-                String type = parent.types().get(pair.parentField());
-                if (!parent.preserves(pair.parentField()) || !child.preserves(pair.childField())
-                        || type == null || type.isBlank() || "unknown".equals(type)
-                        || !type.equals(child.types().get(pair.childField()))) return false;
-            }
+        return wizard.related().stream().allMatch(input ->
+                validBinding(input, nodes.get(input.parentId()), nodes.get(input.id()), saved, wizard));
+    }
+
+    private static boolean validBinding(PipelineDraft.Related input, Table parent, Table child,
+                                         PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate) {
+        var relation = input.relation();
+        if (parent == null || relation.on().isEmpty()) return false;
+        boolean inherited = authoredBinding(saved, candidate, input);
+        if (relation.orOn() != null && !relation.orOn().isEmpty() && !inherited) return false;
+        if (!relation.key().isEmpty() && !child.key(relation.key())) return false;
+        if (relation.arrayKey().stream().anyMatch(field -> !child.preserves(field))) return false;
+        if (relation.shape().holdsRows()) {
+            // An explicit array key overrides the primary key during assembly.
+            if (!relation.arrayKey().isEmpty() && !child.key(relation.arrayKey()) && !inherited) return false;
+            // Older saved row collections can carry just the assembly key.
+            var key = relation.key().isEmpty() && inherited ? relation.arrayKey() : relation.key();
+            if (!child.key(key) || !parent.coversKey(relation.on().stream()
+                    .map(PipelineDraft.FieldPair::parentField).toList())) return false;
+        } else if (!child.coversKey(relation.on().stream().map(PipelineDraft.FieldPair::childField).toList())) {
+            return false;
         }
-        return true;
+        var joinFields = new ArrayList<>(relation.on());
+        if (relation.orOn() != null) relation.orOn().forEach(alternative -> alternative.forEach(
+                (childField, parentField) -> joinFields.add(new PipelineDraft.FieldPair(childField, parentField))));
+        return joinFields.stream().allMatch(pair -> compatible(parent, child, pair));
+    }
+
+    private static boolean compatible(Table parent, Table child, PipelineDraft.FieldPair pair) {
+        String type = parent.types().get(pair.parentField());
+        return parent.preserves(pair.parentField()) && child.preserves(pair.childField())
+                && type != null && !type.isBlank() && !"unknown".equals(type)
+                && type.equals(child.types().get(pair.childField()));
     }
 
     // The relation and both sides of its binding must already belong to the saved Wizard.
@@ -176,7 +177,7 @@ final class AssistantModelEvidence {
     static List<Map<String,Object>> outputFields(PipelineDraft.Wizard base, PipelineDraft.Wizard candidate,
                                                  Map<String,Object> context) {
         var catalog = inventory(context, new HashSet<>());
-        if (catalog == null) return List.of();
+        if (catalog.isEmpty()) return List.of();
         var before = directFields(base, catalog);
         var after = directFields(candidate, catalog);
         var rows = new ArrayList<Map<String,Object>>();

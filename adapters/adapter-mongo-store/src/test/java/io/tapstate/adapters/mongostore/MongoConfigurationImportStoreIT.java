@@ -140,7 +140,7 @@ class MongoConfigurationImportStoreIT {
                 } else {
                     history.write(actor, () -> {}, tx -> {
                         assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
-                        tx.record("live", "apply", "saved");
+                        tx.recordReceipt("live", "apply", "saved");
                         return true;
                     });
                 }

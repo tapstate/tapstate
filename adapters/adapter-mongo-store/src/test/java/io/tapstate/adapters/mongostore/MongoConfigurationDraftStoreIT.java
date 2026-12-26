@@ -945,7 +945,7 @@ class MongoConfigurationDraftStoreIT {
                         var next = draft("orders", 2, PipelineDraft.Mode.WIZARD, null, null, null);
                         assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
                     }
-                    tx.record("chat", "saved", "result");
+                    tx.recordReceipt("chat", "saved", "result");
                     return null;
                 });
             }
@@ -974,7 +974,7 @@ class MongoConfigurationDraftStoreIT {
             assertThatThrownBy(() -> store.write(a, () -> {
                 if (checks.incrementAndGet() == 2) throw new IllegalStateException("authority withdrawn before commit");
             }, tx -> {
-                tx.record("chat", "withdrawn", "must roll back");
+                tx.recordReceipt("chat", "withdrawn", "must roll back");
                 return null;
             })).hasMessageContaining("authority withdrawn");
             boolean absent = store.read(a, tx -> tx.receipt("chat", "withdrawn").isEmpty());
@@ -990,7 +990,7 @@ class MongoConfigurationDraftStoreIT {
             var next = draft("orders", 2, PipelineDraft.Mode.WIZARD, null, null, null);
             assertThatThrownBy(() -> store.write(a, () -> {}, tx -> {
                 assertThat(tx.replaceDraft(next)).isEqualTo(PipelineDraftMutation.REPLACED);
-                tx.record("chat", "apply", "saved");
+                tx.recordReceipt("chat", "apply", "saved");
                 throw new IllegalStateException("abort after both writes");
             })).isInstanceOf(IllegalStateException.class);
             assertThat(domain.drafts().get("orders").orElseThrow().revision()).isOne();
@@ -1009,6 +1009,34 @@ class MongoConfigurationDraftStoreIT {
             assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find().first().toJson())
                     .doesNotContain("private-title", "data").contains("cleaned");
             assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().first().getLong("bytes")).isZero();
+        });
+    }
+
+    @Test
+    void invalidConversationRecordsFailClosedWithoutChargingOrExposingContent() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("local", "owner", "orders");
+            store.create(actor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "title"));
+                return null;
+            });
+            var documents = SystemCollections.AI_CONVERSATIONS.on(database);
+            var id = new Document("_id", "chat");
+            var original = documents.find(id).first();
+            var oversized = new AiConversationStore.Header("chat", "key", 2, 2, "x".repeat((1 << 20) + 1));
+            assertThatThrownBy(() -> store.write(actor, () -> {}, tx -> {
+                tx.update(oversized, 1);
+                return null;
+            })).isInstanceOfSatisfying(TapstateException.class, error ->
+                    assertThat(error.code()).isEqualTo(IoError.DOCUMENT_TOO_LARGE));
+            assertThat(documents.find(id).first()).isEqualTo(original);
+
+            documents.updateOne(id, new Document("$unset", new Document("deleted", "")));
+            assertThatThrownBy(() -> store.read(actor, tx -> tx.created("key")))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
         });
     }
 
@@ -1047,7 +1075,7 @@ class MongoConfigurationDraftStoreIT {
                 tx.append("chat", new AiConversationStore.Part("turn", "1", 2, terminal));
                 tx.save("chat", new AiConversationStore.Attempt("turn", "1", 0, metadata));
                 tx.reserve("chat", -1, retained - allowance);
-                tx.record("chat", key, receipt);
+                tx.recordReceipt("chat", key, receipt);
                 return true;
             });
             long settled = accountLimit - allowance + retained + receiptCharge;
@@ -1066,10 +1094,10 @@ class MongoConfigurationDraftStoreIT {
                 return true;
             });
             assertThatThrownBy(() -> store.write(scope, () -> {}, tx -> {
-                tx.record("chat", "r".repeat(128), receipt);
+                tx.recordReceipt("chat", "r".repeat(128), receipt);
                 return true;
             })).isInstanceOfSatisfying(TapstateException.class,
-                    error -> assertThat(error.code()).isEqualTo(IoError.STORE_QUOTA_EXCEEDED));
+                    error -> assertThat(error.code()).isEqualTo(IoError.CONVERSATION_HISTORY_LIMIT));
             assertThat(SystemCollections.AI_ACTIONS.on(database).countDocuments()).isOne();
             assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().into(new java.util.ArrayList<>()))
                     .hasSize(2).allSatisfy(row -> assertThat(row.getLong("bytes")).isEqualTo(settled));

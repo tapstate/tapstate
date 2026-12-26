@@ -15,7 +15,7 @@ final class MongoStartAdmissionSchema {
         if (schema == null || !(schema.get("installedVersion") instanceof Integer)) {
             throw unreadable();
         }
-        int installed = MongoAiConversationSchema.base(schema);
+        int installed = MongoAiConversationSchema.installedBaseVersion(schema);
         if (installed != VERSION) {
             if (schema.containsKey(BASE)) throw unreadable();
             return installed;
@@ -46,7 +46,7 @@ final class MongoStartAdmissionSchema {
     }
 
     static boolean enabled(Document schema) {
-        return baseVersion(schema) != MongoAiConversationSchema.base(schema);
+        return baseVersion(schema) != MongoAiConversationSchema.installedBaseVersion(schema);
     }
 
     private static io.tapstate.core.common.TapstateException unreadable() {

@@ -432,7 +432,7 @@ class ConversationContractTest {
                 db.reserve("c", 0, AiConversationStore.receiptBytes(key, receipt));
                 receipts.put(key, receipt);
                 return null;
-            }).when(db).record(eq("c"), anyString(), anyString());
+            }).when(db).recordReceipt(eq("c"), anyString(), anyString());
             doAnswer(call -> {
                 long delta = call.getArgument(2);
                 if (used + delta > limit) throw AiProviderService.error(ControlError.STORAGE_QUOTA_EXCEEDED);
@@ -539,7 +539,7 @@ class ConversationContractTest {
                 .thenAnswer(call -> { staged[0] = replacement; return replacement; });
         doAnswer(call -> { staged[1] = call.getArgument(0); return null; }).when(db).update(any(), anyLong());
         doAnswer(call -> { staged[2] = call.getArgument(1); return null; }).when(db).save(eq("c"), any(Attempt.class));
-        doAnswer(call -> { staged[3] = call.getArgument(2); return null; }).when(db).record(eq("c"), eq("action"), anyString());
+        doAnswer(call -> { staged[3] = call.getArgument(2); return null; }).when(db).recordReceipt(eq("c"), eq("action"), anyString());
         when(store.write(eq(access.scope()), any(), any())).thenAnswer(call -> {
             Runnable guard = call.getArgument(1);
             java.util.function.Function<Write,?> write = call.getArgument(2);
@@ -670,8 +670,17 @@ class ConversationContractTest {
                 .isFalse();
     }
 
+    @Test void uriCredentialsAreConfinedToOneAuthority() {
+        String address = "https://host:" + ":".repeat(24_000);
+        assertThat(sensitive(address)).isFalse();
+        assertThat(sensitive(address + "@host")).isTrue();
+        assertThat(sensitive("See https://user@host:8080/path/@item or https://other")).isFalse();
+        assertThat(sensitive("https://host:8080 and https://name@host")).isFalse();
+    }
+
     @Test void credentialsSplitAtAnyFlushNeverCrossThePersistenceBoundary() {
         for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
+                "https://user:private:other@host",
                 "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
                 "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private")) {
             for (int i = 1; i < value.length(); i++) {
@@ -806,7 +815,6 @@ class ConversationContractTest {
         when(db.turn("c", "t")).thenReturn(Optional.of(turn));
         when(db.attempt("c", "t", "1")).thenReturn(Optional.of(attempt));
         when(db.attempts(anyList())).thenReturn(Map.of(new Ref("c", "t", "1"), attempt));
-        when(assistant.visibleSources()).thenReturn(Set.of("sales"));
         assertThat(ConversationWorker.eligible(run, question, dependencies,
                 ConversationDependencies.visibility(Map.of("sales", full)))).isTrue();
         assertThat(ConversationWorker.eligible(run, question, dependencies, assistant.dependencyVisibility())).isFalse();

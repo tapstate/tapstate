@@ -31,24 +31,21 @@ public final class ConversationDependencies {
     }
 
     static Predicate<Set<String>> visibility(Map<String, SourceResource> sources) {
-        return dependencies -> {
-            for (String value : dependencies) {
-                if (!value.startsWith(PREFIX)) {
-                    var source = sources.get(value);
-                    if (source == null) return false;
-                    // Old rows have no table evidence. A closed scope cannot safely disclose them.
-                    if (source.tables() != null && !dependencies.contains(binding(value, ""))) return false;
-                    continue;
-                }
-                int separator = value.indexOf('\u0000', PREFIX.length());
-                if (separator < 0 || value.indexOf('\u0000', separator + 1) >= 0) return false;
-                String id = value.substring(PREFIX.length(), separator);
-                var source = sources.get(id);
-                if (source == null || !dependencies.contains(id)) return false;
-                String table = value.substring(separator + 1);
-                if (!table.isEmpty() && !SourceTableScope.permits(source, table)) return false;
-            }
-            return true;
-        };
+        return dependencies -> dependencies.stream().allMatch(value -> visible(value, dependencies, sources));
+    }
+
+    private static boolean visible(String value, Set<String> dependencies, Map<String, SourceResource> sources) {
+        if (!value.startsWith(PREFIX)) {
+            var source = sources.get(value);
+            // Old rows have no table evidence. A closed scope cannot safely disclose them.
+            return source != null && (source.tables() == null || dependencies.contains(binding(value, "")));
+        }
+        int separator = value.indexOf('\u0000', PREFIX.length());
+        if (separator < 0 || value.indexOf('\u0000', separator + 1) >= 0) return false;
+        String id = value.substring(PREFIX.length(), separator);
+        var source = sources.get(id);
+        if (source == null || !dependencies.contains(id)) return false;
+        String table = value.substring(separator + 1);
+        return table.isEmpty() || SourceTableScope.permits(source, table);
     }
 }

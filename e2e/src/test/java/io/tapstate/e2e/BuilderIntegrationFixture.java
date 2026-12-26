@@ -105,6 +105,24 @@ final class BuilderIntegrationFixture implements AutoCloseable {
 
     Map<String, Object> installation() { return installation; }
 
+    /** Temporarily saturate only the test account. All other fixture traffic is idle here. */
+    void withUsage(String conversation, String counter, Number value, Runnable verify) {
+        try (var client = MongoClients.create(storage.configurationUri())) {
+            var config = client.getDatabase(storage.configurationDatabase());
+            var chat = io.tapstate.adapters.mongostore.SystemCollections.AI_CONVERSATIONS.on(config)
+                    .find(new org.bson.Document("_id", conversation)).first();
+            var key = new org.bson.Document("_id", chat.getString("account"));
+            var usage = io.tapstate.adapters.mongostore.SystemCollections.AI_USAGE_LIMITS.on(config);
+            var originalUsage = usage.find(key).first();
+            usage.updateOne(key, new org.bson.Document("$set", new org.bson.Document(counter, value)));
+            try {
+                verify.run();
+            } finally {
+                usage.replaceOne(key, originalUsage);
+            }
+        }
+    }
+
     void addSecondCustomerSource() throws Exception {
         try (var connection = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
              var sql = connection.createStatement()) {

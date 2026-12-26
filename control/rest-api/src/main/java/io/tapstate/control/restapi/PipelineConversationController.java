@@ -1,8 +1,6 @@
 package io.tapstate.control.restapi;
 
-import io.tapstate.control.core.AiProviderService;
 import io.tapstate.control.core.ControlError;
-import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.control.core.Scope;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.control.core.ConversationAccess;
@@ -10,19 +8,15 @@ import io.tapstate.control.core.ConversationHistory;
 import io.tapstate.control.core.ConversationReview;
 import io.tapstate.control.core.ConversationTurns;
 import io.tapstate.control.core.ConversationWorker;
-import io.tapstate.control.core.CredentialType;
 import jakarta.servlet.http.HttpServletRequest;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
-import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.Optional;
 
 import static io.tapstate.control.core.ControlOperations.*;
 import static io.tapstate.control.core.ConversationState.*;
@@ -36,45 +30,10 @@ final class PipelineConversationController {
     private static final String ATTEMPT = TURN + "/attempts/{attempt}";
     private static final String PROPOSAL = HEAD + "/proposals/{proposal}";
 
-    private final ObjectProvider<PipelineDraftService> drafts;
-    private final AiProviderController providers;
-    private final PipelineAssistantController assistant;
-    private final ObjectMapper json;
+    private final ConversationRequests requests;
 
-    PipelineConversationController(ObjectProvider<PipelineDraftService> drafts, AiProviderController providers,
-                                   PipelineAssistantController assistant, ObjectMapper json) {
-        this.drafts = drafts;
-        this.providers = providers;
-        this.assistant = assistant;
-        this.json = json;
-    }
-
-    private Optional<ConversationAccess> resolve(String id, HttpServletRequest request) {
-        return resolve(id, request, false);
-    }
-
-    private Optional<ConversationAccess> resolve(String id, HttpServletRequest request, boolean retained) {
-        var credentialType = AuthenticatedCaller.credentialType();
-        var service = drafts.getIfAvailable();
-        if (credentialType == CredentialType.MACHINE_TOKEN || service == null) return Optional.empty();
-        var workspace = providers.workspace(request);
-        var original = AuthenticatedCaller.requestGuard();
-        Runnable session = retained && credentialType == CredentialType.CLOUD_SESSION
-                ? workspace.requireSession() : () -> {};
-        Runnable active = credentialType == CredentialType.CLOUD_SESSION
-                ? () -> { original.run(); workspace.requireActive().run(); session.run(); } : original;
-        return ConversationAccess.open(id, workspace.owner(), AuthenticatedCaller.subject(), credentialType,
-                service, assistant, new ConversationJson(json), ApiExceptionHandler.localeFor(request), active);
-    }
-
-    ConversationAccess access(String id, HttpServletRequest request) {
-        return resolve(id, request).orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
-    }
-
-    /** Retained operations recheck session revocation through their final protected commit. */
-    ConversationAccess retainedAccess(String id, HttpServletRequest request) {
-        return resolve(id, request, true)
-                .orElseThrow(() -> AiProviderService.error(ControlError.AI_CONVERSATION_UNAVAILABLE));
+    PipelineConversationController(ConversationRequests requests) {
+        this.requests = requests;
     }
 
     private static ResponseEntity<Object> result(int code, Object body) {
@@ -84,7 +43,7 @@ final class PipelineConversationController {
     @Verb("ai-conversation.read")
     @GetMapping(ROOT + "/capabilities")
     ResponseEntity<Object> capabilities(@PathVariable("id") String id, HttpServletRequest request) {
-        var a = resolve(id, request);
+        var a = requests.resolve(id, request);
         boolean enabled = a.map(ConversationAccess::available).orElse(false);
         return result(200, Map.of("persistentConversations", enabled, "protectedApply",
                 enabled && AuthenticatedCaller.permits(Scope.WRITE), "scope", Map.of("pipelineId", id)));
@@ -95,14 +54,14 @@ final class PipelineConversationController {
     ResponseEntity<Object> list(@PathVariable("id") String id, HttpServletRequest request,
             @RequestParam(name="cursor", required=false) String cursor,
             @RequestParam(name="limit", defaultValue="20") int limit) {
-        return result(200, new ConversationHistory(access(id, request)).list(limit, cursor));
+        return result(200, new ConversationHistory(requests.access(id, request)).list(limit, cursor));
     }
 
     @Verb("ai-conversation.create")
     @PostMapping(LIST)
     ResponseEntity<Object> create(@PathVariable("id") String id, HttpServletRequest request,
             @RequestBody ConversationHistory.Create body) {
-        var a = access(id, request);
+        var a = requests.access(id, request);
         return result(201, a.audit(AI_CONVERSATION_CREATE, () -> new ConversationHistory(a).create(body)));
     }
 
@@ -110,7 +69,7 @@ final class PipelineConversationController {
     @GetMapping(HEAD)
     ResponseEntity<Object> get(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation) {
-        return result(200, new ConversationHistory(access(id, request)).detail(conversation));
+        return result(200, new ConversationHistory(requests.access(id, request)).detail(conversation));
     }
 
     private static long version(String tag) {
@@ -125,7 +84,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> rename(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @RequestHeader("If-Match") String tag,
             @RequestBody Rename body) {
-        var a = access(id, request);
+        var a = requests.access(id, request);
         return result(200, a.audit(AI_CONVERSATION_RENAME, () ->
                 new ConversationHistory(a).rename(conversation, version(tag), body.title())));
     }
@@ -134,7 +93,7 @@ final class PipelineConversationController {
     @DeleteMapping(HEAD)
     ResponseEntity<Object> delete(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @RequestHeader("If-Match") String tag) {
-        var a = access(id, request);
+        var a = requests.access(id, request);
         return a.audit(AI_CONVERSATION_DELETE, () -> {
             new ConversationHistory(a).delete(conversation, version(tag));
             return result(204, null);
@@ -148,14 +107,14 @@ final class PipelineConversationController {
             @RequestParam(name="branch", required=false) String branch,
             @RequestParam(name="before", required=false) String before,
             @RequestParam(name="limit", defaultValue="20") int limit) {
-        return result(200, new ConversationHistory(access(id, request)).messages(conversation, branch, before, limit));
+        return result(200, new ConversationHistory(requests.access(id, request)).messages(conversation, branch, before, limit));
     }
 
     @Verb("ai-conversation.submit")
     @PostMapping(HEAD + "/turns")
     ResponseEntity<Object> submit(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @RequestBody ConversationTurns.Submit input) {
-        var a = retainedAccess(id, request);
+        var a = requests.retainedAccess(id, request);
         var admission = a.audit(AI_CONVERSATION_SUBMIT, () -> new ConversationTurns(a).accept(conversation, input));
         return dispatch(a, admission, request);
     }
@@ -165,9 +124,7 @@ final class PipelineConversationController {
         if (admission.dispatch()) {
             var worker = new ConversationWorker(a, admission.result());
             try {
-                var route = assistant.captureRoute(request);
-                worker.launch((draft, history, text, context, locale, guard, events) ->
-                        assistant.generateTurn(draft, route, history, text, context, locale, guard, events));
+                worker.launch(requests.generator(request));
             }
             catch (TapstateException ex) { worker.fail(ex.code()); }
         }
@@ -179,7 +136,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> retry(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @RequestBody ConversationTurns.Action body) {
-        var a = retainedAccess(id, request);
+        var a = requests.retainedAccess(id, request);
         return dispatch(a, a.audit(AI_CONVERSATION_RETRY,
                 () -> new ConversationTurns(a).action(conversation, turn, body, true)), request);
     }
@@ -189,7 +146,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> stop(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @RequestBody ConversationTurns.Action body) {
-        var a = access(id, request);
+        var a = requests.access(id, request);
         return result(200, a.audit(AI_CONVERSATION_STOP,
                 () -> new ConversationTurns(a).action(conversation, turn, body, false)).result());
     }
@@ -200,7 +157,7 @@ final class PipelineConversationController {
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @PathVariable(name="attempt", required=false) String attempt,
             @RequestParam(name="cursor", required=false) String cursor) {
-        var a = access(id, request);
+        var a = requests.access(id, request);
         return result(200, new ConversationHistory(a).snapshot(conversation, turn, attempt, cursor, null));
     }
 
@@ -211,7 +168,7 @@ final class PipelineConversationController {
             @PathVariable("conversation") String conversation, @PathVariable("turn") String turn,
             @PathVariable("attempt") String attempt,
             @RequestHeader(name="Last-Event-ID", required=false) String after) {
-        var a = retainedAccess(id, request);
+        var a = requests.retainedAccess(id, request);
         var history = new ConversationHistory(a);
         var first = history.snapshot(conversation, turn, attempt, null, after);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().noTransform())
@@ -251,7 +208,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> review(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("proposal") String proposal,
             @RequestBody ConversationReview.Review body) {
-        return result(200, new ConversationReview(access(id, request)).review(conversation, proposal, body));
+        return result(200, new ConversationReview(requests.access(id, request)).review(conversation, proposal, body));
     }
 
     @Verb("ai-conversation.reject")
@@ -259,7 +216,7 @@ final class PipelineConversationController {
     ResponseEntity<Object> reject(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("proposal") String proposal,
             @RequestBody ConversationReview.Reject body) {
-        var a = access(id, request);
+        var a = requests.access(id, request);
         return a.audit(AI_CONVERSATION_REJECT, () -> {
             new ConversationReview(a).reject(conversation, proposal, body);
             return result(204, null);
@@ -270,6 +227,6 @@ final class PipelineConversationController {
     @GetMapping(HEAD + "/actions/{action}")
     ResponseEntity<Object> receipt(@PathVariable("id") String id, HttpServletRequest request,
             @PathVariable("conversation") String conversation, @PathVariable("action") String action) {
-        return result(200, new ConversationReview(access(id, request)).receipt(conversation, action));
+        return result(200, new ConversationReview(requests.access(id, request)).receipt(conversation, action));
     }
 }

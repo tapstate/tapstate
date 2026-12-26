@@ -12,6 +12,9 @@ import static io.tapstate.control.core.ConversationCodec.object;
 
 /** Reconstructs the visible question from the selected attempt. No browser-supplied history or tool frames. */
 public record ConversationClarification(Map<String,Object> context, List<Reference> choices, List<Reference> companions) {
+    private static final String UNRESOLVED_TABLES = "unresolvedTables";
+    private static final String CHOICES = "choices";
+
     static ConversationClarification read(ConversationAccess a, Read db, String id, String turn,
                                           java.util.function.Predicate<Set<String>> visible, Set<String> dependencies) {
         var original = a.question(db.turn(id, turn).orElseThrow(ConversationState::missing));
@@ -43,10 +46,10 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
             fields.put("originalRequest", goal.text());
         }
         if (!question.isEmpty()) fields.put("assistantQuestion", question.toString());
-        for (String key : List.of("reason", "choices", "diagnostics", "unresolvedTables")) {
+        for (String key : List.of("reason", CHOICES, "diagnostics", UNRESOLVED_TABLES)) {
             if (feedback.containsKey(key)) fields.put(key, feedback.get(key));
         }
-        return new ConversationClarification(Map.copyOf(fields), refs(feedback.get("choices")), refs(feedback.get("companionTables")));
+        return new ConversationClarification(Map.copyOf(fields), refs(feedback.get(CHOICES)), refs(feedback.get("companionTables")));
     }
 
     private static String text(Object value) { return value instanceof String s ? s : ""; }
@@ -60,8 +63,8 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
 
     public static List<Reference> inventory(Map<String,Object> clarification, List<Reference> selected) {
         var available = new LinkedHashSet<>(selected);
-        available.addAll(refs(clarification.get("unresolvedTables")));
-        var choices = refs(clarification.get("choices"));
+        available.addAll(refs(clarification.get(UNRESOLVED_TABLES)));
+        var choices = refs(clarification.get(CHOICES));
         if (selected.stream().noneMatch(choices::contains)) available.addAll(choices);
         return List.copyOf(available);
     }
@@ -72,7 +75,7 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
         if (!selected.isEmpty()) feedback.put("companionTables", references);
         var unresolved = new LinkedHashSet<>(inventory(prior, selected));
         unresolved.removeAll(selected);
-        if (!unresolved.isEmpty()) feedback.put("unresolvedTables", unresolved.stream()
+        if (!unresolved.isEmpty()) feedback.put(UNRESOLVED_TABLES, unresolved.stream()
                 .map(ref -> Map.of("sourceId", ref.sourceId(), "table", ref.table())).toList());
     }
 

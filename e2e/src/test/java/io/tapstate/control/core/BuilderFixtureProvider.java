@@ -36,6 +36,8 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
     private final AtomicBoolean invalidJoin = new AtomicBoolean();
     private final AtomicBoolean appendEvents = new AtomicBoolean();
     public void appendEventsNext() { appendEvents.set(true); }
+    private final AtomicBoolean deleteField = new AtomicBoolean();
+    public void deleteFieldNext() { deleteField.set(true); }
     public void invalidJoinNext() { invalidJoin.set(true); }
 
     public void unknownTableNext() { invalidInput.set(true); }
@@ -108,6 +110,12 @@ public final class BuilderFixtureProvider implements AiProviderClient, AutoClose
                         candidate.put("relations", List.of());
                         candidate.put("transforms", List.of());
                         candidate.put("destinationWriteMode", "append");
+                    }
+                    if (deleteField.getAndSet(false)) {
+                        var rule = Map.of("id", "remove", "outputField", "refresh_token", "ruleType", "delete");
+                        var fields = Map.of("passthroughUnlisted", true, "fields", List.of(rule));
+                        candidate.put("transforms", List.of(Map.of("id", "drop", "type", "map", "enabled", true,
+                                "config", Map.of("map", fields))));
                     }
                     if (invalidJoin.getAndSet(false)) {
                         var relations = (List<?>) candidate.get("relations");

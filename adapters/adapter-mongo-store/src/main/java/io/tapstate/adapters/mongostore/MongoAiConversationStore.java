@@ -8,7 +8,6 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.ReplaceOptions;
-import com.mongodb.client.model.UpdateOptions;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.AiConversationStore;
@@ -119,20 +118,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                     if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())) throw invalid();
                     var fence = new SourceConfigWriteScope(session);
                     if (!keys.verifyKeyInTransaction(fence, key.activeKeyId())) throw invalid();
-                    var draft = drafts.conversationDraft(session, scope.pipelineId());
-                    var binding = id(hash(cluster, scope.pipelineId()));
-                    var bindings = AI_PIPELINE_BINDINGS.on(db);
-                    var row = bindings.find(session, binding).first();
-                    if (row != null && (!Integer.valueOf(1).equals(row.get(FORMAT))
-                            || !(row.get(EPOCH) instanceof String epoch) || epoch.isBlank())) throw invalid();
-                    boolean insertBinding = write && create && row == null && draft != null && draft.mode() == PipelineDraft.Mode.WIZARD;
-                    if (insertBinding) row = new Document(binding).append(FORMAT, 1).append(EPOCH, UUID.randomUUID().toString());
-                    var snapshot = new Snapshot(session, scope, draft, row == null ? null : row.getString(EPOCH),
-                            key, write, () -> ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client));
-                    if (insertBinding) {
-                        snapshot.requireWrite();
-                        bindings.insertOne(session, row);
-                    }
+                    var snapshot = openSnapshot(session, scope, key, write, create);
                     var result = action.apply(snapshot);
                     // Visibility may need the connector catalog while capture holds it and writes
                     // the same key row. Fence only after visibility, including for reviewed drafts.
@@ -143,6 +129,28 @@ final class MongoAiConversationStore implements AiConversationStore {
                 }, OPTIONS);
             }
         });
+    }
+
+    private Snapshot openSnapshot(ClientSession session, Scope actor, SourceConfigCipher key,
+                                  boolean write, boolean create) {
+        var draft = drafts.conversationDraft(session, actor.pipelineId());
+        var binding = id(hash(cluster, actor.pipelineId()));
+        var bindings = AI_PIPELINE_BINDINGS.on(db);
+        var row = bindings.find(session, binding).first();
+        if (row != null && (!Integer.valueOf(1).equals(row.get(FORMAT))
+                || !(row.get(EPOCH) instanceof String epoch) || epoch.isBlank())) throw invalid();
+
+        boolean wizard = draft != null && draft.mode() == PipelineDraft.Mode.WIZARD;
+        boolean bind = write && create && wizard && row == null;
+        if (bind) row = binding.append(FORMAT, 1).append(EPOCH, UUID.randomUUID().toString());
+        var owner = Owner.forActor(cluster, actor, row == null ? null : row.getString(EPOCH));
+        var snapshot = new Snapshot(session, draft, key, owner, write && wizard,
+                () -> ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client));
+        if (bind) {
+            snapshot.requireWrite();
+            bindings.insertOne(session, row);
+        }
+        return snapshot;
     }
 
     private void markDeleted(ClientSession session, Document match, long now) {
@@ -193,51 +201,53 @@ final class MongoAiConversationStore implements AiConversationStore {
         });
     }
 
+    /** Opaque lookup and quota keys. Maintenance recovers them without access to principal names. */
+    private record Owner(String workspace, String account, String scope, String epoch) {
+        static Owner forActor(String cluster, Scope actor, String epoch) {
+            String workspace = hash(cluster, actor.workspace());
+            String account = hash(workspace, actor.account());
+            return new Owner(workspace, account, hash(account, actor.pipelineId(), epoch == null ? "" : epoch), epoch);
+        }
+
+        static Owner persisted(Document row) {
+            return new Owner(row.getString("workspace"), row.getString("account"),
+                    row.getString(SCOPE), row.getString(EPOCH));
+        }
+    }
+
     private Snapshot maintenance(ClientSession session, SourceConfigCipher key, Document row) {
-        return new Snapshot(session, null, row.getString(EPOCH), key, row.getString("workspace"),
-                row.getString("account"), null, row.getString(SCOPE), true, () -> {});
+        // The enclosing maintenance transaction already checked writability and fenced the key.
+        return new Snapshot(session, null, key, Owner.persisted(row), true, () -> {});
     }
 
     private final class Snapshot implements Write {
         private final ClientSession session;
         private final PipelineDraftSummary draft;
-        private final String epoch;
-        private final SourceConfigCipher key;
+        private final Owner owner;
+        private final SourceConfigCipher sourceKey;
         private final ProviderSecretCipher cipher;
-        private final String scope;
-        private final String account;
-        private final String workspace;
         private final boolean writable;
         private final Runnable prepareWrite;
         private boolean writeStarted;
 
-        Snapshot(ClientSession session, Scope actor, PipelineDraftSummary draft, String epoch,
-                 SourceConfigCipher key, boolean write, Runnable prepareWrite) {
-            this(session, draft, epoch, key, hash(cluster, actor.workspace()),
-                    hash(hash(cluster, actor.workspace()), actor.account()), actor.pipelineId(), null, write, prepareWrite);
-        }
-
-        Snapshot(ClientSession session, PipelineDraftSummary draft, String epoch, SourceConfigCipher key,
-                 String workspace, String account, String pipeline, String scoped, boolean write, Runnable prepareWrite) {
+        Snapshot(ClientSession session, PipelineDraftSummary draft, SourceConfigCipher key, Owner owner,
+                 boolean write, Runnable prepareWrite) {
             this.session = session;
             this.draft = draft;
-            this.epoch = epoch;
-            this.key = key;
+            this.owner = owner;
+            this.sourceKey = key;
             this.cipher = key.providerSecrets();
-            this.workspace = workspace;
-            this.account = account;
-            this.scope = scoped == null ? hash(account, pipeline, epoch == null ? "" : epoch) : scoped;
-            this.writable = write && epoch != null && (scoped != null || draft != null && draft.mode() == PipelineDraft.Mode.WIZARD);
+            this.writable = write && owner.epoch() != null;
             this.prepareWrite = prepareWrite;
         }
 
         @Override public PipelineDraftSummary draft() { return draft; }
-        @Override public String epoch() { return epoch; }
+        @Override public String epoch() { return owner.epoch(); }
         @Override public String seal(String purpose, String value) {
-            return cipher.encrypt("builder/" + scope, purpose, value);
+            return cipher.encrypt("builder/" + owner.scope(), purpose, value);
         }
         @Override public String unseal(String purpose, String value) {
-            return cipher.decrypt("builder/" + scope, purpose, value);
+            return cipher.decrypt("builder/" + owner.scope(), purpose, value);
         }
 
         private void expire(Document row, Document expired, Function<Expired, Interruption> interrupt) {
@@ -266,8 +276,8 @@ final class MongoAiConversationStore implements AiConversationStore {
             }
             int active = deleted.getInteger("active");
             long bytes = deleted.getLong("bytes");
-            adjust(account, -active, -bytes, 4, 256L << 20);
-            adjust(workspace, -active, -bytes, 32, 2L << 30);
+            adjust(owner.account(), -active, -bytes, 4, 256L << 20);
+            adjust(owner.workspace(), -active, -bytes, 32, 2L << 30);
             var marker = filter().append(ID, conversation).append(FORMAT, 1)
                     .append(CREATE_KEY, deleted.getString(CREATE_KEY)).append(ACTIVITY, deleted.getLong(ACTIVITY))
                     .append(DELETED, true).append("cleaned", true);
@@ -275,7 +285,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                     .append(DELETED, true).append("cleaned", false), marker).getMatchedCount() != 1) throw invalid();
         }
 
-        private Document filter() { return new Document(SCOPE, scope); }
+        private Document filter() { return new Document(SCOPE, owner.scope()); }
         private Document child(String conversation) { return filter().append(CONVERSATION, conversation); }
         private Document attemptKey(String conversation, String turn, String attempt) {
             return child(conversation).append(TURN, turn).append(ATTEMPT, attempt);
@@ -289,13 +299,13 @@ final class MongoAiConversationStore implements AiConversationStore {
             }
         }
         private String readPayload(Document d, String purpose) {
-            if (!Integer.valueOf(1).equals(d.get(FORMAT)) || !scope.equals(d.get(SCOPE))) throw invalid();
+            if (!Integer.valueOf(1).equals(d.get(FORMAT)) || !owner.scope().equals(d.get(SCOPE))) throw invalid();
             return unseal(purpose, d.getString(DATA));
         }
         private Document payload(Document d, String purpose, String data) {
             requireWrite();
             if (data.getBytes(StandardCharsets.UTF_8).length > 1024 * 1024)
-                throw new TapstateException(IoError.STORE_QUOTA_EXCEEDED, Map.of(), null);
+                throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", "builder-conversation"), null);
             return d.append(FORMAT, 1).append(DATA, seal(purpose, data));
         }
 
@@ -304,13 +314,13 @@ final class MongoAiConversationStore implements AiConversationStore {
                     d.getLong(ACTIVITY), readPayload(d, "header/" + d.getString(ID)));
         }
         private Document headRow(Header h) {
-            return payload(filter().append(EPOCH, epoch).append("account", account).append("workspace", workspace)
+            return payload(filter().append(EPOCH, owner.epoch()).append("account", owner.account()).append("workspace", owner.workspace())
                     .append(CREATE_KEY, h.createKey())
                     .append(VERSION, h.version()).append(ACTIVITY, h.activity()).append(DELETED, false),
                     "header/" + h.id(), h.data());
         }
         @Override public List<Header> list(long before, String last, int limit) {
-            if (epoch == null) return List.of();
+            if (owner.epoch() == null) return List.of();
             var query = filter().append(DELETED, false);
             if (last != null) query.append("$or", List.of(new Document(ACTIVITY, new Document("$lt", before)),
                     new Document(ACTIVITY, before).append(ID, new Document("$lt", last))));
@@ -318,13 +328,14 @@ final class MongoAiConversationStore implements AiConversationStore {
                     .limit(limit).map(this::head).into(new ArrayList<>());
         }
         private Optional<Document> one(SystemCollections collection, Document query) {
-            return epoch == null ? Optional.empty() : Optional.ofNullable(table(collection).find(session, query).first());
+            return owner.epoch() == null ? Optional.empty() : Optional.ofNullable(table(collection).find(session, query).first());
         }
         @Override public Optional<Header> header(String id) {
             return one(AI_CONVERSATIONS, filter().append(ID, id).append(DELETED, false)).map(this::head);
         }
         private Header includingTombstone(Document d) {
-            return d.getBoolean(DELETED) ? new Header(d.getString(ID), d.getString(CREATE_KEY), 0, 0, null) : head(d);
+            if (!(d.get(DELETED) instanceof Boolean deleted)) throw invalid();
+            return deleted.booleanValue() ? new Header(d.getString(ID), d.getString(CREATE_KEY), 0, 0, null) : head(d);
         }
         @Override public Optional<Header> deletionTarget(String id) {
             return one(AI_CONVERSATIONS, filter().append(ID, id)).map(this::includingTombstone);
@@ -440,7 +451,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             return one(AI_ACTIONS, child(conversation).append("actionKey", key))
                     .map(d -> readPayload(d, "action/" + conversation + "/" + key));
         }
-        @Override public void record(String conversation, String key, String receipt) {
+        @Override public void recordReceipt(String conversation, String key, String receipt) {
             reserve(conversation, 0, AiConversationStore.receiptBytes(key, receipt));
             table(AI_ACTIONS).insertOne(session, payload(child(conversation).append("actionKey", key),
                     "action/" + conversation + "/" + key, receipt));
@@ -450,8 +461,8 @@ final class MongoAiConversationStore implements AiConversationStore {
             var delta = new Document("active", attempts).append("bytes", bytes);
             if (table(AI_CONVERSATIONS).updateOne(session, filter().append(ID, conversation).append(DELETED, false),
                     new Document("$inc", delta)).getMatchedCount() != 1) throw invalid();
-            adjust(account, attempts, bytes, 4, 256L << 20);
-            adjust(workspace, attempts, bytes, 32, 2L << 30);
+            adjust(owner.account(), attempts, bytes, 4, 256L << 20);
+            adjust(owner.workspace(), attempts, bytes, 32, 2L << 30);
         }
         private void adjust(String owner, int delta, long bytes, int maxActive, long maxBytes) {
             var table = table(AI_USAGE_LIMITS);
@@ -460,15 +471,17 @@ final class MongoAiConversationStore implements AiConversationStore {
             int active = (current == null ? 0 : current.getInteger("active")) + delta;
             long used = (current == null ? 0L : current.getLong("bytes")) + bytes;
             if (active < 0 || used < 0) throw invalid();
-            if (active > maxActive || used > maxBytes)
-                throw new TapstateException(IoError.STORE_QUOTA_EXCEEDED, Map.of(), null);
+            if (active > maxActive)
+                throw new TapstateException(IoError.CONVERSATION_REPLY_LIMIT, Map.of(), null);
+            if (used > maxBytes)
+                throw new TapstateException(IoError.CONVERSATION_HISTORY_LIMIT, Map.of(), null);
             table.replaceOne(session, id(owner), id(owner).append(FORMAT, 1)
                     .append("active", active).append("bytes", used), UPSERT);
         }
         @Override public PipelineDraftMutation replaceDraft(PipelineDraft replacement) {
             requireWrite();
             if (!replacement.pipelineId().equals(draft.pipelineId())) throw invalid();
-            return drafts.reviewed(session, replacement, key);
+            return drafts.reviewed(session, replacement, sourceKey);
         }
     }
 }

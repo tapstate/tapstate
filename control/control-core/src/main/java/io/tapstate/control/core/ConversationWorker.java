@@ -24,6 +24,7 @@ public final class ConversationWorker {
     private final String id;
     private Set<String> sources = Set.of();
     private List<Reference> selections = List.of();
+    private List<Reference> answer = List.of();
     private final StringBuilder pending = new StringBuilder();
     private final TextBoundary boundary = new TextBoundary();
 
@@ -118,8 +119,12 @@ public final class ConversationWorker {
             candidate = ConversationReview.candidate(a, db, id, proposal);
         }
         Map<String,Object> clarification = Map.of();
-        String request = question.replyToTurnId() != null ? question.replyToTurnId() : head.path().clarification();
         var scope = question.references();
+        String request = question.replyToTurnId();
+        if (scope.isEmpty() && !head.path().answer().isEmpty()) {
+            request = head.path().clarification();
+            scope = head.path().answer();
+        }
         if (scope.isEmpty() && request == null && !candidate.isEmpty()) scope = proposal.selections();
         if (request != null) {
             var prior = ConversationClarification.read(a, db, id, request, visible, dependencies);
@@ -152,6 +157,10 @@ public final class ConversationWorker {
         if (ConversationDependencies.sourceIds(dependencies).size() > 64 || dependencies.size() > 4224) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
         sources = Set.copyOf(dependencies);
         selections = input.scope();
+        Object reason = input.clarification().get("reason");
+        if ("select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
+            answer = input.question().references();
+        }
         if (!a.visible(sources)) throw missing();
         var historyVisibility = a.visibility();
         var groups = a.read(db -> history(db, input.question(), input.sequence(), historyVisibility));
@@ -206,16 +215,7 @@ public final class ConversationWorker {
             var batch = ConversationHistory.branch(a, db, id, tip, sequence, 64);
             if (batch.isEmpty()) throw changed();
             var runs = a.runs(db, batch.stream().map(ConversationHistory.Row::ref).toList());
-            var eligible = new ArrayList<Ref>();
-            long fetched = 0;
-            for (var row : batch) {
-                if (row.turn().seq() < question.path().historyFloor()) break;
-                var run = runs.get(row.ref());
-                if (!eligible(run, row.question(), sources, visible)) continue;
-                if (!eligible.isEmpty() && fetched + run.bytes() > 1024 * 1024) break;
-                eligible.add(row.ref());
-                fetched += run.bytes();
-            }
+            var eligible = historyPreload(batch, runs, question.path().historyFloor(), visible);
             var parts = db.initialParts(eligible, 2049);
             for (var row : batch) {
                 var q = row.question();
@@ -225,24 +225,44 @@ public final class ConversationWorker {
                 tip = q.parent();
                 sequence = row.turn().seq();
                 if (!eligible.contains(row.ref())) continue;
-                var reply = new StringBuilder();
-                long next = 1;
-                for (var part : parts.getOrDefault(row.ref(), List.of())) {
-                    if (part.seq() != next++ || !part.turn().equals(row.ref().turn())
-                            || !part.attempt().equals(row.ref().attempt())) throw changed();
-                    var frame = a.fields(part.data());
-                    if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
-                }
-                if (next != run.through() + 1) throw changed();
-                if (reply.isEmpty() || sensitive(reply.toString()) || sensitive(q.text())) continue;
+                String reply = historyReply(row, run, parts.getOrDefault(row.ref(), List.of()));
+                if (reply.isEmpty() || sensitive(reply) || sensitive(q.text())) continue;
                 remaining -= q.text().length() + reply.length() + 16;
                 if (remaining < 0) break pages;
                 groups.add(List.of(Map.of("role", "user", "content", q.text()),
-                        Map.of("role", "assistant", "content", reply.toString())));
+                        Map.of("role", "assistant", "content", reply)));
             }
         }
         Collections.reverse(groups);
         return groups;
+    }
+
+    private List<Ref> historyPreload(List<ConversationHistory.Row> batch, Map<Ref,Run> runs, long floor,
+                                     java.util.function.Predicate<Set<String>> visible) {
+        var selected = new ArrayList<Ref>();
+        long fetched = 0;
+        for (var row : batch) {
+            if (row.turn().seq() < floor) break;
+            var run = runs.get(row.ref());
+            if (!eligible(run, row.question(), sources, visible)) continue;
+            if (!selected.isEmpty() && fetched + run.bytes() > 1024 * 1024) break;
+            selected.add(row.ref());
+            fetched += run.bytes();
+        }
+        return selected;
+    }
+
+    private String historyReply(ConversationHistory.Row row, Run run, List<Part> parts) {
+        var reply = new StringBuilder();
+        long next = 1;
+        for (var part : parts) {
+            if (part.seq() != next++ || !part.turn().equals(row.ref().turn())
+                    || !part.attempt().equals(row.ref().attempt())) throw changed();
+            var frame = a.fields(part.data());
+            if ("text-delta".equals(frame.get("type"))) reply.append(frame.get("delta"));
+        }
+        if (next != run.through() + 1) throw changed();
+        return reply.toString();
     }
 
     private void emit(Map<String,Object> event) {
@@ -259,7 +279,8 @@ public final class ConversationWorker {
         }
         if ("data-proposal".equals(type) || "data-status".equals(type)) {
             if (outcomeEvent != null) throw invalid();
-            if (sensitive(a.encode(event))) throw invalid();
+            // Proposals are derived from checked Wizard structures. Their rendered diff is not prose.
+            if ("data-status".equals(type) && sensitive(a.encode(event))) throw invalid();
             outcomeEvent = event;
         } else if (!"text-delta".equals(type)) {
             writePart(event);
@@ -295,6 +316,10 @@ public final class ConversationWorker {
             if (!"running".equals(run.state())) throw changed();
             boolean finish = "finish".equals(event.get("type"));
             if (finish && outcomeEvent == null) {
+                if (!answer.isEmpty()) {
+                    head = head.progress(head.lastSeq(), head.path().answered(answer),
+                            head.generation(), head.dependencies(), head.bytes());
+                }
                 ConversationTurns.terminate(a, db, h, head, "completed", null);
                 return null;
             }

@@ -10,7 +10,6 @@ import java.util.Set;
 /** Scoped Builder capabilities used by the conversation service. */
 public interface ConversationAssistant {
     void checkReferences(PipelineDraft base, List<Reference> refs);
-    Set<String> visibleSources();
     boolean dependenciesVisible(Set<String> ids);
     default java.util.function.Predicate<Set<String>> dependencyVisibility() {
         return this::dependenciesVisible;
@@ -21,6 +20,7 @@ public interface ConversationAssistant {
     Map<String,Object> validateAuthorized(PipelineDraft base, Map<String,Object> candidate,
             Map<String,Object> context, Locale locale);
 
+    /** Only validated Wizard projections may be emitted as proposals. Never forward provider tool payloads. */
     @FunctionalInterface
     interface Generator {
         void generate(PipelineDraft draft, List<List<Map<String,String>>> history, String text,

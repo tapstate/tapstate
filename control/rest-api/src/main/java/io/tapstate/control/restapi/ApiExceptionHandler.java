@@ -213,6 +213,8 @@ class ApiExceptionHandler {
             Map.entry(ControlError.STORAGE_QUOTA_EXCEEDED.code(), HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry("io.store-quota-exceeded", HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.STORE_QUOTA_EXCEEDED.code(), HttpStatus.SERVICE_UNAVAILABLE),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.CONVERSATION_REPLY_LIMIT.code(), HttpStatus.TOO_MANY_REQUESTS),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.CONVERSATION_HISTORY_LIMIT.code(), HttpStatus.CONFLICT),
             Map.entry("dsl", HttpStatus.BAD_REQUEST),
             Map.entry(io.tapstate.core.common.AggregateErrorDefinitions.REBUILD_NEEDS_CLEAR.code(), HttpStatus.BAD_REQUEST),
             Map.entry(io.tapstate.core.common.AggregateErrorDefinitions.UPSTREAM_FILTER_UNSAFE.code(), HttpStatus.BAD_REQUEST),

@@ -1,6 +1,5 @@
 package io.tapstate.control.core;
 
-import io.tapstate.spi.store.AiConversationStore;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -135,7 +134,7 @@ public final class ConversationHistory {
                 : proposalStatus(p, access.basis(db, head.path()), runs.get(new Ref(h.id(), p.turn(), p.attempt())).disposition());
         result.put("generation", head.generation());
         result.put("nextAction", nextAction(head, status));
-        if (head.path().clarification() != null) result.put("clarificationTurnId", head.path().clarification());
+        if (head.path().pendingClarification() != null) result.put("clarificationTurnId", head.path().pendingClarification());
         if (p != null) result.put("proposal", Map.of("id", p.id(), "baseRevision", p.baseRevision(), "status", status));
         if (detail) result.put("requirements", requirements(db, h.id(), head.path(), new java.util.HashSet<>())
                 .stream().map(ResolvedRequirement::summary).toList());
@@ -181,73 +180,85 @@ public final class ConversationHistory {
         visibleSources = access.visibility();
         return access.read(db -> {
             var head = access.head(access.header(db, id));
-            String selected = branch == null ? head.path().branch() : branch;
-            Previous path;
-            if (before != null) {
-                path = access.cursor(db, "messages/" + id, before, Previous.class);
-                if (!path.branch().equals(selected)) throw changed();
-            } else if (selected.equals(head.path().branch())) {
-                path = new Previous(head.path().tip(), selected, head.lastSeq() + 1);
-            } else {
-                if (!selected.startsWith("previous.")) throw changed();
-                var original = db.turn(id, key(selected.substring("previous.".length())))
-                        .orElseThrow(ConversationState::missing);
-                path = new Previous(original.id(), selected, original.seq() + 1);
-            }
-            var items = new ArrayList<Map<String,Object>>();
-            String tip = path.tip();
-            int remaining = 1024 * 1024;
-            long boundary = path.before();
-            var batch = branch(access, db, id, tip, boundary, limit);
+            var position = messagePosition(db, id, head, branch, before);
+            var batch = branch(access, db, id, position.tip(), position.before(), limit);
             var runs = access.runs(db, batch.stream().map(Row::ref).toList());
-            var visible = new ArrayList<Ref>();
-            long budget = remaining;
+            var preload = messagePreload(batch, runs);
+            var parts = db.initialParts(preload, 64);
+            var items = new ArrayList<Map<String,Object>>();
+            int remaining = 1024 * 1024;
             for (Row row : batch) {
-                Run run = runs.get(row.ref());
-                if (!visible(run.dependencies())) continue;
-                budget -= run.bytes() + row.turn().data().length();
-                if (budget < 0 && !visible.isEmpty()) break;
-                visible.add(row.ref());
-            }
-            var parts = db.initialParts(visible, 64);
-            for (Row row : batch) {
-                Turn turn = row.turn();
-                Question question = row.question();
-                var run = runs.get(row.ref());
-                var item = new LinkedHashMap<String,Object>();
-                item.put("turnId", turn.id());
-                item.put("parentTurnId", question.parent());
-                item.put("attemptId", question.selected());
-                if (question.previousBranchId() != null) item.put("previousBranchId", question.previousBranchId());
-                if (!"1".equals(question.selected())) {
-                    item.put("previousAttemptId", Long.toString(Long.parseLong(question.selected()) - 1));
-                }
-                if (visible(run.dependencies())) {
-                    if (!visible.contains(row.ref())) break;
-                    var frames = frames(db, id, turn.id(), question.selected(), run, null, null,
-                            parts.getOrDefault(row.ref(), List.of()));
-                    item.put("text", question.text());
-                    if (!question.references().isEmpty()) item.put("references", question.references());
-                    item.put("state", run.state());
-                    item.put("parts", frames.parts());
-                    item.put("throughSeq", frames.throughSeq());
-                    item.put("resumeAfter", frames.resumeAfter());
-                    item.put("nextCursor", frames.nextCursor());
-                    if (question.decision() != null) item.put("decision", question.decision());
-                } else {
-                    item.put("state", "unavailable");
-                    item.put("parts", List.of());
-                    item.put("text", "");
-                }
+                var item = messageView(db, id, row, runs.get(row.ref()), preload, parts);
+                if (item == null) break;
                 remaining -= access.encode(item).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
                 if (remaining < 0 && !items.isEmpty()) break;
                 items.add(item);
-                boundary = turn.seq();
-                tip = question.parent();
+                position = new Previous(row.question().parent(), position.branch(), row.turn().seq());
             }
             Collections.reverse(items);
-            return page(items, tip == null ? null : access.cursor(db, "messages/" + id, new Previous(tip, selected, boundary)));
+            return page(items, position.tip() == null ? null : access.cursor(db, "messages/" + id, position));
         });
+    }
+
+    private Previous messagePosition(Read db, String id, Head head, String branch, String before) {
+        String selected = branch == null ? head.path().branch() : branch;
+        if (before != null) {
+            var position = access.cursor(db, "messages/" + id, before, Previous.class);
+            if (!position.branch().equals(selected)) throw changed();
+            return position;
+        }
+        if (selected.equals(head.path().branch())) {
+            return new Previous(head.path().tip(), selected, head.lastSeq() + 1);
+        }
+        if (!selected.startsWith("previous.")) throw changed();
+        var original = db.turn(id, key(selected.substring("previous.".length())))
+                .orElseThrow(ConversationState::missing);
+        return new Previous(original.id(), selected, original.seq() + 1);
+    }
+
+    private List<Ref> messagePreload(List<Row> batch, Map<Ref,Run> runs) {
+        var selected = new ArrayList<Ref>();
+        long budget = 1024 * 1024;
+        for (Row row : batch) {
+            Run run = runs.get(row.ref());
+            if (!visible(run.dependencies())) continue;
+            budget -= run.bytes() + row.turn().data().length();
+            if (budget < 0 && !selected.isEmpty()) break;
+            selected.add(row.ref());
+        }
+        return selected;
+    }
+
+    private Map<String,Object> messageView(Read db, String id, Row row, Run run, List<Ref> preload,
+                                           Map<Ref,List<Part>> parts) {
+        var question = row.question();
+        var item = new LinkedHashMap<String,Object>();
+        item.put("turnId", row.turn().id());
+        item.put("parentTurnId", question.parent());
+        item.put("attemptId", question.selected());
+        if (question.previousBranchId() != null) item.put("previousBranchId", question.previousBranchId());
+        if (!"1".equals(question.selected())) {
+            item.put("previousAttemptId", Long.toString(Long.parseLong(question.selected()) - 1));
+        }
+        if (!visible(run.dependencies())) {
+            item.put("state", "unavailable");
+            item.put("parts", List.of());
+            item.put("text", "");
+            return item;
+        }
+        // A visible row outside the bounded preload remains at the next page's cursor.
+        if (!preload.contains(row.ref())) return null;
+        var frames = frames(db, id, row.turn().id(), question.selected(), run, null, null,
+                parts.getOrDefault(row.ref(), List.of()));
+        item.put("text", question.text());
+        if (!question.references().isEmpty()) item.put("references", question.references());
+        item.put("state", run.state());
+        item.put("parts", frames.parts());
+        item.put("throughSeq", frames.throughSeq());
+        item.put("resumeAfter", frames.resumeAfter());
+        item.put("nextCursor", frames.nextCursor());
+        if (question.decision() != null) item.put("decision", question.decision());
+        return item;
     }
 
     record Row(Turn turn, Question question, Ref ref) {}
