@@ -734,6 +734,28 @@ final class InProcessServer implements ServerHandle {
         }).get(10, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    /** Stop the next snapshot after registration, before the caller can hand off its first row. */
+    AutoCloseable cancelNextRegisteredSnapshot() throws ReflectiveOperationException {
+        var context = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var runtime = (io.tapstate.runtime.srs.NativeSrsCaptureRunUnit)
+                field(context.getBean("pipelineCaptureCoordinator"), "runtime");
+        var slot = runtime.getClass().getDeclaredField("snapshots");
+        slot.setAccessible(true);
+        var original = slot.get(runtime);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var observed = java.lang.reflect.Proxy.newProxyInstance(java.util.Set.class.getClassLoader(),
+                new Class<?>[]{java.util.Set.class}, (proxy, method, args) -> {
+                    Object result;
+                    try { result = method.invoke(original, args); }
+                    catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                    if ("add".equals(method.getName()) && Boolean.TRUE.equals(result) && armed.compareAndSet(true, false))
+                        runtime.stopSnapshot((io.tapstate.runtime.srs.CaptureRun) args[0]);
+                    return result;
+                });
+        slot.set(runtime, observed);
+        return () -> slot.set(runtime, original);
+    }
+
     /** Hold one real start between committing capture preparation and opening the shared origin. */
     @SuppressWarnings("unchecked")
     AutoCloseable beforeResolvingSharedCaptureSource(String sourceId, Consumer<Object> before) throws ReflectiveOperationException {
