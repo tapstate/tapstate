@@ -1370,9 +1370,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         for (String id : pipeline.sourceIds()) artifacts.getInTransaction(session, id).ifPresent(source -> definitions.put(id, source));
         if (resumeSources != null) {
             verifyResumeSources(pipeline, definitions);
-            resumeSources.verifyRetainedSelection().run();
-            currentConnectorBindings(generation, scope).ifPresent(run ->
-                    verifyResumeCaptures(session, run, pipeline, definitions));
+            var unbound = verifyResumeCaptures(session, scope, currentConnectorBindings(generation, scope), pipeline, definitions);
+            resumeSources.verifyRetainedSelection().accept(unbound);
         }
         var fallback = paused ? pausedSourceFallback(session, artifacts, pipeline, definitions) : Set.<String>of();
         MongoPipelineStatePreparations.requireSharedSources(pipeline, id ->
@@ -1386,23 +1385,28 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         });
     }
 
-    private void verifyResumeCaptures(ClientSession session, ConnectorRunBindings run, PipelineResource pipeline,
-            Map<String, Resource> definitions) {
-        var scope = run.scope();
+    private Map<String, String> verifyResumeCaptures(ClientSession session, PipelineIntentScope scope,
+            Optional<ConnectorRunBindings> run, PipelineResource pipeline, Map<String, Resource> definitions) {
+        var unbound = new java.util.HashMap<String, String>();
         var business = new io.tapstate.spi.store.CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         for (var ref : pipeline.sources()) {
-            var binding = run.find(ref.binding(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE).orElse(null);
-            if (binding == null || binding.captureId() == null) continue;
-            var key = MongoCapturePreparationFacts.id(business, binding.captureId());
+            var source = (SourceResource) definitions.get(ref.id());
+            var settings = io.tapstate.core.model.PipelineSourceConfig.settings(ref, source);
+            var identity = io.tapstate.core.model.canonical.SourceCaptureIdentity.physical(source.connector(), settings);
+            var binding = run.flatMap(value -> value.find(ref.binding(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE));
+            if (binding.isEmpty() || binding.get().captureId() == null) {
+                unbound.put(ref.binding(), identity);
+                continue;
+            }
+            var shared = binding.orElseThrow();
+            var key = MongoCapturePreparationFacts.id(business, shared.captureId());
             var row = SystemCollections.CAPTURE_PREPARATIONS.on(database).find(session, new Document("_id", key)).first();
             if (row == null) throw MongoPipelineSourcePreparations.identityUnproven(scope);
             var capture = MongoCapturePreparationFacts.available(row);
-            var source = (SourceResource) definitions.get(ref.id());
-            var settings = io.tapstate.core.model.PipelineSourceConfig.settings(ref, source);
-            if (!binding.chainId().equals(capture.chainId()) || !capture.sourceIdentityHash().equals(
-                    io.tapstate.core.model.canonical.SourceCaptureIdentity.physical(source.connector(), settings)))
+            if (!shared.chainId().equals(capture.chainId()) || !capture.sourceIdentityHash().equals(identity))
                 throw MongoPipelineSourcePreparations.identityUnproven(scope);
         }
+        return unbound;
     }
 
     private static Set<String> pausedSourceFallback(ClientSession session, MongoConfigurationArtifactStore artifacts,

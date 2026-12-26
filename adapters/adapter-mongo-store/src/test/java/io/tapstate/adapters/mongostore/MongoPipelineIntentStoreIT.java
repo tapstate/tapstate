@@ -1181,7 +1181,7 @@ class MongoPipelineIntentStoreIT {
             var checks = new java.util.concurrent.atomic.AtomicInteger();
             var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> {
                 throw new AssertionError("Unexpected source conflict for " + id);
-            }, () -> {
+            }, unbound -> {
                 if (checks.incrementAndGet() == 1) {
                     var retry = new com.mongodb.MongoException("retry the CONFIG attempt");
                     retry.addLabel(com.mongodb.MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL);
@@ -1236,7 +1236,7 @@ class MongoPipelineIntentStoreIT {
             var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> {
                 conflicts.add(id);
                 return new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
-            }, () -> {});
+            }, unbound -> {});
             assertThatThrownBy(() -> domain.commitRetainedResume(scope, 1, new DesiredState("flow", PipelineState.RUNNING, hash),
                     admitted, false, io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {}))
                     .isInstanceOf(TapstateException.class);
@@ -1286,7 +1286,7 @@ class MongoPipelineIntentStoreIT {
                 var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> {
                     conflicts.add(id);
                     return refusal;
-                }, () -> {});
+                }, unbound -> {});
                 assertThatThrownBy(() -> domain.commitRetainedResume(scope, 1, running, admitted, false,
                         io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {})).isSameAs(refusal);
                 assertThat(conflicts).containsExactly(source.id());
@@ -1302,7 +1302,7 @@ class MongoPipelineIntentStoreIT {
             assertThat(revision(database)).isEqualTo(before + 1);
             var current = io.tapstate.spi.store.PipelinePreparationInputs.of(scope, pipeline, Map.of(source.id(), expanded),
                     Map.of("reader", java.util.Set.of("orders", "customers")));
-            assertThat(domain.commitRetainedResume(scope, 1, running, new MongoConfigurationDomain.ResumeSources(current, id -> refusal, () -> {}),
+            assertThat(domain.commitRetainedResume(scope, 1, running, new MongoConfigurationDomain.ResumeSources(current, id -> refusal, unbound -> {}),
                     false, io.tapstate.spi.store.PipelineIntentStore.RunAnalytics.NONE, () -> {})).isTrue();
             assertThat(domain.intents().load("flow")).contains(new PipelineIntentSnapshot(scope, 2, running));
             assertThat(domain.intents().connectorBindings().load(scope)).isEmpty();

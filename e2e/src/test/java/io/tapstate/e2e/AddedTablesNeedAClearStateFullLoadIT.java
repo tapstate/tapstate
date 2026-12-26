@@ -353,6 +353,54 @@ class AddedTablesNeedAClearStateFullLoadIT {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"physical", "metadata", "unchanged"})
+    void legacySharedResume(String edit) throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (var storage = PreparedNativeStore.create(); var documents = new NativeSrsDocuments(storage);
+                var server = Tiers.IN_PROCESS.launch(storage); var mongo = MongoClients.create(storage.configurationUri())) {
+            var control = startWithConfirmedChange(server, storage, documents, connector, source, target, true);
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(control, PipelineState.PAUSED);
+            var paused = intent(storage);
+            var saved = state(documents, true, 1);
+            assertThat(hasCdcAck(saved)).isTrue();
+            var mapping = SystemCollections.OPERATOR_GENERATIONS.on(mongo.getDatabase(storage.configurationDatabase()));
+            assertThat(mapping.updateOne(new Document("_id", PIPELINE),
+                    new Document("$unset", new Document("connectorBindings", ""))).getModifiedCount()).isEqualTo(1);
+            String file = SOURCE + ".tap.yml";
+            boolean physical = edit.equals("physical");
+            if (physical) {
+                Path other = Files.createDirectory(temporary.resolve("other"));
+                FileEndpoints.replaceTable(other.resolve(ORDERS + ".csv"), "id,priority\n1,other\n");
+                control.apply(Map.of(file, resources(other, target, true, ORDERS).get(file)));
+                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", other.toString()));
+            } else if (edit.equals("metadata")) {
+                control.apply(Map.of(file, resources(source, target, true, ORDERS).get(file)
+                        + "metadata: {description: edit}\n"));
+            }
+            assertThat(intent(storage)).isEqualTo(paused);
+            if (!physical) CdcRecoveryFixture.change(source, 2, ORDERS, "1", "confirmed", "queued");
+            var response = postLifecycle(server, control, LifecycleVerb.RESUME);
+            if (physical) {
+                assertThat(response.statusCode()).isEqualTo(500);
+                assertThat(((Map<?, ?>) JsonReader.parse(response.body())).get("code"))
+                        .isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                assertThat(intent(storage)).isEqualTo(paused);
+                assertThat(state(documents, true, 1).cursor()).isEqualTo(saved.cursor());
+            } else {
+                assertThat(response.statusCode()).isEqualTo(200);
+                awaitState(control, PipelineState.RUNNING);
+                awaitPriority(control, target, ORDERS, "1", "queued");
+                assertThat(intent(storage).scope()).isEqualTo(paused.scope());
+            }
+        }
+    }
+
     @Test
     void racingSourceEdit() throws Exception {
         for (boolean shared : List.of(true, false)) {

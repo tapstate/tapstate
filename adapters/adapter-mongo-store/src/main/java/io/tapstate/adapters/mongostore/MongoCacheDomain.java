@@ -1259,7 +1259,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.PipelinePreparationInputs expected, io.tapstate.core.model.ReadMode expectedMode,
             boolean requireUnchangedSources, Runnable requireActive) {
-        resolveAndVerifyRetainedSelection(scope, (ignored, schemas) -> expected, expectedMode, requireUnchangedSources, requireActive);
+        resolveAndVerifyRetainedSelection(scope, (ignored, schemas) -> expected, expectedMode, requireUnchangedSources, Map.of(), requireActive);
     }
 
     @FunctionalInterface
@@ -1271,7 +1271,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** Resolve effective routes and schema from one retained CACHE snapshot. */
     public PipelinePreparationInputs resolveAndVerifyRetainedSelection(PipelineIntentScope scope,
             RetainedSelection resolve, io.tapstate.core.model.ReadMode expectedMode,
-            boolean requireUnchangedSources, Runnable requireActive) {
+            boolean requireUnchangedSources, Map<String, String> unbound, Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).transaction(session -> {
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
             var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
@@ -1279,6 +1279,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             var expected = resolve.resolve(retained, id -> schemas.getInTransaction(session, id));
             MongoCachePipelinePreparations.verifyTableSelection(
                     scope, expected, retained, expectedMode, requireUnchangedSources);
+            if (!unbound.isEmpty())
+                MongoPipelineSourcePreparations.verifyAttachedCaptures(session, database, scope, business, unbound);
             // The configuration transaction commits RUNNING only after this retained CACHE check.
             // Avoid another read on unchanged snapshot-only starts, which cannot change an order.
             if (MongoCachePipelinePreparations.changesCaptureOrder(expected, retained, expectedMode)) {

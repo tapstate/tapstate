@@ -591,14 +591,14 @@ class ThreeLayerClearingStartTest {
             throw new AssertionError("A retained resume must not prepare a new generation");
         }).desired();
         var retained = PipelinePreparationInputs.of(scope, pipeline, Map.of("input", source), Map.of("input", Set.of("orders")));
-        when(cache.resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any()))
+        when(cache.resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), eq(Map.of()), any()))
                 .thenAnswer(call -> call.<io.tapstate.adapters.mongostore.MongoCacheDomain.RetainedSelection>getArgument(1)
                         .resolve(retained, id -> Optional.empty()));
         when(configuration.commitRetainedResume(eq(scope), eq(7L), eq(running), any(), eq(false),
                 eq(PipelineIntentStore.RunAnalytics.NONE), any())).thenReturn(true);
         var stale = new DesiredState("pipeline", PipelineState.RUNNING, "e".repeat(64), false);
         assertFenced(() -> store.commitRetainedTransition(stale, original));
-        verify(cache, never()).resolveAndVerifyRetainedSelection(any(), any(), any(), anyBoolean(), any());
+        verify(cache, never()).resolveAndVerifyRetainedSelection(any(), any(), any(), anyBoolean(), any(), any());
         verify(configuration, never()).commitRetainedResume(any(), anyLong(), any(), any(), anyBoolean(), any(), any());
 
         var reassembled = new DesiredState("pipeline", PipelineState.RUNNING, hash, false, null, true, null);
@@ -608,11 +608,11 @@ class ThreeLayerClearingStartTest {
         assertThat(store.commitRetainedTransition(running, original)).isTrue();
         assertThat(store.commitRetainedTransition(reassembled, original)).isTrue();
         var order = inOrder(cache, configuration);
-        order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
+        order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), eq(Map.of()), any());
         order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(running),
                 argThat(admitted -> admitted.inputs().selectedTables().equals(Map.of("input", Set.of("orders", "customers")))),
                 eq(false), eq(PipelineIntentStore.RunAnalytics.NONE), any());
-        order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
+        order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), eq(Map.of()), any());
         order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(reassembled), any(), eq(true),
                 eq(PipelineIntentStore.RunAnalytics.NONE), any());
 

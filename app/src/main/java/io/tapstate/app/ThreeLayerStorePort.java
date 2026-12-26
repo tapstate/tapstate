@@ -919,7 +919,7 @@ final class ThreeLayerStorePort implements StorePort {
             var expanded = PipelineInlining.inline(pipeline, snapshot);
             var sources = new LinkedHashMap<String, io.tapstate.core.model.SourceResource>();
             for (String id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
-            Supplier<PipelinePreparationInputs> resolve = () -> bound.cache().resolveAndVerifyRetainedSelection(scope,
+            java.util.function.Function<Map<String, String>, PipelinePreparationInputs> resolve = unbound -> bound.cache().resolveAndVerifyRetainedSelection(scope,
                     (retained, schemas) -> {
                         var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), schemas);
                         var overrides = RetainedSourceRoutes.directOverrides(pipeline, expanded, sources, retained);
@@ -928,10 +928,10 @@ final class ThreeLayerStorePort implements StorePort {
                         });
                         return models.withDirectOverrides(overrides).preparationInputs(scope, pipeline, expanded, sources);
                     },
-                    io.tapstate.core.model.ReadMode.effective(pipeline), false, ThreeLayerStorePort.this::active);
-            var inputs = resolve.get();
-            var admitted = new MongoConfigurationDomain.ResumeSources(inputs, this::sourceConflict, () -> {
-                if (!inputs.equals(resolve.get())) throw refused();
+                    io.tapstate.core.model.ReadMode.effective(pipeline), false, unbound, ThreeLayerStorePort.this::active);
+            var inputs = resolve.apply(Map.of());
+            var admitted = new MongoConfigurationDomain.ResumeSources(inputs, this::sourceConflict, unbound -> {
+                if (!inputs.equals(resolve.apply(unbound))) throw refused();
             });
             return configuration.commitRetainedResume(scope, revision, desired, admitted, explicitStart, analytics,
                     ThreeLayerStorePort.this::active);
