@@ -223,7 +223,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS)) {
                 assertThat(held(database, table, scope)).as(table.collectionName()).isPositive();
                 var row = table.on(database).find(new Document("_id.placement.scope", NativePipelineScopes.document(scope))).first();
-                assertThat(row.get("formatVersion")).isEqualTo(3);
+                assertThat(row.get("formatVersion")).isEqualTo(4);
                 var state = row.get("state", Document.class);
                 assertThat(state).containsEntry("payloadVersion", 1);
                 assertThat(state.get("payload")).isInstanceOf(Document.class);

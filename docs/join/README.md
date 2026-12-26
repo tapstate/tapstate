@@ -145,6 +145,24 @@ For MySQL targets, choose a `timezone` listed by the connector. The current
 catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
 returns `TS0010016` on `config.timezone` before the Join can start.
 
+## Restart after the Join cache format changes
+
+A private Join cache from an earlier format cannot resume. This applies to
+ordinary and partitioned Joins and to replica Joins with or without a selected
+key. The new format compares equivalent numbers in selected keys, including
+nested JSON values, independently of the original values delivered to the target.
+An older cache can assign two owners to the same key.
+
+If you see `TS0480070`, keep the old state until you have checked the target.
+For signed targets, use the original version to settle outstanding writes before
+upgrading. Verify that every writer has stopped and obtain the retirement
+receipt described below. A pending transaction blocks retirement.
+
+Use **STOP** and explicitly **CLEAR** the affected pipeline state, then run a
+full load against a prepared target. Clearing leaves existing target data in
+place. Check for stale rows before reloading. Keep the shared source log and
+replicas. A compatible cache can resume normally after a restart.
+
 ## Prepare and upgrade a current-result target
 
 1. Stop the old writers, revoke their access, close their sessions and check that

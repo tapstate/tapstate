@@ -1227,7 +1227,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     /** Check retained Join placements before a start request or a controller takeover opens inputs. */
     public void requireCompatibleJoin(PipelineIntentScope scope, Runnable requireActive) {
-        retainedJoinMirrors(pipelineAccess(scope, null, requireActive));
+        var access = pipelineAccess(scope, null, requireActive);
+        for (var placement : retainedJoinPlacements(access)) {
+            new MongoCacheOperatorStateStore(access, placement).checkJoinVersions();
+        }
     }
 
     public void requireCompatibleJoin(PipelineIntentScope scope, Runnable requireActive,
@@ -1235,24 +1238,28 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             java.util.function.BiConsumer<List<String>, byte[]> check) {
         var access = pipelineAccess(scope, null, requireActive);
         // Read candidates outside the short inventory transaction, before any input opens.
-        for (var placement : retainedJoinMirrors(access)) {
-            new MongoCacheOperatorStateStore(access, placement).checkJoinKeys(keyColumns, check);
+        for (var placement : retainedJoinPlacements(access)) {
+            var store = new MongoCacheOperatorStateStore(access, placement);
+            if (placement.resource() == OperatorPlacement.Resource.JOIN_FACTS
+                    || placement.resource() == OperatorPlacement.Resource.JOIN_DIMENSIONS) {
+                store.checkJoinKeys(keyColumns, check);
+            } else {
+                store.checkJoinVersions();
+            }
         }
     }
 
-    private List<OperatorPlacement> retainedJoinMirrors(MongoCachePipelineAccess access) {
+    private List<OperatorPlacement> retainedJoinPlacements(MongoCachePipelineAccess access) {
         return access.transaction(session -> {
             var scope = access.scope;
             var inventory = MongoOperatorInventory.require(session, database, scope);
+            MongoJoinResultStore.requireCompatibleProgress(session, access);
             var retained = new ArrayList<OperatorPlacement>();
             for (var location : inventory.getList("placements", Document.class)) {
                 var placement = MongoOperatorInventory.placement(scope, location);
                 if (MongoJoinStateDocument.kind(placement.resource()) == null) continue;
                 new MongoCacheOperatorStateStore(access, placement).requireCompatibleJoin(session);
-                // Reverse buckets carry only references. The fact's current foreign key
-                // determines membership, including when a deleted row left a stale entry.
-                if (placement.resource() == OperatorPlacement.Resource.JOIN_FACTS
-                        || placement.resource() == OperatorPlacement.Resource.JOIN_DIMENSIONS) retained.add(placement);
+                retained.add(placement);
             }
             return retained;
         });

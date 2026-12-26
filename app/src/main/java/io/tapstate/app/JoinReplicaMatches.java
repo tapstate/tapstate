@@ -378,11 +378,6 @@ final class JoinReplicaMatches {
         return exact ? values : Map.of();
     }
 
-    boolean integerColumn(String name) {
-        return plan.outputFields().stream().anyMatch(field -> field.name().equals(name)
-                && field.type() == TapstateType.INT64 && field.from() instanceof Expr.Column);
-    }
-
     private static Object project(Object value, TapstateType type) {
         var raw = value;
         // Peel the scalar wrappers without discarding the origins of document members.

@@ -95,6 +95,8 @@ class IoDiagnosticContractTest {
                 var text = catalog.render(code.code(), params, locale);
                 assertThat(text.message()).isNotBlank().doesNotContain(code.code());
                 assertThat(text.solution()).isNotBlank();
+                if (code == IoError.JOIN_STATE_REBUILD_REQUIRED)
+                    assertThat(text.solution()).containsSubsequence("STOP", "CLEAR");
                 messages.add(text.message());
                 code.placeholders().forEach(name -> assertThat(text.message() + text.solution()).contains("value-" + name));
             }

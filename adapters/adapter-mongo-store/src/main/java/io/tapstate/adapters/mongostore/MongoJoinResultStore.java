@@ -22,7 +22,8 @@ import static io.tapstate.adapters.mongostore.SystemCollections.*;
  * may be in flight. A confirmed fragment hands recovery to its contribution before reusing space.
  */
 public final class MongoJoinResultStore {
-    private static final String COUNTED_CONTRACT = "counted-v2/";
+    private static final String KEYED_CONTRACT = "keyed-v2/";
+    private static final String COUNTED_CONTRACT = "counted-v3/";
     private static final int PAGE_BYTES = 1024 * 1024;
     private static final int WINDOW_ITEMS = 16_384;
     private static final long WINDOW_BYTES = 64L * PAGE_BYTES;
@@ -296,6 +297,22 @@ public final class MongoJoinResultStore {
         return saved;
     }
 
+    // A replica can have pending target effects even before the first mirror row exists.
+    static void requireCompatibleProgress(ClientSession session, MongoCachePipelineAccess access) {
+        var filter = new Document("_id.scope", MongoPipelinePreparationFacts.scope(access.scope));
+        try (var rows = CACHE_JOIN_PROGRESS.on(access.database).find(session, filter)
+                .projection(new Document("contract", 1)).iterator()) {
+            while (rows.hasNext()) requireCurrentContract(access, rows.next());
+        }
+    }
+
+    private static void requireCurrentContract(MongoCachePipelineAccess access, Document state) {
+        if (!(state.get("contract") instanceof String contract)) throw access.unreadable("join-results");
+        if (!contract.startsWith(KEYED_CONTRACT) && !contract.startsWith(COUNTED_CONTRACT))
+            throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
+                    Map.of("pipeline", access.scope.pipelineId()), null);
+    }
+
     private Checkpoint admit(ClientSession session, Challenge expected, JoinTargetAllocation.Receipt receipt,
             String contract, Map<String, String> anchors) {
         var old = owner(session);
@@ -305,10 +322,11 @@ public final class MongoJoinResultStore {
         verify(expected, contract, pending, receipt);
         // Sign the unchanged target contract. Fence the private contribution format in
         // the persisted comparison so older writers cannot admit the new representation.
-        String storedContract = countedIdentity == null ? contract : COUNTED_CONTRACT + contract;
+        String storedContract = (countedIdentity == null ? KEYED_CONTRACT : COUNTED_CONTRACT) + contract;
         var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
         var state = progress.find(session, new Document("_id", run)).first();
+        if (state != null) requireCurrentContract(access, state);
         if (expected.previous() == null) {
             if (state != null || old.containsKey("allocation") || old.containsKey("pending")
                     || expected.revision() != 0) throw refused();
@@ -316,9 +334,6 @@ public final class MongoJoinResultStore {
                     .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
                     .append("items", 0L).append("bytes", 0L).append("complete", false);
             progress.insertOne(session, state);
-        } else if (countedIdentity != null && state != null && contract.equals(state.get("contract"))) {
-            throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
-                    Map.of("pipeline", access.scope.pipelineId()), null);
         } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
                 || !storedContract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
                 || !Objects.equals(old.get("pending"), state.get("pending"))) {

@@ -651,11 +651,15 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
                 new Document("1.type", containers), new Document("1", new Document("$type", "array")),
                 new Document("1.value.0.type", containers), new Document("1.value.0.type", "converted"),
                 new Document("1.value.0", new Document("$type", "array"))));
-        var filter = new Document(ID_PLACEMENT, address)
-                .append("state.payload.fields", new Document("$elemMatch", field));
+        // Check versions in the same pass, even for rows without a numeric key.
+        var filter = new Document(ID_PLACEMENT, address).append("$or", List.of(
+                incompatibleJoinVersion(), new Document("state.payload.fields", new Document("$elemMatch", field))));
         var committedRows = rows().withReadConcern(com.mongodb.ReadConcern.MAJORITY);
-        if (!access.pointRead(() -> committedRows.find(filter).hintString("operator_placement")
-                .projection(new Document("_id", 1)).first() != null)) return;
+        var candidate = access.pointRead(() -> committedRows.find(filter).hintString("operator_placement")
+                .projection(new Document(FORMAT_VERSION_FIELD, 1)).first());
+        if (candidate == null) return;
+        if (!Integer.valueOf(MongoJoinStateDocument.FORMAT).equals(candidate.get(FORMAT_VERSION_FIELD)))
+            checkJoinVersions();
         var columns = resolve.apply(placement);
         if (columns.isEmpty()) throw new io.tapstate.core.common.TapstateException(
                 io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", access.scope.pipelineId()), null);
@@ -668,6 +672,18 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
             }
             return null;
         });
+    }
+
+    private static Document incompatibleJoinVersion() {
+        return new Document(FORMAT_VERSION_FIELD, new Document("$ne", MongoJoinStateDocument.FORMAT));
+    }
+
+    // The first header cannot vouch for a placement that contains rows of different ages.
+    void checkJoinVersions() {
+        var filter = incompatibleJoinVersion().append(ID_PLACEMENT, address);
+        var row = access.pointRead(() -> rows().withReadConcern(com.mongodb.ReadConcern.MAJORITY)
+                .find(filter).hintString("operator_placement").first());
+        if (row != null) MongoJoinStateDocument.read(access, joinKind, row);
     }
 
     void requireCompatibleJoin(ClientSession session) {

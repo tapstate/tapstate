@@ -143,6 +143,26 @@ class AJoinResumesAfterItsTargetConfirmsIT {
                 assertRefusedWithoutProgress(control, storage, db);
             }
             assertThat(files.count(destination, "orders")).isEqualTo(2);
+
+            // Only the placement version is old. Restore the original, unambiguous key.
+            var key = new Document("_id", row.get("_id"));
+            var old = new Document(row).append("formatVersion", 3);
+            assertThat(facts.replaceOne(key, old).getModifiedCount()).isOne();
+            assertRefusedWithoutProgress(control, storage, db);
+            assertThat(facts.find(key).first()).isEqualTo(old);
+            awaitJoined(files, destination, 7L);
+
+            control.stop(PIPELINE, true);
+            var next = NativePipelineScopes.awaitCleared(control, storage, scope, BOUND);
+            awaitJoined(files, destination, 7L);
+            FileEndpoints.replaceTable(source.resolve("customers.csv"), "id,seq\n1,17\n");
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitJoined(files, destination, 17L);
+            assertThat(NativePipelineScopes.current(storage, PIPELINE)).isEqualTo(next);
+            var rebuilt = new Document("_id.placement.scope", NativePipelineScopes.document(next));
+            Await.until("the new generation to retain both rebuilt facts", BOUND,
+                    () -> facts.countDocuments(new Document(rebuilt).append("formatVersion", 4)) == 2,
+                    () -> control.failure(PIPELINE).toString());
         }
     }
 

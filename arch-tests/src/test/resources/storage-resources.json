@@ -181,7 +181,7 @@
       "goal": "Resume the original Join epoch without losing a match, reusing a target key or recounting a replayed contribution. A state reset does not erase target rows.",
       "entry": "Validate scope and versions before startup, takeover and cold reads. Reopen the unfinished fact table at its original handoff, settle inherited effects before normal CDC, then resume each pinned consumer after its durable contiguous position.",
       "prerequisites": [
-        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Recognized legacy Java rows require explicit stopped clear and full rebuild. Unknown versions or malformed state fail closed without deletion.",
+        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Older Join placements or progress contracts require STOP, explicit CLEAR and a full rebuild. Retire signed writers before clearing. Never infer a cache version from a source event. Unknown versions or malformed state fail closed without deletion.",
         "For replica reads require the original capture binding, qualified table, key version, replica generation, declared index and applied floor. A changed or incomplete read cannot authorize a negative match. Retain log coverage from each original consumer position.",
         "Before a current-result write prove target identity, effective saved mode and ordered fields, exclusive write authority and retirement of earlier writes. Reconcile each pending effect, including zero counts and absent facts. Preserve evidence and stop at the last safe position if ownership, coverage or outcome cannot be resolved.",
         "Reconstruction requires explicit recovery with prior writers isolated, complete source inputs, a compatible prepared target with stale effects removed and a new generation. Never infer authority from missing CACHE data or reset another consumer or the shared replica."
@@ -4671,14 +4671,14 @@
     {
       "id": "mongo.cache.join_facts",
       "resourceVersion": 2,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_facts"
       ],
-      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row. At startup and takeover, require a rebuild if fact identity and foreign keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
+      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row. At startup and takeover, require a rebuild if fact identity and foreign keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4697,14 +4697,14 @@
     {
       "id": "mongo.cache.join_dimensions",
       "resourceVersion": 2,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_dimensions"
       ],
-      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows. At startup and takeover, require a rebuild if dimension lookup and identity keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
+      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows. At startup and takeover, require a rebuild if dimension lookup and identity keys contain an old TapNumberValue whose Double view cannot prove the original number. Inspect only the registered placement and the compiled key columns. New standard numeric payloads distinguish exact values from known Double values in the existing carrier.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4723,14 +4723,14 @@
     {
       "id": "mongo.cache.join_indexes",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_indexes"
       ],
-      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
+      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4748,14 +4748,14 @@
     {
       "id": "mongo.cache.join_writers",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_writers"
       ],
-      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
+      "responsibility": "BSON formatVersion 4 with typed state kind and payloadVersion 1. Refuse prior placement versions before startup, takeover or cold reads. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4773,14 +4773,14 @@
     {
       "id": "mongo.cache.join_results",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_results"
       ],
-      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers. Counted projections use a logical digest prefix and a distinct digest of the typed delivery image. Keep each representation separately even for one fact and confirm full bytes within one digest. Check logical values across representations before rebuilding the group. Selected keys retain their original identity.",
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers. Counted projections use a logical digest prefix and a distinct digest of the typed delivery image. Keep each representation separately even for one fact and confirm full bytes within one digest. Check logical values across representations before rebuilding the group. Selected keys use the same logical numeric leaves across scalar and nested positions. Keep the complete delivery image independent of the ownership digest. Require the matching versioned progress contract before replay.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4800,14 +4800,14 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 8,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_progress"
       ],
-      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement. Before replaying a pending target operation, verify the saved fact and both images of the interrupted event against source identity and Join keys for the affected aliases. Require a rebuild on ambiguous legacy numbers without advancing the stored head. For a counted destination only, prefix the saved private contract with counted-v2/ before the first admission. Compare it at every signed takeover. Reject the old single-image contract before effects or progress and require explicit state clearing and a full run. Earlier readers reject the new contract on equality. The signed destination binding and selected-key contracts are unchanged.",
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement. Before replaying a pending target operation, verify the saved fact and both images of the interrupted event against source identity and Join keys for the affected aliases. Require a rebuild on ambiguous legacy numbers without advancing the stored head. Prefix the private contract with keyed-v2/ or counted-v3/ at first admission. Check the generation at start and takeover and compare the complete contract before any signed replay. Older readers cannot resume these contracts. Do not change the signed destination binding.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4827,14 +4827,14 @@
     {
       "id": "mongo.cache.join_replay",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_replay"
       ],
-      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts. A counted intent holds the proposed quantity for one typed representation. Until that effect settles, the other committed representations of the logical group remain frozen. Reconstruct their counts and original images again during replay, including after a target receipt is lost. Never infer widths or zones from target readback.",
+      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts. A counted intent holds the proposed quantity for one typed representation. Until that effect settles, the other committed representations of the logical group remain frozen. Reconstruct their counts and original images again during replay, including after a target receipt is lost. Never infer widths or zones from target readback. A replay intent is valid only within the current private progress contract.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4853,7 +4853,7 @@
     {
       "id": "mongo.cache.join_target_owners",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",

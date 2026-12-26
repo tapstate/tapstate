@@ -181,7 +181,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private static byte[] identityImage(Map<String, Object> row, byte[] payload) {
         Map<String, Object> identity = null;
         for (var field : row.entrySet()) {
-            var value = countedIdentity(field.getValue());
+            var value = logicalValue(field.getValue());
             if (value != field.getValue()) {
                 if (identity == null) identity = new LinkedHashMap<>(row);
                 identity.put(field.getKey(), value);
@@ -190,9 +190,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return identity == null ? payload : countedImage(identity);
     }
 
-    // A document and its PDK container can deliver the same row. Only the counted
-    // group uses these logical leaves. Keep each original image for dispatch.
-    private static Object countedIdentity(Object value) {
+    // Logical keys and counted projections share one comparison. Keep the original
+    // image for dispatch.
+    private static Object logicalValue(Object value) {
         var raw = value;
         while (raw instanceof ConvertedValue carrier) {
             // Match the decimal spelling of a delivered Float, not its widened binary value.
@@ -203,10 +203,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         if (raw instanceof java.time.Instant) return raw;
         if (raw instanceof Map<?, ?> map) {
             var result = new LinkedHashMap<Object, Object>();
-            map.forEach((key, child) -> result.put(key, countedIdentity(child)));
+            map.forEach((key, child) -> result.put(key, logicalValue(child)));
             return result;
         }
-        if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::countedIdentity).toList();
+        if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::logicalValue).toList();
         // The target compares all finite numbers by value, including bare BSON
         // dimension leaves and their carried counterparts in a fact.
         if (raw instanceof Number number) {
@@ -227,13 +227,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         for (var key : keys) {
             if (row.get(key) == null)
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
-            var value = PdkJoinWriter.contributionValue(row.get(key));
-            // A direct wide integer and its physical decimal replica reach the same target key.
-            // Other output types can already have distinct retained integer and decimal keys.
-            if (value instanceof java.math.BigInteger wide && wide.bitLength() >= Long.SIZE && matches.integerColumn(key)) {
-                value = SourceNumbers.exactDecimal(wide);
-            }
-            selected.put(key, value instanceof java.math.BigDecimal decimal ? decimal.stripTrailingZeros() : value);
+            selected.put(key, logicalValue(row.get(key)));
         }
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }

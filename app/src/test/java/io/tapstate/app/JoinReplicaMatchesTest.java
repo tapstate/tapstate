@@ -277,6 +277,38 @@ class JoinReplicaMatchesTest {
         }
     }
 
+    @Test void compositeJsonKeysCompareAllNumericPositionsWithoutChangingDeliveryImages() {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("x", TapstateType.JSON, false));
+        fields.add(new SourceColumn("y", TapstateType.JSON, false));
+        var plan = SqlFrontEnd.derive("SELECT o.x, o.y FROM orders o JOIN customers c ON o.code=c.code",
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var store = mock(MongoJoinResultStore.class);
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("x", "y"),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                new io.tapstate.runtime.engine.join.MapJoinStores());
+        var integer = java.math.BigInteger.ONE.shiftLeft(63);
+        var carried = new ConvertedValue(integer, null, "WideInteger", null, null);
+        var decimal = new java.math.BigDecimal(integer);
+        for (var x : List.of(carried, decimal)) {
+            for (var y : List.of(carried, decimal, decimal.add(java.math.BigDecimal.ONE))) {
+                assertThat(load.fact("41", Map.of("code", "C8", "x", x, "y", List.of(Map.of("qty", y))))).isTrue();
+            }
+        }
+        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(store, times(6)).stage(changes.capture());
+        var rows = changes.getAllValues();
+        assertThat(rows).extracting(MongoJoinResultStore.Change::identity).containsExactly(
+                rows.getFirst().identity(), rows.getFirst().identity(), rows.getLast().identity(),
+                rows.getFirst().identity(), rows.getFirst().identity(), rows.getLast().identity());
+        assertThat(rows.getFirst().identity()).isNotEqualTo(rows.getLast().identity());
+        assertThat(rows).extracting(c -> io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(c.row()))
+                .doesNotHaveDuplicates();
+    }
+
     @Test void directScalarProjectionRetainsTheNativeIdInBothTargetModes() {
         var plan = SqlFrontEnd.derive("SELECT o.label AS native_id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
