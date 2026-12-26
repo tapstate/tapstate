@@ -136,7 +136,7 @@ class SrsReplicaRuntimeQualificationIT {
                 assertThat(second.getUpdateDescription().getUpdatedFields().keySet()).containsExactly("stage");
             }
             var persisted = SystemCollections.SRS_EVENTS.on(cacheDatabase);
-            var updates = new Document("op", "u").append("after._id", 2);
+            var updates = new Document("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(2));
             Await.until("both rapid updates durably logged", WAIT,
                     () -> persisted.countDocuments(updates) == 2, () -> "updates " + persisted.countDocuments(updates));
             var events = persisted.find(updates).sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
@@ -217,7 +217,7 @@ class SrsReplicaRuntimeQualificationIT {
             var expectedBurst = burst.stream().map(row -> new Document("oid", row.getInteger("oid"))
                     .append("name", row.getString("name"))).toList();
             assertThat(logged).extracting(entry -> entry.get("after", Document.class)).extracting(row ->
-                    new Document("oid", row.get("oid", Number.class).intValue()).append("name", row.getString("name")))
+                    new Document("oid", SrsLogJobRecoveryIT.readInt32(row, "oid")).append("name", row.getString("name")))
                     .containsExactlyElementsOf(expectedBurst);
             var targetBurst = new Document("oid", new Document("$gte", firstId).append("$lte", markerId));
             assertThat(targetOrders.find(targetBurst).sort(new Document("oid", 1))
@@ -590,7 +590,7 @@ class SrsReplicaRuntimeQualificationIT {
             }
 
             var events = SystemCollections.SRS_EVENTS.on(cache.getDatabase(storage.cacheDatabase()));
-            var updates = new Document("op", "u").append("after._id", 1);
+            var updates = new Document("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(1));
             Await.until("both pinned PDK updates to land in the durable log", WAIT,
                     () -> events.countDocuments(updates) == 2, () -> String.valueOf(events.countDocuments(updates)));
             var stored = events.find(updates).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
@@ -694,7 +694,7 @@ class SrsReplicaRuntimeQualificationIT {
             var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
             for (int id : List.of(1, 2, 4)) {
                 var event = stored.get(id - 1);
-                var carried = new Document("__tapstate_carried", (long) id).append("__tapstate_valueKind", "Int32");
+                var carried = SrsLogJobRecoveryIT.storedInt32(id);
                 assertThat(event.get("after", Document.class)).containsOnly(
                         Map.entry("_id", carried), Map.entry("name", "same"));
                 long sequence = event.get("_id", Document.class).getLong("seq");

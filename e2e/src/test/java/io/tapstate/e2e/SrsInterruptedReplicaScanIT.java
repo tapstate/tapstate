@@ -107,7 +107,7 @@ class SrsInterruptedReplicaScanIT {
                 f.storage.loginAndAwaitBusiness(control);
                 var rows = f.cache.getCollection(collection);
                 var marker = new Document("_id.ring", io.tapstate.runtime.srs.SrsRingbuffer.ringName(chain, D))
-                        .append("after._id", 999);
+                        .append("after._id", SrsLogJobRecoveryIT.storedInt32(999));
                 Await.until("the replacement CAPTURE to durably log D's downtime marker", Duration.ofSeconds(120),
                         () -> f.events.countDocuments(marker) == 1, () -> f.documents.chain(chain).toJson());
                 System.out.printf("SRS interrupted scan capture resumed before replica validation, epoch=%d%n",

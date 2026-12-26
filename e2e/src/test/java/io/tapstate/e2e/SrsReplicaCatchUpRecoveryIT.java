@@ -203,7 +203,7 @@ class SrsReplicaCatchUpRecoveryIT {
                     assertThat(input.deleteOne(new Document("_id", 2)).getDeletedCount()).isOne();
                     input.insertOne(row(2, "during-catch-up"));
                     var discard = new Document("_id.ring", SrsRingbuffer.ringName(chain, D))
-                            .append("before._id", 1).append("op", io.tapstate.core.event.Op.DELETE.symbol());
+                            .append("before._id", SrsLogJobRecoveryIT.storedInt32(1)).append("op", io.tapstate.core.event.Op.DELETE.symbol());
                     var logged = Await.answered("the delete to reach the durable log", WAIT,
                             () -> java.util.Optional.ofNullable(f.events.find(discard).first()));
                     deletion = SrsLogJobRecoveryIT.logSequence(logged);
@@ -362,7 +362,7 @@ class SrsReplicaCatchUpRecoveryIT {
                             new UpdateOneModel<>(sameRow, new Document("$set", new Document("rank", 2)))));
                     assertThat(rapid.getModifiedCount()).isEqualTo(2);
                     long rapidName = loggedUpdate(f, chain, id, "name", "rapid");
-                    long rapidRank = loggedUpdate(f, chain, id, "rank", 2);
+                    long rapidRank = loggedUpdate(f, chain, id, "rank", SrsLogJobRecoveryIT.storedInt32(2));
                     assertThat(input.updateOne(new Document("_id", id),
                             new Document("$set", new Document("nullable", null))).getModifiedCount()).isOne();
                     long nullUpdate = loggedUpdate(f, chain, id, "nullable", new Document("$type", 10));
@@ -370,7 +370,7 @@ class SrsReplicaCatchUpRecoveryIT {
                             new Document("retired", "").append("nested.retired", ""))).getModifiedCount()).isOne();
                     var removal = Await.answered("both removed paths to enter the durable log", WAIT,
                             () -> java.util.Optional.ofNullable(f.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
-                                    .append("op", "u").append("after._id", id)
+                                    .append("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(id))
                                     .append("rowDelta.unset", new Document("$all", List.of("retired", "nested.retired")))).first()));
                     lastUpdate = SrsLogJobRecoveryIT.logSequence(removal);
                     assertThat(rapidName).isEqualTo(firstUpdate + 1);
@@ -381,9 +381,9 @@ class SrsReplicaCatchUpRecoveryIT {
                                 .sort(new Document("_id.seq", 1)).into(new ArrayList<>());
                         assertThat(updates).hasSize(2);
                         assertThat(updates.get(0).get("before", Document.class)).containsEntry("name", "confirmed")
-                                .containsEntry("rank", 1L);
+                                .containsEntry("rank", SrsLogJobRecoveryIT.storedInt32(1));
                         assertThat(updates.get(1).get("before", Document.class)).containsEntry("name", "rapid")
-                                .containsEntry("rank", 1L);
+                                .containsEntry("rank", SrsLogJobRecoveryIT.storedInt32(1));
                     }
                     assertThat(nullUpdate).isEqualTo(rapidRank + 1);
                     assertThat(lastUpdate).isEqualTo(nullUpdate + 1);
@@ -469,7 +469,7 @@ class SrsReplicaCatchUpRecoveryIT {
                     assertThat(input.replaceOne(new Document("_id", id), row(id, "replacement").append("oid", id))
                             .getModifiedCount()).isOne();
                     var filter = new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
-                            .append("op", "u").append("after._id", id).append("after.name", "replacement");
+                            .append("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(id)).append("after.name", "replacement");
                     var event = Await.answered("the original PDK replacement to enter the durable log", WAIT,
                             () -> java.util.Optional.ofNullable(f.events.find(filter).first()));
                     assertThat(event.get("rowDelta")).isNull();
@@ -557,7 +557,7 @@ class SrsReplicaCatchUpRecoveryIT {
                     assertThat(cut).containsEntry("phase", "READY").containsEntry("write", null);
                     input.insertOne(row(13, "from-cold-replay").append("oid", 11L));
                     var key = new Document("_id.ring", SrsRingbuffer.ringName(chain, A)).append("op", "i")
-                            .append("after._id", 13).append("after.oid", 11L).append("after.name", "from-cold-replay");
+                            .append("after._id", SrsLogJobRecoveryIT.storedInt32(13)).append("after.oid", 11L).append("after.name", "from-cold-replay");
                     var stored = Await.answered("the composite-key row to reach the durable log", WAIT,
                             () -> java.util.Optional.ofNullable(f.events.find(key).first()));
                     inserted = SrsLogJobRecoveryIT.logSequence(stored);
@@ -796,7 +796,7 @@ class SrsReplicaCatchUpRecoveryIT {
 
     private static long loggedUpdate(SrsLogJobRecoveryIT.Fixture f, String chain, int id, String field, Object value) {
         var filter = new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
-                .append("op", "u").append("after._id", id).append("after." + field, value).append("rowDelta.set", field);
+                .append("op", "u").append("after._id", SrsLogJobRecoveryIT.storedInt32(id)).append("after." + field, value).append("rowDelta.set", field);
         var event = Await.answered("the assignment of " + field + " to enter the durable log", WAIT,
                 () -> java.util.Optional.ofNullable(f.events.find(filter).first()));
         var delta = event.get("rowDelta", Document.class);
