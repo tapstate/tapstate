@@ -209,6 +209,8 @@ jobs:
           repo="$RUNNER_TEMP/connector-m2"
           manifest="$RUNNER_TEMP/connector-inputs.json"
           jars="$RUNNER_TEMP/connectors"
+          python3 -B .github/scripts/nightly-maven-releases.py prepare-oracle-protoc \
+            "$RUNNER_TEMP/connector-enterprise-source/connectors/oracle-connector/pom.xml" "$repo"
           .github/scripts/connector-cache.sh prepare --modules "$CONNECTOR_MODULES" "${checkouts[@]}" --repo-local "$repo" --output "$manifest"
           MAVEN_ARGS="-nsu -Dmaven.repo.local=$repo" scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES" "${checkouts[@]}" "$jars"
           .github/scripts/connector-cache.sh seal "${checkouts[@]}" --manifest "$manifest" --repo-local "$repo" --jars "$jars"
