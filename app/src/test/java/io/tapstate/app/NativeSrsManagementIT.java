@@ -83,8 +83,15 @@ class NativeSrsManagementIT {
             await().atMost(BOUND).untilAsserted(() -> {
                 var status = fixture.get("/api/pipelines/" + PIPELINE + "/status");
                 assertThat(status).containsEntry("state", "FAILED");
-                assertThat(((Map<?, ?>) status.get("failure")).get("code"))
-                        .isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
+                var failure = (Map<?, ?>) status.get("failure");
+                assertThat(failure.get("code")).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
+                var params = Map.<String, Object>of("source", "input", "capture", capture, "pipelines", PIPELINE);
+                assertThat(failure.get("params")).isEqualTo(params);
+                assertThat(failure.toString()).doesNotContain("mongodb://", "mongodb+srv://");
+                var rendered = io.tapstate.messages.MessageCatalog.bundled().render(
+                        (String) failure.get("code"), params, java.util.Locale.ENGLISH);
+                assertThat(rendered.message()).contains("input", capture, PIPELINE);
+                assertThat(rendered.solution()).contains("Source settings", "full reload", "checkpoints");
             });
             assertThat(SystemCollections.SRS_CHAINS.on(fixture.cache).countDocuments()).isOne();
             assertThat(SystemCollections.SRS_CONSUMERS.on(fixture.cache).countDocuments()).isZero();
