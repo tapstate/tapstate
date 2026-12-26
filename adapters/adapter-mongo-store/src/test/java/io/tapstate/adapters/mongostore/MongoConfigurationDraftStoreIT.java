@@ -1056,6 +1056,38 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @Test
+    void writerOpenedBeforeActivationCannotOrphanNewHistory() {
+        withConfiguration((domain, database) -> {
+            var config = new Document("_id", "config");
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var ready = schemas.find(config).first();
+            schemas.updateOne(config, new Document("$set", new Document("installedVersion", ready.get(MongoAiConversationSchema.BASE)))
+                    .append("$unset", new Document(MongoAiConversationSchema.FIELD, "").append(MongoAiConversationSchema.BASE, "")));
+            try (var previous = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                assertThat(previous.drafts().conversations()).isEmpty();
+                var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
+                assertThat(previous.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+                schemas.replaceOne(config, ready);
+                var store = domain.drafts().conversations().orElseThrow();
+                var actor = new AiConversationStore.Scope("space", "account", "orders");
+                store.create(actor, () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "private"));
+                    return null;
+                });
+                assertThatThrownBy(() -> previous.drafts().delete("orders", 1))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(error.args()).containsEntry("field", MongoAiConversationSchema.FIELD);
+                        });
+                assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+                assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+                boolean hidden = store.read(actor, tx -> tx.header("chat").isEmpty());
+                assertThat(hidden).isTrue();
+            }
+        });
+    }
+
+    @Test
     void privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation() {
         withConfiguration((domain, database) -> {
             var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
@@ -1354,7 +1386,7 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing", "wrong-type"})
+    @ValueSource(strings = {"missing", "wrong-type", "negative", "text"})
     void batchedTranscriptRejectsUnreadableLeases(String damage) {
         withConfiguration((domain, database) -> {
             domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
@@ -1366,9 +1398,18 @@ class MongoConfigurationDraftStoreIT {
                 return null;
             });
             var update = damage.equals("missing") ? new Document("$unset", new Document("leaseUntil", ""))
-                    : new Document("$set", new Document("leaseUntil", 10.5));
+                    : new Document("$set", new Document("leaseUntil", switch (damage) {
+                        case "negative" -> -1L;
+                        case "text" -> "invalid";
+                        default -> 10.5;
+                    }));
             SystemCollections.AI_ATTEMPTS.on(database).updateOne(new Document("conversation", "chat"), update);
             var refs = List.of(new AiConversationStore.Ref("chat", "turn", "1"));
+            assertThatThrownBy(() -> store.maintain(30, ignored -> { throw new AssertionError(); }))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(error.args()).containsEntry("field", "leaseUntil");
+                    });
             assertThatThrownBy(() -> store.read(actor, tx -> tx.attempts(refs)))
                     .isInstanceOfSatisfying(TapstateException.class, error -> {
                         assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);

@@ -285,9 +285,16 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             if (row == null || deleted(row)) return PipelineDraftMutation.NOT_FOUND;
             var current = codec.summary(row);
             if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
-            codec.verifyKeyForDeletion(session);
-            // Only Wizard drafts can acquire a conversation binding, including a concurrent first one.
-            if (conversations != null && current.mode() == PipelineDraft.Mode.WIZARD) conversations.retire(session, id);
+            if (current.mode() == PipelineDraft.Mode.WIZARD && conversations == null) {
+                // Serialize with first use on another node, even if this store predates activation.
+                codec.cipherForWrite(session);
+                var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "config")).first();
+                MongoAiConversationSchema.installedBaseVersion(schema);
+                if (schema.containsKey(MongoAiConversationSchema.FIELD)) throw MongoAiConversationSchema.refused();
+            } else {
+                codec.verifyKeyForDeletion(session);
+                if (current.mode() == PipelineDraft.Mode.WIZARD) conversations.retire(session, id);
+            }
             drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
                     new Document("_id", id).append("formatVersion", 1).append("revision", expectedRevision)
                             .append("deleted", true).append("updatedAt", deletedAt));

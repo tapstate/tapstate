@@ -270,16 +270,16 @@ final class MongoAiConversationStore implements AiConversationStore {
         private Optional<Document> select(ClientSession session, long now) {
             var attempts = AI_ATTEMPTS.on(db);
             if (cursor == null) {
-                var expired = new Document(LEASE, new Document("$gt", 0L).append("$lte", now));
-                // A missing lease shares the null index key. Include it without scanning settled attempts.
-                var eligible = new Document("$or", List.of(new Document(LEASE, null), expired));
+                // Exclude only settled and future leases. A positive numeric range would
+                // silently skip missing, negative and nonnumeric values instead of diagnosing them.
+                var eligible = new Document(LEASE, new Document("$ne", 0L).append("$not", new Document("$gt", now)));
                 return Optional.ofNullable(attempts.find(session, eligible).sort(new Document(LEASE, 1)).first());
             }
             var page = attempts.find(session, cursor.page()).sort(new Document(ID, 1))
                     .projection(new Document(ID, 1).append(LEASE, 1)).limit(64);
             for (var row : page) {
                 visited = row.getObjectId(ID);
-                if (!(row.get(LEASE) instanceof Long lease) || (lease > 0 && lease <= now)) {
+                if (!(row.get(LEASE) instanceof Long lease) || (lease != 0 && lease <= now)) {
                     return Optional.ofNullable(attempts.find(session, new Document(ID, visited)).first());
                 }
             }
