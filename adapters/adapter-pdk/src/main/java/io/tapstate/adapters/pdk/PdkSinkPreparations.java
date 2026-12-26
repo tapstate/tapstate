@@ -4,6 +4,7 @@ import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.internal.PreparedTargetReader;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -19,8 +20,15 @@ public final class PdkSinkPreparations {
     private final PipelineNode.Purpose purpose;
     private final OnFullLoad policy;
     private final boolean fullLoad;
+    /** Compact the immutable submission between planning and member opens. */
+    public record FrozenTargets(Map<String, TargetTable> logical, Map<String, TargetIdentityPlan> physical) {
+        public static FrozenTargets of(Map<String, TargetTable> logical, Map<String, TargetIdentityPlan> physical) {
+            return PdkWriterModels.compact(logical, physical);
+        }
+    }
+
     public static final class OpeningFacts {
-        private final java.util.Set<SinkPreparationStore.Input> ready = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final Map<SinkPreparationStore.Input, Boolean> ready = new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.concurrent.atomic.AtomicReference<SharedSinkConnectors.NoteIdentity> notes =
                 new java.util.concurrent.atomic.AtomicReference<>();
     }
@@ -83,15 +91,25 @@ public final class PdkSinkPreparations {
         return ready;
     }
     void requireReady(java.util.Collection<TargetTable> targets) {
-        var inputs = targets.stream().map(this::input).distinct().filter(input -> !opening.ready.contains(input)).toList();
+        var inputs = targets.stream().map(this::input).distinct().filter(input -> !opening.ready.containsKey(input)).toList();
         if (inputs.isEmpty()) return;
-        var snapshots = store.loadMany(inputs);
+        var batch = store instanceof PreparedTargetReader reader ? reader.readReceipts(inputs)
+                : new PreparedTargetReader.Batch(store.loadMany(inputs), java.util.Set.of());
+        var snapshots = batch.receipts();
         if (snapshots.size() != inputs.size() || snapshots.stream().anyMatch(row -> row.phase() != SinkPreparationStore.Phase.READY))
             throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);
-        opening.ready.addAll(inputs);
+        inputs.forEach(input -> opening.ready.put(input, batch.modeled().contains(input)));
     }
     SharedSinkConnectors.NoteIdentity openedNotes() { return opening.notes.get(); }
     void rememberOpenedNotes(SharedSinkConnectors.NoteIdentity notes) { opening.notes.set(notes); }
+    java.util.function.Supplier<byte[]> reload(TargetTable target, java.util.function.Supplier<FrozenModel> fallback) {
+        if (!(store instanceof PreparedTargetReader reader) || target.hasDeferredDecimal()) return fallback.get();
+        var expected = input(target);
+        if (!Boolean.TRUE.equals(opening.ready.get(expected))) return fallback.get();
+        return () -> host(() -> reader.readPreparedTarget(expected).orElseThrow(() ->
+                new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", scope.pipelineId()), null)));
+    }
+
     private SinkPreparationStore.Input input(TargetTable target){return input(scope,node,purpose,policy,fullLoad,target);}
     public static SinkPreparationStore.Input input(PipelineIntentScope scope,PipelineNode node,PipelineNode.Purpose purpose,
             OnFullLoad policy,boolean fullLoad,TargetTable target) {

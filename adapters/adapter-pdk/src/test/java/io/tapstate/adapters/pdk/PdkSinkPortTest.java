@@ -310,6 +310,7 @@ class PdkSinkPortTest {
 
     @Test
     void failedWriterOpenPreservesPrimaryFailureWhenWriterCloseAlsoThrows(@TempDir Path dir) throws Exception {
+        int sessions = PdkRuntimeModels.activeSessions();
         var countingJar = Synthetic.countingSink(dir);
         var invalidDecimal = new TargetTable("t1", List.of(new TargetField("amount", "decimal", false,
                 io.tapstate.core.common.TapstateType.DECIMAL)));
@@ -357,6 +358,7 @@ class PdkSinkPortTest {
         assertThatThrownBy(() -> unsharedCoded.open(codedConfig, Map.of("t1", target())))
                 .isSameAs(codedFailure)
                 .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(closeBoom));
+        assertThat(PdkRuntimeModels.activeSessions()).isEqualTo(sessions);
     }
 
     @Test

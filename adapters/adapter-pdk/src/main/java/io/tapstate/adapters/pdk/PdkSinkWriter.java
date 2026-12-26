@@ -82,7 +82,8 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     private final WriteMode mode;
     private final Map<String,String> writeAlternatives;
     private final DdlPolicy ddl;
-    private final Map<String, TargetTable> targets;
+    private Map<String, TargetTable> targets;
+    private PdkSinkPreparations receipts;
     private final PdkTargetPreparation preparation;
     private Map<String, TargetIdentityPlan> identities = Map.of();
     private SinkConfig identityConfig;
@@ -95,8 +96,9 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     private final Runnable letGo;
 
     /** Immutable references to the resolved PDK descriptors shared by all batches of this stream. */
-    private record TableDescriptors(TapTable structure, TapTable write, boolean deferredDecimal) { }
-    private final Map<String, TableDescriptors> tableModels = new LinkedHashMap<>();
+    record TableDescriptors(TapTable structure, TapTable write, boolean deferredDecimal) { }
+    private final PdkWriterModels tableModels = new PdkWriterModels();
+    private boolean bound;
     // Blocking connector calls must leave the shared async pool available for engine lifecycle callbacks.
     // Publishes worker identity for self-join avoidance; Thread manages its mutable state.
     @SuppressWarnings("java:S3077")
@@ -176,6 +178,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
                 new PdkTargetPreparation(connector.connectorId(), connector.context(), connector.functions(),
                         config.onFullLoad(), config.fullLoad(), config.node(), stateStore, preparedAhead, purpose, connector::requireActive,receipts), letGo);
         withOperationObserver(observer);
+        this.receipts = receipts;
         identityConfig = config;
         identities = PdkTargetIdentityPlanner.assess(connector, config, this.targets,observer);
         identities.values().forEach(TargetIdentityProjection::requireUsable);
@@ -207,7 +210,16 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         prepareTargets(true);
     }
 
+    private void bindModels() {
+        if (bound) return;
+        targets.forEach((stream, target) -> tableModels.bind(stream, target, identities.get(stream), receipts, connector.connectorId()));
+        targets = tableModels.targets();
+        if (!identities.isEmpty()) identities = tableModels.identities();
+        bound = true;
+    }
+
     private void prepareTargets(boolean opening) throws Throwable {
+        bindModels();
         connector.underLoader(() -> {
             for (Map.Entry<String, TargetTable> entry : targets.entrySet()) {
                 TargetTable target = projectedTarget(entry.getKey(), entry.getValue());
@@ -226,15 +238,20 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
     }
 
     private TableDescriptors tableModel(String stream, TargetTable target) {
-        return tableModels.computeIfAbsent(stream, ignored -> {
-            TapTable resolved = TargetTapTable.build(target);
-            connector.resolveTargetTypes(resolved);
-            boolean deferredDecimal = target.hasDeferredDecimal();
-            if (target.matchFields() == null) return new TableDescriptors(resolved, resolved, deferredDecimal);
-            TapTable writeTable = TargetTapTable.buildForWrite(target);
-            connector.resolveTargetTypes(writeTable);
-            return new TableDescriptors(resolved, writeTable, deferredDecimal);
-        });
+        bindModels();
+        var model = tableModels.get(stream);
+        if (model.descriptors == null) model.descriptors = descriptors(target);
+        return model.descriptors;
+    }
+
+    private TableDescriptors descriptors(TargetTable target) {
+        TapTable resolved = TargetTapTable.build(target);
+        connector.resolveTargetTypes(resolved);
+        boolean deferredDecimal = target.hasDeferredDecimal();
+        if (target.matchFields() == null) return new TableDescriptors(resolved, resolved, deferredDecimal);
+        TapTable writeTable = TargetTapTable.buildForWrite(target);
+        connector.resolveTargetTypes(writeTable);
+        return new TableDescriptors(resolved, writeTable, deferredDecimal);
     }
 
     /** The connector this writer drives, and the state scope it was opened under. */
@@ -1200,7 +1217,6 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
 
     @Override
     public void close() {
-        operationObserver.close();
         if (Thread.currentThread() == writeThread && delivering) {
             throw new IllegalStateException("a target callback cannot close its active writer");
         }
@@ -1217,6 +1233,14 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             awaitClosed();
             return;
         }
+        try {
+            operationObserver.close();
+        } finally {
+            releaseWriter(abandoned);
+        }
+    }
+
+    private void releaseWriter(List<CompletableFuture<?>> abandoned) {
         writes.shutdownNow();
         try {
             // A blocked target call can need its connector stopped before it can exit.
@@ -1228,6 +1252,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
                 if (Thread.currentThread() != writeThread) awaitWrites();
                 abandoned.forEach(result -> result.cancel(false));
             } finally {
+                tableModels.close();
                 closeFinished.countDown();
             }
         }

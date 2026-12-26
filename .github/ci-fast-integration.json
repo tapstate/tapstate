@@ -13,6 +13,7 @@
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "freshSharedCaptureRefusesPastTimeBeforeAllocatingAnEpoch"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "actualSharedConsumersKeepSeparatePinsAndStoppingOneLeavesThePhysicalTailRunning"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "stoppedCdcOnlySwitchVerifiesBothPrivateReadersBeforePublishing"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "wideModelsRemainReadableWithTheirOriginalReceipts"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "aRejectedSecondMatchSelectionRollsBackTheWholeRosterBeforeRetry"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "matchingFieldsAreCheckedAcrossTheWholeRosterBeforeChangingAnyReceipt"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "stoppedBatchPreservesUnusedDefaultsAndExplicitOverridesAcrossReopen"},

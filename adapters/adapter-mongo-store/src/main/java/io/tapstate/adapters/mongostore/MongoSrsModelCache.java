@@ -26,6 +26,7 @@ final class MongoSrsModelCache implements SrsPublishedModels {
     private static final int MAX_BINDINGS = 8192;
     private static final int SMALL = 64 * 1024;
     private static final int LARGE = 2 * 1024 * 1024;
+    private static final int DISK_ONLY = 8 * 1024 * 1024;
     private static final DocumentCodec CODEC = new DocumentCodec();
     private static final System.Logger LOG = System.getLogger(MongoSrsModelCache.class.getName());
     private static Pool shared;
@@ -86,7 +87,8 @@ final class MongoSrsModelCache implements SrsPublishedModels {
                 manager = CacheManagerBuilder.newCacheManagerBuilder()
                         .with(CacheManagerBuilder.persistence(directory.toFile()))
                         .withCache("small", configuration(32))
-                        .withCache("large", configuration(1)).build(false);
+                        .withCache("large", configuration(1))
+                        .withCache("wide", configuration(0)).build(false);
                 manager.init();
                 shared = new Pool(directory, manager);
             } catch (RuntimeException failure) {
@@ -99,8 +101,9 @@ final class MongoSrsModelCache implements SrsPublishedModels {
     }
 
     private static CacheConfigurationBuilder<String, Body> configuration(int entries) {
+        var resources = entries == 0 ? ResourcePoolsBuilder.newResourcePoolsBuilder() : ResourcePoolsBuilder.heap(entries);
         return CacheConfigurationBuilder.newCacheConfigurationBuilder(String.class, Body.class,
-                ResourcePoolsBuilder.heap(entries).disk(32, MemoryUnit.MB, false)).withValueSerializer(new BodyCodec());
+                resources.disk(32, MemoryUnit.MB, false)).withValueSerializer(new BodyCodec());
     }
 
     private static synchronized void release() {
@@ -130,6 +133,7 @@ final class MongoSrsModelCache implements SrsPublishedModels {
         private final PersistentCacheManager manager;
         private final Cache<String, Body> small;
         private final Cache<String, Body> large;
+        private final Cache<String, Body> wide;
         private int bindings;
         private final Map<String, Slot> owners = new HashMap<>();
 
@@ -138,6 +142,7 @@ final class MongoSrsModelCache implements SrsPublishedModels {
             this.manager = manager;
             small = manager.getCache("small", String.class, Body.class);
             large = manager.getCache("large", String.class, Body.class);
+            wide = manager.getCache("wide", String.class, Body.class);
         }
 
         synchronized void remember(SrsModel model, Map<SrsModelKey, String> hashes) {
@@ -147,11 +152,12 @@ final class MongoSrsModelCache implements SrsPublishedModels {
             var row = MongoSrsModelStore.document(model);
             var encoded = new RawBsonDocument(row, CODEC).getByteBuffer();
             int size = encoded.remaining();
-            if (size > LARGE) return;
+            if (size > DISK_ONLY) return;
             String hash = row.getString("contentHash");
             String prior = hashes.putIfAbsent(model.key(), hash);
             if (prior != null && !prior.equals(hash)) throw new IllegalStateException("immutable model changed");
-            Slot slot = owners.computeIfAbsent(hash, ignored -> new Slot(size <= SMALL ? small : large));
+            var tier = size <= SMALL ? small : large;
+            Slot slot = owners.computeIfAbsent(hash, ignored -> new Slot(size <= LARGE ? tier : wide));
             if (prior == null) { slot.users++; bindings++; }
             slot.cache.put(hash, new Body(hash, model));
         }
@@ -207,7 +213,7 @@ final class MongoSrsModelCache implements SrsPublishedModels {
         }
 
         @Override public Body read(ByteBuffer buffer) {
-            if (buffer.remaining() > LARGE) throw new IllegalArgumentException("invalid model copy size");
+            if (buffer.remaining() > DISK_ONLY) throw new IllegalArgumentException("invalid model copy size");
             byte[] bytes = new byte[buffer.remaining()];
             buffer.get(bytes);
             var row = new RawBsonDocument(bytes).decode(CODEC);

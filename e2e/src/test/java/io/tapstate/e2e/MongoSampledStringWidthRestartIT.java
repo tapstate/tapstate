@@ -159,6 +159,101 @@ class MongoSampledStringWidthRestartIT {
         }
     }
 
+    @Test void sharedSnapshotAndTailDeliverEveryWideField() {
+        wideRows(true, "snapshot_and_cdc", 980, "\u20ac".repeat(745));
+    }
+
+    @Test void directSnapshotAndTailDeliverEveryWideField() {
+        wideRows(false, "snapshot_and_cdc", 1024, "x".repeat(2200));
+    }
+
+    @Test void directBoundedLoadCompletesWithTheWideModel() {
+        wideRows(false, "snapshot_only", 1024, "x".repeat(2200));
+    }
+
+    @Test void directTailSkipsTheSeedAndDeliversEveryWideField() {
+        wideRows(false, "cdc_only", 980, "\u20ac".repeat(745));
+    }
+
+    private static void wideRows(boolean shared, String mode, int fields, String suffix) {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var mongo = mongo();
+                var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();
+                var client = MongoClients.create(mongo.getReplicaSetUrl());
+                var cache = MongoClients.create(storage.cacheUri())) {
+            var database = client.getDatabase("sampled_width_source");
+            var source = database.getCollection(TABLE);
+            var target = client.getDatabase("sampled_width_target").getCollection(TABLE);
+            var state = cache.getDatabase(storage.cacheDatabase());
+            var models = SystemCollections.SRS_MODELS.on(state);
+            var wide = new Document("_id", 1).append("name", "snapshot");
+            for (int i = 0; i < fields; i++) wide.append("field" + i + suffix, i);
+            source.insertOne(wide);
+            String uri = mongo.getReplicaSetUrl(database.getName());
+            var files = new java.util.HashMap<>(workspace(uri, mongo.getReplicaSetUrl("sampled_width_target")));
+            files.compute("pipeline.tap.yml", (name, yaml) -> yaml.replace("snapshot_and_cdc", mode));
+            files.compute("source.tap.yml", (name, yaml) -> yaml + "srs: { enabled: " + shared + " }\n");
+            if (!shared && !mode.equals("snapshot_only")) files.compute("pipeline.tap.yml", (name, yaml) ->
+                    yaml.replace("source: width_source", "source: [{ id: width_source, srs: false }]"));
+            try (var server = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.apply(files);
+                control.discoverSchema(SOURCE, "mongodb", Map.of("uri", uri, "database", database.getName()));
+                if (shared) {
+                    Await.until("the shared model to publish", () -> models.countDocuments() > 0,
+                            () -> control.srsDetails(SOURCE, "").toString());
+                }
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                boolean bounded = mode.equals("snapshot_only");
+                boolean tail = mode.equals("cdc_only");
+                var expected = bounded ? PipelineState.COMPLETED : PipelineState.RUNNING;
+                Await.until("the wide pipeline to start or finish", () -> control.state(PIPELINE)
+                                .filter(value -> value == expected || value == PipelineState.FAILED).isPresent(),
+                        () -> "state=" + control.state(PIPELINE) + ", failure=" + control.failure(PIPELINE));
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                assertThat(control.state(PIPELINE)).contains(expected);
+                if (!tail) checkWideRow(target, 1, "snapshot", fields, suffix);
+                if (!bounded) {
+                    source.insertOne(new Document(wide).append("_id", 2).append("name", "cdc"));
+                    checkWideRow(target, 2, "cdc", fields, suffix);
+                    if (!shared) {
+                        var offsets = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(state);
+                        var settled = new Document("_id.scope.pipelineId", PIPELINE)
+                                .append("current.settledThrough", new Document("$gt", 0));
+                        Await.until("the direct channel to acknowledge the change",
+                                () -> offsets.countDocuments(settled) == 1,
+                                () -> "direct channels=" + offsets.countDocuments());
+                    }
+                    control.stop(PIPELINE, false);
+                    Await.until("the wide pipeline to stop", () -> control.state(PIPELINE)
+                                    .filter(PipelineState.STOPPED::equals).isPresent(),
+                            () -> "state=" + control.state(PIPELINE));
+                }
+                assertThat(target.countDocuments()).isEqualTo(tail || bounded ? 1 : 2);
+                if (shared) assertThat(models.countDocuments(new Document("_id.table", TABLE))).isPositive();
+                if (shared || bounded) assertThat(SystemCollections.DIRECT_CHANNEL_OFFSETS.on(state)
+                        .countDocuments(new Document("_id.scope.pipelineId", PIPELINE))).isZero();
+                var receipt = SystemCollections.CACHE_SINK_PREPARATIONS.on(state).find().first();
+                assertThat(receipt).isNotNull();
+                var canonical = receipt.get("targetModel", Document.class).get("canonical", org.bson.types.Binary.class);
+                assertThat(canonical.getData().length).isGreaterThan(1_048_576);
+            }
+        }
+    }
+
+    private static void checkWideRow(com.mongodb.client.MongoCollection<Document> target, int id,
+            String phase, int fields, String suffix) {
+        var query = new Document("_id", id).append("name", phase);
+        Await.until("the wide " + phase + " row", () -> target.countDocuments(query) == 1,
+                () -> "rows=" + target.countDocuments());
+        var delivered = target.find(query).first();
+        assertThat(delivered).isNotNull();
+        for (int i = 0; i < fields; i++) assertThat(delivered.get("field" + i + suffix)).isEqualTo((long) i);
+    }
+
     private static MongoDBContainer mongo() {
         var mongo = new MongoDBContainer(DockerImageName.parse(System.getProperty("tapstate.e2e.mongo-image", "mongo:7.0")))
                 .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"));

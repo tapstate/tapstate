@@ -64,7 +64,7 @@ class MongoSrsModelCacheTest {
         }
     }
 
-    @Test void heapOverflowKeepsExactModelsOnDiskAndSkipsOversizedBodies() {
+    @Test void heapOverflowAndDiskOnlyModelsKeepTheirExactVersions() {
         try (var copies = store.openPublishedModels()) {
             var type = "a".repeat(32_768);
             for (int i = 0; i < 128; i++) copies.remember(model(i, 1, 0, type));
@@ -82,7 +82,11 @@ class MongoSrsModelCacheTest {
             copies.remember(oversized);
             copies.remember(model(130, 1, 0, "y".repeat(1_048_577)));
             assertThat(copies.find(oversized.key())).contains(oversized);
-            var uncached = model(131, 1, 0, "z".repeat(2_097_152));
+            var wide = model(131, 1, 0, "z".repeat(2_097_152));
+            copies.remember(wide);
+            assertThat(copies.find(wide.key())).contains(wide);
+            assertThat(copies.find(wide.key()).orElseThrow()).isNotSameAs(wide);
+            var uncached = model(132, 1, 0, "z".repeat(8_388_608));
             copies.remember(uncached);
             assertThat(copies.find(uncached.key())).isEmpty();
         }

@@ -1150,7 +1150,7 @@
       "prerequisites": [
         "The original CACHE scope, complete target roster, preparation operation and Pipeline claim remain authoritative. Check the complete ordered explicit key and origin digest before capture and again in the roster transaction. Legacy inferred keys omit both facts. Never infer missing historical origins from a changed definition. Input keys, original modelHash, policy, fullLoad, phase, revisions and result are unchanged.",
         "A strict row formatVersion 2 additionally retains targetModel exactly {formatVersion:1, canonical: BSON Binary subtype 0}. Canonical bytes are the unchanged ordered UTF-16 modelHash preimage; decode and exact re-encoding, name/key and SHA-256 checks bind it to both the row input and original claim manifest. No PDK objects, credentials, connection settings or row values are retained.",
-        "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 1048576 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
+        "First publication freezes every input and original model body in the same actual CACHE client/session transaction competing on the original Pipeline claim. Complete BSON rows are at most 16777216 bytes and the canonical bodies for one PipelineIntentScope total at most 8388608 bytes; all limits are checked before any publication or backfill.",
         "An existing formatVersion 1 row may gain a body only from a candidate whose complete canonical hash exactly equals the original input and manifest hash. The same fenced CACHE transaction preserves original operation, input, revision, phase, claim and result; an unknown PREPARING attempt never becomes READY or grants another destructive target call.",
         "Changed observations may consume an existing v2 body only under the same captured authoring pipeline/source inputs and verified sampling-source origin. The original complete target roster, target key, policy and mode still match; original hash/receipt proofs are not replaced by observation compatibility.",
         "Known missing or corrupt rows/bodies, unknown formats, unmatched legacy candidates, broken closure, changed authoring or lost fences refuse. No latest-model guess, automatic full, state clearing, target widening or replacement source model is authorized. Runtime expression, conversion, key and connector-write/error/settlement rules remain.",
@@ -4945,7 +4945,7 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4961,7 +4961,7 @@
       ],
       "recovery": "original-target-model-v2",
       "consistency": "cache",
-      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
+      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 16 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java"
@@ -6094,9 +6094,36 @@
       ]
     },
     {
-      "id": "temporary.srs-model-cache",
+      "id": "temporary.connector-model-cache",
       "resourceVersion": 1,
       "proposalVersion": 1,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "java.io.tmpdir/tapstate-pdk-models-*/"
+      ],
+      "responsibility": "Private source observations, row decoding schemas and writer-specific logical and physical target descriptors. Only the original connector discovery and execution-scoped plan or verified original target receipt may refill a miss. Never a checkpoint or receipt proof.",
+      "writers": [
+        "io.tapstate.adapters.pdk.PdkRuntimeModels"
+      ],
+      "readers": [
+        "io.tapstate.adapters.pdk.PdkRuntimeModels"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One process pool. Cache 32 small entries up to 64 KiB each and one larger entry through 8 MiB by encoded size. The nonpersistent body tier has 64 MiB. Compressed original observations without a durable equivalent can spill into at most 256 MiB of disposable private session storage shared across opens. Never reopen a directory. Retire each owner on close and remove the pool after the last user.",
+      "evidence": [
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkRuntimeModelsTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkCapturePortTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/MongoSampledStringWidthRestartIT.java"
+      ]
+    },
+    {
+      "id": "temporary.srs-model-cache",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
       "kind": "TEMPORARY_FILES",
       "layer": "TEMPORARY",
       "database": "LOCAL",
@@ -6112,7 +6139,7 @@
       ],
       "recovery": "temporary-files",
       "consistency": "file-cache",
-      "growth": "One process pool for immutable content. Heap holds 32 small models at most 64 KiB each and one larger model up to 2 MiB by encoded BSON size. Each tier of model sizes has 32 MiB nonpersistent disk capacity. Up to 8192 live bindings share the pool. Drop content on last owner release. No directory is reopened after restart.",
+      "growth": "One process pool for immutable content. Heap holds 32 small models at most 64 KiB each and one larger model up to 2 MiB by encoded BSON size. Two tiers and a disk-only tier for models above 2 MiB through 8 MiB each have 32 MiB nonpersistent disk capacity. Up to 8192 live bindings share the pool. Drop content on last owner release. No directory is reopened after restart.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelCacheTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",

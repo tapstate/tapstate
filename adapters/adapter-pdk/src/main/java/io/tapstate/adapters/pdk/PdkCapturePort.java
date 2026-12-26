@@ -1404,11 +1404,12 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         // discovered - with its fields - not a bare name. Discovery does not re-init: init has run.
         Map<String, TapTable> discovered = byId(operation(connector,SourceOperationObserver.Capability.METADATA_READ, () -> discoverTables(connector, config.streams())));
         discovered.values().forEach(connector::fillFieldTypes);
-        connector.context().setTableMap(tableMap(discovered));
+        var frozen = PdkSourceModels.freeze(connector, discovered);
+        connector.context().setTableMap(tableMap(frozen.tables()));
         // Position discovery may inspect the selected tables too. Populate their context first, while
         // still sampling before any snapshot row is read so the snapshot-to-stream transition has no gap.
         // With no tail, skip position discovery: it may create a slot that nothing will consume or confirm.
-        return new PreparedSnapshot(discovered, declaredTypes(discovered),
+        return new PreparedSnapshot(frozen.tables(), frozen.declared(),
                 sampleSeam ? position(connector, startOffset(connector, null)) : Optional.empty());
     }
 
@@ -1559,14 +1560,15 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     }
 
     /** Initializes a stream connector and places its discovered, typed tables on its context. */
-    private Map<String, TapTable> prepareStream(PdkConnector connector, CaptureConfig config) throws Throwable {
+    private PdkSourceModels prepareStream(PdkConnector connector, CaptureConfig config) throws Throwable {
         operation(connector,SourceOperationObserver.Capability.INITIALIZE, () -> { connector.connector().init(connector.context()); return null; });
         List<TapTable> discovered = operation(connector,SourceOperationObserver.Capability.METADATA_READ, () -> discoverTables(connector, config.streams()));
         OracleLogMinerIdentifiers.validateDiscovered(config, discovered);
         Map<String, TapTable> tables = byId(discovered);
         tables.values().forEach(connector::fillFieldTypes);
-        connector.context().setTableMap(tableMap(tables));
-        return tables;
+        var frozen = PdkSourceModels.freeze(connector, tables);
+        connector.context().setTableMap(tableMap(frozen.tables()));
+        return frozen;
     }
 
     private void streamLoop(PdkConnector connector, CaptureConfig config, Object resumeAt,
@@ -1579,8 +1581,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         var captured = new AtomicReference<PdkConnector.CapturedReadFailure>();
         var verification = new ReplayVerification(listener, delivery);
         try {
-            Map<String, TapTable> tables = connector.underLoader(
+            var frozen = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
+            var tables = frozen.tables();
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
             // The metadata deadline does not govern binlog verification or its retry interval.
             if (preflight != null) preflight.complete(null);
@@ -1600,7 +1603,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 Object startOffset = replay != null ? replay : startOffset(connector, startAt);
                 if (delivery.closed) return null;
                 notifyStreamStarted(connector, listener, resumePosition, startOffset);
-                Map<String, PdkRowSchema> declared = declaredTypes(tables);
+                Map<String, PdkRowSchema> declared = frozen.declared();
                 var callbackFailure = new AtomicReference<Throwable>();
                 StreamReadConsumer consumer = streamConsumer(connector, declared, listener,
                         acknowledgements, delivery, recovery, boundary, callbackFailure);
@@ -1801,7 +1804,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         }
     }
 
-    private Map<String, TapTable> prepareStreamForRead(PdkConnector connector, CaptureConfig config,
+    private PdkSourceModels prepareStreamForRead(PdkConnector connector, CaptureConfig config,
             CdcDelivery delivery, AtomicReference<Throwable> interrupted,
             AtomicReference<PdkConnector.CapturedReadFailure> captured) throws Throwable {
         try {

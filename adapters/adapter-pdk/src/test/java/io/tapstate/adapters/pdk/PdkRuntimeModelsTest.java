@@ -1,0 +1,184 @@
+package io.tapstate.adapters.pdk;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
+
+import io.tapdata.entity.schema.TapField;
+import io.tapdata.entity.schema.TapTable;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineNode;
+import io.tapstate.spi.sink.OnFullLoad;
+import io.tapstate.spi.sink.TargetField;
+import io.tapstate.spi.sink.TargetIndex;
+import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.store.*;
+import io.tapstate.spi.store.internal.PreparedTargetReader;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class PdkRuntimeModelsTest {
+    @Test void contextAndDecoderRecoverTheOriginalObservationAfterEviction(@TempDir Path root) {
+        Path directory;
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(root), Map.of())) {
+            var table = new TapTable("orders").add(new TapField("id", "bigint"));
+            var frozen = PdkSourceModels.freeze(connector, Map.of("orders", table));
+            var context = PdkCapturePort.tableMap(frozen.tables());
+            directory = connector.runtimeModels.directory();
+            assertThat(directory).isDirectory();
+            assertThat(context.get("orders")).isSameAs(table);
+            assertThat(context.get("absent")).isNull();
+            connector.runtimeModels.invalidate();
+            var reloaded = context.get("orders");
+            assertThat(reloaded).isNotSameAs(table);
+            assertThat(context.iterator().next().getValue()).isSameAs(reloaded);
+            assertThat(frozen.declared().get("orders").fields().get("id"))
+                    .isSameAs(reloaded.getNameFieldMap().get("id"));
+            assertThat(frozen.declared().get("orders").declared()).containsEntry("id", "bigint");
+        }
+        assertThat(directory).doesNotExist();
+    }
+
+    @Test void aDamagedObservationCannotBecomeAReplacementSchema() throws Exception {
+        try (var session = new PdkRuntimeModels()) {
+            var body = new byte[]{1, 2, 3};
+            var original = session.freeze(body, "mongodb", ConnectorError.CAPTURE_FAILED);
+            var bound = session.bind(body, 3, original, value -> value.length);
+            try (var children = java.nio.file.Files.list(session.directory())) {
+                var file = children.filter(path -> path.getFileName().toString().startsWith("open-"))
+                        .findFirst().orElseThrow();
+                java.nio.file.Files.write(file, new byte[]{9});
+            }
+            session.invalidate();
+            assertThatThrownBy(bound::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                assertThat(failure.getCause()).isInstanceOf(java.io.IOException.class);
+            });
+        }
+    }
+
+    @Test void overlappingOpensPromoteFromDiskAndReleaseOnlyTheirOwnObservations() {
+        Path directory;
+        var reads = new AtomicInteger();
+        var decodes = new AtomicInteger();
+        try (var remaining = new PdkRuntimeModels()) {
+            byte[] body = new byte[2_200_000];
+            var first = remaining.bind(body, "first", () -> {
+                reads.incrementAndGet();
+                return body;
+            }, bytes -> "promoted-" + decodes.incrementAndGet());
+            directory = remaining.directory();
+            assertThat(first.get()).isEqualTo("first");
+            try (var other = new PdkRuntimeModels()) {
+                var second = other.bind(body, "second", () -> body, bytes -> "second");
+                assertThat(other.directory()).isEqualTo(directory);
+                assertThat(second.get()).isEqualTo("second");
+                assertThat(first.get()).isEqualTo("promoted-1");
+                assertThat(first.get()).isEqualTo("promoted-1");
+                assertThat(reads).hasValue(0);
+            }
+            assertThat(directory).isDirectory();
+            remaining.invalidate();
+            assertThat(first.get()).isEqualTo("promoted-2");
+            assertThat(reads).hasValue(1);
+            assertThat(first.get()).isEqualTo("promoted-2");
+        }
+        assertThat(directory).doesNotExist();
+    }
+
+    @Test void closeDuringRefillCannotPublishIntoAnotherOpen() throws Exception {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2); var models = new PdkRuntimeModels()) {
+            byte[] body = {1};
+            var value = models.bind(body, "first", () -> {
+                entered.countDown();
+                try {
+                    if (!resume.await(10, TimeUnit.SECONDS)) throw new AssertionError("refill did not resume");
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(failure);
+                }
+                return body;
+            }, bytes -> "reloaded");
+            models.invalidate();
+            var original = models.directory();
+            var read = workers.submit(value::get);
+            try {
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var close = workers.submit(models::close);
+                resume.countDown();
+                assertThat(read.get(10, TimeUnit.SECONDS)).isEqualTo("reloaded");
+                close.get(10, TimeUnit.SECONDS);
+            } finally {
+                resume.countDown();
+            }
+            assertThatThrownBy(value::get).isInstanceOf(IllegalStateException.class);
+            assertThat(original).doesNotExist();
+            try (var next = new PdkRuntimeModels()) {
+                assertThat(next.bind(body, "new", () -> body, bytes -> "new").get()).isEqualTo("new");
+                assertThat(next.directory()).isNotEqualTo(original);
+            }
+        }
+    }
+
+    private interface Store extends SinkPreparationStore, PreparedTargetReader {}
+
+    @Test void aColdPhysicalTargetRequiresTheOriginalReadyReceiptAndReusesItsBody() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 7);
+        var node = new PipelineNode("pipeline", "sink");
+        var claim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                "pipeline"), new WorkloadOwner("node", "boot"), 3, 4, 1);
+        var target = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)));
+        var prepared = PdkSinkPreparations.prepared(scope, node, PipelineNode.Purpose.SYNC, OnFullLoad.APPEND, true, target);
+        var store = mock(Store.class);
+        var ready = new SinkPreparationStore.Snapshot(prepared.input(), java.util.UUID.randomUUID().toString(), 2,
+                SinkPreparationStore.Phase.READY, claim, new SinkPreparationStore.Result(false));
+        when(store.readReceipts(List.of(prepared.input()))).thenReturn(
+                new PreparedTargetReader.Batch(List.of(ready), java.util.Set.of(prepared.input())));
+        var failure = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        when(store.readPreparedTarget(prepared.input())).thenReturn(Optional.of(prepared.canonical())).thenThrow(failure);
+        var receipts = new PdkSinkPreparations(store, scope, node, PipelineNode.Purpose.SYNC, OnFullLoad.APPEND, true);
+        try (var models = new PdkRuntimeModels()) {
+            var bytes = prepared.canonical();
+            receipts.requireReady(List.of(target));
+            var entry = models.bind(bytes, target, receipts.reload(target, () -> {
+                throw new AssertionError("a modeled ready receipt must not pin another copy");
+            }), raw -> PdkSinkPreparations.target(raw, null));
+            models.invalidate();
+            assertThat(entry.get()).isEqualTo(target).isNotSameAs(target);
+            assertThat(entry.get()).isEqualTo(target);
+            verify(store).readPreparedTarget(prepared.input());
+            models.invalidate();
+            assertThatThrownBy(entry::get).isSameAs(failure);
+            verify(store, times(2)).readPreparedTarget(prepared.input());
+        }
+    }
+
+    @Test void logicalKeysAndProjectedIndexesSurviveCompactionAndDiskPromotion() {
+        var logical = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)));
+        var physical = new TargetTable("orders", List.of(new TargetField("_id", "bigint", true),
+                new TargetField("id", "x".repeat(40_000), false)), List.of(new TargetIndex(List.of("id"), true)),
+                null, List.of("id"), "a".repeat(64), true, true);
+        var plan = new TargetIdentityPlan(TargetIdentityPlan.AUTOMATIC, "usable", physical,
+                "id", "_id", List.of("id"), true, true);
+        var compact = PdkSinkPreparations.FrozenTargets.of(Map.of("stream", logical), Map.of("stream", plan));
+        assertThat(compact.logical()).containsEntry("stream", logical);
+        assertThat(compact.physical()).containsEntry("stream", plan);
+        try (var writer = new PdkWriterModels()) {
+            writer.bind("stream", logical, plan, null, "mongodb");
+            writer.bind("second", logical, plan, null, "mongodb");
+            assertThat(writer.identities().get("stream")).isEqualTo(plan).isNotSameAs(plan);
+            assertThat(writer.targets().get("stream")).isEqualTo(logical);
+            assertThat(writer.targets().keySet()).containsExactly("stream", "second");
+        }
+    }
+}
