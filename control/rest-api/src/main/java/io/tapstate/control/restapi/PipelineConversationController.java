@@ -85,7 +85,7 @@ final class PipelineConversationController {
     @Verb("ai-conversation.rename")
     @PatchMapping(HEAD)
     ResponseEntity<Object> rename(@PathVariable("id") String id, HttpServletRequest request,
-            @PathVariable("conversation") String conversation, @RequestHeader("If-Match") String tag,
+            @PathVariable("conversation") String conversation, @RequestHeader(value = "If-Match", required = false) String tag,
             @RequestBody Rename body) {
         var a = requests.access(id, request);
         return result(200, a.audit(AI_CONVERSATION_RENAME, () ->
@@ -95,7 +95,7 @@ final class PipelineConversationController {
     @Verb("ai-conversation.delete")
     @DeleteMapping(HEAD)
     ResponseEntity<Object> delete(@PathVariable("id") String id, HttpServletRequest request,
-            @PathVariable("conversation") String conversation, @RequestHeader("If-Match") String tag) {
+            @PathVariable("conversation") String conversation, @RequestHeader(value = "If-Match", required = false) String tag) {
         var a = requests.access(id, request);
         return a.audit(AI_CONVERSATION_DELETE, () -> {
             new ConversationHistory(a).delete(conversation, version(tag));

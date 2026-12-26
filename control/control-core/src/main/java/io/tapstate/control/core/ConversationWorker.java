@@ -21,6 +21,7 @@ public final class ConversationWorker {
     private final ConversationTurns.Accepted accepted;
     private final String id;
     private Set<String> sources = Set.of();
+    private String generationConnections;
     private List<Reference> selections = List.of();
     private List<Reference> answer = List.of();
     private final StringBuilder pending = new StringBuilder();
@@ -175,8 +176,9 @@ public final class ConversationWorker {
                 || "select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
             answer = input.question().references();
         }
-        if (!a.visible(sources)) throw missing();
         var historyVisibility = a.visibility();
+        if (!historyVisibility.checkedAgainst(visible).test(sources)) throw missing();
+        generationConnections = visible.connectionDigest(sources, a);
         var groups = a.read(db -> history(db, input.question(), input.sequence(), historyVisibility));
         a.write(db -> {
             var h = a.header(db, id);
@@ -326,12 +328,13 @@ public final class ConversationWorker {
         var data = new LinkedHashMap<>(finish ? outcomeEvent : event);
         String type = (String) data.get("type");
         if ("data-proposal".equals(type)) {
+            var candidate = ConversationCodec.object(data.get("data"));
             var proposal = new Proposal(uuid(), current.turn(), current.id(), seq,
-                    ((Number)ConversationCodec.object(data.get("data")).get("baseRevision")).longValue(),
-                    run.basis(), sources, selections);
+                    ((Number) candidate.get("baseRevision")).longValue(), run.basis(), sources, selections,
+                    ConversationDependencies.proposalDigest(generationConnections, candidate, a));
             data.put("proposalId", proposal.id());
             head = head.progress(head.lastSeq(), head.path().result(proposal, false), head.generation(), sources, head.bytes());
-            var named = head.nameIntent(intent(ConversationCodec.object(data.get("data"))));
+            var named = head.nameIntent(intent(candidate));
             if (named != head) {
                 data.put("titleChanged", true);
                 data.put("version", header.version() + 1);

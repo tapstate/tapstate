@@ -490,6 +490,7 @@ final class MongoAiConversationStore implements AiConversationStore {
     }
 
     private Snapshot maintenance(ClientSession session, SourceConfigCipher key, Document row) {
+        if (!Integer.valueOf(1).equals(row.get(FORMAT))) throw unreadable(row, FORMAT);
         // The enclosing maintenance transaction already checked writability and fenced the key.
         return new Snapshot(session, null, key, Owner.verified(row, key.providerSecrets()), true, () -> {});
     }

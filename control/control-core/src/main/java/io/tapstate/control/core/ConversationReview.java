@@ -11,7 +11,7 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 /** A proof covers both the proposal's immutable basis and the precise draft mutation reviewed. */
 public final class ConversationReview {
     public record Review(long expectedVersion, String draftETag, Map<String,Object> draft) {}
-    private record Reviewed(Map<String,Object> wizard, List<Reference> references) {}
+    private record Reviewed(Map<String,Object> wizard, Proposal proposal) {}
     public record Reject(long expectedVersion, String actionKey) {}
     record Proof(String conversation, String proposal, String branch, long version, Basis basis,
                  String bodyDigest, String connectionDigest, long expires) {}
@@ -60,11 +60,14 @@ public final class ConversationReview {
         var view = a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();
-            return new Reviewed(candidate(a, db, id, p), p.selections());
+            return new Reviewed(candidate(a, db, id, p), p);
         });
-        var context = a.assistant().authorizedContext(base, List.of(), Map.of(), view.wizard(), view.references());
+        var original = view.proposal();
+        var context = a.assistant().authorizedContext(base, List.of(), Map.of(), view.wizard(), original.selections());
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();
+        String connections = visible.connectionDigest(original.dependencies(), a);
+        if (!ConversationDependencies.proposalDigest(connections, result, a).equals(original.bindingDigest())) throw changed();
         a.json().checkMutation(base, ConversationCodec.object(result.get("candidateWizard")), input.draft(), a.actor());
         return visible;
     }

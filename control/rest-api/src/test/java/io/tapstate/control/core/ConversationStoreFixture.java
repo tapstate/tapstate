@@ -21,6 +21,8 @@ public class ConversationStoreFixture {
     static ConversationDependencies.Snapshot visibility(java.util.function.Predicate<Set<String>> granted) {
         var snapshot = mock(ConversationDependencies.Snapshot.class);
         when(snapshot.test(anySet())).thenAnswer(call -> granted.test(call.getArgument(0)));
+        when(snapshot.checkedAgainst(any())).thenReturn(snapshot);
+        when(snapshot.connectionDigest(anySet(), any())).thenReturn("test-connections");
         return snapshot;
     }
 

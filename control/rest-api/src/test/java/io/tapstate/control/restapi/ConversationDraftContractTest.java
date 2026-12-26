@@ -139,6 +139,34 @@ class ConversationDraftContractTest {
                 .containsExactly(Map.of("path", "items", "before", List.of("id", "product"), "after", List.of("id", "product")));
     }
 
+    @Test void inheritedJoinsBindAliasesToTheirSavedColumns() {
+        var columns = List.of("id", "account_id", "billing_id", "other_id").stream()
+                .map(field -> Map.of("name", field, "type", "int")).toList();
+        var tables = List.of("orders", "customers").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", columns)).toList();
+        var context = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "src", "tables", tables)));
+        var saved = aliasedJoin("account_id", "billing_id", "account_id");
+        assertThat(AssistantModelEvidence.supports(saved, context, saved)).isTrue();
+        for (var redirected : List.of(aliasedJoin("other_id", "billing_id", "account_id"),
+                aliasedJoin("account_id", "other_id", "account_id"),
+                aliasedJoin("account_id", "billing_id", "other_id"))) {
+            assertThat(AssistantModelEvidence.supports(redirected, context, saved)).isFalse();
+        }
+    }
+
+    private static PipelineDraft.Wizard aliasedJoin(String primary, String fallback, String child) {
+        var root = new PipelineDraft.Root("root", "src", "orders", List.of("id"),
+                List.of(new PipelineDraft.Transform("parent-alias", "map",
+                        Map.of("customer_ref", "$" + primary, "fallback_ref", "$" + fallback))));
+        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "customer_ref")),
+                PipelineDraft.Shape.OBJECT, "customer", List.of("id"), List.of(), null, null,
+                List.of(Map.of("alternate_ref", "fallback_ref")));
+        var customer = new PipelineDraft.Related("customer", "root", "src", "customers", relation,
+                List.of(new PipelineDraft.Transform("child-alias", "map", Map.of("alternate_ref", "$" + child))));
+        return new PipelineDraft.Wizard(root, List.of(customer), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "dst", "table", "orders", "writeMode", "upsert")));
+    }
+
     @Test void preprocessingMustPreserveItemIdentityAndBothJoinSides() throws Exception {
         var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json").readAllBytes(), Map.class));
         var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")), "orders-sync", 1, "author").wizard();

@@ -1561,7 +1561,7 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"ownerProof", "active", "bytes"})
+    @ValueSource(strings = {"ownerProof", "active", "bytes", "formatVersion"})
     void damagedTombstoneCannotBlockOtherDeletionsOrHealthyExpirations(String field) {
         String badId = "damaged";
         withConfiguration((domain, database) -> {
@@ -1603,6 +1603,8 @@ class MongoConfigurationDraftStoreIT {
             assertThat(attempts.find(completed).first()).containsEntry("leaseUntil", 0L);
             assertThat(heads.find(new Document("_id", "deleted")).first()).containsEntry("cleaned", true);
             assertThat(heads.find(damaged).first()).containsEntry("cleaned", false);
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().into(new java.util.ArrayList<>()))
+                    .isNotEmpty().allSatisfy(row -> assertThat(row).containsEntry("active", 1));
             assertThat(attempts.find(new Document("conversation", badId)).first()).containsEntry("leaseUntil", 10L);
             heads.replaceOne(damaged, original);
             for (int i = 0; i < 5; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);

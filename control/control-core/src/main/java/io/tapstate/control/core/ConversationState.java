@@ -27,7 +27,7 @@ public final class ConversationState {
         public boolean retryable() { return "failed".equals(state) || "interrupted".equals(state); }
     }
     public record Proposal(String id, String turn, String attempt, long part, long baseRevision,
-                           Basis basis, Set<String> dependencies, List<Reference> selections) {
+                           Basis basis, Set<String> dependencies, List<Reference> selections, String bindingDigest) {
         public Proposal {
             selections = selections == null ? List.of() : List.copyOf(selections);
         }
