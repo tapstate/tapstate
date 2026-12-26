@@ -113,9 +113,12 @@ class AJoinResumesAfterItsTargetConfirmsIT {
             var facts = SystemCollections.CACHE_JOIN_FACTS.on(db);
             var filter = new Document("_id.placement.scope", NativePipelineScopes.document(scope));
             var legacy = legacyNumber();
+            var raw = new Document("type", "converted")
+                    .append("value", java.util.Arrays.asList(legacy, null, "TapRawValue", null, null));
             // A legacy value in a non-key field must not prevent resuming real Double keys.
             assertThat(facts.updateOne(filter, new Document("$push",
-                    new Document("state.payload.fields", List.of("unrelated", legacy)))).getModifiedCount()).isOne();
+                    new Document("state.payload.fields", new Document("$each", List.of(
+                            List.of("unrelated", legacy), List.of("wrapped", raw)))))).getModifiedCount()).isOne();
             for (int restart = 0; restart < 2; restart++) {
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 Await.until("the typed keys to resume", BOUND, () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent(),
@@ -134,7 +137,7 @@ class AJoinResumesAfterItsTargetConfirmsIT {
             int index = fields.indexOf(foreign);
             assertThat(((Document) foreign.getLast()).getList("value", Object.class).get(2)).isEqualTo("ExactNumber");
             var nested = new Document("type", "map").append("value", List.of(List.of("key", List.of(legacy))));
-            for (var value : List.of(legacy, nested)) {
+            for (var value : List.of(raw, legacy, nested)) {
                 assertThat(facts.updateOne(new Document("_id", row.get("_id")), new Document("$set",
                         new Document("state.payload.fields." + index + ".1", value))).getModifiedCount()).isOne();
                 assertRefusedWithoutProgress(control, storage, db);
@@ -158,7 +161,7 @@ class AJoinResumesAfterItsTargetConfirmsIT {
         var refused = control.startExpectingRefusal(PIPELINE);
         assertThat(refused.status()).isEqualTo(409);
         assertThat(refused.code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
-        assertThat(refused.params()).containsEntry("pipeline", PIPELINE);
+        assertThat(refused.params()).containsExactly(Map.entry("pipeline", PIPELINE));
         assertThat(NativePipelineScopes.intent(storage, PIPELINE)).isEqualTo(before);
         // A concurrent observation can advance the write fence without committing a checkpoint.
         var current = checkpoint.find(saved).first();

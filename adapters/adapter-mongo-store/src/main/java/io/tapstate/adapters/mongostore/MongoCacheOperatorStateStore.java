@@ -649,7 +649,8 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
                 new Document("1.type", "converted").append("1.value.2", "TapNumberValue")
                         .append("1.value.0", new Document("$type", "double")),
                 new Document("1.type", containers), new Document("1", new Document("$type", "array")),
-                new Document("1.value.0.type", containers), new Document("1.value.0", new Document("$type", "array"))));
+                new Document("1.value.0.type", containers), new Document("1.value.0.type", "converted"),
+                new Document("1.value.0", new Document("$type", "array"))));
         var filter = new Document(ID_PLACEMENT, address)
                 .append("state.payload.fields", new Document("$elemMatch", field));
         var committedRows = rows().withReadConcern(com.mongodb.ReadConcern.MAJORITY);

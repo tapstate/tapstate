@@ -51,9 +51,14 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (value instanceof Object[] array && codecsRegistry.getCustomToTapValueCodec(array.getClass()) == null) {
             return PdkContainerValues.array(array, child);
         }
-        if (value instanceof TapRawValue raw && raw.getValue() instanceof Object[] array) {
-            var converted = PdkContainerValues.array(array, child);
-            if (converted == array) return raw;
+        if (value instanceof TapRawValue raw) {
+            var converted = switch (raw.getValue()) {
+                case Object[] array -> PdkContainerValues.array(array, child);
+                case Map<?, ?> map -> PdkContainerValues.map(map, child);
+                case Collection<?> items -> PdkContainerValues.collection(items, child);
+                case null, default -> raw.getValue();
+            };
+            if (converted == raw.getValue()) return raw;
             var copy = new TapRawValue(converted);
             copy.setOriginType(raw.getOriginType());
             copy.setTapType(raw.getTapType());

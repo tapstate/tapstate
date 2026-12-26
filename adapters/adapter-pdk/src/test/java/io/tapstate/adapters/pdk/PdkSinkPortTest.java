@@ -60,7 +60,8 @@ class PdkSinkPortTest {
     void countedReconciliationKeepsEachPhysicalPeerAcrossReplayAndRetraction(@TempDir Path dir) throws Exception {
         var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
         for (var pair : List.<List<?>>of(List.of(25L, 25), List.of(new java.math.BigDecimal("25.0"),
-                new java.math.BigDecimal("25.00")), List.of(stamp, stamp.toOffsetDateTime()))) {
+                new java.math.BigDecimal("25.00")), List.of(stamp, stamp.toOffsetDateTime()),
+                List.of(Map.of("qty", List.of(25L)), Map.of("qty", List.of(25))))) {
             var first = Map.<String, Object>of("id", 7L, "value", pair.getFirst());
             var second = Map.<String, Object>of("id", 7L, "value", pair.getLast());
             var codecs = new TapCodecsRegistry();
@@ -102,7 +103,28 @@ class PdkSinkPortTest {
                 new TapCodecsRegistry(), Map.of()).after();
         try (var target = new JoinTransactionTarget(dir, List.of(wide, wide, narrow, narrow));
                 var writer = target.writer(List.of())) {
-            target.widen = true;
+            target.readback = image -> Map.of("id", ((Number) image.get("id")).longValue(),
+                    "value", ((Number) image.get("value")).longValue());
+            writer.reconcile(wide, 0, variants(row, 2), () -> {});
+            assertThat(target.rows).containsExactly(narrow, narrow);
+        }
+    }
+
+    @Test
+    void widenedNestedReadbackCannotEraseTheNarrowContribution(@TempDir Path dir) throws Exception {
+        var wide = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25L)));
+        var narrow = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(25)));
+        var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(narrow),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(wide, wide, narrow, narrow));
+                var writer = target.writer(List.of())) {
+            target.readback = image -> {
+                var document = (Map<?, ?>) image.get("value");
+                var qty = (Number) ((List<?>) document.get("qty")).getFirst();
+                return Map.of("id", image.get("id"), "value", Map.of("qty", List.of(qty.longValue())));
+            };
+            writer.reconcile(wide, 2, variants(row, 2), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
             writer.reconcile(wide, 0, variants(row, 2), () -> {});
             assertThat(target.rows).containsExactly(narrow, narrow);
         }
@@ -299,7 +321,7 @@ class PdkSinkPortTest {
         private final java.util.ArrayList<Map<String, Object>> rows = new java.util.ArrayList<>();
         private final java.util.ArrayList<String> calls = new java.util.ArrayList<>();
         private List<Map<String, Object>> before;
-        private boolean widen;
+        private java.util.function.UnaryOperator<Map<String, Object>> readback = java.util.function.UnaryOperator.identity();
         private boolean rejectInsert;
         private boolean missingReceipt;
         private boolean corruptCommit;
@@ -317,9 +339,7 @@ class PdkSinkPortTest {
             }).supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
                 calls.add("lookup");
                 var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                result.setResults(widen ? rows.stream().map(row -> Map.<String, Object>of(
-                        "id", ((Number) row.get("id")).longValue(), "value", ((Number) row.get("value")).longValue()))
-                        .toList() : List.copyOf(rows));
+                result.setResults(rows.stream().map(readback).toList());
                 consumer.accept(result);
             }).supportWriteRecord((ctx, events, table, consumer) -> {
                 for (var event : events) {

@@ -5,6 +5,7 @@ import io.tapstate.adapters.mongostore.MongoJoinResultStore.Change;
 import io.tapstate.adapters.mongostore.MongoJoinResultStore.Effect;
 import io.tapstate.adapters.pdk.PdkJoinWriter;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.runtime.engine.join.JoinStateEncoding;
 import io.tapstate.spi.store.IoError;
 
@@ -183,14 +184,28 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private static byte[] identityImage(Map<String, Object> row, byte[] payload) {
         Map<String, Object> identity = null;
         for (var field : row.entrySet()) {
-            var value = field.getValue() instanceof java.math.BigDecimal decimal
-                    ? decimal.stripTrailingZeros() : PdkJoinWriter.contributionValue(field.getValue());
+            var value = countedIdentity(field.getValue());
             if (value != field.getValue()) {
                 if (identity == null) identity = new LinkedHashMap<>(row);
                 identity.put(field.getKey(), value);
             }
         }
         return identity == null ? payload : countedImage(identity);
+    }
+
+    // A document and its PDK container can deliver the same row. Only the counted
+    // group uses these logical leaves. Keep each original image for dispatch.
+    private static Object countedIdentity(Object value) {
+        var raw = value;
+        while (raw instanceof ConvertedValue carrier) raw = carrier.value();
+        if (raw instanceof Map<?, ?> map) {
+            var result = new LinkedHashMap<Object, Object>();
+            map.forEach((key, child) -> result.put(key, countedIdentity(child)));
+            return result;
+        }
+        if (raw instanceof List<?> list) return list.stream().map(JoinReplicaFullLoad::countedIdentity).toList();
+        if (raw instanceof java.math.BigDecimal decimal) return decimal.stripTrailingZeros();
+        return PdkJoinWriter.contributionValue(value);
     }
 
     private Change keyedChange(String instance, Map<String, Object> row, byte[] payload) {

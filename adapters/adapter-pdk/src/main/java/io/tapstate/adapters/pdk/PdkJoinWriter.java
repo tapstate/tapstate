@@ -143,14 +143,24 @@ public final class PdkJoinWriter implements AutoCloseable {
         long count = 0;
         for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
             var nativeRow = targetRow(variant.image());
-            if (!fields.stream().allMatch(field -> sameScalar(encoded.get(field), nativeRow.get(field)))) continue;
+            if (!fields.stream().allMatch(field -> sameCountedValue(encoded.get(field), nativeRow.get(field)))) continue;
             count = Math.addExact(count, variant.count());
             if (write) insert(variant.image(), variant.count());
         }
         return count;
     }
 
-    private static boolean sameScalar(Object left, Object right) {
+    private static boolean sameCountedValue(Object left, Object right) {
+        if (left instanceof Map<?, ?> a && right instanceof Map<?, ?> b) {
+            return a.keySet().equals(b.keySet())
+                    && a.entrySet().stream().allMatch(e -> sameCountedValue(e.getValue(), b.get(e.getKey())));
+        }
+        if (left instanceof List<?> a && right instanceof List<?> b) {
+            if (a.size() != b.size()) return false;
+            var other = b.iterator();
+            for (var value : a) if (!sameCountedValue(value, other.next())) return false;
+            return true;
+        }
         if (same(left, right)) return true;
         if (left instanceof java.time.LocalDateTime || right instanceof java.time.LocalDateTime) return false;
         return timestampValue(left) instanceof Instant instant && instant.equals(timestampValue(right));
@@ -186,8 +196,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                             || keys.isEmpty() && (value instanceof Map<?, ?> || value instanceof List<?>)) {
                         // Decoding without the source schema can collapse a native identifier and
                         // its text. Compare the actual driver values before retaining a preimage.
-                        if (same(encoded.get(field), value)
-                                || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
+                        boolean matches = keys.isEmpty() && peers instanceof CountedPeers
+                                ? sameCountedValue(encoded.get(field), value) : same(encoded.get(field), value);
+                        if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
                             stored.put(field, expected);
                             continue;
                         }

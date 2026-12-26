@@ -393,6 +393,10 @@ final class PdkValueConversions {
             return restoreTime(carrier.temporalDescription(), carrier.valueKind());
         }
         Object payload = carrier.value();
+        // A retained raw value can predate the explicit wide-integer marker.
+        if (payload instanceof java.math.BigInteger && "TapRawValue".equals(carrier.valueKind())) {
+            return restore(payload, legacy);
+        }
         if (payload instanceof ConvertedValue number && SourceNumbers.marked(number)) {
             return SourceNumbers.restore(number);
         }

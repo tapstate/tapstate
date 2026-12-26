@@ -224,6 +224,37 @@ class JoinReplicaMatchesTest {
                 .containsEntry("detail", document).containsEntry("display_label", "ALICE"));
     }
 
+    @Test void nestedNumbersShareACountedGroupWithoutLosingTheirDeliveryImages() {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("payload", TapstateType.MAP, true));
+        var plan = SqlFrontEnd.derive("SELECT o.payload FROM orders o JOIN customers c ON o.code=c.code",
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var store = mock(MongoJoinResultStore.class);
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                new io.tapstate.runtime.engine.join.MapJoinStores());
+        var exact = new ConvertedValue(25L, null, "ExactNumber", null, null);
+        var boxed = new ConvertedValue(List.of(exact), null, "TapArrayValue", null, null);
+        var narrow = new ConvertedValue(25L, null, "Int32", null, null);
+        var values = List.of(List.of(25L), boxed, List.of(narrow));
+        for (int i = 0; i < values.size(); i++) {
+            assertThat(load.fact("order" + i, Map.of("code", "C8", "payload", Map.of("qty", values.get(i))))).isTrue();
+        }
+        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(store, times(3)).stage(changes.capture());
+        var staged = changes.getAllValues();
+        assertThat(staged).extracting(change -> change.identity().split(":")[0])
+                .containsOnly(staged.getFirst().identity().split(":")[0]);
+        assertThat(staged).extracting(MongoJoinResultStore.Change::identity).doesNotHaveDuplicates();
+        for (int i = 0; i < staged.size(); i++) {
+            assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(staged.get(i).row()))
+                    .containsEntry("payload", Map.of("qty", values.get(i)));
+        }
+    }
+
     @Test void directScalarProjectionRetainsTheNativeIdInBothTargetModes() {
         var plan = SqlFrontEnd.derive("SELECT o.label AS native_id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
