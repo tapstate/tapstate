@@ -477,8 +477,7 @@ class RealDummyPipelineIT {
                 rate.sourcePerSecond(), rate.inputPerSecond(), rate.perSecond(rate.to().driven() - rate.from().driven()),
                 rate.outputPerSecond(), rate.unconfirmedGrowth(), to.delivery().averageMillisSince(from.delivery()),
                 stopMillis);
-        System.out.printf(Locale.ROOT, "%s stages: transform %.3f ms/row, sink processor %.3f ms/call%n", id,
-                to.transform().averageMillisSince(from.transform()), to.target().averageMillisSince(from.target()));
+        System.out.printf(Locale.ROOT, "%s stages: %s%n", id, to.stageSummarySince(from));
         return rate;
     }
 
@@ -527,7 +526,7 @@ class RealDummyPipelineIT {
                 .<Map<?, ?>>map(point -> (Map<?, ?>) point).toList();
     }
 
-    private record Timing(long count, double seconds) {
+    record Timing(long count, double seconds) {
         static Timing of(Map<?, ?> point) {
             return new Timing(((Number) point.get("count")).longValue(), ((Number) point.get("sum")).doubleValue());
         }
@@ -538,8 +537,18 @@ class RealDummyPipelineIT {
         }
     }
 
-    private record RateReading(Instant at, long input, long driven, long output,
-            Timing delivery, Timing transform, Timing target) {}
+    record RateReading(Instant at, long input, long driven, long output,
+            Timing delivery, Timing transform, Timing target) {
+        String stageSummarySince(RateReading earlier) {
+            // This one-to-one pipeline can confirm rows transformed before the window.
+            boolean draining = input == earlier.input && output > earlier.output && output <= earlier.input;
+            String transformAverage = draining && transform.count() == earlier.transform.count()
+                    ? "unavailable"
+                    : String.format(Locale.ROOT, "%.3f", transform.averageMillisSince(earlier.transform));
+            return String.format(Locale.ROOT, "transform (ms/row) %s, sink processor (ms/call) %.3f",
+                    transformAverage, target.averageMillisSince(earlier.target));
+        }
+    }
 
     private record CdcRate(RateReading from, RateReading to, long sourceFrom, long sourceTo) {
         double sourcePerSecond() { return perSecond(sourceTo - sourceFrom); }
