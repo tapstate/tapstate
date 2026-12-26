@@ -424,16 +424,31 @@ class JoinReplicaMatchesTest {
         assertOneCountedGroup(matches, List.of(List.of(25L), boxed, List.of(narrow), List.of(25),
                 List.of(new java.math.BigDecimal("25.00")), List.of(25d),
                 List.of(new ConvertedValue(25L, null, "BigInteger", null, null))));
-        assertOneCountedGroup(matches, List.of(List.of(0.1d), List.of(new java.math.BigDecimal("0.10")),
-                List.of(new ConvertedValue((double) 0.1f, null, "Float32", null, null)),
+        var decimal = assertOneCountedGroup(matches, List.of(List.of(0.1d), List.of(new java.math.BigDecimal("0.10"))));
+        var carried = new ConvertedValue((double) 0.1f, null, "Float32", null, null);
+        var widened = assertOneCountedGroup(matches, List.of(List.of((double) 0.1f), List.of(carried),
                 List.of(new ConvertedValue((double) 0.1f, null, "TapFloatValue", null, null))));
+        assertThat(widened).isNotEqualTo(decimal);
+
+        // Selected keys keep their logical numeric comparison even when counted delivery
+        // needs to distinguish the two visible Double values.
+        var store = mock(MongoJoinResultStore.class);
+        var keyed = new JoinReplicaFullLoad("shop", matches, store, List.of("payload"),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                new io.tapstate.runtime.engine.join.MapJoinStores());
+        for (var number : List.of(carried, 0.1d, (double) 0.1f))
+            assertThat(keyed.fact("order", Map.of("code", "C8", "payload", Map.of("qty", List.of(number))))).isTrue();
+        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(store, times(3)).stage(changes.capture());
+        var keys = changes.getAllValues().stream().map(MongoJoinResultStore.Change::identity).toList();
+        assertThat(keys.getFirst()).isEqualTo(keys.get(1)).isNotEqualTo(keys.getLast());
         var stamp = java.time.Instant.parse("2026-11-01T05:30:12.123Z");
         assertOneCountedGroup(matches, List.of(List.of(stamp),
                 List.of(new ConvertedValue(stamp, null, "ZonedDateTime", "America/New_York", null)),
                 List.of(new ConvertedValue(stamp, null, "RawOffsetDateTime", "-04:00", null))));
     }
 
-    private static void assertOneCountedGroup(JoinReplicaMatches matches, List<?> values) {
+    private static String assertOneCountedGroup(JoinReplicaMatches matches, List<?> values) {
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
                 mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
@@ -451,6 +466,7 @@ class JoinReplicaMatchesTest {
             assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(staged.get(i).row()))
                     .containsEntry("payload", Map.of("qty", values.get(i)));
         }
+        return staged.getFirst().identity().split(":")[0];
     }
 
     @Test void compositeJsonKeysCompareAllNumericPositionsWithoutChangingDeliveryImages() {
