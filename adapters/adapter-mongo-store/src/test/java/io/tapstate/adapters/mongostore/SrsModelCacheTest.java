@@ -85,7 +85,7 @@ class SrsModelCacheTest {
         var holder = child(root, "first");
         try {
             assertThat(holder.inputReader().readLine()).isEqualTo("ready");
-            Path slot = slot(root, root);
+            Path slot = slot(root, null);
             var marker = slot.resolve("owner");
             var moved = Files.move(marker, root.resolve("original"));
             Files.copy(moved, marker);
@@ -145,6 +145,40 @@ class SrsModelCacheTest {
         return new ProcessBuilder(System.getProperty("java.home") + "/bin/java", "-Xmx128m",
                 "-cp", System.getProperty("java.class.path"), Holder.class.getName(), root.toString(), node)
                 .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+    }
+
+    @Test void processExitLeavesACompleteInventoryForColdRebuild(@TempDir Path root) throws Exception {
+        runNode(root, "bound");
+        assertThat(Files.isDirectory(slot(root, null).resolve("data"))).isTrue();
+        runNode(root, "bound");
+    }
+
+    @Test void admissionAfterFirstHeapAccessEnablesDisk(@TempDir Path root) throws Exception {
+        runNode(root, "early");
+    }
+
+    private static void runNode(Path root, String mode) throws Exception {
+        var child = new ProcessBuilder(System.getProperty("java.home") + "/bin/java", "-Xmx128m",
+                "-Djava.io.tmpdir=" + root.toRealPath(), "-cp", System.getProperty("java.class.path"),
+                NodeProbe.class.getName(), mode).inheritIO().start();
+        try {
+            assertThat(child.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(child.exitValue()).isZero();
+        } finally {
+            if (child.isAlive()) child.destroyForcibly().waitFor();
+        }
+    }
+
+    public static class NodeProbe {
+        public static void main(String[] args) {
+            if (args[0].equals("early")) SrsModelCache.node().get(SCOPE, "miss");
+            SrsModelCache.bind("cluster", "first");
+            var cache = SrsModelCache.node();
+            var tokens = java.util.stream.IntStream.range(0, 270)
+                    .mapToObj(i -> cache.committed(SCOPE, model("orders", 1, i))).toList();
+            assertThat(tokens.stream().filter(token -> cache.get(SCOPE, token) != null).count()).isEqualTo(270);
+            System.exit(0);
+        }
     }
 
     public static class Holder {

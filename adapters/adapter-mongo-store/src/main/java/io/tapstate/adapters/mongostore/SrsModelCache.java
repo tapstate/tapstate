@@ -25,18 +25,31 @@ final class SrsModelCache implements AutoCloseable {
     private final CacheManager manager;
     private final Cache<String, SrsModel> heap;
     private PersistentCacheManager files;
-    private Cache<String, byte[]> disk;
+    private volatile Cache<String, byte[]> disk;
     private SrsCacheDirectory directory;
     private volatile boolean closed;
 
     private record Identity(String cluster, String node) {}
-    private static volatile Identity admitted;
+    private static Identity admitted;
+    private static SrsModelCache initialized;
     private static volatile boolean conflictingIdentity;
 
     static synchronized void bind(String cluster, String node) {
         var next = new Identity(cluster, node);
-        if (admitted == null) admitted = next;
-        else if (!admitted.equals(next)) conflictingIdentity = true;
+        if (admitted == null) {
+            admitted = next;
+            if (initialized != null) initialized.attach();
+        } else if (!admitted.equals(next)) conflictingIdentity = true;
+    }
+
+    private static synchronized SrsModelCache initializeNode() {
+        initialized = new SrsModelCache(256);
+        if (admitted != null && !conflictingIdentity) initialized.attach();
+        return initialized;
+    }
+
+    private synchronized void attach() {
+        if (!closed) openDisk(System.getProperty("java.io.tmpdir"), admitted.cluster(), admitted.node(), 128);
     }
 
     private static final class Node {
@@ -45,11 +58,10 @@ final class SrsModelCache implements AutoCloseable {
         private static SrsModelCache start() {
             try {
                 // Register before allocating resources. A hook racing initialization waits for this class.
-                Runtime.getRuntime().addShutdownHook(new Thread(() -> INSTANCE.close(), "srs-model-cache-close"));
-                var cache = new SrsModelCache(256);
-                var identity = admitted;
-                if (identity != null && !conflictingIdentity) cache.openDisk(System.getProperty("java.io.tmpdir"), identity.cluster(), identity.node(), 128);
-                return cache;
+                // A concurrent halt can interrupt destructive tier teardown. Keep the complete
+                // inventory and lock until process exit for a verified cold rebuild.
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> INSTANCE.closed = true, "srs-model-cache-close"));
+                return initializeNode();
             } catch (RuntimeException unavailable) {
                 // The first publication may already have committed when shutdown starts.
                 return new SrsModelCache();
@@ -82,9 +94,10 @@ final class SrsModelCache implements AutoCloseable {
             Files.createDirectory(directory.data());
             files = CacheManagerBuilder.newCacheManagerBuilder()
                     .with(CacheManagerBuilder.persistence(directory.data().toFile())).build(true);
-            disk = files.createCache("bodies", CacheConfigurationBuilder.newCacheConfigurationBuilder(
+            var tier = files.createCache("bodies", CacheConfigurationBuilder.newCacheConfigurationBuilder(
                     String.class, byte[].class, ResourcePoolsBuilder.newResourcePoolsBuilder().disk(diskMiB, MemoryUnit.MB, false)));
-            if (!directory.record()) closeDisk();
+            if (directory.record()) disk = tier;
+            else closeDisk();
         } catch (IOException | RuntimeException unavailable) {
             closeDisk();
         }
