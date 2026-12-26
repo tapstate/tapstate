@@ -193,6 +193,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public Optional<StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
+        // A running replacement can still owe a late stop. Only a matching negative observation
+        // can finish here. The transaction below validates any permit against the admitted scope.
+        if (!original.deleted() && original.desired().targetState() == PipelineState.RUNNING
+                && intents.getReadPreference().equals(com.mongodb.ReadPreference.primary())
+                && MongoReadBudget.supportsSnapshotReads(client)
+                && Boolean.TRUE.equals(readSnapshot(session -> {
+                    var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
+                    return row != null && original.equals(decode(row)) && MongoStopReservation.readPermit(row) == null;
+                }))) return Optional.empty();
         return transaction(session -> {
             var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
             if (row == null || !original.equals(decode(row))) return Optional.empty();
@@ -485,7 +494,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return Optional.of(transaction(session -> {
             var ids = new ArrayList<String>();
             var stopping = new java.util.HashSet<String>();
-            for (var row : intents.find(session, new Document("deleted", new Document("$ne", true)))
+            for (var row : MongoPipelineIntentQuery.live(intents, session)
                     .projection(new Document("_id", 1).append(TARGET_STATE, 1))) {
                 if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
                 ids.add(id);
@@ -496,14 +505,19 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public List<String> pipelineIds() {
-        return transaction(session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
+        return transaction(session -> MongoPipelineIntentQuery.live(intents, session)
                 .projection(new Document("_id", 1)).map(row -> {
                     if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
                     return id;
                 }).into(new ArrayList<>()));
     }
     @Override public List<ScanCandidate> scanCandidates() {
-        return transaction(session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
+        return intents.getReadPreference().equals(com.mongodb.ReadPreference.primary())
+                ? readSnapshot(this::scanCandidates) : transaction(this::scanCandidates);
+    }
+
+    private List<ScanCandidate> scanCandidates(ClientSession session) {
+        return MongoPipelineIntentQuery.live(intents, session)
                 .projection(new Document("_id", 1).append("intentRevision", 1).append(TARGET_STATE, 1).append(FAILURE, 1).append(ADMISSION_PHASE, 1)
                         .append("clusterId", 1).append("bindingVersion", 1).append("cacheIncarnation", 1)
                         .append("stateGeneration", 1))
@@ -522,7 +536,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                         // The full actuation read retains responsibility for diagnosing malformed rows.
                         return new ScanCandidate(id, start);
                     }
-                }).into(new ArrayList<>()));
+                }).into(new ArrayList<>());
     }
 
     @Override public boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired) {
