@@ -93,9 +93,8 @@ final class NativeCdcStartAssessment {
         var connector = selected.config().connectorId();
         if (pinned == null) {
             var retained = store.startRetainedArtifact(scope, selected, canonical,
-                    pipeline.sourceReference(canonical.sourceId()));
-            if (retained.isPresent())
-                return retained.filter(value -> value.hash().equals(local.resolve(connector, value.hash()).contentHash()));
+                    pipeline.sourceReference(canonical.sourceId()), local);
+            if (retained.isPresent()) return retained;
         }
         String hash = pinned != null && pinned.chainId() != null ? pinned.sha256() : local.resolve(connector).contentHash();
         return store.startReadsSameCapture(scope, selected, canonical, hash)

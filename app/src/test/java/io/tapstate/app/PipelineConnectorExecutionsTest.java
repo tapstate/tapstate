@@ -928,7 +928,7 @@ class PipelineConnectorExecutionsTest {
     @org.junit.jupiter.params.provider.CsvSource({"mcn-requested,true", "mc-legacy,true", "mck-legacy,true", "mcn-requested,false",
             "upgraded,true", "upgraded,false", "edited-key,true", "unproved,true", "recalculated,true",
             "unbound-edited-key,true", "unbound-unproved,true", "unbound-upgraded,true",
-            "abort-upgraded,true", "stop-upgraded,true"})
+            "abort-upgraded,true", "stop-upgraded,true", "default,true", "unbound-default,true"})
     void returningFromDirectKeepsTheRetainedReaderOnItsOwnChain(String chain, boolean sameVersion) {
         boolean abort = chain.startsWith("abort-");
         boolean stop = chain.startsWith("stop-");
@@ -944,15 +944,17 @@ class PipelineConnectorExecutionsTest {
         var direct = privateBinding(node, artifact.contentHash());
         boolean edited = chain.equals("edited-key");
         boolean unproved = chain.equals("unproved");
-        boolean versioned = edited || unproved || chain.equals("upgraded");
+        boolean inherited = chain.equals("default");
+        var previous = inherited ? node.subscription() : node;
+        boolean versioned = inherited || edited || unproved || chain.equals("upgraded");
         if (versioned || chain.equals("recalculated"))
-            chain = SourceCaptureIdentity.versionedSharedChain(edited ? "mcn-original" : node.canonicalSharedChain(), NEW_HASH,
+            chain = SourceCaptureIdentity.versionedSharedChain(edited ? "mcn-original" : previous.canonicalSharedChain(), NEW_HASH,
                     versioned ? PipelineConnectorExecutions.discriminator(SCOPE, 1) : null);
-        var retained = shared(node, chain, NEW_HASH);
+        var retained = shared(previous, chain, NEW_HASH);
         var scope = PipelineConnectorExecutions.business(SCOPE);
         var prepared = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, chain,
                 retained.captureId(), SourceCaptureIdentity.physical(CONNECTOR, node.settings()), UUID.randomUUID().toString());
-        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), node.nodeConfig());
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), previous.nodeConfig());
         var directOrigin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, artifact, node.settings(), node.nodeConfig());
         when(f.notes.origin(direct.notes())).thenReturn(directOrigin);
         when(f.notes.origin(retained.notes())).thenReturn(chain.equals(node.legacySharedChain()) ? origin(node, NEW_HASH) : origin);
@@ -1109,13 +1111,14 @@ class PipelineConnectorExecutionsTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"original", "versioned", "handoff", "partial"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"original", "versioned", "handoff", "partial", "default"})
     void stoppedInspectionUsesTheAttachedAuthoredChainWithoutRunBindings(String route) {
         var f = new Fixture();
         var node = preImageSource(Map.of("preImage", true));
-        boolean handoff = route.equals("handoff") || route.equals("partial");
+        var previous = route.equals("default") ? node.subscription() : node;
+        boolean handoff = route.equals("default") || route.equals("handoff") || route.equals("partial");
         var chain = route.equals("original") ? node.canonicalSharedChain()
-                : SourceCaptureIdentity.versionedSharedChain(node.canonicalSharedChain(), NEW_HASH,
+                : SourceCaptureIdentity.versionedSharedChain(previous.canonicalSharedChain(), NEW_HASH,
                         handoff ? PipelineConnectorExecutions.discriminator(SCOPE, 1) : null);
         if (handoff) {
             var business = PipelineConnectorExecutions.business(SCOPE);
@@ -1132,7 +1135,7 @@ class PipelineConnectorExecutionsTest {
         }
         var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
         when(f.notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(
-                CONNECTOR, preImageRef(), node.settings(), node.nodeConfig()));
+                CONNECTOR, preImageRef(), node.settings(), previous.nodeConfig()));
         when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(preImageRef());
         var pinned = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
                 Map.of(node.id(), chain), ACTIVE);

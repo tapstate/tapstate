@@ -2636,9 +2636,9 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"local", "conflict", "timeout"})
+    @ValueSource(strings = {"local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published"})
     void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(String outcome) {
-        boolean local = outcome.equals("local");
+        boolean local = outcome.endsWith("local");
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("input.orders")),
@@ -2669,6 +2669,16 @@ class ScopedPipelineCaptureCoordinatorTest {
             var replicas = new NativeSrsReplicaCoordinator(configuration, null, null, null, f.connectors, () -> {});
             f.coordinator.withConnectorExecutions(executions).withReplicas(replicas);
             ownedShared(f, false, run -> {
+                if (outcome.startsWith("fresh-")) {
+                    var existing = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
+                    var preparation = existing.preparation();
+                    var created = f.cache.load(preparation);
+                    var first = mock(io.tapstate.spi.store.FirstCaptureCreation.class);
+                    when(first.preparation()).thenReturn(preparation);
+                    when(f.configuration.read(BUSINESS, preparation.captureId())).thenReturn(Optional.empty(), Optional.of(preparation));
+                    when(f.configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.Issued(first), existing);
+                    when(f.cache.createFirst(first)).thenReturn(created);
+                }
                 var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
                 var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
                 when(readers.find(context.key())).thenReturn(Optional.empty());
@@ -2679,9 +2689,18 @@ class ScopedPipelineCaptureCoordinatorTest {
                     verify(settings).compareAndSave(id, 0, true, key);
                     return;
                 }
-                boolean timeout = outcome.equals("timeout");
+                boolean timeout = outcome.endsWith("timeout");
                 if (timeout) when(f.ownership.ttl()).thenReturn(Duration.ofNanos(1));
                 when(f.ownership.acquire(any())).thenReturn(CaptureOwnership.Permit.denied());
+                if (outcome.equals("fresh-published")) {
+                    when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+                    assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOfSatisfying(TapstateException.class, error ->
+                                    assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                    verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
+                    verify(readers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                    return;
+                }
                 assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
                 verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
                 if (!timeout) when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
@@ -2779,6 +2798,41 @@ class ScopedPipelineCaptureCoordinatorTest {
                     error -> assertThat(error.code()).isEqualTo(owner.equals("other-table")
                             ? IoError.PIPELINE_INTENT_FENCED : IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
             verify(f.cache, never()).commitRoutes(any(), any(), any(), anyMap(), anyBoolean());
+        }
+    }
+
+    @Test
+    void unboundHandoffRestartsWithTheRetainedSourceDefault() {
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
+                mock(SrsLogStore.class), mock(SrsConsumerStore.class));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores, true, false)) {
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var ref = pipeline.sourceReference("input");
+            var artifact = new ConnectorRef(List.of(), "fixture.Connector", "2.0.8", null,
+                    "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
+            when(f.connectors.resolve("fixture", artifact.contentHash())).thenReturn(artifact);
+            var chain = SourceCaptureIdentity.versionedSharedChain(PipelineSourceConfig.chain(ref, f.source),
+                    artifact.contentHash(), PipelineConnectorExecutions.discriminator(SCOPE, 2));
+            var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+            var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
+            when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+            when(f.notes.origin(notes)).thenReturn(origin);
+            when(f.connectors.resolveRetained(f.notes, notes, origin)).thenReturn(artifact);
+            var saved = new SourceBindingSnapshot(f.source, io.tapstate.core.model.canonical.CanonicalHash.of(f.source),
+                    new SourceBindingIdentity("input", UUID.randomUUID().toString(), 1));
+            f.coordinator.withSharedStartupSourceIdentities(id -> Optional.of(saved));
+            var held = ownedShared(f, false, run -> {
+                var readers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
+                var member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE, saved.identity());
+                when(readers.findMembership(context.key())).thenReturn(Optional.of(member));
+                when(readers.find(context.key())).thenReturn(Optional.of(member));
+                when(readers.forPipeline(SCOPE)).thenReturn(List.of(member));
+                run.startCapture("flow", f.snapshot(), f.models());
+            }, () -> {}, false, PIPELINE, null, chain);
+            var logged = held.run().captureBindings().logged().get("input");
+            assertThat(logged.run().miningChainId()).isEqualTo(chain);
+            assertThat(logged.recoveryAfter()).containsEntry("orders", 9L);
         }
     }
 
@@ -3765,25 +3819,32 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"recovery", "default", "authored"})
+    @ValueSource(strings = {"recovery", "default", "authored", "unbound-default"})
     void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember(String scenario) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
-        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb", stores, true)) {
+        boolean unbound = scenario.equals("unbound-default");
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb", stores, true, !unbound)) {
             when(f.sources.srs(any(), any())).thenReturn(stores);
             var sample = new SourceTable("orders", List.of(new SourceField("current", "STRING(100)")), List.of(), List.of());
             f.memory.schemas().save(new DiscoveredSourceModel("input", "mongodb", 1, new SourceModel(List.of(sample))));
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             var ref = pipeline.sourceReference("input");
-            boolean bound = !scenario.equals("recovery");
-            boolean normalized = scenario.equals("default");
+            boolean handoff = !scenario.equals("recovery");
+            boolean normalized = scenario.endsWith("default");
+            if (unbound) {
+                var refWithOption = new ConnectorRef(List.of(), "io.tapdata.mongodb.MongodbConnector", "2.0.8", null,
+                        "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
+                when(f.connectors.resolve("mongodb")).thenReturn(refWithOption);
+                when(f.connectors.resolve("mongodb", refWithOption.contentHash())).thenReturn(refWithOption);
+            }
             var origin = ConnectorNoteOrigin.capturePipeline("mongodb", f.connectors.resolve("mongodb"), f.source.config(),
                     normalized ? Map.of() : ref.nodeConfig());
             var base = normalized ? PipelineSourceConfig.chain(ref, f.source) : PipelineSourceConfig.authoredChain(ref, f.source);
             var chain = SourceCaptureIdentity.versionedSharedChain(base, origin.artifactHash(),
-                    bound ? PipelineConnectorExecutions.discriminator(SCOPE, 2) : null);
+                    handoff ? PipelineConnectorExecutions.discriminator(SCOPE, 2) : null);
             var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
-            if (bound) {
+            if (handoff && !unbound) {
                 var binding = new ConnectorRunBindings.Binding(ref.binding(), PipelineNode.Purpose.CAPTURE,
                         "mongodb", "1.0", origin.artifactHash(), token, SourceCaptureIdentity.sharedCapture(chain), chain, base);
                 var executions = mock(PipelineConnectorExecutions.class);
@@ -3803,6 +3864,13 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(f.configuration.read(BUSINESS, prepared.captureId())).thenReturn(Optional.of(prepared));
             var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
             var member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE);
+            if (unbound) {
+                var saved = new SourceBindingSnapshot(f.source, io.tapstate.core.model.canonical.CanonicalHash.of(f.source),
+                        new SourceBindingIdentity("input", UUID.randomUUID().toString(), 1));
+                f.coordinator.withSharedStartupSourceIdentities(id -> Optional.of(saved));
+                member = new SrsConsumerMembership(context, 1, false, Set.of("orders"), PIPELINE, saved.identity());
+                when(stores.consumers().forPipeline(SCOPE)).thenReturn(List.of(member));
+            }
             when(stores.consumers().findMembership(context.key())).thenReturn(Optional.of(member));
             when(stores.consumers().find(context.key())).thenReturn(Optional.of(member));
             var key = new SrsModelKey(chain, "orders", "cache", 1, 0);
@@ -3814,7 +3882,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var pass = mock(PipelineConvergencePass.class);
             when(pass.scope()).thenReturn(SCOPE);
             when(pass.claim()).thenReturn(PIPELINE);
-            if (bound) {
+            if (handoff) {
                 var planned = f.coordinator.retainedPlanningModels(pass, f.snapshot(), f.models(), guard -> false);
                 assertThat(planned.modelForBinding("input", f.source).tables()).containsExactly(pinned);
                 assertThat(stores.consumers().progress(context)).contains(progress);
@@ -3923,6 +3991,10 @@ class ScopedPipelineCaptureCoordinatorTest {
             this(ids, capacity, mode, renewal, connector, nativeStores, false);
         }
         Fixture(List<String> ids,int capacity,ReadMode mode,Duration renewal,String connector,SrsStores nativeStores,boolean recovered) {
+            this(ids,capacity,mode,renewal,connector,nativeStores,recovered,recovered);
+        }
+        Fixture(List<String> ids,int capacity,ReadMode mode,Duration renewal,String connector,SrsStores nativeStores,
+                boolean recovered, boolean pinned) {
             buffer=new SnapshotBuffer(capacity);
             for(String id:ids) {
                 Map<String, Object> settings = recovered ? Map.of("database", "x", "preImage", true) : Map.of("database","x");
@@ -3969,7 +4041,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(connectors.resolve(connector,"a".repeat(64))).thenReturn(artifact);
             runtime=spy(new NativeSrsCaptureRunUnit(BUSINESS,nativeStores,mock(HazelcastInstance.class)));
             var node=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),OWNER,1,0,1);
-            coordinator=new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(BUSINESS,pipelines,sources,configuration,cache,notes,ignored -> recovered,
+            coordinator=new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(BUSINESS,pipelines,sources,configuration,cache,notes,ignored -> pinned,
                             boundedLoads,completedFull),
                     new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(node),authorization,ownership,renewal,() -> {},Clock.systemUTC()),
                     runtime,buffer,connectors,(original,config,guard,preparation,stream) -> {

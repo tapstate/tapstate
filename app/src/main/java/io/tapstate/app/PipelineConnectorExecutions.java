@@ -85,6 +85,11 @@ final class PipelineConnectorExecutions {
                     sourceSharedChain, sourceResourceId, tables);
         }
 
+        Node forHandoff(String chain, RequiredNoteOrigin origin, ConnectorRef artifact) {
+            return LegacySharedCapture.inheritedHandoff(chain, canonicalSharedChain, subscriptionChain, origin,
+                    artifact, settings, nodeConfig) ? subscription() : this;
+        }
+
         Node forBinding(Binding binding) {
             return usesAuthoredChain(binding, canonicalSharedChain) ? this : subscription();
         }
@@ -291,6 +296,8 @@ final class PipelineConnectorExecutions {
             if (chain != null && !token.owner().equals(owner)) throw noteScopeUnavailable();
             var origin = fixed.origin(token);
             String hash = binding == null ? origin.artifactHash() : binding.sha256();
+            // Exact local resolution only. A stopped inspection must not install an artifact or mark it ready.
+            var ref = connectors.resolve(node.connectorId(), hash);
             if (binding != null) node = node.forBinding(binding);
             else if (chain != null && !chain.equals(node.legacySharedChain())
                     && !LegacySharedCapture.matchesBase(chain, node.canonicalSharedChain(), hash)) {
@@ -298,6 +305,7 @@ final class PipelineConnectorExecutions {
                     if (replacement == null) throw rebuildRequired(scope);
                     var member = LegacySharedCapture.member(scope, node.id(), replacement, srs.srs(business(scope), guard).consumers())
                             .orElseThrow(() -> rebuildRequired(scope));
+                    node = node.forHandoff(chain, origin, ref);
                     String resource = node.sourceResourceId();
                     LegacySharedCapture.requireBase(scope, member, node.canonicalSharedChain(), hash, () -> sourceIdentity.apply(resource));
                 } else node = node.subscription();
@@ -305,8 +313,6 @@ final class PipelineConnectorExecutions {
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())) {
                 throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
             }
-            // Exact local resolution only. A stopped inspection must not install an artifact or mark it ready.
-            var ref = connectors.resolve(node.connectorId(), hash);
             if (!hash.equals(ref.contentHash()) || (capture ? sources : targets).put(node.id(), ref) != null) throw fenced();
             origins.put(token, origin);
         }
@@ -760,9 +766,9 @@ final class PipelineConnectorExecutions {
         // An ordinary handoff writes its own versioned chain. Read the exact member, never guess an intent.
         if (retained == null && versionedChain(chain)) {
             retained = attachedCapture(scope, node, chain, fixed, guard);
-            if (retained != null)
-                LegacySharedCapture.requireBase(scope, member, node.canonicalSharedChain(), retained.origin().artifactHash(),
-                        () -> sourceIdentity.apply(node.sourceResourceId()));
+            if (retained == null || retained.binding() == null) throw rebuildRequired(scope);
+            LegacySharedCapture.requireBase(scope, member, retained.binding().baseSharedChain(),
+                    retained.origin().artifactHash(), () -> sourceIdentity.apply(node.sourceResourceId()));
         }
         if (retained == null || !member.context().equals(retained.context())) throw rebuildRequired(scope);
         if (!node.tables().isEmpty() && !node.tables().equals(member.tables())
@@ -822,9 +828,10 @@ final class PipelineConnectorExecutions {
             throw fenced();
         var token = fixed.open(chainOwner(scope, canonical));
         var origin = fixed.origin(token);
+        var artifact = connectors.resolveRetained(fixed, token, origin);
+        if (versionedChain(canonical)) node = node.forHandoff(canonical, origin, artifact);
         if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), origin.artifactHash(), node.settings(), node.nodeConfig()))
             throw fenced();
-        var artifact = connectors.resolveRetained(fixed, token, origin);
         // A replacement may use the same canonical notes with a different physical chain.
         // That case is resolved directly by the capture coordinator from the existing member.
         var known = prep.chainId().equals(canonical)

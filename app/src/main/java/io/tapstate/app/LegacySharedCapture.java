@@ -67,9 +67,25 @@ final class LegacySharedCapture {
             throw PipelineConnectorExecutions.rebuildRequired(scope);
     }
 
-    static boolean authored(SourceCaptureResolution source, String chain, String hash) {
-        return matchesBase(chain, source.priorAuthoredChain(), hash)
-                || chain.startsWith("mcv-") && !matchesBase(chain, source.chainId().value(), hash);
+    // A handoff discriminator hides the base. Use the retained artifact and origin to distinguish
+    // an inherited Source option from a separate authored configuration after membership is proved.
+    static boolean inheritedHandoff(String chain, String authored, String subscription, RequiredNoteOrigin origin,
+            ConnectorRef artifact, Map<String, Object> settings, Map<String, Object> requested) {
+        return chain.startsWith("mcv-") && authored != null && !authored.equals(subscription)
+                && !matchesBase(chain, authored, origin.artifactHash())
+                && ConnectorNoteOrigin.matches(origin, origin.connectorId(), artifact.contentHash(), settings, Map.of())
+                && !ConnectorNoteOrigin.matches(origin, origin.connectorId(), artifact.contentHash(), settings, requested)
+                && ConnectorNoteOrigin.inheritsNodeSettings(origin.connectorId(), artifact, settings, requested)
+                && ConnectorNoteOrigin.sourcePreImageMatches(origin, artifact, settings, requested);
+    }
+
+    static boolean authored(SourceCaptureResolution source, String chain, RequiredNoteOrigin origin,
+            ConnectorRef artifact, Map<String, Object> requested) {
+        String base = source.chainId().value();
+        return matchesBase(chain, source.priorAuthoredChain(), origin.artifactHash())
+                || chain.startsWith("mcv-") && !matchesBase(chain, base, origin.artifactHash())
+                        && !inheritedHandoff(chain, source.priorAuthoredChain(), base, origin, artifact,
+                                source.config().settings(), requested);
     }
 
     static Optional<Retained> retained(PipelineIntentScope scope, SourceCaptureResolution canonical,

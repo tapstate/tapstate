@@ -366,7 +366,8 @@ final class ThreeLayerStorePort implements StorePort {
     record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
 
     Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
-            SourceCaptureResolution canonical, io.tapstate.core.model.SourceRef reference) {
+            SourceCaptureResolution canonical, io.tapstate.core.model.SourceRef reference,
+            io.tapstate.adapters.pdk.LocalConnectorArtifacts local) {
         active();
         var previous = retainedShared(scope, reference.id(), canonical,
                 capture -> configuration.startPlanningCapture(scope, business(), capture),
@@ -381,11 +382,14 @@ final class ThreeLayerStorePort implements StorePort {
             return Optional.empty();
         var notes = startPlanningNotes();
         var owner = PipelineConnectorExecutions.chainOwner(scope, chain);
-        return notes.originIfPresent(notes.open(owner)).filter(origin ->
-                io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
-                        origin.artifactHash(), selected.config().settings(),
-                        LegacySharedCapture.authored(canonical, chain, origin.artifactHash())
-                                ? reference.nodeConfig() : canonical.config().nodeConfig()))
+        var config = selected.config();
+        return notes.originIfPresent(notes.open(owner)).filter(origin -> {
+            var artifact = local.resolve(config.connectorId(), origin.artifactHash());
+            if (!origin.artifactHash().equals(artifact.contentHash())) return false;
+            var authored = LegacySharedCapture.authored(canonical, chain, origin, artifact, reference.nodeConfig());
+            return io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, config.connectorId(),
+                    artifact.contentHash(), config.settings(), authored ? reference.nodeConfig() : canonical.config().nodeConfig());
+        })
                 .map(origin -> new StartArtifact(origin.artifactHash(), retained.orElseThrow()));
     }
 

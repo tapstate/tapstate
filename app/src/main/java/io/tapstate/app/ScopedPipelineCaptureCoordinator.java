@@ -280,8 +280,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 }) : notes.origin(token);
         if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
         // An ordinary handoff has a discriminator that cannot be inferred from its hash.
-        if (held == null) authored |= LegacySharedCapture.authored(resolution, original.canonicalChainId(), origin.artifactHash());
         var artifact = connectors.resolveRetained(notes, token, origin);
+        if (held == null) authored |= LegacySharedCapture.authored(resolution, original.canonicalChainId(),
+                origin, artifact, reference.nodeConfig());
         if (!origin.artifactHash().equals(artifact.contentHash())
                 || !io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, source.connector(), origin.artifactHash(),
                         io.tapstate.core.model.PipelineSourceConfig.settings(reference, source),
@@ -1054,8 +1055,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         consumers, () -> requireSession(session)).orElse(null);
                 if (legacy != null) {
                     opportunity = legacy.preparation();
-                    if (opportunity.canonicalChainId().equals(resolutionBeforePreparation.priorAuthoredChain())
-                            || opportunity.canonicalChainId().startsWith("mcv-") && !stores.recoveryPinned().test(session.original.scope()))
+                    if (usesAuthoredOrigin(session, resolutionBeforePreparation, reference, opportunity.canonicalChainId()))
                         selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel);
                 }
             } else if (binding != null && (SourceCaptureIdentity.sharedCapture(resolutionBeforePreparation.config().directCoordinate())
@@ -1138,7 +1138,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (shared && inputs.requireRecovery() != null)
             prepared = awaitSourceOpening(session, prepared, inputs.requireRecovery());
         source.owner = owner(session, source, prepared,true);
-        if (candidate && issued instanceof CaptureCreationResult.AlreadyIssued) {
+        if (candidate) {
             var notes = stores.notes().guardedBy(() -> requireSession(session));
             var owner = PipelineConnectorExecutions.chainOwner(session.original.scope(), fixed.canonicalChainId());
             var published = notes.originIfPresent(notes.open(owner));
@@ -1160,6 +1160,18 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 source.owner.previousArtifact = previous;
             }
         }
+    }
+
+    private boolean usesAuthoredOrigin(Session session, SourceCaptureResolution source, SourceRef reference, String chain) {
+        if (chain.equals(source.priorAuthoredChain())) return true;
+        var scope = session.original.scope();
+        if (!chain.startsWith("mcv-") || stores.recoveryPinned().test(scope)) return false;
+        if (source.priorAuthoredChain() == null) return true;
+        var notes = stores.notes().guardedBy(() -> requireSession(session));
+        var token = notes.open(PipelineConnectorExecutions.chainOwner(scope, chain));
+        var origin = notes.origin(token);
+        return LegacySharedCapture.authored(source, chain, origin,
+                connectors.resolveRetained(notes, token, origin), reference.nodeConfig());
     }
 
     private boolean legacyArtifactBinding(Session session, SourceCaptureResolution source,
