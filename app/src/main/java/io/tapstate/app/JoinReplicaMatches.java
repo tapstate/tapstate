@@ -37,6 +37,7 @@ final class JoinReplicaMatches {
             var held = controls.load(table.id()).orElseThrow(this::unavailable);
             if (held.generation() != table.generation() || held.keyVersion() != table.keyVersion()
                     || Thread.currentThread().isInterrupted()) throw unavailable();
+            table.requireCompatible(held);
             return held;
         }
 

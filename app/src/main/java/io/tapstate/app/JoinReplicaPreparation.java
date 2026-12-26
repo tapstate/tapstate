@@ -90,6 +90,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         var results = cache.joinResults(fact.scope(), fact.originalClaim(), step, destination, authority, active);
         var original = results.completedAnchors();
         var dimensions = new LinkedHashMap<String, JoinReplicaMatches.Dimension>();
+        var associations = io.tapstate.runtime.engine.join.JoinDag.retainedKeyColumns(plan, List.of(), Map.of());
         var primaryKeys = new LinkedHashMap<String, List<String>>();
         var anchors = new LinkedHashMap<String, String>();
         for (var alias : plan.from().sources()) {
@@ -133,8 +134,11 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 }
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
+                var scan = new SrsReplicaScan.Table(id, generation, keyVersion, floor,
+                        needsNumericProof(plan, alias.name(), associations, model.table().fields()));
+                scan.requireCompatible(current);
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
-                        new SrsReplicaScan.Table(id, generation, keyVersion, floor), rows, run.miningChainId(),
+                        scan, rows, run.miningChainId(),
                         controls, () -> requireHealthy.accept(id, run.miningChainId())));
             }
             // Keep the original anchor in the admission CAS. Only the per-table reader advances.
@@ -194,6 +198,24 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     input.binding().run().originalClaim());
         }
         sink.flush(true);
+    }
+
+    // A disjunction can reference more than one column on the same physical dimension.
+    // Only a known nonnumeric association rules out a rounded number in an older replica.
+    private static boolean needsNumericProof(JoinPlan plan, String alias, Map<String, List<String>> associations,
+            List<io.tapstate.spi.store.SourceField> fields) {
+        for (var branch : plan.from().sources()) {
+            if (!branch.declared().equals(alias)) continue;
+            for (String column : associations.get(branch.name())) {
+                var field = fields.stream().filter(candidate -> candidate.name().equals(column)).findFirst();
+                if (field.isEmpty()) return true;
+                switch (field.get().type()) {
+                    case STRING, BOOLEAN, BINARY, DATE, TIME, DATETIME -> { }
+                    default -> { return true; }
+                }
+            }
+        }
+        return false;
     }
 
     private static TapstateException unavailable(String chain) {

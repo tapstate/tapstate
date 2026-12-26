@@ -11,6 +11,22 @@ import java.util.Map;
 public final class SourceNumbers {
     private SourceNumbers() { }
 
+    /** A historic Double view may already have discarded digits of the source number. */
+    public static boolean hasLegacyNumber(Object value) {
+        if (value instanceof ConvertedValue carrier) {
+            return "TapNumberValue".equals(carrier.valueKind()) && carrier.value() instanceof Double
+                    || hasLegacyNumber(carrier.value());
+        }
+        if (value instanceof Map<?, ?> map) return hasLegacyNumber(map.values());
+        if (value instanceof Object[] array) {
+            for (Object item : array) if (hasLegacyNumber(item)) return true;
+        }
+        if (value instanceof java.util.Collection<?> items) {
+            for (Object item : items) if (hasLegacyNumber(item)) return true;
+        }
+        return false;
+    }
+
     public static Object carry(Number value) {
         String kind = switch (value) {
             case Byte ignored -> "Int8";

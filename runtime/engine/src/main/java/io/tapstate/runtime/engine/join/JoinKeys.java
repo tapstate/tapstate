@@ -28,25 +28,10 @@ final class JoinKeys {
     static void requireCompatible(String pipeline, Map<String, Object> row, List<String> columns) {
         if (row == null) return;
         for (String column : columns) {
-            if (ambiguous(row.get(column))) {
+            if (io.tapstate.spi.sink.internal.SourceNumbers.hasLegacyNumber(row.get(column))) {
                 throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", pipeline), null);
             }
         }
-    }
-
-    private static boolean ambiguous(Object value) {
-        if (value instanceof ConvertedValue carrier) {
-            return "TapNumberValue".equals(carrier.valueKind()) && carrier.value() instanceof Double
-                    || ambiguous(carrier.value());
-        }
-        if (value instanceof Map<?, ?> map) return ambiguous(map.values());
-        if (value instanceof Object[] array) {
-            for (Object item : array) if (ambiguous(item)) return true;
-        }
-        if (value instanceof java.util.Collection<?> items) {
-            for (Object item : items) if (ambiguous(item)) return true;
-        }
-        return false;
     }
 
     static String nameOf(Map<String, Object> row, List<String> columns) {

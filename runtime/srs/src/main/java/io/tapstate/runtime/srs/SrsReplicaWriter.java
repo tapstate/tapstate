@@ -3,6 +3,7 @@ package io.tapstate.runtime.srs;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.sink.SinkWriter;
+import io.tapstate.spi.sink.internal.SourceNumbers;
 import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsReplicaControl;
@@ -24,7 +25,20 @@ public final class SrsReplicaWriter {
     private final String owner;
     private final AtomicReference<CompletionReceipt> completed = new AtomicReference<>();
 
-    private record CompletionReceipt(SrsReplicaControl pending, List<List<Envelope>> groups) { }
+    private record CompletionReceipt(SrsReplicaControl pending, List<List<Envelope>> groups,
+            SrsReplicaControl confirmed) {}
+
+    // Inspect the projected payload before the connector can convert it. Losing the ACK
+    // response must not allow the same operation to certify the generation on retry.
+    private static boolean preservesNumbers(SrsReplicaControl control, long through, List<List<Envelope>> groups) {
+        if (through < 0 || control.numericVersion() != SrsReplicaControl.EXACT_NUMBERS) return true;
+        for (var group : groups) {
+            for (var row : group) {
+                if (SourceNumbers.hasLegacyNumber(row.after()) || SourceNumbers.hasLegacyNumber(row.before())) return false;
+            }
+        }
+        return true;
+    }
 
     /** The sink is prepared for the exact collection reserved in control. */
     public SrsReplicaWriter(SrsReplicaControlStore store, SinkWriter sink, String owner) {
@@ -82,6 +96,8 @@ public final class SrsReplicaWriter {
         }
         var operation = new SrsReplicaControl.Write(UUID.randomUUID().toString(), through);
         var pending = control.beginWrite(owner, operation);
+        var receipt = new CompletionReceipt(pending, List.copyOf(groups),
+                pending.confirmWrite(owner, operation, preservesNumbers(control, through, groups)));
         if (!store.replace(control, pending)) throw fenced();
         CompletionStage<Void> landed = CompletableFuture.completedFuture(null);
         var attempted = new java.util.concurrent.atomic.AtomicInteger();
@@ -103,7 +119,6 @@ public final class SrsReplicaWriter {
                 throw fenced();
             }
         }).thenApply(ignored -> {
-            var receipt = new CompletionReceipt(pending, List.copyOf(groups));
             completed.set(receipt);
             return acknowledge(receipt);
         });
@@ -118,7 +133,7 @@ public final class SrsReplicaWriter {
 
     private SrsReplicaControl acknowledge(CompletionReceipt receipt) {
         var pending = receipt.pending();
-        var confirmed = pending.confirmWrite(owner, pending.pendingWrite());
+        var confirmed = receipt.confirmed();
         if (!store.replace(pending, confirmed)) throw fenced();
         completed.compareAndSet(receipt, null);
         return confirmed;
@@ -130,8 +145,7 @@ public final class SrsReplicaWriter {
     boolean observeAcknowledged(SrsReplicaControl observed) {
         CompletionReceipt receipt = completed.get();
         if (receipt == null) return false;
-        var pending = receipt.pending();
-        return observed.equals(pending.confirmWrite(owner, pending.pendingWrite()))
+        return observed.equals(receipt.confirmed())
                 && completed.compareAndSet(receipt, null);
     }
 

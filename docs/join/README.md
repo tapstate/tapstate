@@ -161,7 +161,35 @@ receipt described below. A pending transaction blocks retirement.
 Use **STOP** and explicitly **CLEAR** the affected pipeline state, then run a
 full load against a prepared target. Clearing leaves existing target data in
 place. Check for stale rows before reloading. Keep the shared source log and
-replicas. A compatible cache can resume normally after a restart.
+replicas unless the separate precision check below requires a replica rebuild.
+A compatible cache can resume normally after a restart.
+
+### Check numeric keys in a shared dimension
+
+Upgrade all capture workers, replica workers and readers before creating or
+rebuilding replicas. Drain older writers first. A new replica generation records
+the number conversion version in its control record. Older binaries reject the
+extra field, including after a replay invalidates the proof. Do not roll back
+to a binary that cannot read this field or remove it to bypass the check.
+
+An older connector value can leave two adjacent integers indistinguishable in a
+physical dimension. A restart, a Job handoff or an index rebuild cannot recover
+the lost digits. A Join checks every alternative association with that dimension.
+A known text or date key can still use an older generation. Numeric keys and
+keys whose type cannot rule out numbers require a verified generation.
+
+If you see `TS0480074`, take these steps.
+
+1. Stop all pipelines linked to that shared table, including paused pipelines.
+   Settle outstanding writes with the original version before upgrading.
+2. Manually rebuild the affected shared replica and wait for **READY**.
+   Keep the source log. Rebuilding the replica takes a fresh snapshot. If an
+   older capture later supplies a number with ambiguous precision, applying it
+   invalidates the proof again. Verify the capture version before rebuilding.
+3. For each affected Join, use **STOP**, retire any signed allocation as
+   described below, then **CLEAR** and restart with a full load. Check the
+   target first because clearing private state leaves existing rows in place.
+   The precision check never clears or rebuilds shared data automatically.
 
 ## Prepare and upgrade a current-result target
 
@@ -176,7 +204,8 @@ replicas. A compatible cache can resume normally after a restart.
    check on each one.
 3. For incompatible old state (`TS0480070`), explicitly clear private state once
    while stopped. For an existing signed allocation first obtain the retirement
-   receipt below. Clearing state leaves target rows intact. Keep shared replicas.
+   receipt below. Clearing state leaves target rows intact. Handle any shared replica precision
+   failure separately as described above.
 4. Configure the installation with the trusted Ed25519 public key in
    `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
    request and submit a fresh allocation receipt, then start normally. Check one

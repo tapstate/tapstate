@@ -102,7 +102,7 @@
     },
     "srs-replica-control": {
       "goal": "Restore the exact replica mapping and effective authority and keep unrelated replicas available.",
-      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. A running table vertex can retry one settled replay rejection at the same generation and ACK after the old writer releases its authority. A second rejection at that position remains visible for manual recovery. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2.",
+      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. A running table vertex can retry one settled replay rejection at the same generation and ACK after the old writer releases its authority. A second rejection at that position remains visible for manual recovery. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2. Numeric Join associations require proof from a fresh generation. Legacy controls remain readable without proof. Stop linked tasks and explicitly rebuild the shared table before reloading the affected Join. Restart or placement alone never certifies data.",
       "prerequisites": [
         "The control record belongs to the original CACHE instance and resolved Source, capture binding and table.",
         "Resume requires the corresponding confirmed target progress and source or log evidence."
@@ -1656,7 +1656,7 @@
     },
     "srs-replica-control": {
       "atomicDomain": "CACHE",
-      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes, active logical Job and writer handoff in CACHE against identity, current authority and the final durable ACK. Assign a Source's initial Job placements in one transaction after verifying its legacy replica writers are drained. For an unwritten reserved mapping, serialize with prefix trimming on the capture root and pin the current verified table checkpoint before committing the first generation. Leave the original record and capture fence unchanged when the current checkpoint cannot yet prove a continuous replay window. Revoking an unapplied intent matches the exact owner and pending operation against a settled no-write result and does not advance the ACK. CONFIG and PDK writes remain outside those transactions."
+      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes, active logical Job and writer handoff in CACHE against identity, current authority and the final durable ACK. Assign a Source's initial Job placements in one transaction after verifying its legacy replica writers are drained. For an unwritten reserved mapping, serialize with prefix trimming on the capture root and pin the current verified table checkpoint before committing the first generation. Leave the original record and capture fence unchanged when the current checkpoint cannot yet prove a continuous replay window. Revoking an unapplied intent matches the exact owner and pending operation against a settled no-write result and does not advance the ACK. CONFIG and PDK writes remain outside those transactions. Install number conversion evidence only with a new generation. A replay containing an ambiguous legacy number invalidates that evidence with the same confirmed write as the durable ACK. Fence numeric Join reads against the captured and current controls. Pending writes are never readable."
     },
     "srs-batch-checkpoints": {
       "atomicDomain": "CACHE",
@@ -2114,15 +2114,15 @@
     },
     {
       "id": "mongo.cache.srs_replica_control",
-      "resourceVersion": 2,
-      "proposalVersion": 5,
+      "resourceVersion": 3,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_replica_control"
       ],
-      "responsibility": "Persist the original short name, generation, build readiness, logical Job placement and writer authority for each CACHE replica.",
+      "responsibility": "Persist the original short name, generation, build readiness, logical Job placement, number conversion version and writer authority for each CACHE replica.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
       ],
@@ -2131,8 +2131,10 @@
       ],
       "recovery": "srs-replica-control",
       "consistency": "srs-replica-control",
-      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A retry or generation change does not create another mapping or keep per-attempt history.",
+      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A generation can carry one bounded numeric conversion version. Formats 1 and 2 still distinguish placement. A missing conversion version supplies no proof. Upgrade all readers and writers before rebuilding because earlier readers reject additional fields. A retry or generation change does not create another mapping or keep per-attempt history.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaWriterTest.java",
         "app/src/test/java/io/tapstate/app/NativeSrsReplicaCoordinatorTest.java",
         "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaTableRunTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",

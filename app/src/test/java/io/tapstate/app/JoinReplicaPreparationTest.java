@@ -67,6 +67,26 @@ class JoinReplicaPreparationTest {
         when(((SrsReplicaScan) lookup).prepare(any())).thenReturn(true);
         var prepared = JoinReplicaPreparation.prepare(cache, settings, "step", plan,
                 Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active).orElseThrow();
+        var legacy = new SrsReplicaControl(id, ready.collection(), ready.revision(), ready.generation(), 1,
+                ready.phase(), ready.writer(), null, anchor, ready.catchUpThrough(), ready.acknowledgedThrough());
+        when(controls.load(id)).thenReturn(Optional.of(legacy));
+        var text = List.of(new SourceColumn("id", TapstateType.STRING, false),
+                new SourceColumn("other", TapstateType.INT64, false));
+        var tables = List.of(new io.tapstate.core.sql.SourceTable("fact", text),
+                new io.tapstate.core.sql.SourceTable("dimension", text));
+        var model = modelKey(dimension);
+        when(models.require(model)).thenReturn(new SrsModel(model, "dimension",
+                new SourceTable("dimension", List.of(new SourceField("id", "varchar", TapstateType.STRING),
+                        new SourceField("other", "bigint", TapstateType.INT64)), List.of("id"), List.of()), 0));
+        var statement = "SELECT f.id FROM fact f LEFT JOIN dimension d ON f.id=d.id";
+        assertThat(JoinReplicaPreparation.prepare(cache, settings, "step", SqlFrontEnd.derive(statement, tables),
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active)).isPresent();
+        var alternative = SqlFrontEnd.derive(statement + " OR f.other=d.other", tables);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> JoinReplicaPreparation.prepare(cache, settings,
+                "step", alternative, Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
+
         var failure = new io.tapstate.core.common.TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
                 Map.of("chain", dimension.miningChainId()), null);
         doThrow(failure).when(health).accept(id, dimension.miningChainId());

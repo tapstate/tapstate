@@ -422,6 +422,10 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor) {
         if (!original.id().equals(replacement.id()) || !original.collection().equals(replacement.collection())
                 || replacement.revision() != original.revision() + 1
+                || replacement.numericVersion() > original.numericVersion()
+                        && (replacement.generation() != original.generation() + 1
+                        || replacement.phase() != SrsReplicaControl.Phase.BUILDING
+                        && replacement.phase() != SrsReplicaControl.Phase.CLEARING)
                 || original.placement() != null && (replacement.placement() == null
                         || !original.placement().homeJob().equals(replacement.placement().homeJob()))
                 || original.placement() == null && replacement.placement() != null
@@ -525,9 +529,15 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     private static SrsReplicaControl decode(SrsReplicaId replica, Document key, Document row) {
         try {
             boolean assigned = Integer.valueOf(2).equals(row.get("formatVersion"));
-            if (!row.keySet().equals(assigned ? TOPOLOGY_FIELDS : FIELDS)
+            boolean versioned = row.containsKey("numericVersion");
+            var fields = assigned ? TOPOLOGY_FIELDS : FIELDS;
+            if (!row.keySet().containsAll(fields) || row.size() != fields.size() + (versioned ? 1 : 0)
                     || !assigned && !Integer.valueOf(1).equals(row.get("formatVersion"))
                     || !key.equals(row.get(ID))) throw unreadable(replica, "control", null);
+            if (versioned && (!(row.get("numericVersion") instanceof Integer version)
+                    || version < 0 || version > SrsReplicaControl.EXACT_NUMBERS)) {
+                throw unreadable(replica, "numericVersion", null);
+            }
             var write = row.get("write", Document.class);
             var anchor = row.get("replayAnchor", Document.class);
             return new SrsReplicaControl(replica, row.getString(COLLECTION), row.getLong(REVISION),
@@ -536,7 +546,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                     write == null ? null : new SrsReplicaControl.Write(write.getString("operation"), write.getLong("through")),
                     anchor == null ? null : checkpoint(anchor), row.getLong("catchUpThrough"),
                     row.getLong("acknowledgedThrough"),
-                    assigned ? new SrsReplicaControl.Placement(row.getString("homeJob"), row.getString("activeJob")) : null);
+                    assigned ? new SrsReplicaControl.Placement(row.getString("homeJob"), row.getString("activeJob")) : null,
+                    versioned ? row.getInteger("numericVersion") : SrsReplicaControl.LEGACY_NUMBERS);
         } catch (IllegalArgumentException | ClassCastException | NullPointerException bad) {
             throw unreadable(replica, "control", bad);
         }
@@ -554,6 +565,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                         .append("through", pending.through()))
                 .append("replayAnchor", anchor == null ? null : checkpoint(anchor))
                 .append("catchUpThrough", value.catchUpThrough()).append("acknowledgedThrough", value.acknowledgedThrough());
+        if (value.numericVersion() != SrsReplicaControl.LEGACY_NUMBERS)
+            row.append("numericVersion", value.numericVersion());
         if (topology != null) row.append("homeJob", topology.homeJob()).append("activeJob", topology.activeJob());
         return row;
     }

@@ -228,6 +228,7 @@ class ApiExceptionHandler {
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.CONFIGURATION_IMPORT_REFUSED.code(), HttpStatus.CONFLICT),
             Map.entry("io.pipeline-state-rebuild-required", HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_REPLICA_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_RESULT_KEY_CONFLICT.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_STAGING_CAPACITY.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.JOIN_TARGET_UNPROVEN.code(), HttpStatus.CONFLICT),

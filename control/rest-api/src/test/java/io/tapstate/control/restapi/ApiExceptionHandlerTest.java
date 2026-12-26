@@ -230,6 +230,16 @@ class ApiExceptionHandlerTest {
         }
     }
 
+    @Test void anUnprovenDimensionRequiresAnExplicitSharedRebuildBeforeReloadingTheJoin() {
+        var response = handler.handle(new TapstateException(IoError.JOIN_REPLICA_REBUILD_REQUIRED,
+                Map.of("source", "inventory", "table", "parts"), null));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(response.getBody().code()).isEqualTo("TS0480074");
+        assertThat(response.getBody().message()).contains("inventory", "parts", "numeric key precision");
+        assertThat(response.getBody().solution()).containsSubsequence("Stop all linked pipelines",
+                "Manually rebuild the shared replica", "ready", "STOP", "CLEAR", "full load");
+    }
+
     @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {
         var response = handler.handle(new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);

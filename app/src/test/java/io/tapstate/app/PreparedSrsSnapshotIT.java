@@ -200,7 +200,12 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.NATIVE_KEY, dir);
     }
 
+    @Test void unprovenReplicaNeedsAFullBuildBeforeMatchingAdjacentIntegers() throws Exception {
+        replicaJoin(JoinScenario.OLD_DIMENSION);
+    }
+
     private enum JoinScenario {
+        OLD_DIMENSION,
         EMPTY, OVERSIZED, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
@@ -319,6 +324,91 @@ class PreparedSrsSnapshotIT {
             var caught = building.finishScan("job", point);
             assertThat(controls.replace(building, caught)).isTrue();
             assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
+            if (scenario == JoinScenario.OLD_DIMENSION) {
+                long exact = 9_007_199_254_740_993L;
+                var rows = f.database.getCollection(reserved.collection());
+                rows.deleteMany(new Document());
+                rows.insertOne(new Document("_id", 1L).append("id", 1L).append("code", (double) exact));
+                var records = SystemCollections.SRS_REPLICA_CONTROL.on(f.database);
+                var selected = new Document("_id.table", "t2");
+                records.updateOne(selected, new Document("$set", new Document("formatVersion", 1))
+                        .append("$unset", new Document("numericVersion", "")));
+                var legacy = controls.load(id).orElseThrow();
+                var closed = legacy.release("job");
+                assertThat(controls.replace(legacy, closed)).isTrue();
+                var resumed = closed.resume("restart", 1);
+                assertThat(controls.replace(closed, resumed)).isTrue();
+                var beforeOpen = records.find(selected).first();
+                assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code().code()).isEqualTo("TS0480074");
+                    assertThat(failure.args()).containsOnly(Map.entry("source", "source"), Map.entry("table", "t2"));
+                });
+                assertThat(records.find(selected).first()).isEqualTo(beforeOpen);
+                assertThat(rows.find().first()).containsEntry("code", (double) exact);
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(totals).isEmpty();
+
+                var stopped = resumed.release("restart");
+                assertThat(controls.replace(resumed, stopped)).isTrue();
+                var rebuild = stopped.startBuild("new", 2, point);
+                assertThat(controls.replace(stopped, rebuild)).isTrue();
+                var clear = new SrsReplicaControl.Write("clear", -1);
+                var clearing = rebuild.beginWrite("new", clear);
+                assertThat(controls.replace(rebuild, clearing)).isTrue();
+                rows.deleteMany(new Document());
+                var rebuilding = clearing.confirmWrite("new", clear);
+                assertThat(controls.replace(clearing, rebuilding)).isTrue();
+                rows.insertOne(new Document("_id", 1L).append("id", 1L).append("code", exact));
+                var fresh = rebuilding.finishScan("new", point);
+                assertThat(controls.replace(rebuilding, fresh)).isTrue();
+                var ready = fresh.publishReady("new");
+                assertThat(controls.replace(fresh, ready)).isTrue();
+                var paused = ready.release("new");
+                assertThat(controls.replace(ready, paused)).isTrue();
+                assertThat(controls.replace(paused, paused.resume("next", 2))).isTrue();
+                org.mockito.Mockito.when(settings.get(identity)).thenReturn(
+                        Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 2)));
+                var verified = open.get().orElseThrow();
+                for (var number : List.of(exact, exact - 1)) {
+                    var sourceEvent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("id", 41L, "code", io.tapdata.entity.schema.value.TapNumberValue.ofNumber(number)));
+                    var current = io.tapstate.adapters.pdk.TapEventCodec.decodeSnapshotRow(sourceEvent,
+                            new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+                    var matches = new ArrayList<JoinReplicaMatches.Result>();
+                    assertThat(verified.matches().enumerate(current, matches::add)).isTrue();
+                    assertThat(matches).hasSize(number == exact ? 1 : 0);
+                }
+
+                // A bound Join must not keep using its original proof after an older replay.
+                var owner = controls.load(id).orElseThrow();
+                var projected = NativeSrsReplicaCoordinator.target(
+                        f.stores.models().require(keys.get("t2")).table(), key, owner.collection()).rows();
+                var targetReplica = org.mockito.Mockito.mock(io.tapstate.spi.sink.SinkWriter.class);
+                org.mockito.Mockito.when(targetReplica.write(org.mockito.ArgumentMatchers.anyList()))
+                        .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(new io.tapstate.spi.sink.WriteResult(1)));
+                var writer = new io.tapstate.runtime.srs.SrsReplicaWriter(controls, targetReplica, "next");
+                var update = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t2")
+                        .after(Map.of("id", 2L, "code", io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25d)));
+                var current = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(update,
+                        new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of());
+                var history = Envelope.insert(2L, "t2", Map.of("id", 3L, "code",
+                        new io.tapstate.core.event.ConvertedValue((double) exact, null, "TapNumberValue", null, null)), null);
+                for (var event : List.of(current, history)) {
+                    var projectedRows = projected.replay(event, io.tapstate.runtime.srs.SrsReplicaRows.Evidence.complete(
+                            owner.generation(), owner.nextSequence()));
+                    owner = writer.replay(owner, owner.nextSequence(), List.of(projectedRows)).toCompletableFuture().join();
+                    assertThat(owner.numericVersion()).isEqualTo(event == current ? 1 : 0);
+                }
+                org.mockito.Mockito.verify(targetReplica, org.mockito.Mockito.times(2)).write(org.mockito.ArgumentMatchers.anyList());
+                assertThat(records.find(selected).first()).containsEntry("numericVersion", 0);
+                assertThatThrownBy(() -> verified.matches().enumerate(Map.of("id", 41L, "code", exact),
+                        result -> { throw new AssertionError("unverified dimension used"); }))
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(totals).isEmpty();
+                return;
+            }
             var preparing = open.get().orElseThrow();
             var requestStore = preparing.results();
             var challenge = requestStore.challenge();
