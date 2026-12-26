@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -113,6 +114,45 @@ class FixedDummyInputReleaseTest {
         Path release = Files.writeString(directory.resolve("release"), "7");
         RealDummyPipelineIT.assertFixedInputExecution(release, 7L);
         assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputExecution(release, 8L))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("pipeline execution");
+    }
+
+    @Test
+    void waitsForTheFirstPublishedCountAfterAcknowledgement() throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        var readings = List.of(Optional.<Long>empty(), Optional.of(0L)).iterator();
+        RealDummyPipelineIT.assertFixedInputMetrics(release, System.nanoTime() + Duration.ofSeconds(5).toNanos(),
+                () -> 7L, readings::next);
+        assertThat(readings.hasNext()).isFalse();
+    }
+
+    @Test
+    void neverWaitsOutAPublishedError() throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        var readings = List.of(Optional.of(1L), Optional.of(0L)).iterator();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
+                System.nanoTime() + Duration.ofSeconds(5).toNanos(), () -> 7L, readings::next))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("error count");
+        assertThat(readings.hasNext()).isTrue();
+    }
+
+    @Test
+    void failsOnMissingOrLateMetrics() throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
+                System.nanoTime() + Duration.ofMillis(50).toNanos(), () -> 7L, Optional::empty))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("nothing was ever answered");
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
+                System.nanoTime() - 1, () -> 7L, () -> Optional.of(0L)))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("deadline");
+    }
+
+    @Test
+    void rejectsMetricsIfTheExecutionChangedDuringTheRead() throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        var generations = List.of(7L, 8L).iterator();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
+                System.nanoTime() + Duration.ofSeconds(5).toNanos(), generations::next, () -> Optional.of(0L)))
                 .isInstanceOf(AssertionError.class).hasMessageContaining("pipeline execution");
     }
 }
