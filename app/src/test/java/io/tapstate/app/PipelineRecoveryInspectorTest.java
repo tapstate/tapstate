@@ -142,7 +142,13 @@ class PipelineRecoveryInspectorTest {
                 .thenReturn(Optional.of(origin));
         for (var options : List.of(Map.<String, Object>of(), Map.<String, Object>of("preImage", true))) {
             sharedReader(options);
-            assertThat(inspector.inspect(AUTH, SELECT).nodeConfigs().get("pdk.state.flow.capture.src")).isEmpty();
+            var inspected = inspector.inspect(AUTH, SELECT);
+            var local = inspected.nodeConfigs().get("pdk.state.flow.capture.src");
+            // Direct routing later opens the private origin with the unchanged authored options.
+            assertThat(local).isEqualTo(options);
+            var pin = ConnectorNoteOrigin.capturePipeline("mysql", ref, source.config(), local);
+            assertThat(ConnectorNoteOrigin.matches(pin, "mysql", ref.contentHash(), source.config(), options)).isTrue();
+            assertThat(ConnectorNoteOrigin.matches(origin, "mysql", ref.contentHash(), source.config(), Map.of())).isTrue();
         }
     }
 
@@ -177,7 +183,7 @@ class PipelineRecoveryInspectorTest {
         sharedReader(options);
         var initial = inspector.inspect(AUTH, SELECT);
         String namespace = "pdk.state.flow.capture.src";
-        assertThat(initial.nodeConfigs().get(namespace)).isEmpty();
+        assertThat(initial.nodeConfigs().get(namespace)).isEqualTo(options);
         var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
                 new WorkloadOwner("node", "boot"), 1, 0, 1);
         when(preparations.read("flow")).thenReturn(Optional.of(new PipelinePreparation("flow", 2,

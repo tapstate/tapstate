@@ -112,13 +112,20 @@ class SharedSrsRecoveryInspectorTest {
         when(configuration.configurationRevision()).thenReturn(10L,11L);
         assertThatThrownBy(() -> inspector.inspect(selection)).isInstanceOf(TapstateException.class);verifyNoInteractionsExceptRead();
     }
-    @Test void sharedRecoveryRequiresEveryConsumerToRetainTheEffectiveNodeSettings() {
-        var localA = pipeline("a", Map.of("preImage", false));
-        var localB = pipeline("b", Map.of("preImage", false));
-        store.artifacts().saveAll(List.of(localA, localB));
-        String chain = PipelineSourceConfig.chain(localA, input);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void sharedRecoveryRequiresEveryConsumerToRetainTheEffectiveNodeSettings(boolean switchedToDirect) {
+        var saved = switchedToDirect ? new SourceResource(input.id(), null, input.connector(),
+                Map.of("host", "original.invalid", "preImage", true), input.mode(), input.tables(), null, null) : input;
+        var options = Map.<String,Object>of("preImage", switchedToDirect);
+        var localA = pipeline("a", options);
+        var localB = pipeline("b", options);
+        if (switchedToDirect) localB = new PipelineResource(localB.id(), null,
+                List.of(new SourceRef.Spec("input", false, options)), null, localB.view(), null, null, null);
+        store.artifacts().saveAll(List.of(saved, localA, localB));
+        String chain = PipelineSourceConfig.chain(localA, saved);
         var prepared = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
-                SourceCaptureIdentity.sharedCapture(chain), PipelineSourceConfig.physical(localA, input), UUID.randomUUID().toString());
+                SourceCaptureIdentity.sharedCapture(chain), PipelineSourceConfig.physical(localA, saved), UUID.randomUUID().toString());
         var members = snapshot.consumers().stream().map(member -> new SrsConsumerMembership(
                 new SrsConsumerContext(new SrsConsumerKey(chain, member.context().key().pipelineId(), "input"), 1),
                 member.revision(), false, member.tables(), member.commandFence())).toList();
@@ -128,14 +135,19 @@ class SharedSrsRecoveryInspectorTest {
         var selected = new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS, Set.of(), chain, chain);
         var token = new RequiredNoteScope(new RequiredNoteOwner(1, "pdk.chain." + chain, RequiredNoteOwner.Kind.CHAIN, chain, 0), 1);
         when(notes.open(token.owner())).thenReturn(token);
-        when(notes.origin(token)).thenReturn(ConnectorNoteOrigin.capture(input.connector(), "a".repeat(64), PipelineSourceConfig.settings(localA, input)));
+        var ref = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "fixture.Connector", "1.0", null,
+                "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", "a".repeat(64), false);
+        when(notes.origin(token)).thenReturn(switchedToDirect
+                ? ConnectorNoteOrigin.capturePipeline(saved.connector(), ref, saved.config(), Map.of())
+                : ConnectorNoteOrigin.capture(input.connector(), ref.contentHash(), PipelineSourceConfig.settings(localA, input)));
         when(captures.read(BUSINESS, prepared.captureId())).thenReturn(Optional.of(prepared));
         when(consumers.inspectSharedRecovery(prepared)).thenReturn(observed);
         var manifest = inspector.inspect(selected);
         assertThat(manifest.affectedPipelineIds()).containsExactly("a", "b");
-        assertThat(manifest.definitionHashes()).containsEntry("input", CanonicalHash.of(input));
+        assertThat(manifest.definitionHashes()).containsEntry("input", CanonicalHash.of(saved));
         assertThat(input.config()).doesNotContainKey("preImage");
-        store.artifacts().save(pipeline("b", Map.of("preImage", true)));
+        store.artifacts().save(pipeline("b", Map.of("preImage", !switchedToDirect)));
+        assertThatThrownBy(() -> inspector.inspect(selected)).isInstanceOf(TapstateException.class);
         assertThatThrownBy(() -> inspector.requireConfiguration(manifest)).isInstanceOf(TapstateException.class);
         verifyNoInteractionsExceptRead();
     }

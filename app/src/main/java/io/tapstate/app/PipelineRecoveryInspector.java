@@ -114,6 +114,7 @@ final class PipelineRecoveryInspector {
             }
             String namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
             originalContexts.put(namespace,PipelineSourceConfig.effective(ref, source));
+            // Keep private notes usable if this reader later switches to direct capture.
             nodeConfigs.put(namespace,ref.nodeConfig());
             boolean shared=ref instanceof SourceRef.Spec spec && spec.srs()
                     && (pipeline.settings()==null || pipeline.settings().readMode()!=ReadMode.SNAPSHOT_ONLY);
@@ -149,18 +150,6 @@ final class PipelineRecoveryInspector {
                     throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
                             "capture", io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain),
                             "pipelines", id), null);
-                }
-                if (equivalent) {
-                    nodeConfigs.put(namespace, Map.of());
-                    // An interrupted full can already have prepared the exact authored v2 origin on the target.
-                    if (continuation && prepared.phase() == PipelinePreparation.Phase.COMPLETE) {
-                        var fixed = configuration.requiredNotes().guardedBy(active);
-                        var owner = RequiredNoteOwner.forNode(scope.bindingVersion(), new PipelineNode(id, ref.binding()),
-                                PipelineNode.Purpose.CAPTURE, scope.stateGeneration());
-                        var expected = ConnectorNoteOrigin.capturePipeline(source.connector(), connector, effective, ref.nodeConfig());
-                        if (fixed.originIfPresent(fixed.open(owner)).filter(expected::equals).isPresent())
-                            nodeConfigs.put(namespace, ref.nodeConfig());
-                    }
                 }
             }
         }

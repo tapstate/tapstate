@@ -54,7 +54,9 @@ final class SharedSrsRecoveryInspector {
             var key=consumer.context().key();
             var pipeline=StoredArtifacts.requirePipeline(artifacts,key.pipelineId());
             if (!pipeline.sourceBindings().contains(key.sourceId())) throw fenced();
-            var ref=pipeline.sourceReference(key.sourceId());
+            // The observed member still owns this shared cursor during a direct interval.
+            var current = pipeline.sourceReference(key.sourceId());
+            var ref = SourceRef.of(current.id(), true, current.nodeConfig(), current.alias(), current.startFrom());
             var source=StoredArtifacts.requireSource(artifacts,ref.id());
             var settings=io.tapstate.core.model.PipelineSourceConfig.settings(ref,source);
             String canonical=io.tapstate.core.model.PipelineSourceConfig.chain(ref,source);
