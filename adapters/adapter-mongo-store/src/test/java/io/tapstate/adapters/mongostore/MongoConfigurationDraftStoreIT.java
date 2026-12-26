@@ -838,8 +838,9 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
-    @Test
-    void firstConversationCreationCannotSurviveConcurrentDraftDeletionAndRecreation() {
+    @ParameterizedTest
+    @ValueSource(strings = {"delete", "recreate", "concurrent"})
+    void firstConversationCreationStaysWithItsOriginalWizard(String duringCreation) {
         withConfiguration((domain, database) -> {
             var original = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
             domain.drafts().create(original);
@@ -860,19 +861,36 @@ class MongoConfigurationDraftStoreIT {
                     });
                     try {
                         return history.create(scope, () -> {}, tx -> {
-                            if (tx.draft() != null) tx.create(new AiConversationStore.Header("old", "key", 1, 1, "old-history"));
+                            if (tx.draft() == null) return false;
+                            tx.create(new AiConversationStore.Header("old", "key", 1, 1, "old-history"));
                             return true;
                         });
                     } finally { MongoCommandObservation.COLLECTIONS.remove(); }
                 });
                 try {
                     assertThat(readBinding.await(15, TimeUnit.SECONDS)).isTrue();
-                    assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+                    if (duringCreation.equals("concurrent")) {
+                        history.create(scope, () -> {}, tx -> {
+                            tx.create(new AiConversationStore.Header("other", "another-key", 1, 1, "new-history"));
+                            return true;
+                        });
+                    } else {
+                        assertThat(domain.drafts().delete("orders", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+                        if (duringCreation.equals("recreate"))
+                            assertThat(domain.drafts().create(original)).isEqualTo(PipelineDraftMutation.CREATED);
+                    }
                 } finally { release.countDown(); }
-                assertThat(creation.get(15, TimeUnit.SECONDS)).isTrue();
-                assertThat(domain.drafts().create(original)).isEqualTo(PipelineDraftMutation.CREATED);
-                boolean hidden = history.read(scope, tx -> tx.header("old").isEmpty());
-                assertThat(hidden).isTrue();
+                boolean same = duringCreation.equals("concurrent");
+                assertThat(creation.get(15, TimeUnit.SECONDS)).isEqualTo(same);
+                if (duringCreation.equals("delete")) domain.drafts().create(original);
+                assertThat(SystemCollections.AI_PIPELINE_BINDINGS.on(database).countDocuments()).isEqualTo(same ? 1 : 0);
+                assertThat(SystemCollections.AI_CONVERSATIONS.on(database).countDocuments()).isEqualTo(same ? 2 : 0);
+                if (!same) assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).countDocuments()).isZero();
+                history.read(scope, tx -> {
+                    assertThat(tx.header("old").isPresent()).isEqualTo(same);
+                    assertThat(tx.header("other").isPresent()).isEqualTo(same);
+                    return null;
+                });
             }
         });
     }
@@ -1382,6 +1400,74 @@ class MongoConfigurationDraftStoreIT {
                 assertThat(error.args()).containsEntry("field", field);
             });
             assertThat(heads.find(new Document("_id", "foreign-owner")).first()).isEqualTo(foreign);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"flag", "epoch", "version"})
+    void malformedRetirementCannotDeleteLiveHistoryOrStarveExpiry(String damage) {
+        withConfiguration((domain, database) -> {
+            var history = domain.drafts().conversations().orElseThrow();
+            var bindings = SystemCollections.AI_PIPELINE_BINDINGS.on(database);
+            for (var pipeline : List.of("active", "expiring")) {
+                domain.drafts().create(draft(pipeline, 1, PipelineDraft.Mode.WIZARD, null, null, null));
+                history.create(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header(pipeline, pipeline, 1, 1, "title"));
+                    tx.append(pipeline, new AiConversationStore.Turn("turn-" + pipeline, 1, "key", "user"));
+                    if (pipeline.equals("expiring")) {
+                        tx.reserve(pipeline, 1, 8192);
+                        tx.save(pipeline, new AiConversationStore.Attempt("turn", "1", 20, "running"));
+                    }
+                    return null;
+                });
+            }
+            var binding = bindings.find().first();
+            var epoch = binding.getString("epoch");
+            if (damage.equals("flag")) bindings.updateOne(binding, new Document("$set", new Document("retired", true)));
+            else bindings.insertOne(new Document("_id", "retired/" + epoch).append("retired", true)
+                    .append("formatVersion", damage.equals("version") ? 2 : 1)
+                    .append("epoch", damage.equals("epoch") ? 7 : epoch));
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            int failures = 0;
+            for (int i = 0; i < 6; i++) {
+                try { history.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    failures++;
+                }
+            }
+            assertThat(heads.countDocuments(new Document("deleted", false))).isEqualTo(2);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isEqualTo(2);
+            assertThat(SystemCollections.AI_ATTEMPTS.on(database).find().first()).containsEntry("leaseUntil", 0L);
+            assertThat(failures).isPositive();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"turn", "initial", "parts"})
+    void malformedTranscriptSequencesAreCoded(String read) {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var history = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("space", "account", "orders");
+            history.create(actor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "title"));
+                tx.append("chat", new AiConversationStore.Turn("turn", 1, "input", "question"));
+                tx.append("chat", new AiConversationStore.Part("turn", "1", 1, "reply"));
+                return null;
+            });
+            var rows = read.equals("turn") ? SystemCollections.AI_TURNS : SystemCollections.AI_PARTS;
+            Object badSequence = read.equals("parts") ? (Object) 1.0 : 1;
+            rows.on(database).updateOne(new Document("conversation", "chat"),
+                    new Document("$set", new Document("seq", badSequence)));
+            assertThatThrownBy(() -> history.read(actor, tx -> switch (read) {
+                case "turn" -> tx.turns("chat", 2, 1);
+                case "initial" -> tx.initialParts(List.of(new AiConversationStore.Ref("chat", "turn", "1")), 1);
+                default -> tx.parts("chat", "turn", "1", 0, 1, 1);
+            })).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(error.args()).containsEntry("field", "seq");
+            });
         });
     }
 

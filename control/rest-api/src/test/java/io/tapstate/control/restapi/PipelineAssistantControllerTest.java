@@ -222,6 +222,28 @@ class PipelineAssistantControllerTest {
                 wizard.output()), context, wizard)).isFalse();
     }
 
+    @Test void inheritedAssemblyKeyCannotBeRedirectedToAnotherColumnWithTheSameType() {
+        var root = new PipelineDraft.Root("root", "src", "orders", List.of("id"), List.of());
+        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                PipelineDraft.Shape.ARRAY, "items", List.of("id"), List.of("item_key"));
+        var source = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "target", "table", "orders", "writeMode", "upsert"));
+        java.util.function.Function<String, PipelineDraft.Wizard> model = column -> {
+            var alias = new PipelineDraft.Transform("alias", "map", Map.of("item_key", "$" + column));
+            var items = new PipelineDraft.Related("items", "root", "src", "items", relation, List.of(alias));
+            return new PipelineDraft.Wizard(root, List.of(items), List.of(), source);
+        };
+        var fields = List.of("id", "order_id", "line_number", "quantity").stream()
+                .map(name -> Map.of("name", name, "type", "int")).toList();
+        var tables = List.of("orders", "items").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", fields)).toList();
+        Map<String,Object> context = Map.of("sources", List.of(Map.of("sourceId", "src", "tables", tables)));
+        var saved = model.apply("line_number");
+        assertThat(AssistantModelEvidence.supports(saved, context, saved)).isTrue();
+        assertThat(AssistantModelEvidence.supports(model.apply("quantity"), context, saved))
+                .as("lines 1 and 2 can both have quantity 1; the assembly key must still distinguish them").isFalse();
+    }
+
     @Test void savedRootAndFortyAdditionalInputsExceedTheCombinedTableBudget() {
         var service = org.mockito.Mockito.mock(PipelineDraftService.class);
         var assistant = controller(service);

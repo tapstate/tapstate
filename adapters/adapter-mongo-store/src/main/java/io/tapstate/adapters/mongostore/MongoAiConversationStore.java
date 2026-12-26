@@ -119,23 +119,36 @@ final class MongoAiConversationStore implements AiConversationStore {
         var table = AI_PIPELINE_BINDINGS.on(db);
         var row = table.findOneAndDelete(session, id(hash(cluster, pipeline)));
         if (row != null) {
-            String epoch = row.getString(EPOCH);
+            String epoch = text(row, EPOCH);
             table.insertOne(session, id(RETIRED_PREFIX + epoch).append(FORMAT, 1).append(EPOCH, epoch)
                     .append(RETIRED, true));
         }
     }
 
     @Override public <T> T read(Scope scope, Function<Read, T> action) {
-        return inSession(scope, false, false, () -> {}, action::apply);
+        return inSession(scope, false, null, () -> {}, action::apply);
     }
     @Override public <T> T create(Scope scope, Runnable requireActive, Function<Write, T> action) {
-        return inSession(scope, true, true, requireActive, action);
+        return inSession(scope, true, new Creation(), requireActive, action);
     }
     @Override public <T> T write(Scope scope, Runnable requireActive, Function<Write, T> action) {
-        return inSession(scope, true, false, requireActive, action);
+        return inSession(scope, true, null, requireActive, action);
     }
 
-    private <T> T inSession(Scope scope, boolean write, boolean create, Runnable requireActive, Function<Write, T> action) {
+    // A retried create may join another first writer's epoch, but must not bind to a
+    // replacement Wizard. Re-creation advances the retained revision even if timestamps match.
+    private static final class Creation {
+        private Long revision;
+
+        boolean matches(PipelineDraftSummary draft) {
+            if (draft == null || draft.mode() != PipelineDraft.Mode.WIZARD) return false;
+            if (revision == null) revision = draft.revision();
+            return revision == draft.revision();
+        }
+    }
+
+    private <T> T inSession(Scope scope, boolean write, Creation creation, Runnable requireActive,
+                            Function<Write, T> action) {
         return StoreIo.call(() -> {
             try (var session = client.startSession()) {
                 return session.withTransaction(() -> {
@@ -145,7 +158,7 @@ final class MongoAiConversationStore implements AiConversationStore {
                     if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())) throw invalid();
                     var fence = new SourceConfigWriteScope(session);
                     if (!keys.verifyKeyInTransaction(fence, key.activeKeyId())) throw invalid();
-                    var snapshot = openSnapshot(session, scope, key, write, create);
+                    var snapshot = openSnapshot(session, scope, key, write, creation);
                     var result = action.apply(snapshot);
                     // Visibility may need the connector catalog while capture holds it and writes
                     // the same key row. Fence only after visibility, including for reviewed drafts.
@@ -159,16 +172,17 @@ final class MongoAiConversationStore implements AiConversationStore {
     }
 
     private Snapshot openSnapshot(ClientSession session, Scope actor, SourceConfigCipher key,
-                                  boolean write, boolean create) {
+                                  boolean write, Creation creation) {
         var draft = drafts.conversationDraft(session, actor.pipelineId());
+        if (creation != null && !creation.matches(draft)) draft = null;
         var binding = id(hash(cluster, actor.pipelineId()));
         var bindings = AI_PIPELINE_BINDINGS.on(db);
-        var row = bindings.find(session, binding).first();
+        var row = draft == null ? null : bindings.find(session, binding).first();
         if (row != null && (!Integer.valueOf(1).equals(row.get(FORMAT))
                 || !(row.get(EPOCH) instanceof String epoch) || epoch.isBlank())) throw invalid();
 
         boolean wizard = draft != null && draft.mode() == PipelineDraft.Mode.WIZARD;
-        boolean bind = write && create && wizard && row == null;
+        boolean bind = creation != null && wizard && row == null;
         String bindingEpoch = row == null ? null : row.getString(EPOCH);
         if (bind) bindingEpoch = UUID.randomUUID().toString();
         var owner = Owner.forActor(cluster, actor, bindingEpoch);
@@ -308,6 +322,11 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
         if (obsolete != null) cleanHeader(session, key, obsolete, now);
         if (retirement != null) {
+            var damage = retirementDamage(retirement);
+            if (damage != null) {
+                beginCleanupRecovery(session);
+                throw unreadable(retirement, damage);
+            }
             var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
                     .append(DELETED, false)).first();
             if (live == null) bindings.deleteOne(session, retirement);
@@ -315,6 +334,21 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
         if (deleted != null) cleanHeader(session, key, deleted, now);
         return true;
+    }
+
+    private static String retirementDamage(Document marker) {
+        if (!Integer.valueOf(1).equals(marker.get(FORMAT))) return FORMAT;
+        if (!(marker.get(EPOCH) instanceof String epoch) || epoch.isBlank()) return EPOCH;
+        if (!(RETIRED_PREFIX + epoch).equals(marker.get(ID))) return ID;
+        if (!Boolean.TRUE.equals(marker.get(RETIRED)) ||
+                !marker.keySet().equals(Set.of(ID, EPOCH, FORMAT, RETIRED))) return RETIRED;
+        return null;
+    }
+
+    private void beginCleanupRecovery(ClientSession session) {
+        var last = AI_CONVERSATIONS.on(db).find(session).sort(new Document(ID, -1))
+                .projection(new Document(ID, 1)).first();
+        if (last != null) cleanupRecovery = new RecoveryCursor<>(null, text(last, ID));
     }
 
     private void expireTombstone(ClientSession session, Document row, long now) {
@@ -342,9 +376,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             if (error.code() == IoError.DOCUMENT_UNREADABLE) {
                 // Revisit earlier IDs once, then skip each corrupt header until the next sweep.
                 if (cleanupRecovery == null) {
-                    var last = AI_CONVERSATIONS.on(db).find(session).sort(new Document(ID, -1))
-                            .projection(new Document(ID, 1)).first();
-                    cleanupRecovery = new RecoveryCursor<>(null, text(last, ID));
+                    beginCleanupRecovery(session);
                 } else {
                     // Even at the upper bound, let the next empty page release unrelated leases.
                     cleanupRecovery = new RecoveryCursor<>(text(row, ID), cleanupRecovery.through());
@@ -365,7 +397,9 @@ final class MongoAiConversationStore implements AiConversationStore {
         var bindings = page.stream().filter(row -> Boolean.FALSE.equals(row.get(DELETED)))
                 .map(row -> RETIRED_PREFIX + row.get(EPOCH)).distinct().toList();
         var retired = AI_PIPELINE_BINDINGS.on(db).find(session, new Document(ID, new Document("$in", bindings))
-                .append(RETIRED, true)).map(row -> text(row, ID)).into(new java.util.HashSet<>());
+                .append(RETIRED, true)).into(new ArrayList<>()).stream()
+                .filter(row -> retirementDamage(row) == null).map(row -> text(row, ID))
+                .collect(java.util.stream.Collectors.toSet());
         for (var row : page) {
             boolean pending = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.FALSE.equals(row.get(CLEANED));
             boolean obsolete = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.TRUE.equals(row.get(CLEANED))
@@ -614,8 +648,8 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
 
         private Turn readTurn(Document d) {
-            return new Turn(d.getString(ID), d.getLong(SEQ), d.getString(CLIENT_KEY),
-                    readPayload(d, "turn/" + d.getString(ID)));
+            return new Turn(text(d, ID), number(d, SEQ), text(d, CLIENT_KEY),
+                    readPayload(d, "turn/" + text(d, ID)));
         }
         private Document turnRow(String conversation, Turn turn) {
             return payload(child(conversation).append(ID, turn.id()).append(CLIENT_KEY, turn.clientKey())
@@ -673,10 +707,7 @@ final class MongoAiConversationStore implements AiConversationStore {
             var filter = refs(refs).append(SEQ, new Document("$lte", through));
             table(AI_PARTS).find(session, filter).limit(through * refs.size()).forEach(d -> {
                 var ref = ref(d);
-                long seq = d.getLong(SEQ);
-                String purpose = attemptPurpose(ref.turn(), ref.attempt()) + "/" + seq;
-                result.computeIfAbsent(ref, ignored -> new ArrayList<>()).add(
-                        new Part(ref.turn(), ref.attempt(), seq, readPayload(d, purpose)));
+                result.computeIfAbsent(ref, ignored -> new ArrayList<>()).add(readPart(d, ref.turn(), ref.attempt()));
             });
             result.values().forEach(parts -> parts.sort(java.util.Comparator.comparingLong(Part::seq)));
             return result;
@@ -699,9 +730,13 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
         @Override public List<Part> parts(String conversation, String turn, String attempt, long after, long through, int limit) {
             var query = attemptKey(conversation, turn, attempt).append(SEQ, new Document("$gt", after).append("$lte", through));
-            return table(AI_PARTS).find(session, query).sort(new Document(SEQ, 1)).limit(limit).map(d ->
-                    new Part(turn, attempt, d.getLong(SEQ), readPayload(d, attemptPurpose(turn, attempt)
-                            + "/" + d.getLong(SEQ)))).into(new ArrayList<>());
+            return table(AI_PARTS).find(session, query).sort(new Document(SEQ, 1)).limit(limit)
+                    .map(d -> readPart(d, turn, attempt)).into(new ArrayList<>());
+        }
+
+        private Part readPart(Document row, String turn, String attempt) {
+            long seq = number(row, SEQ);
+            return new Part(turn, attempt, seq, readPayload(row, attemptPurpose(turn, attempt) + "/" + seq));
         }
         @Override public Optional<String> receipt(String conversation, String key) {
             return one(AI_ACTIONS, child(conversation).append("actionKey", key))

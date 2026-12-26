@@ -136,14 +136,13 @@ final class AssistantModelEvidence {
             if (ambiguous.contains(input.table()) && !selected(context,input.sourceId(),input.table())) return false;
         }
         return wizard.related().stream().allMatch(input ->
-                validBinding(input, nodes.get(input.parentId()), nodes.get(input.id()), saved, wizard));
+                validBinding(input, nodes.get(input.parentId()), nodes.get(input.id()),
+                        authoredBinding(saved, wizard, input, inventory)));
     }
 
-    private static boolean validBinding(PipelineDraft.Related input, Table parent, Table child,
-                                         PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate) {
+    private static boolean validBinding(PipelineDraft.Related input, Table parent, Table child, boolean inherited) {
         var relation = input.relation();
         if (parent == null || relation.on().isEmpty()) return false;
-        boolean inherited = authoredBinding(saved, candidate, input);
         if (relation.orOn() != null && !relation.orOn().isEmpty() && !inherited) return false;
         if (!relation.key().isEmpty() && !child.key(relation.key())) return false;
         if (relation.arrayKey().stream().anyMatch(field -> !child.preserves(field))) return false;
@@ -180,8 +179,8 @@ final class AssistantModelEvidence {
 
     // The relation and both sides of its binding must already belong to the saved Wizard.
     private static boolean authoredBinding(PipelineDraft.Wizard saved, PipelineDraft.Wizard candidate,
-                                             PipelineDraft.Related input) {
-        if (saved == null || saved.root() == null || !savedBinding(saved, input)) return false;
+                                             PipelineDraft.Related input, Map<Name,Table> inventory) {
+        if (saved == null || saved.root() == null || !savedBinding(saved, input, inventory)) return false;
         if (input.parentId().equals(candidate.root().id())) {
             // Preprocessing can change without rebinding a table. Key and join provenance are
             // checked separately against the processed rows, including each fallback join.
@@ -191,16 +190,27 @@ final class AssistantModelEvidence {
                     && prior.table().equals(next.table()) && prior.key().equals(next.key());
         }
         return candidate.related().stream().anyMatch(parent -> parent.id().equals(input.parentId())
-                && savedBinding(saved, parent));
+                && savedBinding(saved, parent, inventory));
     }
 
-    private static boolean savedBinding(PipelineDraft.Wizard saved, PipelineDraft.Related input) {
-        // Preprocessing is evaluated against field provenance, independently of the authored binding.
+    private static boolean savedBinding(PipelineDraft.Wizard saved, PipelineDraft.Related input,
+                                        Map<Name,Table> inventory) {
         return saved.related().stream().anyMatch(prior -> prior.id().equals(input.id())
                 && prior.parentId().equals(input.parentId())
                 && Objects.equals(prior.sourceId(), input.sourceId())
                 && Objects.equals(prior.table(), input.table())
-                && prior.relation().equals(input.relation()));
+                && prior.relation().equals(input.relation())
+                && sameArrayIdentity(inventory.get(new Name(input.sourceId(), input.table())), prior, input));
+    }
+
+    private static boolean sameArrayIdentity(Table table, PipelineDraft.Related prior, PipelineDraft.Related next) {
+        var keys = prior.relation().arrayKey();
+        if (keys.isEmpty() || prior.preTransforms().equals(next.preTransforms())) return true;
+        // The same alias can refer to different columns after preprocessing. Only the saved
+        // assembly identity may use the exception for a non-primary array key.
+        var before = table.processed(prior.preTransforms()).origins();
+        var after = table.processed(next.preTransforms()).origins();
+        return keys.stream().allMatch(key -> before.containsKey(key) && before.get(key).equals(after.get(key)));
     }
 
     /** Evidence is optional. Never infer a field removal from a sample, a summary or a dynamic expression. */

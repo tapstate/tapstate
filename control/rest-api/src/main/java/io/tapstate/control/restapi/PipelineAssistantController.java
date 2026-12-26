@@ -192,12 +192,6 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         }
         Map<String, Object> result = new LinkedHashMap<>(context(base, Map.of(),
                 workingCandidate.isEmpty() ? null : workingCandidate, null, ignored -> true, true, List.copyOf(inventory)));
-        if (!inventory.isEmpty()) {
-            var allowed = sourceTables(result);
-            for (var ref : inventory) {
-                if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.changed();
-            }
-        }
         if (!refs.isEmpty()) {
             result.put("references", refs.stream().map(r -> Map.of(SOURCE_ID, r.sourceId(), TABLE, r.table())).toList());
         }
@@ -504,11 +498,17 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         if (countSelectedTables(selection.tables()) > MAX_AUTO_TABLES || (pending && tableCount > MAX_AUTO_TABLES))
             return context.chooseTables(discovered);
         boolean selectedOnly = !refs.isEmpty() || tableCount > MAX_AUTO_TABLES;
+        var scope = Map.<String, Object>of(SOURCES, sourceInventory(discovered, Map.of(), false), PROPOSAL_ENABLED, true);
+        // A server-held Wizard can outlive a table. Report stale discovery before validating
+        // the input, where an unknown table in a client-supplied Wizard is a malformed request.
+        if (persistent && !refs.isEmpty()) {
+            var allowed = sourceTables(scope);
+            for (var ref : refs) {
+                if (!allowed.getOrDefault(ref.sourceId(), Set.of()).contains(ref.table())) throw ConversationState.changed();
+            }
+        }
         ValidatedWorkingWizard workingWizard = discovered.isEmpty()
-                ? ValidatedWorkingWizard.EMPTY
-                : validateWorkingWizard(base, rawWorkingWizard, Map.of(
-                        SOURCES, sourceInventory(discovered, Map.of(), false),
-                        PROPOSAL_ENABLED, true));
+                ? ValidatedWorkingWizard.EMPTY : validateWorkingWizard(base, rawWorkingWizard, scope);
         Map<String, Set<String>> activeTables = mergeSelectedTables(selection.tables(), workingWizard.tables());
         if (selectedOnly && countSelectedTables(activeTables) > MAX_AUTO_TABLES) {
             activeTables = selection.tables();

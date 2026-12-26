@@ -392,6 +392,64 @@ class PipelineConversationHttpTest {
                 .header("X-AI-Review", token).header("X-AI-Action-Key", "apply-model"), document);
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void losingOneTableAfterProposalMakesReviewAndProtectedSaveStale(boolean save) throws Exception {
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        var orders = schemas.findForCurrentConfiguration("src").orElseThrow().tables().getFirst();
+        var customers = new SchemaReport.Table("customers", List.of(new SchemaReport.Field("id", "int")),
+                List.of("id"), List.of());
+        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        String proposal = propose(client, path, initial);
+        var fresh = request(client, get(path), 200);
+        var mutation = new LinkedHashMap<>(PipelineDraftJson.write(json, draft));
+        mutation.put("wizard", AssistantWizardJson.wire(candidate(), AssistantWizardJson.object(mutation.get("wizard"))));
+        var review = Map.of("draft", mutation, "draftETag", fresh.get("draftETag"), "expectedVersion", fresh.get("version"));
+        var operation = body(post(proposal + ":review"), review);
+        if (save) {
+            var proof = request(client, operation, 200);
+            operation = reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
+        }
+        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(customers), 2)));
+        assertThat(request(client, operation, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+        verify(fixture.db, never()).replaceDraft(any());
+        request(client, get(path + "/actions/apply-model"), 404);
+    }
+
+    @Test void losingARejectedProposalsOptionalTableDoesNotHideTheCurrentReply() throws Exception {
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        var orders = schemas.findForCurrentConfiguration("src").orElseThrow().tables().getFirst();
+        var audit = new SchemaReport.Table("audit", List.of(new SchemaReport.Field("event", "int")), List.of(), List.of());
+        when(schemas.findForCurrentConfiguration("src")).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(orders, audit), 1)));
+        String proposal = propose(client, path, initial);
+        var fresh = request(client, get(path), 200);
+        request(client, body(post(proposal + ":reject"),
+                Map.of("expectedVersion", fresh.get("version"), "actionKey", "dismiss")), 204);
+        doAnswer(call -> {
+            call.getArgument(4, AiProviderClient.Output.class).accept("OrderIds.");
+            return Optional.empty();
+        }).when(model).proposeBudgeted(any(), anyList(), anyString(), anyMap(), any());
+        var narrow = submission(request(client, get(path), 200), "narrow");
+        narrow.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(client, path, narrow)).contains("OrderIds.", "completed");
+        restrictOrdersSource(List.of(io.tapstate.core.model.TableRef.literal("orders")));
+        var resumed = client();
+        var latest = request(resumed, get(path), 200);
+        assertThat(latest).containsKey("generation").containsEntry("nextAction", "none").doesNotContainKey("proposal");
+        var listed = AssistantWizardJson.object(AssistantWizardJson.list(request(resumed, get(ROOT), 200).get("items")).getFirst());
+        assertThat(listed).containsKey("generation").containsEntry("nextAction", "none").doesNotContainKey("proposal");
+        assertThat(request(resumed, get(path + "/messages"), 200).toString())
+                .contains("OrderIds.", "unavailable").doesNotContain("One document per", "data-proposal");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
     @Test void rejectionIsIdempotentAcrossClientsAndNeverMutatesTheDraft() throws Exception {
         var first = client();
         var head = create(first);

@@ -114,7 +114,7 @@ public final class ConversationHistory {
                 var head = access.head(h);
                 decoded.put(h, head);
                 var p = head.path().proposal();
-                if (p != null) refs.add(new Ref(h.id(), p.turn(), p.attempt()));
+                if (p != null && scope.visible(p.dependencies())) refs.add(new Ref(h.id(), p.turn(), p.attempt()));
             }
             var runs = access.runs(db, refs);
             decoded.forEach((h, head) -> items.add(view(db, scope, h, head, runs)));
@@ -146,16 +146,21 @@ public final class ConversationHistory {
             scope.expose(head.titleDependencies());
             result.put("titleSource", head.titleSource());
         }
-        var p = head.path().proposal();
-        if (!scope.visible(head.dependencies()) || p != null && !scope.visible(p.dependencies())) return result;
+        if (!scope.visible(head.dependencies())) return result;
         scope.expose(head.dependencies());
-        if (p != null) scope.expose(p.dependencies());
-        String status = detail || p == null ? access.status(db, h.id(), head)
-                : proposalStatus(p, access.basis(db, head.path()), runs.get(new Ref(h.id(), p.turn(), p.attempt())).disposition());
+        // A rejected proposal can predate a reply made with a narrower set of tables.
+        var p = head.path().proposal();
+        String status = null;
+        if (p != null && scope.visible(p.dependencies())) {
+            scope.expose(p.dependencies());
+            status = detail ? access.status(db, h.id(), head)
+                    : proposalStatus(p, access.basis(db, head.path()),
+                            runs.get(new Ref(h.id(), p.turn(), p.attempt())).disposition());
+            result.put("proposal", Map.of("id", p.id(), "baseRevision", p.baseRevision(), "status", status));
+        }
         result.put("generation", head.generation());
         result.put("nextAction", nextAction(head, status));
         if (head.path().pendingClarification() != null) result.put("clarificationTurnId", head.path().pendingClarification());
-        if (p != null) result.put("proposal", Map.of("id", p.id(), "baseRevision", p.baseRevision(), "status", status));
         if (detail) result.put("requirements", requirements(db, h.id(), head.path(), scope::visible, scope::expose)
                 .stream().map(ResolvedRequirement::summary).toList());
         return result;
