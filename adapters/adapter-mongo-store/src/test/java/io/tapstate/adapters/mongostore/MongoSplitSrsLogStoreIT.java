@@ -92,6 +92,36 @@ class MongoSplitSrsLogStoreIT {
     private static final String OTHER = "srs.chain-a.customers";
 
     @Test
+    void malformedNumericMarkersStopSharedReplayBeforeDelivery() {
+        withCache(f -> {
+            var store = f.log();
+            var unknown = new ConvertedValue(25L, null, "FutureInteger", null, null);
+            var kinds = List.of(unknown, new ConvertedValue(2147483648L, null, "Int32", null, null),
+                    new ConvertedValue(0.1d, null, "Float32", null, null),
+                    new ConvertedValue("private-row", null, "ExactNumber", null, null),
+                    new ConvertedValue("private-row", null, "RawNumber", null, null));
+            for (int index = 0; index < kinds.size(); index++) {
+                long seq = index;
+                var row = Map.<String, Object>of("items", List.of(Map.of("amount", kinds.get(index))));
+                var record = new SrsLogRecord("position", Op.INSERT, 1, null, row, 3, f.fence(), 7);
+                store.storeAll(RING, seq, List.of(record));
+                if (index == 0) {
+                    assertThat(store.load(RING, seq)).contains(record);
+                    continue;
+                }
+                var bounds = store.bounds(RING);
+                assertThatThrownBy(() -> store.load(RING, seq)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", "srs-log"),
+                            Map.entry("field", "event"));
+                    assertThat(org.assertj.core.util.Throwables.getStackTrace(failure)).doesNotContain("private-row");
+                });
+                assertThat(store.bounds(RING)).isEqualTo(bounds);
+            }
+        });
+    }
+
+    @Test
     void eventsAndBoundsStaySeparateAndRetainPortableRowsAfterRestartAndFullTrim() {
         withCache(f -> {
             var row = Map.<String, Object>of("amount", new ConvertedValue(new BigDecimal("123.4500"), "DECIMAL128"),

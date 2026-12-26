@@ -728,9 +728,11 @@ class JoinReplicaMatchesTest {
         var page = new java.util.ArrayDeque<MongoJoinResultStore.Change>();
         var visible = new java.util.HashMap<Object, Long>();
         var stale = new java.util.ArrayDeque<MongoJoinResultStore.Change>();
+        var original = new java.util.concurrent.atomic.AtomicReference<MongoJoinResultStore.Change>();
         var attempt = new java.util.concurrent.atomic.AtomicInteger();
         when(store.stage(any())).thenAnswer(call -> {
             if (page.size() == 256) return MongoJoinResultStore.Stage.FULL;
+            original.compareAndSet(null, call.getArgument(0));
             page.add(call.getArgument(0));
             return MongoJoinResultStore.Stage.ACCEPTED;
         });
@@ -760,8 +762,8 @@ class JoinReplicaMatchesTest {
             verify(store, never()).stale();
             if (!accepted) {
                 assertThat(visible).hasSize(256);
-                var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 0));
-                stale.add(new MongoJoinResultStore.Change("order", "old", row, 0, true));
+                var first = original.get();
+                stale.add(new MongoJoinResultStore.Change("order", first.identity(), first.row(), 0, true));
             }
             return accepted;
         });

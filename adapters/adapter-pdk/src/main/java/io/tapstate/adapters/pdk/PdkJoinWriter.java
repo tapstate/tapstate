@@ -206,7 +206,7 @@ public final class PdkJoinWriter implements AutoCloseable {
             var nativeRow = targetRow(variant.image());
             if (!fields.stream().allMatch(field -> sameValue(encoded.get(field), nativeRow.get(field), Comparison.RESULT_KEY)))
                 continue;
-            if (!fields.stream().allMatch(field -> sameCountedPredicate(encoded.get(field), nativeRow.get(field)))) {
+            if (!fields.stream().allMatch(field -> sameKeyPredicate(encoded.get(field), nativeRow.get(field)))) {
                 // An ordered document predicate can leave an equivalent sibling untouched.
                 current.ambiguous = true;
                 if (current.sample != null && sameReadback(nativeRow, current)) {
@@ -232,24 +232,16 @@ public final class PdkJoinWriter implements AutoCloseable {
         return Math.addExact(count, candidates);
     }
 
-    private static boolean sameCountedPredicate(Object left, Object right) {
-        // A Double and a decimal can print alike but match disjoint target rows.
-        // Require exact binary equality to skip the sibling lookup in this case.
-        if (left instanceof Number a && right instanceof Number b
-                && (a instanceof Double) != (b instanceof Double) && !nonFinite(a) && !nonFinite(b)) {
-            var binary = a instanceof Double ? a : b;
-            var other = a instanceof Double ? b : a;
-            if (new BigDecimal(binary.doubleValue()).compareTo(new BigDecimal(other.toString())) != 0) return false;
-        }
-        return sameKeyPredicate(left, right);
-    }
-
     // A narrower document predicate may not find reordered variants. A broader
     // lookup returns them as peers, whose images are verified before deletion.
     private static boolean sameKeyPredicate(Object left, Object right) {
         // Exact scalar equality does not attest how a target compares fields inside a document.
         if (left instanceof Map<?, ?> || left instanceof List<?> || left instanceof Object[])
             return sameDelivery(left, right);
+        // A binary and decimal representation can address disjoint target rows,
+        // even when both represent the same fraction exactly.
+        if (left instanceof Double && right instanceof BigDecimal
+                || left instanceof BigDecimal && right instanceof Double) return false;
         if (left instanceof Float || right instanceof Float
                 || left instanceof java.time.ZonedDateTime || right instanceof java.time.ZonedDateTime
                 || left instanceof java.time.OffsetDateTime || right instanceof java.time.OffsetDateTime)

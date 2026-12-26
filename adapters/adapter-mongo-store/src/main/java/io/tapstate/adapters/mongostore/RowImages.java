@@ -213,9 +213,10 @@ final class RowImages {
                     case "OffsetTime" -> OffsetTime.parse((String) stored);
                     case null, default -> stored;
                 };
-                return new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
-                        description,
-                        (String) map.get(TEMPORAL_DESCRIPTION));
+                var carrier = new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
+                        description, (String) map.get(TEMPORAL_DESCRIPTION));
+                if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)) throw new IllegalArgumentException();
+                return carrier;
             }
             if (map.get(INSTANT) instanceof String instant) {
                 return java.time.Instant.parse(instant);

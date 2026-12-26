@@ -119,7 +119,6 @@ final class PdkValueConversions {
             String schemaPath, ReadContext context) {
         original = context.originals().original(tap, original);
         Object payload = payloadValue(tap);
-        boolean exact = tap.getClass() == TapNumberValue.class && payload != null && !(payload instanceof Double);
         if (payload == null) {
             Object fallback = original instanceof TapValue<?, ?> previous ? previous.getOriginValue() : original;
             return fallback == null ? null : carry(fallback, fallback, path, schemaPath, context);
@@ -131,17 +130,23 @@ final class PdkValueConversions {
         Object originalPayload = original instanceof TapValue<?, ?> previous ? payloadValue(previous) : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
         boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
+        String kind = CANONICAL_KINDS.get(tap.getClass());
+        if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
+        // Resolve connector-defined wrappers before marking current numbers. A retained
+        // TapNumberValue with a Double payload may already have lost precision.
+        boolean exact = "TapNumberValue".equals(kind) && payload instanceof Number;
+        // Some source codecs expose only the ordinary number's Double view. Keep
+        // the input itself in this case, but honor a different conversion result.
+        if (exact && payload instanceof Double view && original instanceof Number source
+                && (source instanceof Long || source instanceof Integer || source instanceof Short
+                        || source instanceof Byte || source instanceof Float || source instanceof BigDecimal
+                        || source instanceof java.math.BigInteger)
+                && Double.compare(source.doubleValue(), view) == 0) payload = source;
         boolean wideInteger = payload instanceof java.math.BigInteger integer && integer.bitLength() >= Long.SIZE;
         Object portable = (rawBox || wideInteger || exact) && payload instanceof Number number
                 ? SourceNumbers.carry(number)
                 : portablePayload(payload, originalPayload, path, schemaPath, context);
-        // A legacy TapNumberValue holding a Double can also be a rounded integer or decimal.
-        // Record known Double payloads too so they remain safe Join keys on every restart.
-        String kind = exact || tap.getClass() == TapNumberValue.class && portable instanceof Double
-                ? EXACT_NUMBER : CANONICAL_KINDS.get(tap.getClass());
-        if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
-        // Connector-defined number wrappers also need the exact PDK view on delivery.
-        if (wideInteger && "TapNumberValue".equals(kind)) kind = EXACT_NUMBER;
+        if (exact) kind = EXACT_NUMBER;
         // Older readers recursively unwrap unknown kinds. Their TapRawValue path would
         // otherwise hand the inner physical-number carrier to a connector as a raw object.
         if (tap instanceof TapRawValue && portable instanceof ConvertedValue inner && SourceNumbers.marked(inner)) {
@@ -284,6 +289,7 @@ final class PdkValueConversions {
                 return value -> {
                     Object payload = payloadValue(value);
                     // The default codec can narrow to the range of a sampled field.
+                    if (value.getOriginValue() instanceof Number original) return original;
                     if (payload instanceof Number && !(payload instanceof Double)) return payload;
                     return retain(value, codec.fromTapValue(value));
                 };
@@ -382,7 +388,12 @@ final class PdkValueConversions {
         TapValue tap = factory.get();
         // A compatibility correction can preserve an exact numeric value wider than the PDK box.
         if (exact) {
-            ((TapNumberValue) tap).setNumberValue((Number) restorePayload(carrier, legacy));
+            var number = (Number) restorePayload(carrier, legacy);
+            // The PDK number box accepts Long and Double for narrow primitives.
+            // Keep their source representation for the default reverse conversion.
+            var supported = number instanceof java.math.BigInteger ? number : SourceNumbers.logical(number);
+            ((TapNumberValue) tap).setNumberValue(supported);
+            if (supported != number || number instanceof Double) tap.setOriginValue(number);
         } else if (tap instanceof TapNumberValue && !(carrier.value() instanceof Double)) {
             return carrier.value();
         } else {

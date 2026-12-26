@@ -85,6 +85,30 @@ class CopySourceValueWriterTest {
     }
 
     @Test
+    void aDirectDoubleViewCannotRoundTheOriginalNumber(@TempDir Path directory) throws Exception {
+        var source = new TapCodecsRegistry();
+        for (var kind : List.of(BigInteger.class, BigDecimal.class, Long.class, Short.class, Float.class)) {
+            source.registerToTapValue(kind, (value, type) -> new TapNumberValue(((Number) value).doubleValue()));
+        }
+        source.registerToTapValue(Integer.class, (value, type) -> new TapNumberValue(((Number) value).doubleValue() * 2));
+        var wide = BigInteger.TEN.pow(19).add(BigInteger.ONE);
+        var exact = List.<Number>of(9007199254740993L, new BigDecimal("0.1000000000000000001"), BigInteger.ONE,
+                (short) 25, 0.1f);
+        var row = Map.<String, Object>of("n", wide, "items", exact, "changed", 3);
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                var input = TapInsertRecordEvent.create().table("orders").after(row);
+                var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                        : TapEventCodec.decodeChange(input, source, Map.of());
+                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        .containsOnly(Map.entry("n", new BigDecimal(wide)), Map.entry("items", exact),
+                                Map.entry("changed", 6d));
+            }
+        }
+    }
+
+    @Test
     void reverseArrayCodecStillConvertsTheChildren(@TempDir Path directory) throws Exception {
         var time = java.time.LocalTime.of(1, 2, 3, 123456789);
         var input = TapInsertRecordEvent.create().table("orders").after(Map.of("times", List.of(time)));

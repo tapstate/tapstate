@@ -272,22 +272,18 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private void apply(Effect effect, boolean replaying) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
         var row = resultRow(effect.row());
-        Map<String, Object> previous = null;
-        if (effect.keyed()) {
-            previous = store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null);
-            if (replaying) {
-                // The target predicate and the retained deletion image must still belong
-                // to the same contribution after a writer takeover.
-                if (!effect.identity().equals(selectedIdentity(row))
-                        || previous != null && !effect.identity().equals(selectedIdentity(previous)))
-                    throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                            Map.of("id", pipeline, "field", "join-results"), null);
-                if (previous != null) writer.requireSameKey(previous, row);
-            } else {
-                JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
-                JoinStateEncoding.requireCompatibleKeys(pipeline, keys, previous);
-            }
-        } else store.clearPeers(effect.operation());
+        // Both live withdrawals and interrupted effects load an image from storage.
+        // Verify it belongs to this contribution before mutating peers or the target.
+        var identity = effect.keyed() ? selectedIdentity(row) : countedKey(row, effect.row());
+        Map<String, Object> previous = effect.keyed()
+                ? store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null) : null;
+        if (!effect.identity().equals(identity)
+                || previous != null && !effect.identity().equals(selectedIdentity(previous))) {
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", pipeline, "field", "join-results"), null);
+        }
+        if (replaying && previous != null) writer.requireSameKey(previous, row);
+        if (!effect.keyed()) store.clearPeers(effect.operation());
         writer.reconcile(row, effect.desired(), peers(effect, replaying), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();

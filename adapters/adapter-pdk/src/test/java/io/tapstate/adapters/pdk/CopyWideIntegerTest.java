@@ -59,18 +59,18 @@ class CopyWideIntegerTest {
         }
     }
 
-    private record DriverInteger(BigInteger value) {}
+    private record DriverValue(Number value) {}
 
-    private static final class DriverNumber extends TapValue<BigInteger, TapNumber> {
-        DriverNumber(BigInteger number) { value = number; }
+    private static final class DriverNumber extends TapValue<Number, TapNumber> {
+        DriverNumber(Number number) { value = number; }
         @Override public TapType createDefaultTapType() { return new TapNumber(); }
         @Override public Class<? extends TapType> tapTypeClass() { return TapNumber.class; }
     }
 
     @Test
     void registeredNumberWrappersCannotBypassIntegerPrecisionAtCapture() {
-        codecs.registerToTapValue(DriverInteger.class, (value, type) -> new DriverNumber(((DriverInteger) value).value()));
-        var invalid = new DriverInteger(BigInteger.TEN.pow(34).add(BigInteger.ONE));
+        codecs.registerToTapValue(DriverValue.class, (value, type) -> new DriverNumber(((DriverValue) value).value()));
+        var invalid = new DriverValue(BigInteger.TEN.pow(34).add(BigInteger.ONE));
         var row = Map.<String, Object>of("v", List.of(Map.of("n", invalid)));
         var insert = TapInsertRecordEvent.create().table("items").after(row);
         var update = TapUpdateRecordEvent.create().table("items").before(row).after(Map.of("v", 1));
@@ -84,9 +84,9 @@ class CopyWideIntegerTest {
 
     @Test
     void registeredNumberWrappersKeepAnExactWideIntegerForDelivery() {
-        codecs.registerToTapValue(DriverInteger.class, (value, type) -> new DriverNumber(((DriverInteger) value).value()));
+        codecs.registerToTapValue(DriverValue.class, (value, type) -> new DriverNumber(((DriverValue) value).value()));
         var exact = BigInteger.TEN.pow(38);
-        var insert = TapInsertRecordEvent.create().table("items").after(Map.of("n", new DriverInteger(exact)));
+        var insert = TapInsertRecordEvent.create().table("items").after(Map.of("n", new DriverValue(exact)));
         for (var image : List.of(TapEventCodec.decodeSnapshotRow(insert, codecs, Map.of()),
                 TapEventCodec.decodeChange(insert, codecs, Map.of()))) {
             assertThat(ConvertedValue.unwrap(image.after().get("n"))).isEqualTo(exact);
@@ -98,6 +98,42 @@ class CopyWideIntegerTest {
                     .containsExactly(Map.entry("n", "exact:" + exact));
             assertThat(((TapInsertRecordEvent) TapEventCodec.encode(image, codecs)).getAfter())
                     .containsExactly(Map.entry("n", new BigDecimal(exact)));
+        }
+    }
+
+    @Test
+    void freshDoubleWrappersDoNotLookLikeRetainedApproximateKeys() {
+        checkRegisteredNumber(0.1d, 0.1d);
+    }
+
+    @Test
+    void wrappedIntegersRetainTheirPhysicalTypeAndReverseCodec() {
+        checkRegisteredNumber(BigInteger.ONE, BigInteger.ONE);
+        checkRegisteredNumber((byte) 5, 5L);
+        checkRegisteredNumber((short) 7, 7L);
+        checkRegisteredNumber(25, 25L);
+        checkRegisteredNumber(25L, 25L);
+        checkRegisteredNumber(0.1f, (double) 0.1f);
+        checkRegisteredNumber(new BigDecimal("7.00"), new BigDecimal("7.00"));
+    }
+
+    private void checkRegisteredNumber(Number original, Number supported) {
+        var source = new TapCodecsRegistry();
+        source.registerToTapValue(DriverValue.class, (value, type) -> new DriverNumber(((DriverValue) value).value()));
+        var insert = TapInsertRecordEvent.create().table("items").after(Map.of("n", new DriverValue(original)));
+        for (var event : List.of(TapEventCodec.decodeSnapshotRow(insert, source, Map.of()),
+                TapEventCodec.decodeChange(insert, source, Map.of()))) {
+            var field = (ConvertedValue) event.after().get("n");
+            var target = new TapCodecsRegistry().registerFromTapValue(TapNumberValue.class,
+                    number -> {
+                        if (!original.equals(supported)) assertThat(number.getOriginValue()).isEqualTo(original);
+                        return new DriverValue(number.numberValue());
+                    });
+            assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter())
+                    .containsExactly(Map.entry("n", new DriverValue(supported)));
+            assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, codecs)).getAfter())
+                    .containsExactly(Map.entry("n", original));
+            assertThat(field.valueKind()).isEqualTo("ExactNumber");
         }
     }
 
