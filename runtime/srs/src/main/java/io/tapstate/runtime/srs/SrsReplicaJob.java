@@ -234,20 +234,26 @@ public final class SrsReplicaJob {
         @Override public boolean isCooperative() { return false; }
 
         @Override public boolean complete() {
+            advance();
+            // A drained vertex stays available for the next table attachment until the job is cancelled.
+            return false;
+        }
+
+        private void advance() {
             try {
                 if (run == null) {
                     Supplier<SrsReplicaTableRun> factory = slot.take();
-                    if (factory == null) return false;
+                    if (factory == null) return;
                     run = Objects.requireNonNull(factory.get(), "table run");
                 }
-                if (!settled()) return false;
+                if (!settled()) return;
                 Handoff handoff = slot.pendingHandoff();
                 if (handoff == null) {
-                    if (run.idle(System.nanoTime(), slot.requireActive)) return false;
+                    if (run.idle(System.nanoTime(), slot.requireActive)) return;
                     workRevision = run.control().revision();
                     workStarted = timer.begin();
                     work = run.pump().toCompletableFuture();
-                    return false;
+                    return;
                 }
                 SrsReplicaControl transferred = handoff.successor() == null ? run.pause() : run.handoff(handoff.successor());
                 closeRun();
@@ -256,11 +262,10 @@ public final class SrsReplicaJob {
                 // Retain the original local completion receipt when only its CACHE acknowledgement failed.
                 if (run != null && run.hasCompletedOperation() && acknowledgementRetries++ < 3) {
                     work = null;
-                    return false;
+                    return;
                 }
                 failRun(failure);
             }
-            return false;
         }
 
         private boolean settled() {
