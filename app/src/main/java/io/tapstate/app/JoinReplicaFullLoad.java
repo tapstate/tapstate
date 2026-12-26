@@ -43,6 +43,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.matches = matches;
         this.store = store;
         this.keys = List.copyOf(keys);
+        if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(JoinStateEncoding.decodeRow(bytes), bytes));
         this.writer = writer;
         this.cleanup = cleanup;
     }
@@ -148,7 +149,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 if (target.keys.isEmpty()) {
                     if (counted == null) {
                         byte[] payload = countedImage(row);
-                        counted = new Change(instance, digest(payload), payload, 1, false);
+                        counted = new Change(instance, digest(identityImage(row, payload)), payload, 1, false);
                     }
                     groups.get(index).add(counted);
                 } else {
@@ -167,12 +168,24 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return JoinStateEncoding.encodeRow(image);
     }
 
+    private static byte[] identityImage(Map<String, Object> row, byte[] payload) {
+        Map<String, Object> identity = null;
+        for (var field : row.entrySet()) {
+            var value = PdkJoinWriter.contributionValue(field.getValue());
+            if (value != field.getValue()) {
+                if (identity == null) identity = new LinkedHashMap<>(row);
+                identity.put(field.getKey(), value);
+            }
+        }
+        return identity == null ? payload : countedImage(identity);
+    }
+
     private Change keyedChange(String instance, Map<String, Object> row, byte[] payload) {
         var selected = new LinkedHashMap<String, Object>();
         for (var key : keys) {
             if (row.get(key) == null)
                 throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
-            selected.put(key, row.get(key));
+            selected.put(key, PdkJoinWriter.contributionValue(row.get(key)));
         }
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }
@@ -216,8 +229,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private PdkJoinWriter.Peers peers(String operation) {
         return new PdkJoinWriter.Peers() {
             @Override public void record(Map<String, Object> peer, boolean verify) {
-                byte[] bytes = countedImage(canonical(matches.peerImage(peer)));
-                store.peer(operation, digest(bytes), bytes, verify);
+                var image = canonical(matches.peerImage(peer));
+                byte[] bytes = countedImage(image);
+                store.peer(operation, digest(identityImage(image, bytes)), bytes, verify);
             }
 
             private MongoJoinResultStore.Peer lastMatch;
@@ -239,8 +253,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             private boolean recordIfMatching(MongoJoinResultStore.Peer candidate,
                     java.util.function.Predicate<Map<String, Object>> matches, boolean verify) {
                 var bytes = candidate.before();
-                if (!matches.test(JoinStateEncoding.decodeRow(bytes))) return false;
-                if (!candidate.identity().equals(digest(bytes))) throw refused();
+                var image = JoinStateEncoding.decodeRow(bytes);
+                if (!matches.test(image)) return false;
+                if (!candidate.identity().equals(digest(identityImage(image, bytes)))) throw refused();
                 store.peer(operation, candidate.identity(), bytes, verify);
                 lastMatch = candidate;
                 return true;

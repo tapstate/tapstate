@@ -33,6 +33,38 @@ class JoinReplicaMatchesTest {
     private static final List<SourceTable> TABLES = List.of(new SourceTable("orders", COLUMNS),
             new SourceTable("customers", COLUMNS), new SourceTable("states", COLUMNS));
 
+    @Test void aDirectIntegerRenameKeepsItsDeliveryTypeAndSharesTheHistoricalLongIdentity() {
+        var plan = SqlFrontEnd.derive("SELECT o.id AS renamed FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        for (var keys : List.of(List.<String>of(), List.of("renamed"))) {
+            var store = mock(MongoJoinResultStore.class);
+            var load = new JoinReplicaFullLoad("shop", matches, store, keys,
+                    mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                    new io.tapstate.runtime.engine.join.MapJoinStores());
+            var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+            for (Object id : List.of(25L, 25, io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L))) {
+                var input = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+                        .after(Map.of("code", "C8", "id", id));
+                var row = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(input, codecs, Map.of()).after();
+                assertThat(load.fact("42", row)).isTrue();
+            }
+            var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+            verify(store, times(3)).stage(changes.capture());
+            assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity)
+                    .containsOnly(changes.getValue().identity());
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class, n -> "exact:" + n.numberValue());
+            assertThat(changes.getAllValues()).extracting(change -> {
+                var projection = io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(change.row());
+                var event = Envelope.insert(1, "wide", projection, null);
+                return ((io.tapdata.entity.event.dml.TapInsertRecordEvent)
+                        io.tapstate.adapters.pdk.TapEventCodec.encode(event, target)).getAfter().get("renamed");
+            }).containsExactly(25L, 25, "exact:25");
+        }
+    }
+
     @Test void numericWrappersProjectTheirLogicalValueAsTextOrDecimal() {
         var plan = SqlFrontEnd.derive("SELECT o.hub, o.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),

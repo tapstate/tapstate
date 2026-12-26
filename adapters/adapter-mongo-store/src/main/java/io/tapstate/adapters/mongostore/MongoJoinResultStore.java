@@ -36,6 +36,18 @@ public final class MongoJoinResultStore {
     private final String proposal = UUID.randomUUID().toString();
     private volatile String writer;
     private java.util.List<MongoJoinResultStore> destinations = java.util.List.of(this);
+    private Function<byte[], byte[]> countedIdentity = Function.identity();
+
+    /** The writer owns the row codec. Only unequal delivery images need a full identity comparison. */
+    public void useCountedIdentity(Function<byte[], byte[]> identity) {
+        countedIdentity = Objects.requireNonNull(identity);
+    }
+
+    private boolean sameCountedRow(Binary image, Document previous) {
+        if (!(previous.get("row") instanceof Binary other) || image.getType() != other.getType()) return false;
+        return image.equals(other) || Arrays.equals(
+                countedIdentity.apply(image.getData()), countedIdentity.apply(other.getData()));
+    }
 
     /** Each destination maintains its own effects. Only the original input boundaries
      * are advanced together, using this scope's single CACHE transaction. */
@@ -489,7 +501,7 @@ public final class MongoJoinResultStore {
     private long combinedCount(Change change, Binary row, Document previous) {
         boolean keyed = checked(previous).getBoolean("keyed");
         if (change.keyed() && keyed) throw keyConflict();
-        if (change.keyed() || keyed || !row.equals(previous.get("row"))) throw refused();
+        if (change.keyed() || keyed || !sameCountedRow(row, previous)) throw refused();
         return Math.addExact(previous.getLong("count"), change.count());
     }
 
@@ -555,7 +567,7 @@ public final class MongoJoinResultStore {
                 while (cursor.hasNext()) {
                     var contribution = checked(cursor.next());
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
-                    if (!change.keyed() && !row.equals(contribution.get("row"))) throw refused();
+                    if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
                     if (change.fact().equals(contribution.get("fact"))) continue;
                     if (change.keyed()) throw keyConflict();
                     desired = Math.addExact(desired, contribution.getLong("count"));
@@ -682,7 +694,7 @@ public final class MongoJoinResultStore {
                 reserve(session, state, peer);
                 results.insertOne(session, peer);
             } else {
-                if (!bytes.equals(checked(previous).get("row"))) throw refused();
+                if (!sameCountedRow(bytes, checked(previous))) throw refused();
                 var key = new Document("_id", previous.get("_id"));
                 boolean live = previous.getBoolean("active", false);
                 String counter = live ? "peerCount" : "count";
@@ -706,7 +718,7 @@ public final class MongoJoinResultStore {
         try (var rows = results.find(session, group.append("active", true)).batchSize(1).iterator()) {
             while (rows.hasNext()) {
                 var row = checked(rows.next());
-                if (!image.equals(row.get("row")) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
+                if (!sameCountedRow(image, row) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
                 if (first == null) first = row.get("_id");
                 total = Math.addExact(total, row.getLong("count"));
             }

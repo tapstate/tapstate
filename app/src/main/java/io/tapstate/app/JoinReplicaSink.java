@@ -148,16 +148,17 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             }
         }
 
-        private TapstateException conflict;
+        private TapstateException refusal;
 
         @Override public CompletionStage<WriteResult> write(List<Envelope> records) {
-            if (conflict != null) return CompletableFuture.failedFuture(conflict);
+            if (refusal != null) return CompletableFuture.failedFuture(refusal);
             try {
                 return deliver(records);
             } catch (TapstateException failure) {
-                if (failure.code() != IoError.JOIN_RESULT_KEY_CONFLICT) throw failure;
+                if (failure.code() != IoError.JOIN_RESULT_KEY_CONFLICT
+                        && failure.code() != IoError.JOIN_STATE_REBUILD_REQUIRED) throw failure;
                 // The sink processor records failed stages before Jet discards the typed cause.
-                conflict = failure;
+                refusal = failure;
                 return CompletableFuture.failedFuture(failure);
             }
         }
@@ -198,7 +199,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         }
 
         @Override public void snapshotDelivered(String stream) {
-            if (conflict != null) throw conflict;
+            if (refusal != null) throw refusal;
             // Only the driving stream owns the scan. A dimension bound cannot retire unseen facts.
             if (!fact.stream().equals(stream)) return;
             open();

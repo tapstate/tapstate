@@ -378,8 +378,7 @@ final class JoinReplicaMatches {
         while (raw instanceof ConvertedValue inner) raw = inner.value();
         var projected = Expressions.coerce(raw, type);
         // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
-        // Numeric contributions use SQL equality, including decimal scale normalization.
-        if (raw instanceof Number || raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))
+        if (raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))
             return projected;
         return carrier;
     }

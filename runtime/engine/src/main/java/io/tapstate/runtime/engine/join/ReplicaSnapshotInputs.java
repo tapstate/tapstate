@@ -13,6 +13,7 @@ import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.runtime.engine.LevelBounds;
+import io.tapstate.runtime.engine.JobFailureRegistry;
 import io.tapstate.spi.store.IoError;
 
 import java.util.ArrayDeque;
@@ -42,6 +43,7 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
         private final ChainAxes axes;
         private final Map<String, Watermark> arrived = new LinkedHashMap<>();
         private final ArrayDeque<Watermark> outgoing = new ArrayDeque<>();
+        private JobFailureRegistry.Recorder failures;
         private StageTimer timer = StageTimer.none(Stage.JOIN);
 
         Gather(String pipeline, String step, Map<String, Long> epochs, Map<Integer, List<String>> inputs, ChainAxes axes,
@@ -65,12 +67,16 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
 
         @Override protected void init(Processor.Context context) {
             timer = StageTimer.of(stage(), context);
+            failures = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
         }
 
         @Override protected boolean tryProcess(int ordinal, Object item) {
             long started = timer.begin();
             try {
                 return gather(ordinal, item);
+            } catch (TapstateException failure) {
+                if (failures != null) failures.record(failure);
+                throw failure;
             } finally {
                 timer.end(started);
             }

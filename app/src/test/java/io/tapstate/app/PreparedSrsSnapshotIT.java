@@ -99,14 +99,33 @@ class PreparedSrsSnapshotIT {
     }
 
     @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
-        replicaJoin(false);
+        replicaJoin(JoinScenario.REPLAY);
     }
 
     @Test void takeoverRejectsAnAmbiguousOpenFactBeforeAnyTargetEffectOrProgress() throws Exception {
-        replicaJoin(true);
+        replicaJoin(JoinScenario.AMBIGUOUS);
     }
 
-    private void replicaJoin(boolean ambiguous) throws Exception {
+    @Test void aZoneChangeCannotRetractTheSameInstant() throws Exception {
+        replicaJoin(JoinScenario.ZONE);
+    }
+
+    @Test void countedIntegersKeepTheirDeliveryWidthAcrossHistoricalLongContributions() throws Exception {
+        replicaJoin(JoinScenario.WIDTH);
+    }
+
+    @Test void interruptedFactFailureReachesTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.OPEN_FACT);
+    }
+
+    @Test void retainedEventFailureReachesTheTerminalCheckpoint() throws Exception {
+        replicaJoin(JoinScenario.RETAINED);
+    }
+
+    private enum JoinScenario { REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED }
+
+    private void replicaJoin(JoinScenario scenario) throws Exception {
+        boolean keyed = scenario == JoinScenario.ZONE;
         withFixture(f -> {
             var run = f.run;
             var cache = run.cacheScope();
@@ -140,8 +159,11 @@ class PreparedSrsSnapshotIT {
             var building = reserved.startBuild("job", 1, point);
             assertThat(controls.replace(reserved, building)).isTrue();
             var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
-                    io.tapstate.core.common.TapstateType.INT64, false));
-            var plan = io.tapstate.core.sql.SqlFrontEnd.derive("SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
+                    io.tapstate.core.common.TapstateType.INT64, false),
+                    new io.tapstate.core.sql.SourceColumn("stamp", io.tapstate.core.common.TapstateType.DATETIME, false));
+            var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
+                    keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : "SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
                     List.of(new io.tapstate.core.sql.SourceTable("t1", columns), new io.tapstate.core.sql.SourceTable("t2", columns)));
             var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var authority = new io.tapstate.adapters.mongostore.JoinTargetAllocation(issuer.getPublic(), "principal");
@@ -163,7 +185,7 @@ class PreparedSrsSnapshotIT {
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             f.database.getCollection(reserved.collection()).insertMany(List.of(
                     new org.bson.Document("_id", 1).append("code", 7),
-                    new org.bson.Document("_id", 2).append("code", 7)));
+                    new org.bson.Document("_id", 2).append("code", keyed ? 8 : 7)));
             var caught = building.finishScan("job", point);
             assertThat(controls.replace(building, caught)).isTrue();
             assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
@@ -174,12 +196,13 @@ class PreparedSrsSnapshotIT {
             var signer = java.security.Signature.getInstance("Ed25519");
             signer.initSign(issuer.getPrivate());
             var table = new io.tapstate.spi.sink.TargetTable("physical", List.of(
-                    new io.tapstate.spi.sink.TargetField("code", "integer", false)));
+                    keyed ? new io.tapstate.spi.sink.TargetField("stamp", "datetime", true)
+                            : new io.tapstate.spi.sink.TargetField("code", "integer", false)));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
                     io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
             var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
-            org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
+            org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenReturn(target);
             var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
             signer.update(pending);
             var onBlockedRead = new AtomicReference<Runnable>();
@@ -205,21 +228,91 @@ class PreparedSrsSnapshotIT {
             assertThat(results.pendingRequest()).isEmpty();
             assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
                     .isInstanceOf(TapstateException.class);
-            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
+            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
-            if (ambiguous) {
+            if (keyed) {
+                var first = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+                var other = first.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
+                var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                var legacy = new io.tapdata.entity.schema.value.TapRawValue(first.toInstant());
+                legacy.setTapType(new io.tapdata.entity.schema.type.TapRaw());
+                for (Object stamp : List.of(legacy, first, other)) {
+                    var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                            .after(Map.of("stamp", stamp, "code", 7));
+                    var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                    assertThat(load.fact("41", image)).isTrue();
+                }
+                assertThat(totals).as("the existing instant must remain on the target").containsExactly(1L, 1L, 1L);
+                var later = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                        .after(Map.of("stamp", first.withLaterOffsetAtOverlap(), "code", 7));
+                assertThat(load.fact("41", io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
+                        later, codecs, Map.of()).after())).isTrue();
+                assertThat(totals).as("a distinct instant must retract the earlier one").containsExactly(1L, 1L, 1L, 1L, 0L);
+                load.close();
+                return;
+            }
+            if (scenario == JoinScenario.WIDTH) {
+                var current = new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null);
+                assertThat(load.fact("41", Map.of("code", 7L))).isTrue();
+                assertThat(load.fact("42", Map.of("code", current))).isTrue();
+                assertThat(load.fact("42", Map.of("code", current))).isTrue();
+                assertThat(load.fact("41", null)).isTrue();
+                assertThat(load.fact("42", null)).isTrue();
+                assertThat(totals).containsExactly(2L, 4L, 4L, 2L, 0L);
+                // Force a digest collision. A different logical row must never join this count.
+                results.beginFact("43", new byte[0]);
+                var original = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", current));
+                var different = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 8L));
+                results.stage(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change("43", "same", original, 1, false));
+                assertThatThrownBy(() -> results.stage(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                        "43", "same", different, 1, false))).isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+                load.close();
+                return;
+            }
+            if (scenario == JoinScenario.RETAINED) {
+                var old = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
+                var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+                var log = f.stores.log();
+                log.storeAll(ring, 0, List.of(new SrsLogRecord("old", Op.INSERT, 1L,
+                        null, Map.of("id", 41L, "code", old), 0, f.capture, 1)));
+                var saved = log.load(ring, 0).orElseThrow();
+                var event = Envelope.insert(1L, "t1", saved.after(), null).withOrder(new SourceOrder(1, 0)).withSrcPos("old");
+                var checkpoint = results.checkpoint();
+                verifyTerminal(f, plan, admission, sinks, privateState, event);
+                assertThat(results.checkpoint()).isEqualTo(checkpoint);
+                assertThat(totals).isEmpty();
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                load.close();
+                return;
+            }
+            if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT) {
                 var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
                 var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L, "code", legacy));
                 results.beginFact("41", image);
                 var effect = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
                         "41", "key", io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 7L)), 1, false));
                 assertThat(privateState.fact("41")).isNull();
+                var beforeTakeover = results.checkpoint();
                 load.close();
                 var renewed = open.get().orElseThrow().results();
                 signer.initSign(issuer.getPrivate());
                 signer.update(renewed.prepare(destination.contract(), "allocation", expires));
                 renewed.submit(destination.contract(), signer.sign());
                 var takeover = submitted.get();
+                if (scenario == JoinScenario.OPEN_FACT) {
+                    var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                            .withOrder(SourceOrder.snapshotRow(1));
+                    verifyTerminal(f, plan, takeover, sinks, privateState, event);
+                    var saved = takeover.prepared().results();
+                    assertThat(saved.checkpoint()).isEqualTo(beforeTakeover);
+                    assertThat(saved.pending().orElseThrow().operation()).isEqualTo(effect.operation());
+                    assertThat(saved.recoveryInput("41")).isEqualTo(image);
+                    assertThat(privateState.fact("41")).isNull();
+                    assertThat(totals).isEmpty();
+                    assertThat(consumers.progress(run.context())).contains(pinned);
+                    return;
+                }
                 try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
                     var saved = takeover.prepared().results();
                     var checkpoint = saved.checkpoint();
@@ -315,6 +408,85 @@ class PreparedSrsSnapshotIT {
                         f.database.getCollection(reserved.collection()));
             }
         });
+    }
+
+    private static void verifyTerminal(Fixture f, io.tapstate.core.sql.JoinPlan plan,
+            JoinReplicaPreparation.Authorized admission, io.tapstate.adapters.pdk.PdkSinkPort sinks,
+            io.tapstate.runtime.engine.join.JoinStores state, Envelope event) throws Exception {
+        var run = f.run;
+        var pipeline = run.scope().pipelineId();
+        var destination = admission.target();
+        var config = new com.hazelcast.config.Config().setClusterName("join-diagnostic-" + UUID.randomUUID());
+        config.getNetworkConfig().setPort(0).setPortAutoIncrement(false);
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        config.setProperty("hazelcast.phone.home.enabled", "false");
+        config.getJetConfig().setEnabled(true).setCooperativeThreadCount(2);
+        config.getSerializationConfig().addSerializerConfig(new com.hazelcast.config.SerializerConfig()
+                .setTypeClass(Envelope.class).setImplementation(new io.tapstate.runtime.engine.EnvelopeSerializer()));
+        var member = com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
+        try {
+            var authorization = org.mockito.Mockito.mock(ExecutionAuthorization.class);
+            org.mockito.Mockito.when(authorization.require(new ExecutionFence(run.scope(), run.originalClaim())))
+                    .thenReturn(run.originalClaim());
+            member.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+            member.getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission)
+                    (step, sql, inputs, target, guard) -> Optional.of(admission));
+            var sink = org.mockito.Mockito.mock(PdkSinkWriterFactory.class);
+            org.mockito.Mockito.when(sink.config()).thenReturn(destination.config());
+            org.mockito.Mockito.when(sink.targets()).thenReturn(Map.of("join", destination.table()));
+            org.mockito.Mockito.when(sink.joinPort(member)).thenReturn(sinks);
+            var factory = new JoinReplicaSink("join", plan, List.of("id"), admission.prepared().inputs(),
+                    (hz, name, step) -> state, sink, destination.bindingFingerprint());
+            member.getUserContext().put("join.writer", factory.getEx());
+            member.getUserContext().put("join.event", event);
+            var dag = new com.hazelcast.jet.core.DAG();
+            var facts = dag.newVertex("facts", () -> new JoinEvent()).localParallelism(1);
+            var dimensions = dag.newVertex("dimensions", () -> new com.hazelcast.jet.core.AbstractProcessor() {})
+                    .localParallelism(1);
+            var snapshot = new io.tapstate.runtime.engine.join.ReplicaSnapshotInputs(
+                    io.tapstate.runtime.engine.join.JoinStoresBinding.onTheCluster(), Map.of("t1", 1L, "t2", 1L));
+            var gather = io.tapstate.runtime.engine.join.JoinDag.attach(dag, plan, pipeline, "join",
+                    List.of("id"), Map.of("c", List.of("id")), name -> List.of(name.equals("o") ? facts : dimensions),
+                    vertex -> 0, snapshot, io.tapstate.runtime.engine.join.DimensionRowDisplacedAlert.NONE,
+                    io.tapstate.runtime.engine.NodeWidth.totalOne("join", null), ChainAxes.assign(List.of("t1", "t2")),
+                    name -> List.of(name.equals("o") ? "t1" : "t2"));
+            var writer = dag.newVertex("serve.test", new JoinWriterSupplier()).localParallelism(1);
+            dag.edge(com.hazelcast.jet.core.Edge.between(gather, writer));
+            var engine = new io.tapstate.runtime.engine.Engine(member);
+            engine.submit(pipeline, dag);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).until(() ->
+                    member.getJet().getJob(pipeline).getStatus() == com.hazelcast.jet.core.JobStatus.FAILED);
+            var fact = engine.failureFactOf(pipeline).orElseThrow();
+            var failure = PipelineFailures.of(pipeline, fact.cause(), fact.diagnostic(), fact.publicFailure());
+            var states = f.domain.pipelineStates(run.scope(), run.originalClaim(), () -> {});
+            states.fail(pipeline, states.read(pipeline).orElseThrow().epoch(), Instant.now(), failure);
+            var terminal = SystemCollections.CACHE_PIPELINE_STATE.on(f.database).find().first()
+                    .get("terminalFailure", Document.class);
+            assertThat(terminal.getString("code")).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+            assertThat(terminal.get("params", Document.class)).containsExactly(Map.entry("pipeline", pipeline));
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    private static final class JoinEvent extends com.hazelcast.jet.core.AbstractProcessor {
+        private Envelope row;
+        @Override protected void init(Context context) {
+            row = (Envelope) context.hazelcastInstance().getUserContext().get("join.event");
+        }
+        @Override public boolean complete() { return tryEmit(row); }
+    }
+
+    private static final class JoinWriterSupplier implements com.hazelcast.jet.core.ProcessorSupplier {
+        private transient io.tapstate.spi.sink.SinkWriter writer;
+        @Override public void init(Context context) {
+            writer = (io.tapstate.spi.sink.SinkWriter) context.hazelcastInstance().getUserContext().get("join.writer");
+        }
+        @Override public Collection<? extends com.hazelcast.jet.core.Processor> get(int count) {
+            return List.of(new io.tapstate.runtime.engine.SinkProcessor(writer, 1, 1));
+        }
     }
 
     private static void verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,

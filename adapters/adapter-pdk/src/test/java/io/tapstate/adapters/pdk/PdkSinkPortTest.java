@@ -70,6 +70,22 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void joinWritesTheSourceWidthAndKeepsOneRowForAnEquivalentInstant(@TempDir Path dir) throws Exception {
+        var first = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var other = first.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
+        try (var target = new JoinTransactionTarget(dir, List.of());
+                var writer = target.writer(List.of("id"))) {
+            for (Object stamp : List.of(first, other)) {
+                var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                        .after(Map.of("id", stamp, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
+                writer.reconcile(row, 1, new RetainedJoinPeers(), () -> {});
+                assertThat(target.rows).containsExactly(Map.of("id", first, "value", 25));
+            }
+            assertThat(target.calls).containsOnlyOnce("insert").doesNotContain("delete");
+        }
+    }
+
+    @Test
     void keyedJoinReplacesOneImageAndRollsBackAFailedDispatch(@TempDir Path dir) throws Exception {
         var original = Map.<String, Object>of("id", 7, "value", "old");
         var changed = Map.<String, Object>of("id", 7, "value", "new");
