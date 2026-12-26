@@ -35,23 +35,45 @@ final class ScopedSrsReadCursorPublisherFactory implements SrsReadCursorPublishe
         if (ring == null || ring.isBlank()) throw new IllegalArgumentException("blank original ring");
         var bound = ScopedSrsConsumerAccess.bind(member,run);
         if (bound.store().supportsReadBatchVerification()) {
-            var copies = bound.models() instanceof SrsPublishedModels.Provider provider
-                    ? provider.openPublishedModels() : null;
             return new SrsEventModelVerifier.ManagedBatch() {
-                @Override public void close() {
+                private SrsPublishedModels copies;
+                private boolean closed;
+
+                @Override public synchronized void close() {
+                    if (closed) return;
+                    closed = true;
                     if (copies != null) copies.close();
                 }
 
+                // Cursor setup can fail before a processor owns the verifier.
+                private synchronized SrsPublishedModels localCopies() {
+                    if (closed) throw ScopedSrsConsumerAccess.refused(run);
+                    if (copies == null && bound.store() instanceof SrsPublishedModels.BatchReader
+                            && bound.models() instanceof SrsPublishedModels.Provider provider)
+                        copies = provider.openPublishedModels();
+                    return copies;
+                }
+
                 @Override public void verifyBatch(java.util.List<SrsItem> items, long firstSequence) {
+                    try {
+                        verifyActiveBatch(items, firstSequence);
+                    } catch (RuntimeException | Error failure) {
+                        close();
+                        throw failure;
+                    }
+                }
+
+                private void verifyActiveBatch(java.util.List<SrsItem> items, long firstSequence) {
                     bound.requireClaim(null);
+                    var local = localCopies();
                     var events = new java.util.ArrayList<io.tapstate.spi.store.SrsConsumerStore.ReadEvent>(items.size());
                     long sequence = firstSequence;
                     for (var item : items) {
                         events.add(new io.tapstate.spi.store.SrsConsumerStore.ReadEvent(
                                 sequence++, item.epoch(), item.schemaVer(), item.captureFence()));
                     }
-                    boolean valid = copies != null && bound.store() instanceof SrsPublishedModels.BatchReader reader
-                            ? reader.verifyReadEvents(run, table, ring, events, copies)
+                    boolean valid = local != null && bound.store() instanceof SrsPublishedModels.BatchReader reader
+                            ? reader.verifyReadEvents(run, table, ring, events, local)
                             : bound.store().verifyReadEvents(run, table, ring, events);
                     if (!valid) throw ScopedSrsConsumerAccess.refused(run);
                     bound.requireClaim(null);

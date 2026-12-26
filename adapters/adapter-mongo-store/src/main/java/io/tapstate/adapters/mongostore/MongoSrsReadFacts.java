@@ -281,8 +281,9 @@ final class MongoSrsReadFacts {
         facts.requireSession(session, database);
         // A point read must not retain every model body for the lifetime of a wide transaction.
         if (table == SystemCollections.SRS_MODELS && !idOnly) {
-            var known = facts.rows.get(facts.lookup(table, filter, false));
-            return known == null ? query(session, database, table, filter, false) : known.orElse(null);
+            var key = facts.lookup(table, filter, false);
+            if (facts.rows.containsKey(key)) return facts.rows.get(key).orElse(null);
+            return query(session, database, table, filter, false);
         }
         return facts.rows.computeIfAbsent(facts.lookup(table, filter, idOnly),
                 ignored -> Optional.ofNullable(query(session, database, table, filter, idOnly))).orElse(null);

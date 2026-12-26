@@ -1,11 +1,14 @@
 package io.tapstate.adapters.mongostore;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceTable;
 import io.tapstate.spi.store.SrsModel;
@@ -25,6 +28,40 @@ class MongoSrsModelCacheTest {
         var key = new SrsModelKey("chain", name, "cache", epoch, version);
         return new SrsModel(key, "ring-" + name,
                 new SourceTable(name, List.of(new SourceField("id", type)), List.of("id"), List.of()), version);
+    }
+
+    @Test void aWarmBodyCannotMaskAnAbsentOrMalformedOriginalIdentity() {
+        var original = model(1, 1, 0, "int");
+        try (var copies = store.openPublishedModels()) {
+            copies.remember(original);
+            var row = MongoSrsModelStore.document(original);
+            assertThat(store.decode(row)).isSameAs(copies.find(original.key()).orElseThrow());
+            row.remove("_id");
+            assertUnreadable(row);
+            row.put("_id", "raw-secret-sentinel");
+            assertUnreadable(row);
+            row.put("_id", MongoSrsModelStore.key(model(2, 1, 0, "int").key()));
+            assertUnreadable(row);
+        }
+    }
+
+    private void assertUnreadable(org.bson.Document row) {
+        assertThatThrownBy(() -> store.decode(row)).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+            assertThat(error.getMessage()).doesNotContain("raw-secret-sentinel");
+        });
+    }
+
+    @Test void conflictingImmutableCopiesDisableOnlyTheOffendingSession() {
+        var original = model(1, 1, 0, "int");
+        try (var first = new MongoSrsModelCache(); var other = new MongoSrsModelCache()) {
+            first.remember(original);
+            other.remember(original);
+            first.remember(model(1, 1, 0, "text"));
+            assertThat(first.find(original.key())).isEmpty();
+            assertThat(other.find(original.key())).contains(original);
+            assertThat(store.decode(MongoSrsModelStore.document(original))).isEqualTo(original);
+        }
     }
 
     @Test void heapOverflowKeepsExactModelsOnDiskAndSkipsOversizedBodies() {
@@ -68,6 +105,8 @@ class MongoSrsModelCacheTest {
             assertThat(write.get(10, TimeUnit.SECONDS)).contains(one);
             original = a.directory();
             assertThat(original).isDirectory().isEqualTo(b.directory());
+            assertThat(java.nio.file.Files.getPosixFilePermissions(original))
+                    .isEqualTo(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
             var shared = model(2, 1, 0, "same");
             a.remember(shared);
             b.remember(shared);

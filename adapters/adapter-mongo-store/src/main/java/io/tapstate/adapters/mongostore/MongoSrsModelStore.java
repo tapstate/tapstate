@@ -1095,7 +1095,8 @@ public final class MongoSrsModelStore implements SrsModelStore, SrsPublishedMode
         return row.append("contentHash", CanonicalHash.ofText(row.toJson()));
     }
     SrsModel decode(Document row) {
-        var key = readKey(row.get("_id") instanceof Document id ? id : null);
+        if (!(row.get("_id") instanceof Document id)) throw unreadable();
+        var key = readKey(id);
         requireScope(key);
         var cached = row.get("contentHash") instanceof String hash ? MongoSrsModelCache.lookup(hash) : null;
         var model = decodeBody(row, cached);
