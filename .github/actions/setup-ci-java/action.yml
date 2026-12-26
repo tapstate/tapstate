@@ -18,7 +18,26 @@ runs:
         ARCH: ${{ inputs.warm-arm64 == 'true' && 'ARM64' || runner.arch }}
       run: |
         set -euo pipefail
+        # setup-java requires SemVer, even for a local archive.
+        setup_version="$VERSION"
+        case "$VERSION" in
+          17.0.21.1+2)
+            release=17.0.21.1%2B2
+            asset_version=17.0.21.1_2
+            major=17
+            setup_version=17.0.21+2 ;;
+          21.0.13+9.0.LTS)
+            release=21.0.13%2B9
+            asset_version=21.0.13_9
+            major=21 ;;
+        esac
         case "$VERSION/$ARCH" in
+          17.0.21.1+2/X64)
+            asset_arch=x64
+            digest=0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4 ;;
+          17.0.21.1+2/ARM64)
+            asset_arch=aarch64
+            digest=1d808f4b558e9de63d8ba3ead21ffc8b9de204894eff3c19d52c1480aa17cc58 ;;
           21.0.13+9.0.LTS/X64)
             asset_arch=x64
             digest=d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c ;;
@@ -27,10 +46,12 @@ runs:
             digest=e3522e707fc7dbe2a72c30746b1e7068301a0213ecd213d4491f35a14eb55578 ;;
           *) echo "::error::No verified Linux Temurin archive for $VERSION/$ARCH"; exit 1 ;;
         esac
-        file="OpenJDK21U-jdk_${asset_arch}_linux_hotspot_21.0.13_9.tar.gz"
+        file="OpenJDK${major}U-jdk_${asset_arch}_linux_hotspot_${asset_version}.tar.gz"
         {
           echo "archive=$RUNNER_TEMP/$file"
           echo "digest=$digest"
+          echo "url=https://github.com/adoptium/temurin${major}-binaries/releases/download/jdk-$release/$file"
+          echo "version=$setup_version"
           echo "key=temurin-linux-$asset_arch-$VERSION-$digest"
         } >> "$GITHUB_OUTPUT"
     - uses: actions/cache/restore@v4
@@ -45,6 +66,7 @@ runs:
       env:
         ARCHIVE: ${{ steps.jdk.outputs.archive }}
         DIGEST: ${{ steps.jdk.outputs.digest }}
+        URL: ${{ steps.jdk.outputs.url }}
       run: |
         set -euo pipefail
         if [[ -f "$ARCHIVE" ]] && ! printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -; then
@@ -54,7 +76,7 @@ runs:
         if [[ ! -f "$ARCHIVE" ]]; then
           echo "Downloading ${ARCHIVE##*/} from the pinned Temurin release"
           curl -fsSL --retry 3 --proto '=https' -o "$ARCHIVE" \
-            "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/${ARCHIVE##*/}"
+            "$URL"
         fi
         printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum -c -
     - uses: actions/cache/save@v4
@@ -67,5 +89,5 @@ runs:
       with:
         distribution: jdkfile
         jdkFile: ${{ steps.jdk.outputs.archive }}
-        java-version: ${{ inputs.java-version }}
+        java-version: ${{ steps.jdk.outputs.version }}
         mvn-toolchain-vendor: temurin
