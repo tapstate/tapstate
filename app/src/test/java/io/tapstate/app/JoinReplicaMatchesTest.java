@@ -33,7 +33,7 @@ class JoinReplicaMatchesTest {
     private static final List<SourceTable> TABLES = List.of(new SourceTable("orders", COLUMNS),
             new SourceTable("customers", COLUMNS), new SourceTable("states", COLUMNS));
 
-    @Test void aDirectIntegerRenameKeepsItsDeliveryTypeAndSharesTheHistoricalLongIdentity() {
+    @Test void aDirectIntegerRenameSeparatesDeliveryImagesWithoutChangingSelectedKeys() {
         var plan = SqlFrontEnd.derive("SELECT o.id AS renamed FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
@@ -55,8 +55,15 @@ class JoinReplicaMatchesTest {
             var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
             verify(store, times(5)).stage(changes.capture());
             var staged = changes.getAllValues();
-            assertThat(staged.subList(0, 3)).extracting(MongoJoinResultStore.Change::identity)
-                    .containsOnly(staged.getFirst().identity());
+            if (keys.isEmpty()) {
+                assertThat(staged.subList(0, 3)).extracting(MongoJoinResultStore.Change::identity)
+                        .doesNotHaveDuplicates();
+                assertThat(staged.subList(0, 3)).extracting(change -> change.identity().split(":")[0])
+                        .containsOnly(staged.getFirst().identity().split(":")[0]);
+            } else {
+                assertThat(staged.subList(0, 3)).extracting(MongoJoinResultStore.Change::identity)
+                        .containsOnly(staged.getFirst().identity());
+            }
             assertThat(staged.subList(2, 5)).extracting(MongoJoinResultStore.Change::identity)
                     .doesNotHaveDuplicates();
             var target = new io.tapdata.entity.codec.TapCodecsRegistry()
@@ -236,7 +243,7 @@ class JoinReplicaMatchesTest {
         }
     }
 
-    @Test void carriedDecimalsWithDifferentScaleShareOneTargetCount() {
+    @Test void carriedDecimalsWithDifferentScaleShareALogicalGroupButKeepBothImages() {
         var plan = SqlFrontEnd.derive("SELECT o.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
@@ -251,7 +258,9 @@ class JoinReplicaMatchesTest {
         }
         var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store, times(2)).stage(changes.capture());
-        assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity).containsOnly(changes.getValue().identity());
+        assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity).doesNotHaveDuplicates();
+        assertThat(changes.getAllValues()).extracting(change -> change.identity().split(":")[0])
+                .containsOnly(changes.getValue().identity().split(":")[0]);
     }
 
     @Test void nonFiniteKeysUseTheSameEqualityForMatchingAndReverseReferences() {

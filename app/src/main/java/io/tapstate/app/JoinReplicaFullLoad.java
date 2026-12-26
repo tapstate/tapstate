@@ -141,20 +141,24 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private boolean stageFact(String instance, Map<String, Object> image) {
         var groups = targets.stream().map(target -> target.new Contributions()).toList();
         boolean accepted = matches.enumerate(image, result -> {
-            var row = canonical(result.projection());
+            var row = result.projection();
             byte[] keyed = null;
+            Map<String, Object> keyedRow = null;
             Change counted = null;
             for (int index = 0; index < targets.size(); index++) {
                 var target = targets.get(index);
                 if (target.keys.isEmpty()) {
                     if (counted == null) {
                         byte[] payload = countedImage(row);
-                        counted = new Change(instance, digest(identityImage(row, payload)), payload, 1, false);
+                        counted = new Change(instance, countedKey(row, payload), payload, 1, false);
                     }
                     groups.get(index).add(counted);
                 } else {
-                    if (keyed == null) keyed = JoinStateEncoding.encodeRow(row);
-                    groups.get(index).add(target.keyedChange(instance, row, keyed));
+                    if (keyed == null) {
+                        keyedRow = canonical(row);
+                        keyed = JoinStateEncoding.encodeRow(keyedRow);
+                    }
+                    groups.get(index).add(target.keyedChange(instance, keyedRow, keyed));
                 }
             }
         });
@@ -168,10 +172,19 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return JoinStateEncoding.encodeRow(image);
     }
 
+    // The ordered prefix addresses the logical group. The suffix keeps a separate
+    // contribution and replay identity for every distinct delivery image.
+    private static String countedKey(Map<String, Object> row, byte[] payload) {
+        var logical = identityImage(row, payload);
+        var group = digest(logical);
+        return group + ":" + (logical == payload ? group : digest(payload));
+    }
+
     private static byte[] identityImage(Map<String, Object> row, byte[] payload) {
         Map<String, Object> identity = null;
         for (var field : row.entrySet()) {
-            var value = PdkJoinWriter.contributionValue(field.getValue());
+            var value = field.getValue() instanceof java.math.BigDecimal decimal
+                    ? decimal.stripTrailingZeros() : PdkJoinWriter.contributionValue(field.getValue());
             if (value != field.getValue()) {
                 if (identity == null) identity = new LinkedHashMap<>(row);
                 identity.put(field.getKey(), value);
@@ -227,11 +240,20 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private PdkJoinWriter.Peers peers(String operation) {
-        return new PdkJoinWriter.Peers() {
+        return new PdkJoinWriter.CountedPeers() {
             @Override public void record(Map<String, Object> peer, boolean verify) {
                 var image = canonical(matches.peerImage(peer));
                 byte[] bytes = countedImage(image);
-                store.peer(operation, digest(identityImage(image, bytes)), bytes, verify);
+                store.peer(operation, countedKey(image, bytes), bytes, verify);
+            }
+
+            @Override public PdkJoinWriter.Peer variant(String after) {
+                return store.nextVariant(operation, after).map(peer -> {
+                    var bytes = peer.before();
+                    var image = JoinStateEncoding.decodeRow(bytes);
+                    if (!peer.identity().equals(countedKey(image, bytes))) throw refused();
+                    return new PdkJoinWriter.Peer(peer.identity(), image, peer.count());
+                }).orElse(null);
             }
 
             private MongoJoinResultStore.Peer lastMatch;
@@ -255,7 +277,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 var bytes = candidate.before();
                 var image = JoinStateEncoding.decodeRow(bytes);
                 if (!matches.test(image)) return false;
-                if (!candidate.identity().equals(digest(identityImage(image, bytes)))) throw refused();
+                if (!candidate.identity().equals(countedKey(image, bytes))) throw refused();
                 store.peer(operation, candidate.identity(), bytes, verify);
                 lastMatch = candidate;
                 return true;

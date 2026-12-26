@@ -78,6 +78,11 @@ public final class PdkJoinWriter implements AutoCloseable {
         Peer next(String after);
     }
 
+    /** Other committed representations of the same logical result, in stable order. */
+    public interface CountedPeers extends Peers {
+        Peer variant(String after);
+    }
+
     public record Peer(String identity, Map<String, Object> image, long count) {}
 
     /** The dispatch fence is checked inside the serialized interval, including on replay. */
@@ -87,13 +92,15 @@ public final class PdkJoinWriter implements AutoCloseable {
         try {
             connector.underLoader(() -> {
                 fence.run();
-                var current = read(projection, peers, false);
+                var encoded = targetRow(projection);
+                long required = Math.addExact(desired, variants(encoded, peers, false));
+                var current = read(projection, encoded, peers, false);
                 if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
                     throw refused("another row occupies the selected key");
-                if (current.exact == desired && (keys.isEmpty() || current.total == desired)) {
+                if (current.exact == required && (keys.isEmpty() || current.total == desired)) {
                     if (current.total != current.exact) {
-                        read(projection, peers, true);
+                        read(projection, encoded, peers, true);
                         if (peers.next(null) != null) throw refused("unconfirmed target peers");
                     }
                     return null;
@@ -109,6 +116,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                     }
                     for (var peer = peers.next(null); peer != null; peer = peers.next(peer.identity()))
                         insert(peer.image(), peer.count());
+                    if (required != desired) variants(encoded, peers, true);
                     insert(projection, desired);
                     fence.run();
                     connector.requireActive();
@@ -118,8 +126,8 @@ public final class PdkJoinWriter implements AutoCloseable {
                     catch (Throwable rollback) { failure.addSuppressed(rollback); }
                     throw failure;
                 }
-                var after = read(projection, peers, true);
-                if (after.exact != desired || peers.next(null) != null) throw refused("unconfirmed Join result");
+                var after = read(projection, encoded, peers, true);
+                if (after.exact != required || peers.next(null) != null) throw refused("unconfirmed Join result");
                 return null;
             });
         } catch (Throwable failure) {
@@ -128,14 +136,34 @@ public final class PdkJoinWriter implements AutoCloseable {
         }
     }
 
+    // A target may expose all integers as Long or all offsets as one instant. Rebuild
+    // the group from its frozen contributions, never by guessing types from readback.
+    private long variants(Map<String, Object> encoded, Peers peers, boolean write) throws Throwable {
+        if (!keys.isEmpty() || !(peers instanceof CountedPeers counted)) return 0;
+        long count = 0;
+        for (var variant = counted.variant(null); variant != null; variant = counted.variant(variant.identity())) {
+            var nativeRow = targetRow(variant.image());
+            if (!fields.stream().allMatch(field -> sameScalar(encoded.get(field), nativeRow.get(field)))) continue;
+            count = Math.addExact(count, variant.count());
+            if (write) insert(variant.image(), variant.count());
+        }
+        return count;
+    }
+
+    private static boolean sameScalar(Object left, Object right) {
+        if (same(left, right)) return true;
+        if (left instanceof java.time.LocalDateTime || right instanceof java.time.LocalDateTime) return false;
+        return timestampValue(left) instanceof Instant instant && instant.equals(timestampValue(right));
+    }
+
     private static final class Group {
         long total;
         long exact;
     }
 
-    private Group read(Map<String, Object> projection, Peers peers, boolean verify) throws Throwable {
+    private Group read(Map<String, Object> projection, Map<String, Object> encoded,
+            Peers peers, boolean verify) throws Throwable {
         var match = DataMap.create();
-        var encoded = targetRow(projection);
         var predicate = keys.isEmpty() ? fields : keys;
         for (String field : predicate) {
             Object value = encoded.get(field);

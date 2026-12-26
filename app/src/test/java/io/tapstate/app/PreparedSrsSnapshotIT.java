@@ -110,7 +110,7 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.ZONE);
     }
 
-    @Test void countedIntegersKeepTheirDeliveryWidthAcrossHistoricalLongContributions() throws Exception {
+    @Test void countedIntegersKeepSeparateImagesAcrossReplacementAndRetraction() throws Exception {
         replicaJoin(JoinScenario.WIDTH);
     }
 
@@ -130,10 +130,19 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.PARTITIONED);
     }
 
-    private enum JoinScenario { REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED }
+    @Test void legacyCountedStateFailsAtAdmissionBeforePendingEffectsAndProgress() throws Exception {
+        replicaJoin(JoinScenario.LEGACY_COUNTED);
+    }
+
+    @Test void mixedDimensionImagesOfOneFactSurviveInterruptedDispatchAndTwoTakeovers() throws Exception {
+        replicaJoin(JoinScenario.MIXED);
+    }
+
+    private enum JoinScenario { REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, MIXED }
 
     private void replicaJoin(JoinScenario scenario) throws Exception {
         boolean keyed = scenario == JoinScenario.ZONE;
+        boolean mixed = scenario == JoinScenario.MIXED;
         withFixture(f -> {
             var run = f.run;
             var cache = run.cacheScope();
@@ -168,9 +177,11 @@ class PreparedSrsSnapshotIT {
             assertThat(controls.replace(reserved, building)).isTrue();
             var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
                     io.tapstate.core.common.TapstateType.INT64, false),
+                    new io.tapstate.core.sql.SourceColumn("amount", io.tapstate.core.common.TapstateType.INT64, false),
                     new io.tapstate.core.sql.SourceColumn("stamp", io.tapstate.core.common.TapstateType.DATETIME, false));
             var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
                     keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : mixed ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : "SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
                     List.of(new io.tapstate.core.sql.SourceTable("t1", columns), new io.tapstate.core.sql.SourceTable("t2", columns)));
             var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -180,6 +191,7 @@ class PreparedSrsSnapshotIT {
             org.mockito.Mockito.doAnswer(invocation -> {
                 invocation.getArgument(3, Runnable.class).run();
                 totals.add(invocation.getArgument(1, Long.class));
+                if (mixed && totals.size() == 2) throw new IllegalStateException("interrupt second delivery");
                 return null;
             }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
                     org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
@@ -191,9 +203,13 @@ class PreparedSrsSnapshotIT {
                     error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
-            f.database.getCollection(reserved.collection()).insertMany(List.of(
-                    new org.bson.Document("_id", 1).append("code", 7),
-                    new org.bson.Document("_id", 2).append("code", keyed ? 8 : 7)));
+            var left = new Document("_id", 1).append("code", 7);
+            var right = new Document("_id", 2).append("code", keyed ? 8 : 7);
+            if (mixed) {
+                left.append("amount", 7L);
+                right.append("amount", 7);
+            }
+            f.database.getCollection(reserved.collection()).insertMany(List.of(left, right));
             var caught = building.finishScan("job", point);
             assertThat(controls.replace(building, caught)).isTrue();
             assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
@@ -259,14 +275,64 @@ class PreparedSrsSnapshotIT {
                 load.close();
                 return;
             }
+            if (mixed) {
+                var fact = Map.<String, Object>of("id", 41L, "code", 7L);
+                assertThatThrownBy(() -> load.fact("41", fact)).hasMessage("interrupt second delivery");
+                assertThat(results.pending()).isPresent();
+                assertThat(results.checkpoint().prefix()).isZero();
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                load.close();
+                var live = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                var narrow = new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    var next = open.get().orElseThrow().results();
+                    signer.initSign(issuer.getPrivate());
+                    signer.update(next.prepare(destination.contract(), "allocation", expires));
+                    next.submit(destination.contract(), signer.sign());
+                    var takeover = submitted.get();
+                    // An unversioned writer cannot admit the new state or consume the receipt.
+                    var oldReader = takeover.prepared().results();
+                    assertThatThrownBy(() -> oldReader.admit(takeover.proof().challenge(), takeover.proof().receipt(),
+                            destination.contract(), takeover.prepared().anchors()))
+                            .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                    assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+                    assertThat(oldReader.pendingRequest()).isPresent();
+                    try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                        resumed.beginScan();
+                        assertThat(resumed.fact("41", fact)).isTrue();
+                        assertThat(takeover.prepared().results().pending()).isEmpty();
+                        var rows = live.find(new Document("fact", "41").append("active", true)).into(new ArrayList<>());
+                        assertThat(rows).allSatisfy(row -> assertThat(row.getLong("count")).isOne())
+                                .extracting(row -> io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(
+                                        row.get("row", org.bson.types.Binary.class).getData()).get("code"))
+                                .containsExactlyInAnyOrder(7L, narrow);
+                        if (attempt == 1) {
+                            assertThat(resumed.fact("41", null)).isTrue();
+                            assertThat(live.countDocuments(new Document("active", true))).isZero();
+                            assertThat(totals).endsWith(0L, 0L);
+                        }
+                    }
+                }
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                return;
+            }
             if (scenario == JoinScenario.WIDTH) {
                 var current = new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null);
                 assertThat(load.fact("41", Map.of("code", 7L))).isTrue();
                 assertThat(load.fact("42", Map.of("code", current))).isTrue();
                 assertThat(load.fact("42", Map.of("code", current))).isTrue();
                 assertThat(load.fact("41", null)).isTrue();
+                assertThat(totals).containsExactly(2L, 2L, 2L, 0L);
+                var live = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                var remaining = live.find(new Document("active", true)).into(new ArrayList<>());
+                assertThat(remaining).singleElement().satisfies(row -> {
+                    assertThat(row.getLong("count")).isEqualTo(2L);
+                    assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(
+                            row.get("row", org.bson.types.Binary.class).getData())).containsEntry("code", current);
+                });
+                assertThat(load.fact("42", Map.of("code", 7L))).isTrue();
                 assertThat(load.fact("42", null)).isTrue();
-                assertThat(totals).containsExactly(2L, 4L, 4L, 2L, 0L);
+                assertThat(totals).containsExactly(2L, 2L, 2L, 0L, 2L, 0L, 0L);
                 // Force a digest collision. A different logical row must never join this count.
                 results.beginFact("43", new byte[0]);
                 var original = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", current));
@@ -293,6 +359,29 @@ class PreparedSrsSnapshotIT {
                 assertThat(totals).isEmpty();
                 assertThat(consumers.progress(run.context())).contains(pinned);
                 load.close();
+                return;
+            }
+            if (scenario == JoinScenario.LEGACY_COUNTED) {
+                var input = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L, "code", 7L));
+                results.beginFact("41", input);
+                var effect = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                        "41", "old", input, 2, false));
+                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+                progress.updateOne(new Document(), new Document("$set", new Document("contract", destination.contract())));
+                var saved = progress.find().first();
+                load.close();
+                var renewed = open.get().orElseThrow().results();
+                signer.initSign(issuer.getPrivate());
+                signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+                renewed.submit(destination.contract(), signer.sign());
+                var takeover = submitted.get();
+                var event = Envelope.read(1L, "t1", Map.of("id", 41L, "code", 7L), null)
+                        .withOrder(SourceOrder.snapshotRow(1));
+                verifyTerminal(f, plan, takeover, sinks, privateState, event, scenario);
+                assertThat(progress.find().first()).isEqualTo(saved).containsEntry("pending", effect.operation());
+                assertThat(takeover.prepared().results().pendingRequest()).isPresent();
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(totals).isEmpty();
                 return;
             }
             if (scenario == JoinScenario.AMBIGUOUS || scenario == JoinScenario.OPEN_FACT) {

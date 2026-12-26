@@ -4769,14 +4769,14 @@
     {
       "id": "mongo.cache.join_results",
       "resourceVersion": 1,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_results"
       ],
-      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers.",
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers. Counted projections use a logical digest prefix and a distinct digest of the typed delivery image. Keep each representation separately even for one fact and confirm full bytes within one digest. Check logical values across representations before rebuilding the group. Selected keys retain their original identity.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4785,8 +4785,9 @@
       ],
       "recovery": "join-state-v2",
       "consistency": "join-state-v2",
-      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction. At most one fixed-size marker per live peer projection. Independent temporary peer rows share the pipeline replay budget. Unissued candidates are limited to 256 entries and 1 MiB per destination. Settled contributions retain the attempt for exact recounting, collision checks and eventual retraction.",
+      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction. At most one fixed-size marker per live peer projection. Independent temporary peer rows share the pipeline replay budget. Unissued candidates are limited to 256 entries and 1 MiB per destination. Settled contributions retain the attempt for exact recounting, collision checks and eventual retraction. One counted entry per distinct fact and delivery image, including numeric scale and source zone. Stream one other representation at a time through the existing ordered value index.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
@@ -4795,14 +4796,14 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_progress"
       ],
-      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement. Before replaying a pending target operation, verify the saved fact and both images of the interrupted event against source identity and Join keys for the affected aliases. Require a rebuild on ambiguous legacy numbers without advancing the stored head.",
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement. Before replaying a pending target operation, verify the saved fact and both images of the interrupted event against source identity and Join keys for the affected aliases. Require a rebuild on ambiguous legacy numbers without advancing the stored head. For a counted destination only, prefix the saved private contract with counted-v2/ before the first admission. Compare it at every signed takeover. Reject the old single-image contract before effects or progress and require explicit state clearing and a full run. Earlier readers reject the new contract on equality. The signed destination binding and selected-key contracts are unchanged.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4822,14 +4823,14 @@
     {
       "id": "mongo.cache.join_replay",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_replay"
       ],
-      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts.",
+      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts. A counted intent holds the proposed quantity for one typed representation. Until that effect settles, the other committed representations of the logical group remain frozen. Reconstruct their counts and original images again during replay, including after a target receipt is lost. Never infer widths or zones from target readback.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4838,8 +4839,9 @@
       ],
       "recovery": "join-state-v2",
       "consistency": "join-state-v2",
-      "growth": "Charge encoded pending and retired but undeleted fragments against the progress window. Limit each ordinary fragment to 256 items and 1 MiB. Release staging only after both confirmations and durable cursor handoff. Drain retired records in bounded batches.",
+      "growth": "Charge encoded pending and retired but undeleted fragments against the progress window. Limit each ordinary fragment to 256 items and 1 MiB. Release staging only after both confirmations and durable cursor handoff. Drain retired records in bounded batches. Counted intents reference their logical group and exact image by two fixed-length digests, without embedding any list of related rows.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PreparedSrsSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
       ]

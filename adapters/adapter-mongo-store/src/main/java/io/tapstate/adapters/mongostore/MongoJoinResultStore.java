@@ -22,6 +22,7 @@ import static io.tapstate.adapters.mongostore.SystemCollections.*;
  * may be in flight. A confirmed fragment hands recovery to its contribution before reusing space.
  */
 public final class MongoJoinResultStore {
+    private static final String COUNTED_CONTRACT = "counted-v2/";
     private static final int PAGE_BYTES = 1024 * 1024;
     private static final int WINDOW_ITEMS = 16_384;
     private static final long WINDOW_BYTES = 64L * PAGE_BYTES;
@@ -36,17 +37,15 @@ public final class MongoJoinResultStore {
     private final String proposal = UUID.randomUUID().toString();
     private volatile String writer;
     private java.util.List<MongoJoinResultStore> destinations = java.util.List.of(this);
-    private Function<byte[], byte[]> countedIdentity = Function.identity();
+    private Function<byte[], byte[]> countedIdentity;
 
     /** The writer owns the row codec. Only unequal delivery images need a full identity comparison. */
     public void useCountedIdentity(Function<byte[], byte[]> identity) {
         countedIdentity = Objects.requireNonNull(identity);
     }
 
-    private boolean sameCountedRow(Binary image, Document previous) {
-        if (!(previous.get("row") instanceof Binary other) || image.getType() != other.getType()) return false;
-        return image.equals(other) || Arrays.equals(
-                countedIdentity.apply(image.getData()), countedIdentity.apply(other.getData()));
+    private static boolean sameCountedRow(Binary image, Document previous) {
+        return image.equals(previous.get("row"));
     }
 
     /** Each destination maintains its own effects. Only the original input boundaries
@@ -304,18 +303,24 @@ public final class MongoJoinResultStore {
         if (contract.startsWith("retire/") || pending == null || writer != null || !challenge(old).equals(expected)
                 || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
         verify(expected, contract, pending, receipt);
+        // Sign the unchanged target contract. Fence the private contribution format in
+        // the persisted comparison so older writers cannot admit the new representation.
+        String storedContract = countedIdentity == null ? contract : COUNTED_CONTRACT + contract;
         var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
         var state = progress.find(session, new Document("_id", run)).first();
         if (expected.previous() == null) {
             if (state != null || old.containsKey("allocation") || old.containsKey("pending")
                     || expected.revision() != 0) throw refused();
-            state = new Document("_id", run).append("version", 1).append("contract", contract)
+            state = new Document("_id", run).append("version", 1).append("contract", storedContract)
                     .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
                     .append("items", 0L).append("bytes", 0L).append("complete", false);
             progress.insertOne(session, state);
+        } else if (countedIdentity != null && state != null && contract.equals(state.get("contract"))) {
+            throw new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED,
+                    Map.of("pipeline", access.scope.pipelineId()), null);
         } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
-                || !contract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
+                || !storedContract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
                 || !Objects.equals(old.get("pending"), state.get("pending"))) {
             throw refused();
         }
@@ -613,6 +618,38 @@ public final class MongoJoinResultStore {
         @Override public String toString() {
             return "Peer[rowBytes=" + rowBytes(before) + ", count=" + count + "]";
         }
+    }
+
+    /** A pending effect freezes the other representations of this logical group.
+     * Read one at a time using the existing ordered value index, including after takeover. */
+    public Optional<Peer> nextVariant(String operation, String after) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = intent(session, state(session), operation);
+            var identity = head.getString("value");
+            int separator = identity.indexOf(':');
+            if (separator < 0 || countedIdentity == null || head.getBoolean("keyed")) throw refused();
+            var prefix = identity.substring(0, separator);
+            // The suffix is lowercase hexadecimal. Bound the scan to this prefix only.
+            var range = new Document("$gt", after == null ? prefix + ":" : after)
+                    .append("$lt", prefix + ":g").append("$ne", identity);
+            var group = new Document("run", run).append("active", true).append("value", range);
+            var first = results.find(session, group).sort(new Document("value", 1)).first();
+            if (first == null) return Optional.empty();
+            var key = checked(first).getString("value");
+            var image = first.get("row", Binary.class);
+            if (!Arrays.equals(countedIdentity.apply(image.getData()),
+                    countedIdentity.apply(head.get("row", Binary.class).getData()))) throw refused();
+            long count = 0;
+            try (var rows = results.find(session, group.append("value", key)).batchSize(1).iterator()) {
+                while (rows.hasNext()) {
+                    var row = checked(rows.next());
+                    if (row.getBoolean("keyed") || !sameCountedRow(image, row)) throw refused();
+                    count = Math.addExact(count, row.getLong("count"));
+                }
+            }
+            return Optional.of(new Peer(key, image.getData(), count));
+        });
     }
 
     /** Page distinct committed images in the value index. The serialized writer cannot

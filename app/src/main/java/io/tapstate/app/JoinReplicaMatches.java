@@ -310,8 +310,13 @@ final class JoinReplicaMatches {
             Map<String, Map<String, Object>> logical = null;
             for (var field : plan.outputFields()) {
                 Object value;
-                if (field.from() instanceof Expr.Column) {
+                if (field.from() instanceof Expr.Column column) {
                     value = Expressions.evaluate(field.from(), sources);
+                    // Physical BSON dimensions supply native integers, unlike the carried fact log.
+                    if (field.type() == TapstateType.INT64 && value instanceof Integer integer
+                            && !column.ref().source().equals(plan.factSource().name())) {
+                        value = io.tapstate.spi.sink.internal.SourceNumbers.carry(integer);
+                    }
                 } else {
                     if (logical == null) logical = logicalRows(sources);
                     value = Expressions.evaluate(field.from(), logical);

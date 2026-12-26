@@ -57,6 +57,87 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void countedReconciliationKeepsEachPhysicalPeerAcrossReplayAndRetraction(@TempDir Path dir) throws Exception {
+        var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        for (var pair : List.<List<?>>of(List.of(25L, 25), List.of(new java.math.BigDecimal("25.0"),
+                new java.math.BigDecimal("25.00")), List.of(stamp, stamp.toOffsetDateTime()))) {
+            var first = Map.<String, Object>of("id", 7L, "value", pair.getFirst());
+            var second = Map.<String, Object>of("id", 7L, "value", pair.getLast());
+            var codecs = new TapCodecsRegistry();
+            var one = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(first),
+                    codecs, Map.of()).after();
+            var two = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(second),
+                    codecs, Map.of()).after();
+            try (var target = new JoinTransactionTarget(dir, List.of(first, first))) {
+                try (var writer = target.writer(List.of())) {
+                    writer.reconcile(two, 2, variants(one, 2), () -> {});
+                    assertThat(target.rows).containsExactlyInAnyOrder(first, first, second, second);
+                }
+                target.calls.clear();
+                try (var writer = target.writer(List.of())) {
+                    writer.reconcile(two, 2, variants(one, 2), () -> {});
+                    assertThat(target.calls).containsExactly("lookup");
+                    writer.reconcile(one, 0, variants(two, 2), () -> {});
+                    assertThat(target.rows).containsExactly(second, second);
+                }
+                try (var writer = target.writer(List.of())) {
+                    writer.reconcile(two, 0, new RetainedJoinPeers(), () -> {});
+                    assertThat(target.rows).isEmpty();
+                }
+            }
+        }
+    }
+
+    private static RetainedJoinPeers variants(Map<String, Object> row, long count) {
+        var peers = new RetainedJoinPeers();
+        peers.variant = new PdkJoinWriter.Peer("sibling", row, count);
+        return peers;
+    }
+
+    @Test
+    void aWideningTargetCannotEraseTheRemainingIntegerContribution(@TempDir Path dir) throws Exception {
+        var wide = Map.<String, Object>of("id", 7L, "value", 25L);
+        var narrow = Map.<String, Object>of("id", 7, "value", 25);
+        var row = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(narrow),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(wide, wide, narrow, narrow));
+                var writer = target.writer(List.of())) {
+            target.widen = true;
+            writer.reconcile(wide, 0, variants(row, 2), () -> {});
+            assertThat(target.rows).containsExactly(narrow, narrow);
+        }
+    }
+
+    @Test
+    void aNullPredicateExcludesOtherRowsBeforeComparingTheirRepresentations(@TempDir Path dir) throws Exception {
+        var other = Map.<String, Object>of("id", 7L, "value", "x");
+        var row = new java.util.LinkedHashMap<String, Object>();
+        row.put("id", 7);
+        row.put("value", null);
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(row),
+                new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of(other));
+                var writer = target.writer(List.of())) {
+            writer.reconcile(projection, 0, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(other);
+        }
+    }
+
+    @Test
+    void aNumericTargetMayWidenAValueOnReadback(@TempDir Path dir) throws Exception {
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("id", 7, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
+        var stored = Map.<String, Object>of("id", 7L, "value", 25L);
+        try (var target = new JoinTransactionTarget(dir, List.of(stored));
+                var writer = target.writer(List.of())) {
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(stored);
+        }
+    }
+
+    @Test
     void joinRecognizesAnExistingIntegerAcrossWidthsWithoutRewritingIt(@TempDir Path dir) throws Exception {
         var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
                 .after(Map.of("id", 7, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
@@ -183,10 +264,12 @@ class PdkSinkPortTest {
         }
     }
 
-    private static final class RetainedJoinPeers implements PdkJoinWriter.Peers {
+    private static final class RetainedJoinPeers implements PdkJoinWriter.CountedPeers {
         private Map<String, Object> image;
         private long count;
         private int validations;
+        private PdkJoinWriter.Peer variant;
+        @Override public PdkJoinWriter.Peer variant(String after) { return after == null ? variant : null; }
         private final Map<String, Object> confirmed;
         RetainedJoinPeers() { this.confirmed = null; }
         RetainedJoinPeers(Map<String, Object> confirmed) { this.confirmed = confirmed; }
@@ -216,6 +299,7 @@ class PdkSinkPortTest {
         private final java.util.ArrayList<Map<String, Object>> rows = new java.util.ArrayList<>();
         private final java.util.ArrayList<String> calls = new java.util.ArrayList<>();
         private List<Map<String, Object>> before;
+        private boolean widen;
         private boolean rejectInsert;
         private boolean missingReceipt;
         private boolean corruptCommit;
@@ -233,7 +317,9 @@ class PdkSinkPortTest {
             }).supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
                 calls.add("lookup");
                 var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                result.setResults(List.copyOf(rows));
+                result.setResults(widen ? rows.stream().map(row -> Map.<String, Object>of(
+                        "id", ((Number) row.get("id")).longValue(), "value", ((Number) row.get("value")).longValue()))
+                        .toList() : List.copyOf(rows));
                 consumer.accept(result);
             }).supportWriteRecord((ctx, events, table, consumer) -> {
                 for (var event : events) {
