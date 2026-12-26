@@ -33,7 +33,7 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
         active.run();
         var current = intents.connectorBindings().loadCurrent(pipelineId);
         active.run();
-        var result = current.map(this::versions).orElseGet(List::of);
+        var result = versions(pipelineId, current.orElse(null));
         active.run();
         return result;
     }
@@ -49,10 +49,12 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
             if (draft.name() != null && !draft.name().isBlank()) names.put(draft.pipelineId(), draft.name());
         String query = search == null ? "" : search.strip().toLowerCase(Locale.ROOT);
         var rows = new ArrayList<Pipeline>();
-        for (var entry : bindings.entrySet()) {
-            String id = entry.getKey(), name = names.getOrDefault(id, id);
+        var ids = new java.util.HashSet<>(bindings.keySet());
+        ids.addAll(intents.pipelineIds());
+        for (var id : ids) {
+            String name = names.getOrDefault(id, id);
             if (!id.toLowerCase(Locale.ROOT).contains(query) && !name.toLowerCase(Locale.ROOT).contains(query)) continue;
-            var current = versions(entry.getValue()).stream()
+            var current = versions(id, bindings.get(id)).stream()
                     .filter(value -> value.connectorId().equals(connectorId) && value.sha256().equals(sha256)).toList();
             if (current.isEmpty()) continue;
             rows.add(new Pipeline(id, name, current));
@@ -65,15 +67,18 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
         return new Page(page, pageSize, rows.size(), selected);
     }
 
-    private List<Version> versions(ConnectorRunBindings state) {
+    private List<Version> versions(String pipelineId, ConnectorRunBindings state) {
         var versions = new ArrayList<Version>();
-        for (var value : state.effective())
-            versions.add(new Version(value.nodeId(), value.purpose(), value.connectorId(),
-                    value.version(), value.sha256(), value.captureId(), value.chainId()));
-        if (state.effectiveIntentRevision() > 0) try {
-            versions.addAll(executions.replacementVersions(state, active));
+        if (state != null) {
+            for (var value : state.effective())
+                versions.add(new Version(value.nodeId(), value.purpose(), value.connectorId(),
+                        value.version(), value.sha256(), value.captureId(), value.chainId()));
+        }
+        try {
+            if (state == null) versions.addAll(executions.recoveredVersions(pipelineId, active));
+            else if (state.effectiveIntentRevision() > 0) versions.addAll(executions.replacementVersions(state, active));
         } catch (TapstateException unavailable) {
-            // Replacement evidence is optional. Keep the effective bindings, but never mask a lost business scope.
+            // Additional membership evidence is optional. Keep the effective bindings, but never mask a lost business scope.
             active.run();
         }
         return versions.stream()

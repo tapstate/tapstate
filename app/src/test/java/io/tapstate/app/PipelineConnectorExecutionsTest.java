@@ -1211,14 +1211,21 @@ class PipelineConnectorExecutionsTest {
         when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), preparing));
         var usage = new PipelineConnectorUsage(f.intents, mock(io.tapstate.spi.store.PipelineDraftStore.class),
                 ACTIVE, f.executions);
+        var peer = new PipelineConnectorUsage(f.intents, mock(io.tapstate.spi.store.PipelineDraftStore.class),
+                ACTIVE, new PipelineConnectorExecutions(f.intents, f.capture, f.notes, f.srs, f.connectors,
+                        ignored -> false, Duration.ofSeconds(30)));
         var current = f.consumers.forPipeline(SCOPE).getFirst();
         f.executions.joinedReplacement(SCOPE, 2, capture, null, current);
         assertThat(usage.forPipeline(pipeline.id())).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
         assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
+        assertThat(peer.forPipeline(pipeline.id())).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
+        assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
         f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers).detach(current.context(), current.revision(), CLAIM);
         when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of());
         assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
+        assertThat(peer.forPipeline(pipeline.id())).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
+        assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
         f.publishedReplacement(node.id(), recovery);
         f.executions.joinedReplacement(SCOPE, 2, capture, null, current);
         var committed = state(2, List.of(sink), new Handoff(2, Phase.PUBLISHED, List.of(sink), List.of(sink)));
@@ -1227,6 +1234,18 @@ class PipelineConnectorExecutionsTest {
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(2, List.of(sink), null)));
         when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), committed));
         assertThat(usage.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+        when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(committed));
+        assertThat(peer.forPipeline(pipeline.id())).extracting(version -> version.purpose())
+                .containsExactlyInAnyOrder(PipelineNode.Purpose.SYNC, PipelineNode.Purpose.CAPTURE);
+        assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+        var retry = state(2, List.of(sink), new Handoff(3, Phase.PREPARED, List.of(sink), List.of()));
+        when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), retry));
+        var progress = mock(io.tapstate.spi.store.SrsConsumerProgress.class);
+        when(progress.context()).thenReturn(current.context());
+        when(progress.membershipRevision()).thenReturn(current.revision());
+        when(progress.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
+        when(f.consumers.progress(current.context())).thenReturn(Optional.of(progress));
+        assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
         var direct = privateBinding(node, NEW_HASH);
         var pending = new Handoff(3, Phase.PREPARED, List.of(direct, sink), List.of());
         var published = new Handoff(3, Phase.PUBLISHED, List.of(direct, sink), List.of(sink));
@@ -1240,6 +1259,35 @@ class PipelineConnectorExecutionsTest {
             assertThat(version.sha256()).isEqualTo(OLD_HASH);
             assertThat(version.chainId()).isEqualTo(recovery.chainId());
         });
+    }
+
+    @Test
+    void recoveredUsageRequiresAWriterOnTheOriginalMembership() {
+        var f = new Fixture(Duration.ofSeconds(30), true);
+        when(f.intents.pipelineIds()).thenReturn(List.of(SCOPE.pipelineId()));
+        when(f.intents.load(SCOPE.pipelineId())).thenReturn(Optional.of(START));
+        var chain = "mcp-" + "a".repeat(64);
+        var capture = SourceCaptureIdentity.sharedCapture(chain);
+        var preparation = new CapturePreparation(PipelineConnectorExecutions.business(SCOPE),
+                CapturePreparation.Mode.SHARED_SRS, chain, capture, SourceCaptureIdentity.physical(CONNECTOR, Map.of()), UUID.randomUUID().toString());
+        when(f.capture.read(preparation.scope(), capture)).thenReturn(Optional.of(preparation));
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capture(CONNECTOR, OLD_HASH, Map.of())));
+        f.publishedReplacement(SOURCE.id(), preparation);
+        var query = new PipelineConnectorUsage(f.intents, mock(io.tapstate.spi.store.PipelineDraftStore.class),
+                ACTIVE, f.executions);
+        assertThat(query.forPipeline(SCOPE.pipelineId())).isEmpty();
+        var member = f.consumers.forPipeline(SCOPE).getFirst();
+        var progress = mock(io.tapstate.spi.store.SrsConsumerProgress.class);
+        when(progress.context()).thenReturn(member.context());
+        when(progress.membershipRevision()).thenReturn(member.revision());
+        when(f.consumers.progress(member.context())).thenReturn(Optional.of(progress));
+        assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isZero();
+        when(progress.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
+        assertThat(query.forPipeline(SCOPE.pipelineId())).extracting(version -> version.captureId()).containsExactly(capture);
+        assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+        when(progress.membershipRevision()).thenReturn(member.revision() - 1);
+        assertThat(query.forPipeline(SCOPE.pipelineId())).isEmpty();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -1526,6 +1574,7 @@ class PipelineConnectorExecutionsTest {
         final LocalConnectorArtifacts connectors = mock(LocalConnectorArtifacts.class);
         final SrsConsumerStore consumers = mock(SrsConsumerStore.class);
         final io.tapstate.spi.store.SrsChainStore chains = mock(io.tapstate.spi.store.SrsChainStore.class);
+        final SrsStoreViews srs = mock(SrsStoreViews.class);
         final PipelineConnectorExecutions executions;
         io.tapstate.spi.store.SourceBindingIdentity sourceIdentity;
 
@@ -1548,7 +1597,6 @@ class PipelineConnectorExecutionsTest {
             when(connectors.artifactVersion(CONNECTOR, NEW_HASH)).thenReturn(Optional.of("2.0"));
             when(connectors.artifactVersion(CONNECTOR, OLD_HASH)).thenReturn(Optional.of("1.0"));
             when(capture.guardedBy(ACTIVE)).thenReturn(capture);
-            var srs = mock(SrsStoreViews.class);
             var stores = mock(SrsStores.class);
             when(stores.consumers()).thenReturn(consumers);
             when(stores.chains()).thenReturn(chains);

@@ -32,8 +32,10 @@ class PipelineConnectorUsageTest {
                     null, null, null, Instant.EPOCH, Instant.EPOCH, "user"));
         }
         when(bindings.loadAll()).thenReturn(states);
+        when(intents.pipelineIds()).thenReturn(List.of("reader_00", "reader_unavailable"));
         when(drafts.listSummaries()).thenReturn(names);
         var executions = mock(PipelineConnectorExecutions.class);
+        when(executions.recoveredVersions(eq("reader_unavailable"), any())).thenThrow(ThreeLayerStorePort.refused());
         when(executions.replacementVersions(eq(states.get("reader_01")), any())).thenThrow(ThreeLayerStorePort.refused());
         var query = new PipelineConnectorUsage(intents, drafts, () -> {}, executions);
         var page = query.usages("mongodb", OLD, null, 2, 10);

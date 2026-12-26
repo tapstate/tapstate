@@ -348,9 +348,19 @@ final class PipelineConnectorExecutions {
         return null;
     }
 
+    List<Version> recoveredVersions(String pipelineId, Runnable guard) {
+        return intents.guardedBy(guard).load(pipelineId).filter(intent -> !intent.deleted())
+                .map(PipelineIntentSnapshot::scope).filter(recoveryPinned)
+                .filter(scope -> store(guard).load(scope).isEmpty())
+                .map(scope -> memberVersions(scope, null, guard)).orElseGet(List::of);
+    }
+
     /** Read the exact published artifact without opening a connector or changing its retained notes. */
     List<Version> replacementVersions(ConnectorRunBindings state, Runnable guard) {
-        var scope = state.scope();
+        return memberVersions(state.scope(), state, guard);
+    }
+
+    private List<Version> memberVersions(PipelineIntentScope scope, ConnectorRunBindings state, Runnable guard) {
         var consumers = srs.srs(business(scope), guard).consumers();
         // This read-only usage projection needs only this Pipeline's own evidence. Lifecycle
         // operations still validate the complete administrative membership closure.
@@ -360,17 +370,19 @@ final class PipelineConnectorExecutions {
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
-            if (readers.size() != 1 || state.find(node, PipelineNode.Purpose.CAPTURE).isPresent()) return;
+            if (readers.size() != 1 || state != null && state.find(node, PipelineNode.Purpose.CAPTURE).isPresent()) return;
             var reader = readers.getFirst();
-            if (state.handoff() != null && state.handoff().phase() == Phase.PREPARED) {
+            boolean needsWriter = state == null;
+            if (state != null && state.handoff() != null && state.handoff().phase() == Phase.PREPARED) {
                 var candidate = find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE);
                 if (candidate != null && candidate.chainId() != null) return;
-                var pending = pendingJoins.get(scope.pipelineId());
-                if (pending != null && scope.equals(pending.scope()) && pending.intent() == state.handoff().intentRevision()) {
-                    var join = pending.members().get(reader.context().key());
-                    if (join != null && join.member().equals(reader)) return;
-                }
+                needsWriter = candidate == null;
             }
+            // Attachment precedes publication. A writer on the retained reader is visible across members
+            // even if recovery skipped the binding roster or a new handoff is still preparing.
+            if (needsWriter && consumers.progress(reader.context()).filter(progress ->
+                    reader.context().equals(progress.context()) && reader.revision() == progress.membershipRevision()
+                            && progress.writerRun() != null).isEmpty()) return;
             replacementVersion(scope, reader, guard).ifPresent(versions::add);
         });
         return versions;
