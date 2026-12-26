@@ -92,14 +92,18 @@ class MongoSplitSrsLogStoreIT {
     private static final String OTHER = "srs.chain-a.customers";
 
     @Test
-    void malformedNumericMarkersStopSharedReplayBeforeDelivery() {
+    void malformedCarriersStopSharedReplayBeforeDelivery() {
         withCache(f -> {
             var store = f.log();
             var unknown = new ConvertedValue(25L, null, "FutureInteger", null, null);
             var kinds = List.of(unknown, new ConvertedValue(2147483648L, null, "Int32", null, null),
                     new ConvertedValue(0.1d, null, "Float32", null, null),
                     new ConvertedValue("private-row", null, "ExactNumber", null, null),
-                    new ConvertedValue("private-row", null, "RawNumber", null, null));
+                    new ConvertedValue("private-row", null, "RawNumber", null, null),
+                    new ConvertedValue("private-row", null, "OffsetTime", null, null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "private-row", null),
+                    new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "private-row", null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH.atStartOfDay(), null, "LocalDateTime", "private-row", null));
             for (int index = 0; index < kinds.size(); index++) {
                 long seq = index;
                 var row = Map.<String, Object>of("items", List.of(Map.of("amount", kinds.get(index))));

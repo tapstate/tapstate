@@ -283,7 +283,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     Map.of("id", pipeline, "field", "join-results"), null);
         }
         if (replaying && previous != null) writer.requireSameKey(previous, row);
-        if (!effect.keyed()) store.clearPeers(effect.operation());
+        // Only a resumed operation can have surviving comparison markers.
+        if (replaying && !effect.keyed()) store.clearPeers(effect.operation());
         writer.reconcile(row, effect.desired(), peers(effect, replaying), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();

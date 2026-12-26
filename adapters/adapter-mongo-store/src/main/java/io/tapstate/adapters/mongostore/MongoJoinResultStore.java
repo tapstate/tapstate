@@ -728,9 +728,15 @@ public final class MongoJoinResultStore {
             requireWriter(session);
             var head = intent(session, state(session), operation);
             if (!head.getBoolean("keyed")) throw refused();
-            if (head.getBoolean("target") || head.getLong("count") == 0L) return Optional.empty();
+            if (head.getBoolean("target") && head.getLong("count") != 0L) return Optional.empty();
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             var previous = results.find(session, new Document("_id", id)).first();
+            if (head.getLong("count") == 0L) {
+                // A withdrawal cannot change the native predicate of the frozen contribution.
+                if (!checkedContribution(previous).getBoolean("keyed") || !head.get("row").equals(previous.get("row")))
+                    throw access.unreadable("join-results");
+                return Optional.empty();
+            }
             if (previous == null || head.get("row").equals(checkedContribution(previous).get("row"))) return Optional.empty();
             return Optional.of(previous.get("row", Binary.class).getData());
         });
@@ -740,12 +746,38 @@ public final class MongoJoinResultStore {
         return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
     }
 
+    // The serialized writer freezes the active group until settlement. Check the
+    // retained total against that group before clearing any markers on takeover.
+    private void checkCountedReplay(ClientSession session, Document head) {
+        long remaining = head.getLong("desired") - head.getLong("count");
+        boolean withdrawing = head.getLong("count") == 0L;
+        var group = new Document("run", run).append("value", head.get("value")).append("active", true);
+        try (var rows = results.find(session, group).batchSize(1).iterator()) {
+            while (rows.hasNext()) {
+                var row = checkedContribution(rows.next());
+                if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
+                    throw access.unreadable("join-results");
+                if (head.get("fact").equals(row.get("fact"))) {
+                    withdrawing = false;
+                } else {
+                    remaining -= row.getLong("count");
+                    if (remaining < 0) throw access.unreadable("join-results");
+                }
+            }
+        }
+        if (withdrawing || remaining != 0) throw access.unreadable("join-results");
+    }
+
     /** Rebuild the comparison group after retirement. Tagged contributions outlive the operation. */
     public void clearPeers(String operation) {
         boolean more;
+        boolean first = true;
         do {
+            boolean validate = first;
+            first = false;
             more = update((session, state) -> {
-                intent(session, state, operation);
+                var head = intent(session, state, operation);
+                if (validate) checkCountedReplay(session, head);
                 var group = new Document("run", run).append("peerOf", operation);
                 var rows = results.find(session, group).projection(new Document("size", 1).append("active", 1))
                         .limit(256).into(new java.util.ArrayList<>());

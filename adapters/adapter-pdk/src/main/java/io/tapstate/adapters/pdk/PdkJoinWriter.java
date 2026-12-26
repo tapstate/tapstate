@@ -232,21 +232,16 @@ public final class PdkJoinWriter implements AutoCloseable {
         return Math.addExact(count, candidates);
     }
 
-    // A narrower document predicate may not find reordered variants. A broader
-    // lookup returns them as peers, whose images are verified before deletion.
+    // The admitted scalar equality contract covers signed integers. Decimal scale,
+    // floating point, clock and document representations may select different rows.
     private static boolean sameKeyPredicate(Object left, Object right) {
-        // Exact scalar equality does not attest how a target compares fields inside a document.
-        if (left instanceof Map<?, ?> || left instanceof List<?> || left instanceof Object[])
-            return sameDelivery(left, right);
-        // A binary and decimal representation can address disjoint target rows,
-        // even when both represent the same fraction exactly.
-        if (left instanceof Double && right instanceof BigDecimal
-                || left instanceof BigDecimal && right instanceof Double) return false;
-        if (left instanceof Float || right instanceof Float
-                || left instanceof java.time.ZonedDateTime || right instanceof java.time.ZonedDateTime
-                || left instanceof java.time.OffsetDateTime || right instanceof java.time.OffsetDateTime)
-            return sameDelivery(left, right);
-        return sameValue(left, right, Comparison.PREDICATE);
+        return signedInteger(left) && signedInteger(right)
+                ? ((Number) left).longValue() == ((Number) right).longValue()
+                : sameDelivery(left, right);
+    }
+
+    private static boolean signedInteger(Object value) {
+        return value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long;
     }
 
     // A reverse codec can observe both the field order and the carrier around a document.
@@ -254,7 +249,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         return sameValue(left, right, Comparison.DELIVERY);
     }
 
-    private enum Comparison { DELIVERY, PREDICATE, READBACK, RESULT_KEY, CONFIRMED }
+    private enum Comparison { DELIVERY, READBACK, RESULT_KEY, CONFIRMED }
 
     private static boolean sameValue(Object left, Object right, Comparison comparison) {
         if (left == right) return true;

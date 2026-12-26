@@ -87,7 +87,12 @@ final class RowImages {
 
     /** One stored image back as a row, with every carrier it held put back. */
     static Map<String, Object> toRow(Document image) {
-        return decodedMap(image);
+        try {
+            return decodedMap(image);
+        } catch (java.time.format.DateTimeParseException invalid) {
+            // The parser retains the original field text. The store supplies the safe record identity.
+            throw new IllegalArgumentException();
+        }
     }
 
     private static Object encoded(Object value) {

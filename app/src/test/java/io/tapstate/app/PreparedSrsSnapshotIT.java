@@ -301,7 +301,10 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"BINARY_FIRST", "DECIMAL_FIRST", "HALF_FIRST", "HALF_SECOND",
-            "SHARED_HALF", "REVERSE_SHARED_HALF", "KEY_BINARY", "KEY_DECIMAL"})
+            "SHARED_HALF", "REVERSE_SHARED_HALF", "KEY_BINARY", "KEY_DECIMAL",
+            "KEY_LONG_DOUBLE", "KEY_DOUBLE_LONG", "KEY_LONG_DECIMAL", "KEY_DECIMAL_LONG",
+            "COUNT_LONG_DOUBLE", "COUNT_DOUBLE_LONG", "COUNT_LONG_DECIMAL", "COUNT_DECIMAL_LONG",
+            "COUNT_SCALE", "KEY_SCALE", "SHARED_LONG_DOUBLE", "SHARED_DECIMAL_LONG", "SHARED_SCALE"})
     void countedBinaryAndDecimalPredicatesCheckActualCoverage(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -320,7 +323,7 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED"})
+    @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL"})
     void aDamagedRetractionNeverTouchesTheNeighbor(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -346,7 +349,10 @@ class PreparedSrsSnapshotIT {
     private enum JoinScenario {
         WRONG_PRIOR, NATIVE_PRIOR, INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
         CURRENT_NUMBER, HALF_FIRST, HALF_SECOND, SHARED_HALF, REVERSE_SHARED_HALF, KEY_BINARY, KEY_DECIMAL,
-        BAD_WITHDRAWAL, BAD_COUNTED, BINARY_FIRST, DECIMAL_FIRST, MIXED_ARRAYS,
+        SHARED_LONG_DOUBLE, SHARED_DECIMAL_LONG, SHARED_SCALE,
+        KEY_LONG_DOUBLE, KEY_DOUBLE_LONG, KEY_LONG_DECIMAL, KEY_DECIMAL_LONG, KEY_SCALE,
+        COUNT_LONG_DOUBLE, COUNT_DOUBLE_LONG, COUNT_LONG_DECIMAL, COUNT_DECIMAL_LONG, COUNT_SCALE,
+        BAD_WITHDRAWAL, BAD_COUNTED, BAD_FROZEN, BAD_TOTAL, BINARY_FIRST, DECIMAL_FIRST, MIXED_ARRAYS,
         FLOAT_KEY, DOUBLE_KEY, FLOAT_OWNER, DOUBLE_OWNER, FLOAT_NEIGHBOR, DOUBLE_NEIGHBOR,
         ZONE_NATIVE, OFFSET_NATIVE, WIDEN_COUNT, REVERSE_WIDEN_COUNT, RECEIPT, MISSING_RECEIPT, BEFORE_COMMIT,
         NATIVE_MAP, ARRAY_PEERS, ARRAY_ORDER, UNREADABLE, NESTED_MATCH, ORDERED_KEY, ORDERED_COUNT, REVERSE_KEY, REVERSE_COUNT,
@@ -359,6 +365,22 @@ class PreparedSrsSnapshotIT {
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, TARGET_REFUSAL, TARGET_LOOKUP,
         ARRAY_INTEGER, ARRAY_DECIMAL;
+
+        List<Number> numericPair() {
+            var decimal = new java.math.BigDecimal("7.00");
+            return switch (this) {
+                case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
+                case KEY_DOUBLE_LONG, COUNT_DOUBLE_LONG -> List.of(7.0d, 7L);
+                case KEY_LONG_DECIMAL, COUNT_LONG_DECIMAL -> List.of(7L, decimal);
+                case KEY_DECIMAL_LONG, COUNT_DECIMAL_LONG, SHARED_DECIMAL_LONG -> List.of(decimal, 7L);
+                case KEY_SCALE, COUNT_SCALE, SHARED_SCALE -> List.of(new java.math.BigDecimal("7.0"), decimal);
+                case HALF_FIRST, SHARED_HALF -> List.of(0.5d, new java.math.BigDecimal("0.50"));
+                case HALF_SECOND, REVERSE_SHARED_HALF -> List.of(new java.math.BigDecimal("0.50"), 0.5d);
+                case BINARY_FIRST, KEY_BINARY -> List.of(0.1d, new java.math.BigDecimal("0.10"));
+                case DECIMAL_FIRST, KEY_DECIMAL -> List.of(new java.math.BigDecimal("0.10"), 0.1d);
+                default -> List.of();
+            };
+        }
 
         boolean changedPrior() { return this == WRONG_PRIOR || this == NATIVE_PRIOR; }
         boolean damagedIntent() {
@@ -392,10 +414,12 @@ class PreparedSrsSnapshotIT {
         boolean otherOwner = scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
         boolean neighbor = scenario == JoinScenario.FLOAT_NEIGHBOR || scenario == JoinScenario.DOUBLE_NEIGHBOR;
         boolean selectedFloat = otherOwner || neighbor || scenario == JoinScenario.FLOAT_KEY || scenario == JoinScenario.DOUBLE_KEY;
-        boolean sharedHalf = scenario == JoinScenario.SHARED_HALF || scenario == JoinScenario.REVERSE_SHARED_HALF;
-        boolean half = sharedHalf || scenario == JoinScenario.HALF_FIRST || scenario == JoinScenario.HALF_SECOND;
-        boolean keyedDecimal = scenario == JoinScenario.KEY_BINARY || scenario == JoinScenario.KEY_DECIMAL;
-        boolean binaryDecimal = half || scenario == JoinScenario.BINARY_FIRST || scenario == JoinScenario.DECIMAL_FIRST;
+        boolean sharedPredicate = scenario.name().startsWith("SHARED_") || scenario == JoinScenario.REVERSE_SHARED_HALF;
+        var numericPair = scenario.numericPair();
+        boolean keyedNumbers = !numericPair.isEmpty() && scenario.name().startsWith("KEY_");
+        boolean countedNumbers = !numericPair.isEmpty() && !keyedNumbers;
+        boolean badCounted = scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL;
+        boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN;
         boolean mixedArrays = scenario == JoinScenario.MIXED_ARRAYS;
         boolean clockKey = scenario == JoinScenario.ZONE_NATIVE || scenario == JoinScenario.OFFSET_NATIVE;
         boolean interrupted = scenario == JoinScenario.RECEIPT || scenario == JoinScenario.MISSING_RECEIPT
@@ -404,7 +428,7 @@ class PreparedSrsSnapshotIT {
         boolean widthCount = widenDocuments || scenario == JoinScenario.WIDTH_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
         boolean orderedKey = widthKey || scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
         boolean orderedCount = widthCount || scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
-        boolean order = scenario == JoinScenario.BAD_COUNTED || binaryDecimal || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
+        boolean order = badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
                 || scenario == JoinScenario.ARRAY_PEERS;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
@@ -414,7 +438,7 @@ class PreparedSrsSnapshotIT {
         boolean full = scenario == JoinScenario.CAPACITY;
         boolean nested = scenario == JoinScenario.NESTED_KEY || scenario == JoinScenario.NESTED_OWNER;
         boolean conflict = scenario == JoinScenario.JSON_OWNER || scenario == JoinScenario.NESTED_OWNER;
-        boolean nativeKey = keyedDecimal || scenario == JoinScenario.BAD_WITHDRAWAL || clockKey || scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.NATIVE_MAP;
+        boolean nativeKey = keyedNumbers || badWithdrawal || clockKey || scenario == JoinScenario.NATIVE_KEY || scenario == JoinScenario.NATIVE_MAP;
         boolean json = scenario == JoinScenario.CURRENT_NUMBER || selectedFloat || orderedKey || nativeKey || nested || conflict || scenario == JoinScenario.JSON_KEY;
         boolean legacyKeyed = scenario == JoinScenario.LEGACY_KEYED || scenario == JoinScenario.EARLIER_KEYED;
         boolean wideKey = json || legacyKeyed || scenario == JoinScenario.WIDE_KEY;
@@ -626,8 +650,8 @@ class PreparedSrsSnapshotIT {
             if (directory != null) {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
                         io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
-                                calls, scenario.lookupFails(), nativeKey || binaryDecimal && !sharedHalf || scenario.changedPrior()
-                                        || scenario == JoinScenario.BAD_COUNTED, orderedKey || orderedCount && !interrupted,
+                                calls, scenario.lookupFails(), nativeKey || countedNumbers && !sharedPredicate || scenario.changedPrior()
+                                        || badCounted, orderedKey || orderedCount && !interrupted,
                                 widened || selectedFloat, widenDocuments,
                                 delivery ? List.of("code", "amount") : List.of("code"),
                                 withdrawals));
@@ -690,23 +714,28 @@ class PreparedSrsSnapshotIT {
                 }
                 return;
             }
-            if (scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_COUNTED) {
+            if (badWithdrawal || badCounted) {
                 try (load) {
+                    boolean badTotal = scenario == JoinScenario.BAD_TOTAL;
+                    long second = badTotal ? 7L : 8L;
                     assertThat(load.fact("41", Map.of("code", 7L, "amount", 7L))).isTrue();
-                    assertThat(load.fact("42", Map.of("code", 7L, "amount", 8L))).isTrue();
-                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", 8L));
+                    assertThat(load.fact("42", Map.of("code", 7L, "amount", second))).isTrue();
+                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
                     calls.clear();
-                    boolean resume = scenario == JoinScenario.BAD_COUNTED;
+                    boolean resume = scenario != JoinScenario.BAD_WITHDRAWAL;
                     if (resume) {
                         results.beginFact("41", new byte[0]);
-                        results.dispatch(results.stale().orElseThrow());
+                        var withdrawal = results.dispatch(results.stale().orElseThrow());
+                        assertThat(withdrawal.desired()).isEqualTo(badTotal ? 1L : 0L);
                     }
                     var selector = resume ? new Document("_id", results.pending().orElseThrow().operation())
                             : new Document("fact", "41").append("active", true);
                     var collection = (resume ? SystemCollections.CACHE_JOIN_REPLAY : SystemCollections.CACHE_JOIN_RESULTS).on(f.database);
-                    var adjacent = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 8L));
-                    assertThat(collection.updateOne(selector, new Document("$set", new Document("row",
-                            new org.bson.types.Binary(adjacent)))).getModifiedCount()).isOne();
+                    Object wrong = scenario == JoinScenario.BAD_FROZEN
+                            ? new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null) : 8L;
+                    var damage = badTotal ? new Document("desired", 0L) : new Document("row", new org.bson.types.Binary(
+                            io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", wrong))));
+                    assertThat(collection.updateOne(selector, new Document("$set", damage)).getModifiedCount()).isOne();
                     var retained = collection.find(selector).first();
                     var prefix = results.checkpoint().prefix();
                     var error = catchThrowable(() -> {
@@ -714,7 +743,7 @@ class PreparedSrsSnapshotIT {
                         else load.fact("41", null);
                     });
                     assertThat(calls).as("rows %s", targetRows).isEmpty();
-                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", 8L));
+                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
                     assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                         assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
@@ -825,7 +854,7 @@ class PreparedSrsSnapshotIT {
                 }
                 return;
             }
-            if (binaryDecimal || mixedArrays) {
+            if (countedNumbers || mixedArrays) {
                 try (load) {
                     var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
                     java.util.function.Function<Object, Map<String, Object>> projected = amount ->
@@ -849,20 +878,16 @@ class PreparedSrsSnapshotIT {
                         assertThat(targetRows).containsExactlyInAnyOrder(narrow, narrow, wide);
                         return;
                     }
-                    var pair = half ? List.<Number>of(0.5d, new java.math.BigDecimal("0.50"))
-                            : List.<Number>of(0.1d, new java.math.BigDecimal("0.10"));
-                    if (scenario == JoinScenario.DECIMAL_FIRST || scenario == JoinScenario.HALF_SECOND
-                            || scenario == JoinScenario.REVERSE_SHARED_HALF) pair = pair.reversed();
-                    var first = projected.apply(pair.getFirst());
-                    var second = projected.apply(pair.getLast());
+                    var first = projected.apply(numericPair.getFirst());
+                    var second = projected.apply(numericPair.getLast());
                     assertThat(load.fact("41", first)).isTrue();
                     assertThat(load.fact("42", second)).isTrue();
-                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", pair.getFirst()), Map.of("code", pair.getLast()));
+                    assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", numericPair.getFirst()), Map.of("code", numericPair.getLast()));
                     calls.clear();
                     assertThat(load.fact("42", second)).isTrue();
                     assertThat(calls).containsOnly("lookup");
                     assertThat(load.fact("41", null)).isTrue();
-                    assertThat(targetRows).containsExactly(Map.of("code", pair.getLast()));
+                    assertThat(targetRows).containsExactly(Map.of("code", numericPair.getLast()));
                     assertThat(load.fact("42", null)).isTrue();
                     assertThat(targetRows).isEmpty();
                 }
@@ -1016,12 +1041,12 @@ class PreparedSrsSnapshotIT {
                             io.tapstate.adapters.pdk.TapEventCodec.decodeChange(
                                     io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
                                             .after(Map.of("code", 7L, "amount", amount)), codecs, Map.of()).after();
-                    if (keyedDecimal || clockKey || selectedFloat) {
+                    if (keyedNumbers || clockKey || selectedFloat) {
                         var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
-                        var values = keyedDecimal ? List.<Object>of(0.1d, new java.math.BigDecimal("0.10"))
+                        var values = keyedNumbers ? List.<Object>copyOf(numericPair)
                                 : clockKey ? List.<Object>of(stamp, stamp.toOffsetDateTime())
                                 : List.<Object>of(0.1f, (double) 0.1f);
-                        if (scenario == JoinScenario.KEY_DECIMAL || scenario == JoinScenario.OFFSET_NATIVE || scenario == JoinScenario.DOUBLE_KEY
+                        if (scenario == JoinScenario.OFFSET_NATIVE || scenario == JoinScenario.DOUBLE_KEY
                                 || scenario == JoinScenario.DOUBLE_OWNER || scenario == JoinScenario.DOUBLE_NEIGHBOR)
                             values = values.reversed();
                         var original = values.getFirst();
@@ -1046,7 +1071,8 @@ class PreparedSrsSnapshotIT {
                             assertThat(targetRows).isEmpty();
                             return;
                         }
-                        assertThatThrownBy(() -> load.fact(otherOwner ? "42" : "41", projected.apply(replacement)))
+                        assertThat(catchThrowable(() -> load.fact(otherOwner ? "42" : "41", projected.apply(replacement))))
+                                .as("target after replacement %s", targetRows)
                                 .isInstanceOfSatisfying(TapstateException.class, error -> {
                                     if (otherOwner) {
                                         assertThat(error.code()).isEqualTo(IoError.JOIN_RESULT_KEY_CONFLICT);
