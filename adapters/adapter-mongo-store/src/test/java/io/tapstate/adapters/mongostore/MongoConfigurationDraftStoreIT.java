@@ -1787,6 +1787,82 @@ class MongoConfigurationDraftStoreIT {
                 new AiConversationStore.Part("turn", "1", 1, "finish"), 4096);
     }
 
+    @Test void retiringABindingCannotBorrowAnotherPipelinesLiveEpoch() {
+        withConfiguration((domain, database) -> {
+            var store = domain.drafts().conversations().orElseThrow();
+            for (var pipeline : List.of("first", "second")) {
+                domain.drafts().create(draft(pipeline, 1, PipelineDraft.Mode.WIZARD, null, null, null));
+                store.create(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header(pipeline, pipeline, 1, 1, "title"));
+                    tx.append(pipeline, new AiConversationStore.Turn("turn-" + pipeline, 1, "key", "question"));
+                    return null;
+                });
+            }
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var first = heads.find(new Document("_id", "first")).first();
+            var second = heads.find(new Document("_id", "second")).first();
+            var bindings = SystemCollections.AI_PIPELINE_BINDINGS.on(database);
+            var binding = bindings.find(new Document("epoch", first.getString("epoch"))).first();
+            bindings.updateOne(new Document("_id", binding.get("_id")),
+                    new Document("$set", new Document("epoch", second.getString("epoch"))));
+            var usage = SystemCollections.AI_USAGE_LIMITS.on(database).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
+            assertThatThrownBy(() -> domain.drafts().delete("first", 1)).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(failure.args()).containsEntry("field", "epoch");
+            });
+            assertThat(domain.drafts().get("first")).isPresent();
+            for (int i = 0; i < 8; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(heads.find(new Document("_id", "second")).first()).isEqualTo(second);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "second"))).isOne();
+            assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>())).isEqualTo(usage);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "nonboolean"})
+    void unreadableCleanupFlagDoesNotHideADeletionOrStarveOtherCleanup(String damage) {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("space", "account", "orders");
+            store.create(actor, () -> {}, tx -> {
+                for (var name : List.of("damaged", "healthy")) {
+                    tx.create(new AiConversationStore.Header(name, name, 1, 1, "title"));
+                    tx.append(name, new AiConversationStore.Turn("turn-" + name, 1, "key", "question"));
+                    tx.reserve(name, 0, 8192);
+                    tx.delete(tx.header(name).orElseThrow());
+                }
+                return null;
+            });
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var key = new Document("_id", "damaged");
+            var original = heads.find(key).first();
+            heads.updateOne(key, damage.equals("missing") ? new Document("$unset", new Document("cleaned", ""))
+                    : new Document("$set", new Document("cleaned", "invalid")));
+            int failures = 0;
+            for (int i = 0; i < 12; i++) {
+                try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("id", "damaged").containsEntry("field", "cleaned");
+                    failures++;
+                }
+            }
+            assertThat(failures).isPositive();
+            assertThat(heads.find(new Document("_id", "healthy")).first()).containsEntry("cleaned", true);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "damaged"))).isOne();
+            var usage = SystemCollections.AI_USAGE_LIMITS.on(database);
+            assertThat(usage.find().into(new java.util.ArrayList<>())).hasSize(2).allSatisfy(row ->
+                    assertThat(row).containsEntry("bytes", 12288L).containsEntry("active", 0));
+            heads.replaceOne(key, original);
+            for (int i = 0; i < 12; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(heads.find(key).first()).containsEntry("cleaned", true);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isZero();
+            assertThat(usage.find().into(new java.util.ArrayList<>())).hasSize(2).allSatisfy(row ->
+                    assertThat(row).containsEntry("bytes", 0L).containsEntry("active", 0));
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"ownerProof", "active", "bytes", "formatVersion"})
     void damagedTombstoneCannotBlockOtherDeletionsOrHealthyExpirations(String field) {

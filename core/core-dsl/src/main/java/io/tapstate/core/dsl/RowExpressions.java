@@ -597,12 +597,34 @@ public final class RowExpressions {
 
     /** Finds member reads of after-image columns, excluding locally bound macro variables. */
     public static boolean readsAfterColumnMember(String expression, Set<String> columns) {
-        return CelNavigableAst.fromAst(valueAst(expression)).getRoot().allNodes()
+        return readsAfterColumnMember(valueAst(expression), columns);
+    }
+
+    /** Predicates use a boolean result constraint and the same row bindings as computed fields. */
+    public static boolean predicateReadsAfterColumnMember(String expression, Set<String> columns) {
+        return readsAfterColumnMember(predicateAst(expression), columns);
+    }
+
+    private static boolean readsAfterColumnMember(CelAbstractSyntaxTree ast, Set<String> columns) {
+        return CelNavigableAst.fromAst(ast).getRoot().allNodes()
                 .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT)
                 .anyMatch(node -> {
                     String column = directAfterColumn(node.expr().select().operand());
                     return column != null && columns.contains(column) && !isComprehensionVariable(node, AFTER);
                 });
+    }
+
+    /** Only unconditional member values of a direct map literal. Conditional values may guard absence. */
+    public static boolean projectsMissingMember(String expression, Set<String> optional) {
+        var root = valueAst(expression).getExpr();
+        if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return false;
+        for (var entry : root.map().entries()) {
+            var value = entry.value();
+            if (value.getKind() != CelExpr.ExprKind.Kind.SELECT || value.select().testOnly()) continue;
+            var field = directAfterColumn(value.select().operand());
+            if (field != null && optional.contains(field)) return true;
+        }
+        return false;
     }
 
     /** A joined object can be absent. A previous projection may also have materialized it as null. */

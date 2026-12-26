@@ -65,7 +65,7 @@ class PipelineAssistantControllerTest {
         assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(invented, List.of(), List.of(), append), context)).isFalse();
     }
 
-    @Test void validatedProposalWithholdsFieldsFromAnUnguardedOptionalChild() throws Exception {
+    @Test void validatedProposalRequiresAGuardForAnOptionalChildProjection() throws Exception {
         var mapper = JsonMapper.builder().build();
         var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
                 .readAllBytes(), Map.class));
@@ -91,12 +91,14 @@ class PipelineAssistantControllerTest {
             candidate.put("transforms", List.of(Map.of("id", "project", "type", "map", "enabled", true,
                     "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))))));
             var result = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+            if (expr.equals(projection)) {
+                assertThat(result).containsEntry("valid", false);
+                continue;
+            }
             assertThat(result).containsEntry("valid", true);
             var paths = AssistantWizardJson.list(result.get("outputFields")).stream()
                     .map(row -> AssistantWizardJson.object(row).get("path")).toList();
-            assertThat(paths).contains("items");
-            if (expr.equals(projection)) assertThat(paths).doesNotContain("customer");
-            else assertThat(paths).contains("customer");
+            assertThat(paths).contains("items", "customer");
         }
     }
 

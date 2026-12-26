@@ -118,11 +118,19 @@ final class MongoAiConversationStore implements AiConversationStore {
     void retire(ClientSession session, String pipeline) {
         // Order first binding insertion and deletion without invalidating published preflights.
         ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client);
-        if (!keys.fenceWrite(new SourceConfigWriteScope(session), keys.current().activeKeyId())) throw invalid();
+        var key = keys.current();
+        if (!keys.fenceWrite(new SourceConfigWriteScope(session), key.activeKeyId())) throw invalid();
         var table = AI_PIPELINE_BINDINGS.on(db);
         var row = table.findOneAndDelete(session, id(hash(cluster, pipeline)));
         if (row != null) {
             String epoch = text(row, EPOCH);
+            var live = AI_CONVERSATIONS.on(db).find(session, new Document(EPOCH, epoch).append(DELETED, false))
+                    .projection(new Document(SCOPE, 1).append(WORKSPACE, 1).append(ACCOUNT, 1)
+                            .append(EPOCH, 1).append(OWNER_PROOF, 1)).first();
+            if (live != null) {
+                var owner = Owner.verified(live, key.providerSecrets());
+                if (!owner.scope().equals(hash(owner.account(), pipeline, epoch))) throw unreadable(row, EPOCH);
+            }
             table.insertOne(session, id(RETIRED_PREFIX + epoch).append(FORMAT, 1).append(EPOCH, epoch)
                     .append(RETIRED, true));
         }
@@ -311,8 +319,9 @@ final class MongoAiConversationStore implements AiConversationStore {
         var bindings = AI_PIPELINE_BINDINGS.on(db);
         var heads = AI_CONVERSATIONS.on(db);
         Document retirement = selectRetirement(session);
-        var deleted = heads.find(session, new Document(DELETED, true).append(CLEANED, false))
-                .sort(new Document(ACTIVITY, 1)).first();
+        // Include malformed cleanup flags in the existing retirement index range.
+        var deleted = heads.find(session, new Document(DELETED, true).append(CLEANED, new Document("$ne", true)))
+                .sort(new Document(CLEANED, 1).append(ACTIVITY, 1)).first();
         var aged = new Document(DELETED, true).append(CLEANED, true)
                 .append(ACTIVITY, new Document("$lt", now - TOMBSTONE_RETENTION_MILLIS));
         Document obsolete = heads.find(session, aged).first();
@@ -480,9 +489,9 @@ final class MongoAiConversationStore implements AiConversationStore {
     // Maintenance may defer an active lease or purge children only after markDeleted removed the live payload.
     private static boolean pendingDeletion(Document row) {
         if (!deleted(row)) return false;
-        if (!Boolean.FALSE.equals(row.get(CLEANED)) || row.containsKey(DATA) || row.containsKey(VERSION)) {
-            throw unreadable(row, DELETED);
-        }
+        if (row.containsKey(DATA) || row.containsKey(VERSION)) throw unreadable(row, DELETED);
+        if (!(row.get(CLEANED) instanceof Boolean)) throw unreadable(row, CLEANED);
+        if (!Boolean.FALSE.equals(row.get(CLEANED))) throw unreadable(row, DELETED);
         return true;
     }
 

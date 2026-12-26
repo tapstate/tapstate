@@ -16,6 +16,8 @@ import static io.tapstate.control.restapi.AssistantWizardJson.*;
 
 /** Only the authorized catalog can prove a Wizard join. Model-supplied field names are not evidence. */
 final class AssistantModelEvidence {
+    private static final String FILTER = "filter";
+    private static final String MAP = "map";
     private static final String SOURCE_ID = "sourceId";
     private static final String TABLE = "table";
     private static final String ORIGIN_TURN_ID = "originTurnId";
@@ -46,8 +48,8 @@ final class AssistantModelEvidence {
         Table processed(List<PipelineDraft.Transform> steps) {
             var current = this;
             for (var step : steps) {
-                if ("filter".equals(step.type())) continue;
-                if (!"map".equals(step.type())) return new Table(primary, Map.of(), Map.of(), catalogFields);
+                if (FILTER.equals(step.type())) continue;
+                if (!MAP.equals(step.type())) return new Table(primary, Map.of(), Map.of(), catalogFields);
                 current = current.mapped(step);
             }
             return current;
@@ -56,16 +58,8 @@ final class AssistantModelEvidence {
         private Table mapped(PipelineDraft.Transform step) {
             var mappedTypes = new LinkedHashMap<>(types);
             var mappedOrigins = new LinkedHashMap<>(origins);
-            // Every rule reads the original row; a rename consumes its source even when another
-            // rule also writes that source name. Never update provenance in rule iteration order.
-            for (var rule : step.fields().entrySet()) {
-                mappedTypes.remove(rule.getKey());
-                mappedOrigins.remove(rule.getKey());
-                if (rule.getValue() instanceof String value && value.startsWith("$")) {
-                    mappedTypes.remove(value.substring(1));
-                    mappedOrigins.remove(value.substring(1));
-                }
-            }
+            removeConsumed(step, mappedTypes.keySet());
+            removeConsumed(step, mappedOrigins.keySet());
             for (var rule : step.fields().entrySet()) {
                 if (rule.getValue() instanceof String value && value.startsWith("$")) {
                     String source = value.substring(1);
@@ -92,29 +86,67 @@ final class AssistantModelEvidence {
     static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context, PipelineDraft.Wizard saved) {
         Set<String> ambiguous = new HashSet<>();
         var inventory = inventory(context, ambiguous);
-        return validJoins(wizard, context, inventory, ambiguous, saved) && validArrayReads(wizard);
+        return validJoins(wizard, context, inventory, ambiguous, saved) && validJoinedReads(wizard);
     }
 
-    // A compiled dynamic expression can still treat an assembled array as an object.
-    // Check only shapes established by the Wizard, up to their first replacement.
-    private static boolean validArrayReads(PipelineDraft.Wizard wizard) {
+    // A dynamic expression can compile yet fail on an assembled row. Only follow known
+    // shapes through direct moves. Arbitrary transforms may change the row completely.
+    private static boolean validJoinedReads(PipelineDraft.Wizard wizard) {
         Set<String> arrays = new HashSet<>();
+        Set<String> optional = new HashSet<>();
         for (var child : wizard.related()) {
-            if (child.relation().shape() == PipelineDraft.Shape.ARRAY && child.parentId().equals(wizard.root().id()))
-                arrays.add(child.relation().path());
+            if (!child.parentId().equals(wizard.root().id())) continue;
+            var relation = child.relation();
+            if (relation.shape() == PipelineDraft.Shape.ARRAY) arrays.add(relation.path());
+            if (relation.shape() == PipelineDraft.Shape.OBJECT) optional.add(relation.path());
         }
-        for (var step : wizard.transforms()) {
-            if (arrays.isEmpty()) break;
-            if ("filter".equals(step.type())) continue;
-            if (!"map".equals(step.type())) break;
-            for (var value : step.fields().values()) {
-                if (value instanceof String expression && expression.startsWith("=")
-                        && RowExpressions.readsAfterColumnMember(expression.substring(1), arrays))
-                    return false;
-            }
-            arrays.removeAll(step.fields().keySet());
+        return validTransformReads(wizard.transforms(), arrays, optional);
+    }
+
+    private static boolean validTransformReads(
+            List<PipelineDraft.Transform> steps, Set<String> arrays, Set<String> optional) {
+        for (var step : steps) {
+            if (arrays.isEmpty() && optional.isEmpty()) break;
+            if (FILTER.equals(step.type())) {
+                if (!arrays.isEmpty() && RowExpressions.predicateReadsAfterColumnMember(
+                        text(step.fields().get("expr")), arrays)) return false;
+            } else if (MAP.equals(step.type())) {
+                if (!validMapReads(step, arrays, optional)) return false;
+                moveColumns(step, arrays);
+                moveColumns(step, optional);
+            } else break;
         }
         return true;
+    }
+
+    private static boolean validMapReads(PipelineDraft.Transform step, Set<String> arrays, Set<String> optional) {
+        for (var value : step.fields().values()) {
+            if (!(value instanceof String expression) || !expression.startsWith("=")) continue;
+            var body = expression.substring(1);
+            if (!arrays.isEmpty() && RowExpressions.readsAfterColumnMember(body, arrays)) return false;
+            if (!optional.isEmpty() && RowExpressions.projectsMissingMember(body, optional)) return false;
+        }
+        return true;
+    }
+
+    // Map rules read the same input row. Remove all overwritten and moved names before
+    // tracing outputs, including when another rule writes a name consumed by a move.
+    private static void removeConsumed(PipelineDraft.Transform step, Set<String> columns) {
+        columns.removeAll(step.fields().keySet());
+        for (var value : step.fields().values()) {
+            if (value instanceof String move && move.startsWith("$")) columns.remove(move.substring(1));
+        }
+    }
+
+    private static void moveColumns(PipelineDraft.Transform step, Set<String> columns) {
+        if (columns.isEmpty()) return;
+        var before = new HashSet<>(columns);
+        removeConsumed(step, columns);
+        step.fields().forEach((name, value) -> {
+            if (value instanceof String move && move.startsWith("$") && before.contains(move.substring(1)))
+                columns.add(name);
+        });
+        columns.remove(step.softDelete());
     }
 
     private static Map<Name,Table> inventory(Map<String,Object> context, Set<String> ambiguous) {
@@ -275,8 +307,8 @@ final class AssistantModelEvidence {
             fields.put(path, new OutputFields(List.copyOf(table.types().keySet()), child.relation().shape(), false));
         }
         for (var step : wizard.transforms()) {
-            if ("filter".equals(step.type())) continue;
-            if (!"map".equals(step.type()) || !projectDirectFields(fields, step)) return Map.of();
+            if (FILTER.equals(step.type())) continue;
+            if (!MAP.equals(step.type()) || !projectDirectFields(fields, step)) return Map.of();
         }
         var names = new LinkedHashMap<String,List<String>>();
         fields.forEach((path, evidence) -> names.put(path, evidence.names()));
@@ -285,12 +317,7 @@ final class AssistantModelEvidence {
 
     private static boolean projectDirectFields(Map<String,OutputFields> fields, PipelineDraft.Transform step) {
         var beforeStep = new LinkedHashMap<>(fields);
-        for (var rule : step.fields().entrySet()) {
-            fields.remove(rule.getKey());
-            if (rule.getValue() instanceof String value && value.startsWith("$")) {
-                fields.remove(value.substring(1));
-            }
-        }
+        removeConsumed(step, fields.keySet());
         if (step.softDelete() != null) fields.remove(step.softDelete());
         for (var rule : step.fields().entrySet()) {
             var path = rule.getKey();

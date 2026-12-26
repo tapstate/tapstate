@@ -147,6 +147,26 @@ class ConversationDraftContractTest {
             var unsafe = new PipelineDraft.Wizard(wizard.root(), wizard.related(), steps, wizard.output());
             assertThat(AssistantModelEvidence.supports(unsafe, inputs)).as(steps.toString()).isFalse();
         }
+        String predicate = "after.items.product == 'keyboard'";
+        var badFilter = runtime.createProgram(io.tapstate.core.dsl.RowExpressions.predicateAst(predicate));
+        assertThatThrownBy(() -> badFilter.eval(Map.of("after", Map.of("items", rows))))
+                .isInstanceOf(dev.cel.runtime.CelEvaluationException.class);
+        var matches = new PipelineDraft.Transform("matches", "filter",
+                Map.of("expr", "after.items.exists(item, item.product == 'keyboard')"));
+        var move = new PipelineDraft.Transform("move", "map", Map.of("products", "$items"));
+        var read = new PipelineDraft.Transform("read", "map", Map.of("first", "=after.products.product"));
+        var overwrite = new PipelineDraft.Transform("replace", "map", Map.of("products", "={'product': 'fixed'}"));
+        for (var steps : List.of(List.of(matches), List.of(move, overwrite, read))) {
+            var safe = new PipelineDraft.Wizard(wizard.root(), wizard.related(), steps, wizard.output());
+            assertThat(AssistantModelEvidence.supports(safe, inputs)).as(steps.toString()).isTrue();
+        }
+        org.assertj.core.api.SoftAssertions.assertSoftly(check -> {
+            for (var steps : List.of(List.of(new PipelineDraft.Transform("bad", "filter", Map.of("expr", predicate))),
+                    List.of(move, read))) {
+                var unsafe = new PipelineDraft.Wizard(wizard.root(), wizard.related(), steps, wizard.output());
+                check.assertThat(AssistantModelEvidence.supports(unsafe, inputs)).as(steps.toString()).isFalse();
+            }
+        });
         // Array mapping remains valid, but its element projection is outside this evidence recognizer.
         assertThat(AssistantModelEvidence.outputFields(wizard, mapped, context)).isEmpty();
         assertThat(AssistantModelEvidence.outputFields(wizard, wizard, context))
