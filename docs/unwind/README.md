@@ -239,8 +239,9 @@ To replace a log, have the deployment administrator coordinate a maintenance
 window. This requires a full reload. Check the destination clear, append or
 fail policy and arrange target cleanup or a new destination before proceeding.
 
-**Before a connector handoff**, record each replica while its reader still
-uses it. Read `GET /api/pipelines/{pipeline}/status` and find the matching
+**Before the first connector handoff or state clear**, record each replica
+while its reader still uses it. Read `GET /api/pipelines/{pipeline}/status`
+and find the matching
 `CAPTURE` entry in `connectorVersions`. Use its `captureId` in
 `GET /api/sources/{source}/srs/replicas/{table}?capture={capture}`. Save the
 Source, table, capture ID and returned `keyVersion` together. Repeat for the
@@ -265,8 +266,8 @@ the predecessor's version.
    replica enabled. Disable the versioned replica while the original
    published connector binding is still available, then retire the old
    replica using its recorded pair. If the old replica already returns 404
-   and its ID or version was never recorded, stop the upgrade. The current
-   reader and the Source table list cannot recover that pair.
+   and its ID or version was never recorded, stop the upgrade. The public API
+   cannot recover that pair. Stopping the reader does not restore access.
    **Disable before clearing state.** A clear can remove the only
    proof that a versioned replica belongs to this Source. A saved capture ID
    and key version cannot replace that proof.
