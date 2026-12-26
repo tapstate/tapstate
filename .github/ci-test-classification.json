@@ -2746,6 +2746,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.GuidedSampleSourceInstallIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: L3 first-run coverage gap. Authenticated sample catalog installation, real connector discovery and persisted Source must agree on CDC mode without a manual edit. aFreshGuidedSampleIsReadyToReadChangesWithoutEditingItsSource"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT",
       "nightly": "feature",
       "reason": "R-FEATURE: L3 Hosted MCP runtime and Cloud storage coordination; byte-bound HTTPS JWKS credentials enforce read/write scopes, author encrypted Pipeline drafts with conditional 304 checks, and publish stopped Pipelines. hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"
