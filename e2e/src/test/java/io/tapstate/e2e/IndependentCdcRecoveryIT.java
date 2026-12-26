@@ -52,6 +52,50 @@ class IndependentCdcRecoveryIT {
         DockerGate.require();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aSingleTablePipelineKeepsTheSavedSourceScopeAndReplaysChanges(boolean unrestricted,
+            @TempDir Path temporary) throws Exception {
+        try (var fixture = fixture(temporary, "retained_source_scope");
+                var server = launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"));
+                var reader = MongoClients.create(fixture.storage().cacheUri())) {
+            var header = java.util.stream.IntStream.range(0, 200).mapToObj(i -> "attribute_" + i)
+                    .collect(java.util.stream.Collectors.joining(","));
+            for (int i = 0; i < 38; i++) {
+                FileEndpoints.replaceTable(fixture.source().resolve("customer_" + i + ".csv"), "id," + header + "\n");
+            }
+            var control = loggedIn(server, fixture);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, fixture.connector());
+            String selection = unrestricted ? "" : "tables: [ support_case ]";
+            control.apply(Map.of(ROOT_SOURCE + ".tap.yml", source(ROOT_SOURCE, fixture.source())
+                            .replace("tables: [ support_case, emailmessage ]", selection),
+                    "support_target.tap.yml", target("support_target", fixture.rootTarget(), null),
+                    ROOT_PIPELINE + ".tap.yml", pipeline(ROOT_PIPELINE, ROOT_SOURCE, "support_target", ROOT, "snapshot_and_cdc", true)));
+            discoverSharedSource(control, fixture);
+            assertThat(control.connectionSchemaTables(ROOT_SOURCE)).hasSize(40);
+            Await.until("the Source log to start before pipeline demand", TIMEOUT,
+                    () -> activeStreams(CdcRecoveryFixture.streams(fixture.source())) == 1,
+                    () -> streamText(fixture));
+            control.lifecycle(ROOT_PIPELINE, LifecycleVerb.START);
+            awaitState(control, ROOT_PIPELINE, PipelineState.RUNNING);
+            awaitPriority(control, fixture, fixture.rootTarget(), ROOT, "1", "Low");
+            CdcRecoveryFixture.change(fixture.source(), 1, ROOT, "2", "", "after-snapshot");
+            awaitPriority(control, fixture, fixture.rootTarget(), ROOT, "2", "after-snapshot");
+            assertThat(fixture.srs().miningChainIds()).hasSize(1);
+            String chain = fixture.srs().miningChainIds().iterator().next();
+            var state = fixture.srs().chain(chain);
+            assertThat(state.getList("servingTables", String.class)).hasSize(unrestricted ? 40 : 1).contains(ROOT);
+            assertThat(state.get("checkpoint")).isNotNull();
+            var database = reader.getDatabase(fixture.storage().cacheDatabase());
+            long bytes = 0;
+            for (var row : SystemCollections.SRS_MODELS.on(database).find(new Document("_id.chain", chain))) {
+                bytes += row.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            }
+            if (unrestricted) assertThat(bytes).isGreaterThan(1024 * 1024);
+            else assertThat(bytes).isBetween(1L, 65536L);
+        }
+    }
+
     @Test
     void aFreshSharedPipelineCanSnapshotAfterFirstSourceInitializationFails(@TempDir Path temporary) throws Exception {
         try (var fixture = fixture(temporary, "failed_first_shared_start");

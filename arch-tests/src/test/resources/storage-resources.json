@@ -4076,7 +4076,7 @@
     {
       "id": "mongo.cache.srs_chains",
       "resourceVersion": 4,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4094,7 +4094,7 @@
       ],
       "recovery": "srs-chain-retention",
       "consistency": "srs-chain-retention",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage grows with referenced versions and table widths without an aggregate chain byte limit; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
@@ -4107,7 +4107,7 @@
     {
       "id": "mongo.cache.srs_models",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4123,7 +4123,7 @@
       ],
       "recovery": "shared-srs-replacement-srs_models",
       "consistency": "shared-srs-cache",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage grows with referenced versions and table widths without an aggregate chain byte limit; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -4157,7 +4157,7 @@
     {
       "id": "mongo.cache.srs_model_contexts",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4173,7 +4173,7 @@
       ],
       "recovery": "shared-srs-replacement-srs_model_contexts",
       "consistency": "shared-srs-cache",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage grows with referenced versions and table widths without an aggregate chain byte limit; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java"
@@ -4211,7 +4211,7 @@
     {
       "id": "mongo.cache.srs_consumer_offsets",
       "resourceVersion": 1,
-      "proposalVersion": 8,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4229,7 +4229,7 @@
       ],
       "recovery": "versioned-srs-offsets",
       "consistency": "versioned-srs-offsets",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Model storage grows with referenced versions and table widths without an aggregate chain byte limit; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/KeepingStopAfterPartialSharedSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -5239,6 +5239,30 @@
       "evidence": [
         "app/src/test/java/io/tapstate/app/StoppedNestStagingTest.java",
         "e2e/src/test/java/io/tapstate/e2e/ExplicitTargetKeyIT.java"
+      ]
+    },
+    {
+      "id": "temporary.srs-model-cache",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-srs-models-*"
+      ],
+      "responsibility": "Disposable process-local acceleration for immutable model versions. MongoDB remains authoritative for existence, content, retention and access. No recovery reads local files after restart.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.SrsModelCache"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.SrsModelCache"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One shared node pool, at most 256 heap entries with a 64 KiB encoded admission bound per entry and 128 MiB disk data plus bounded tier metadata. Eviction or unavailable storage falls back to MongoDB.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java"
       ]
     },
     {

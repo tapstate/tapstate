@@ -733,6 +733,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         CompletableFuture<Void> preflight = OracleLogMinerIdentifiers.appliesTo(config) || streamPreparer != null
                 ? new CompletableFuture<>() : null;
         CdcDelivery delivery = new CdcDelivery(boundedDeliveries);
+        delivery.preparation.begin("worker", config.streams().size());
         Instant cutoff = cutoff(start);
         var boundary = cutoff == null ? null : new InitialCdcBoundary(cutoff);
         var recovery = new StreamRecovery();
@@ -794,9 +795,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         try {
             preflight.get(preflightTimeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException failure) {
+            String timing = delivery.preparation.describe();
             delivery.cancel();
             var original = streamPreparer != null ? new TapstateException(ConnectorError.CAPTURE_FAILED,
-                    Map.of(CONNECTOR,connector.connectorId(),DETAIL,"source metadata preparation timed out after " + preflightTimeout.toMillis() + "ms"),failure)
+                    Map.of(CONNECTOR,connector.connectorId(),DETAIL,"source metadata preparation timed out after " + preflightTimeout.toMillis() + "ms"
+                            + timing + ". Check source table selection and the reported stage before retrying"),failure)
                     : new TapstateException(ConnectorError.LOGMINER_PREFLIGHT_TIMEOUT,
                     Map.of(CONNECTOR, connector.connectorId(),
                             "timeout", preflightTimeout.toMillis() + "ms"), failure);
@@ -896,8 +899,33 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         if (interrupted) Thread.currentThread().interrupt();
     }
 
+    /** Snapshot the worker's stage before cancellation starts connector cleanup. */
+    private static final class PreparationTiming {
+        private final StringBuilder completed = new StringBuilder();
+        private String stage;
+        private long started;
+        private int tables;
+
+        synchronized void begin(String next, int count) {
+            long now = System.nanoTime();
+            if (stage != null) completed.append(duration(now));
+            stage = next;
+            started = now;
+            tables = count;
+        }
+
+        synchronized String describe() {
+            return ", stage=" + stage + ", tables=" + tables + completed + duration(System.nanoTime());
+        }
+
+        private String duration(long now) {
+            return ", " + stage + "Ms=" + TimeUnit.NANOSECONDS.toMillis(now - started);
+        }
+    }
+
     /** Cancels at the consumer boundary without interrupting the source cursor's cleanup. */
     static final class CdcDelivery {
+        private final PreparationTiming preparation = new PreparationTiming();
         private final Set<Thread> active = new HashSet<>();
         private final ReentrantLock staging;
         private volatile boolean closed;
@@ -1559,9 +1587,12 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     }
 
     /** Initializes a stream connector and places its discovered, typed tables on its context. */
-    private Map<String, TapTable> prepareStream(PdkConnector connector, CaptureConfig config) throws Throwable {
+    private Map<String, TapTable> prepareStream(PdkConnector connector, CaptureConfig config, PreparationTiming timing) throws Throwable {
+        timing.begin("initialize", config.streams().size());
         operation(connector,SourceOperationObserver.Capability.INITIALIZE, () -> { connector.connector().init(connector.context()); return null; });
+        timing.begin("discovery", config.streams().size());
         List<TapTable> discovered = operation(connector,SourceOperationObserver.Capability.METADATA_READ, () -> discoverTables(connector, config.streams()));
+        timing.begin("typing", discovered.size());
         OracleLogMinerIdentifiers.validateDiscovered(config, discovered);
         Map<String, TapTable> tables = byId(discovered);
         tables.values().forEach(connector::fillFieldTypes);
@@ -1581,6 +1612,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         try {
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
+            delivery.preparation.begin("host", config.streams().isEmpty() ? tables.size() : config.streams().size());
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
             // The metadata deadline does not govern binlog verification or its retry interval.
             if (preflight != null) preflight.complete(null);
@@ -1805,7 +1837,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             CdcDelivery delivery, AtomicReference<Throwable> interrupted,
             AtomicReference<PdkConnector.CapturedReadFailure> captured) throws Throwable {
         try {
-            return prepareStream(connector, config);
+            return prepareStream(connector, config, delivery.preparation);
         } catch (Throwable opening) {
             recordStreamFailureFact(connector, delivery, captured, opening);
             if (!delivery.closed && streamReopening.getAsBoolean() && retryableStream(connector, opening)) {
