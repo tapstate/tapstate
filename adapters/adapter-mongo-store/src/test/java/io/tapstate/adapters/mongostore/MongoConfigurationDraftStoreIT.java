@@ -1260,7 +1260,7 @@ class MongoConfigurationDraftStoreIT {
     @ParameterizedTest
     @CsvSource({"data,missing", "data,bson", "data,envelope", "data,header-envelope",
             "formatVersion,bson", "formatVersion,header-missing", "turn,missing", "turn,bson", "attempt,missing",
-            "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson", "scope,text", "conversation,text", "conversation,foreign",
+            "attempt,bson", "leaseUntil,bson", "leaseUntil,missing", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson", "scope,text", "conversation,text", "conversation,foreign",
             "deleted,header-missing", "deleted,header-bson", "deleted,header-flipped", "ownerProof,header-missing"})
     void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried(String field, String damage) {
         withConfiguration((domain, database) -> {

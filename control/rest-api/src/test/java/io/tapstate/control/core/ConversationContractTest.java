@@ -681,7 +681,8 @@ class ConversationContractTest {
         when(assistant.validateAuthorized(any(), anyMap(), anyMap(), any())).thenReturn(Map.of("valid", true));
         var body = Map.<String,Object>of();
         var proof = new ConversationReview.Proof("c", "p", "main", 2, basis, scoped.digest(body),
-                scoped.digest(Map.of("sales", List.of("mongodb", Map.of()))), Long.MAX_VALUE);
+                scoped.digest(List.of(connections, assistant.reviewContext(original, Map.of(), proposal).get("sources"))),
+                Long.MAX_VALUE);
         String encodedProof = scoped.encode(proof);
         when(db.unseal("apply", "token")).thenReturn(encodedProof);
         when(db.receipt("c", "action")).thenReturn(Optional.empty());

@@ -271,13 +271,15 @@ final class MongoAiConversationStore implements AiConversationStore {
             var attempts = AI_ATTEMPTS.on(db);
             if (cursor == null) {
                 var expired = new Document(LEASE, new Document("$gt", 0L).append("$lte", now));
-                return Optional.ofNullable(attempts.find(session, expired).sort(new Document(LEASE, 1)).first());
+                // A missing lease shares the null index key. Include it without scanning settled attempts.
+                var eligible = new Document("$or", List.of(new Document(LEASE, null), expired));
+                return Optional.ofNullable(attempts.find(session, eligible).sort(new Document(LEASE, 1)).first());
             }
             var page = attempts.find(session, cursor.page()).sort(new Document(ID, 1))
                     .projection(new Document(ID, 1).append(LEASE, 1)).limit(64);
             for (var row : page) {
                 visited = row.getObjectId(ID);
-                if (row.get(LEASE) instanceof Long lease && lease > 0 && lease <= now) {
+                if (!(row.get(LEASE) instanceof Long lease) || (lease > 0 && lease <= now)) {
                     return Optional.ofNullable(attempts.find(session, new Document(ID, visited)).first());
                 }
             }

@@ -444,6 +444,28 @@ class PipelineConversationHttpTest {
         return reviewedPut((String) proof.get("draftETag"), (String) proof.get("reviewToken"), mutation);
     }
 
+    @Test void losingARenamedRootColumnAfterReviewInvalidatesTheSave() throws Exception {
+        var client = client();
+        var initial = create(client);
+        String path = ROOT + "/" + initial.get("id");
+        var id = new SchemaReport.Field("id", "int");
+        var customer = new SchemaReport.Field("customer_id", "int");
+        var keys = List.of("id");
+        var orders = new SchemaReport.Table("orders", List.of(id, customer, new SchemaReport.Field("total", "int")), keys, List.of());
+        var customers = new SchemaReport.Table("customers", List.of(id), keys, List.of());
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(orders, customers), 1)));
+        var rename = new PipelineDraft.Transform("rename", "map", Map.of("grand_total", "$total"));
+        var put = reviewedCustomerUpdate(client, path, initial, List.of(rename));
+        var withoutTotal = new SchemaReport.Table("orders", List.of(id, customer), keys, List.of());
+        when(schemas.findForCurrentConfiguration(eq("src"), any())).thenReturn(Optional.of(
+                new SchemaReport("src", "mysql", List.of(withoutTotal, customers), 2)));
+        when(fixture.db.replaceDraft(any())).thenReturn(PipelineDraftMutation.REPLACED);
+        assertThat(request(client, put, 412)).containsEntry("code", ControlError.AI_CONVERSATION_CHANGED.code());
+        verify(fixture.db, never()).replaceDraft(any());
+        request(client, get(path + "/actions/apply-model"), 404);
+    }
+
     @Test void wideOutputReviewDoesNotDependOnTheSizeOfTheBeforeAndAfterDisplay() throws Exception {
         var client = client();
         var initial = create(client);
@@ -648,14 +670,21 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
-    @Test void addingASecondOrdersSourceRetainsTheConfirmedRootThroughReview() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void addingASecondOrdersSourceRetainsTheConfirmedRootThroughReview(boolean textOnly) throws Exception {
         blankWizard("src", "alternate");
         enableModel();
         var combined = candidate();
         combined.put("transforms", List.of(Map.of("id", "merge", "name", "union", "type", "union",
                 "enabled", true, "config", Map.of("union", Map.of("from", List.of("alternate.orders"))))));
-        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any()))
-                .thenReturn(Optional.of(candidate()), Optional.of(combined));
+        var first = when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any()))
+                .thenReturn(Optional.of(candidate()));
+        if (textOnly) first = first.thenAnswer(call -> {
+            call.getArgument(4, AiProviderClient.Output.class).accept("The alternate source also has orders.");
+            return Optional.empty();
+        });
+        first.thenReturn(Optional.of(combined));
         var client = client();
         var head = create(client);
         var path = ROOT + "/" + head.get("id");
@@ -663,6 +692,12 @@ class PipelineConversationHttpTest {
             var input = submission(head, source);
             input.put("text", source.equals("src") ? "Use these orders" : "Union with the other orders");
             input.put("references", List.of(Map.of("sourceId", source, "table", "orders")));
+            if (textOnly && source.equals("alternate")) {
+                assertThat(send(client, path, input)).contains("completed").doesNotContain("data-proposal");
+                client = client();
+                input = submission(request(client, get(path), 200), "combine");
+                input.put("text", "Now combine the two tables.");
+            }
             assertThat(send(client, path, input)).as(source).contains("data-proposal").doesNotContain("ambiguous-table");
             head = request(client, get(path), 200);
         }

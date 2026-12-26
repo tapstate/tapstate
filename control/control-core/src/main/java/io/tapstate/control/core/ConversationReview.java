@@ -12,10 +12,10 @@ import static io.tapstate.spi.store.AiConversationStore.*;
 public final class ConversationReview {
     public record Review(long expectedVersion, String draftETag, Map<String,Object> draft) {}
     private record Reviewed(Map<String,Object> wizard, Proposal proposal) {}
-    private record Validation(ConversationDependencies.Snapshot connections, Runnable verifyEvidence) {}
+    private record Validation(ConversationDependencies.Snapshot connections, String evidenceDigest, Runnable verifyEvidence) {}
     public record Reject(long expectedVersion, String actionKey) {}
     record Proof(String conversation, String proposal, String branch, long version, Basis basis,
-                 String bodyDigest, String connectionDigest, long expires) {}
+                 String bodyDigest, String evidenceDigest, long expires) {}
     record Receipt(String digest, String status, long revision, String draftETag) {}
     private final ConversationAccess a;
 
@@ -52,7 +52,7 @@ public final class ConversationReview {
             if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
             var proof = new Proof(id, proposal, head.path().branch(), input.expectedVersion(),
                     a.basis(db, head.path()), a.digest(input.draft()),
-                    validated.connections().connectionDigest(head.path().proposal().dependencies(), a), System.currentTimeMillis() + 300_000);
+                    validated.evidenceDigest(), System.currentTimeMillis() + 300_000);
             return Map.of("reviewToken", db.seal("apply", a.encode(proof)), "draftETag", input.draftETag());
         });
     }
@@ -75,9 +75,9 @@ public final class ConversationReview {
         a.json().checkMutation(base, ConversationCodec.object(result.get("candidateWizard")), input.draft(), a.actor());
         // Discovery can change independently of the Source configuration. Recheck the
         // selected tables, keys and columns at the write boundary without a model call.
-        var evidence = context.get("sources");
-        return new Validation(visible, () -> {
-            if (!java.util.Objects.equals(evidence, discovery.get().get("sources"))) throw changed();
+        var evidence = context.getOrDefault("sources", List.of());
+        return new Validation(visible, a.digest(List.of(connections, evidence)), () -> {
+            if (!java.util.Objects.equals(evidence, discovery.get().getOrDefault("sources", List.of()))) throw changed();
         });
     }
 
@@ -166,7 +166,7 @@ public final class ConversationReview {
             Head head = pending(db, h, proof.version(), proof.proposal(), true, visible);
             if (proof.expires() <= System.currentTimeMillis() || !proof.branch().equals(head.path().branch())
                     || !proof.basis().equals(a.basis(db, head.path()))
-                    || !validated.connections().connectionDigest(head.path().proposal().dependencies(), a).equals(proof.connectionDigest()))
+                    || !validated.evidenceDigest().equals(proof.evidenceDigest()))
                 throw changed();
             var saved = a.drafts().saveReviewed(db, current, replacement, a.actor(), body.get("settings") != null);
             dispose(db, h, head, "applied");

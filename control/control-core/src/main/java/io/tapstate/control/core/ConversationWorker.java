@@ -148,7 +148,7 @@ public final class ConversationWorker {
         var selected = new java.util.LinkedHashSet<>(scope);
         // Adding an input keeps the author's choices used by the working Wizard.
         // Discovery alone cannot confirm a same-named table.
-        if (!candidate.isEmpty() && !question.references().isEmpty() && request == null) {
+        if (!candidate.isEmpty() && request == null) {
             selected.addAll(a.assistant().selectedInputs(candidate, proposal.selections()));
         }
         for (var requirement : requirements) selected.addAll(requirement.references());
