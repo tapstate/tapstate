@@ -563,6 +563,12 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
                     workingWizard.view(), lastValidationDiagnostics, focus);
             if (fitsContext(result, fitsRequest)) return result;
         }
+        // An unscoped catalog is optional. Ask for tables before treating its columns as required input.
+        if (preserveMandatory && inputSelectionPending && activeTables.isEmpty() && !inventory.isEmpty()) {
+            requireSourceSelection(scoped, discovered);
+            result = assembleContext(scoped, currentWizard, true, workingWizard.view(), lastValidationDiagnostics, focus);
+            if (fitsContext(result, fitsRequest)) return result;
+        }
         if (preserveMandatory) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
         return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
                 lastValidationDiagnostics, focus, fitsRequest);

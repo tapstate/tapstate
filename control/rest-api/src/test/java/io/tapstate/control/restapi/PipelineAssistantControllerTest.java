@@ -1678,24 +1678,11 @@ class PipelineAssistantControllerTest {
         assertThat(store.get("orders")).contains(unfinished);
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({
-        "false,125000,true", "true,115000,true", "true,50000,true", "true,115000,false"
-    })
-    void oversizedDiscoveredSchemaIsOmittedFromProviderContext(boolean managed, int fieldLength,
-            boolean oversizedSelectedTable) throws Exception {
-        var store = new PipelineApiTest.FakePipelineDraftStore();
-        PipelineDraft base = draft(); store.create(base);
+    private static PipelineAssistantController schemaController(PipelineApiTest.FakePipelineDraftStore store,
+            List<io.tapstate.spi.store.SourceTable> tables, AiProviderClient fake) {
         var artifacts = new PipelineApiTest.FakeArtifactStore();
         artifacts.seed("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\nconfig: {}\n");
         artifacts.seed("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\nconfig: {}\n");
-        String oversizedField = "field_" + (fieldLength == 50_000 ? "\u4e2d" : "x").repeat(fieldLength);
-        String prompt = managed ? "Explain this schema. " + "x".repeat(23_000) : "How do I start?";
-        var largeTable = new io.tapstate.spi.store.SourceTable(oversizedSelectedTable ? "orders" : "archive",
-                List.of(new io.tapstate.spi.store.SourceField(oversizedField, "string")), List.of(), List.of());
-        var tables = oversizedSelectedTable ? List.of(largeTable) : List.of(largeTable,
-                new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of(), List.of()));
         var schema = new DiscoveredSourceModel("src", "mysql", 1, new io.tapstate.spi.store.SourceModel(tables));
         SchemaStore schemaStore = new SchemaStore() {
             public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
@@ -1713,6 +1700,59 @@ class PipelineAssistantControllerTest {
         beans.registerSingleton("drafts", new PipelineDraftService(store, services.artifactQueryService(artifacts), audit, apply));
         beans.registerSingleton("sources", sources);
         beans.registerSingleton("schemas", schemas);
+        return new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
+                beans.getBeanProvider(SourceProjectionService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
+                providerController(fake), fake, JsonMapper.builder().build());
+    }
+
+    @Test void blankDesignCanNarrowAWideOptionalSchemaBeforeGeneration() {
+        var blank = new PipelineDraft("blank", 1, 1, PipelineDraft.Mode.WIZARD, "Blank", null, null,
+                new PipelineDraft.Wizard(null, List.of(), List.of(), draft().wizard().output()),
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        store.create(blank);
+        var fields = java.util.stream.IntStream.range(0, 1600).mapToObj(i ->
+                new io.tapstate.spi.store.SourceField("history_" + "x".repeat(50) + i, "string")).toList();
+        var tables = List.of(
+                new io.tapstate.spi.store.SourceTable("archive", fields, List.of(), List.of()),
+                new io.tapstate.spi.store.SourceTable("orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()));
+        var controller = schemaController(store, tables, org.mockito.Mockito.mock(AiProviderClient.class));
+        var pending = controller.authorizedContext(blank, List.of(), Map.of(), Map.of());
+        assertThat(pending).containsEntry("scopeSelectionRequired", true)
+                .containsEntry("proposalEnabled", false).containsEntry("sources", List.of())
+                .doesNotContainKey("schemaUnavailable");
+        assertThat(io.tapstate.core.common.JsonWriter.write(pending.get("availableSources")))
+                .contains("orders", "archive").doesNotContain("history_");
+
+        var orders = new io.tapstate.control.core.ConversationState.Reference("src", "orders");
+        var selected = controller.authorizedContext(blank, List.of(), Map.of(), Map.of(), List.of(orders));
+        assertThat(selected).containsEntry("proposalEnabled", true).doesNotContainKey("scopeSelectionRequired");
+        assertThat(io.tapstate.core.common.JsonWriter.write(selected.get("sources")))
+                .contains("orders", "integer").doesNotContain("archive");
+        var archive = new io.tapstate.control.core.ConversationState.Reference("src", "archive");
+        assertThatThrownBy(() -> controller.authorizedContext(blank, List.of(), Map.of(), Map.of(), List.of(archive)))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+        assertThat(store.get("blank")).contains(blank);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+        "false,125000,true", "true,115000,true", "true,50000,true", "true,115000,false"
+    })
+    void oversizedDiscoveredSchemaIsOmittedFromProviderContext(boolean managed, int fieldLength,
+            boolean oversizedSelectedTable) throws Exception {
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        PipelineDraft base = draft(); store.create(base);
+        String oversizedField = "field_" + (fieldLength == 50_000 ? "\u4e2d" : "x").repeat(fieldLength);
+        String prompt = managed ? "Explain this schema. " + "x".repeat(23_000) : "How do I start?";
+        var largeTable = new io.tapstate.spi.store.SourceTable(oversizedSelectedTable ? "orders" : "archive",
+                List.of(new io.tapstate.spi.store.SourceField(oversizedField, "string")), List.of(), List.of());
+        var tables = oversizedSelectedTable ? List.of(largeTable) : List.of(largeTable,
+                new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of(), List.of()));
         var bedrock = io.tapstate.control.core.ManagedAiProvider.bedrock("ap-southeast-1",
                 "global.moonshotai.kimi-k3", 30, (request, uri, json) -> {
                     throw new AssertionError("measuring the request must not sign it");
@@ -1733,10 +1773,7 @@ class PipelineAssistantControllerTest {
                 return Optional.empty();
             }
         };
-        var controller = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
-                beans.getBeanProvider(SourceProjectionService.class),
-                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
-                providerController(fake), fake, JsonMapper.builder().build());
+        var controller = schemaController(store, tables, fake);
         var response = controller.assistant("orders", Map.of("revision", 1,
                 "messages", List.of(Map.of("role", "user", "text", prompt))),
                 new MockHttpServletRequest("POST", "/pipelines/orders/draft:assistant"), new org.springframework.mock.web.MockHttpServletResponse());

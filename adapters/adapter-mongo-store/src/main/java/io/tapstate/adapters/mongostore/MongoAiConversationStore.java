@@ -147,13 +147,14 @@ final class MongoAiConversationStore implements AiConversationStore {
 
         boolean wizard = draft != null && draft.mode() == PipelineDraft.Mode.WIZARD;
         boolean bind = write && create && wizard && row == null;
-        if (bind) row = binding.append(FORMAT, 1).append(EPOCH, UUID.randomUUID().toString());
-        var owner = Owner.forActor(cluster, actor, row == null ? null : row.getString(EPOCH));
+        String bindingEpoch = row == null ? null : row.getString(EPOCH);
+        if (bind) bindingEpoch = UUID.randomUUID().toString();
+        var owner = Owner.forActor(cluster, actor, bindingEpoch);
         var snapshot = new Snapshot(session, draft, key, owner, write && wizard,
                 () -> ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client));
         if (bind) {
             snapshot.requireWrite();
-            bindings.insertOne(session, row);
+            bindings.insertOne(session, binding.append(FORMAT, 1).append(EPOCH, bindingEpoch));
         }
         return snapshot;
     }
@@ -207,10 +208,11 @@ final class MongoAiConversationStore implements AiConversationStore {
             // Driver retries restart the same page. A failed candidate is skipped until the next sweep.
             visited = null;
             expiring = false;
-            Document selected = select(session, now);
-            var key = selected == null ? null : maintenanceKey(session);
-            boolean cleaned = clean(session, now, key);
-            if (selected == null) return cleaned;
+            var candidate = select(session, now);
+            if (candidate.isEmpty()) return clean(session, now, null);
+            var selected = candidate.orElseThrow();
+            var key = maintenanceKey(session);
+            clean(session, now, key);
             expiring = true;
             var row = AI_CONVERSATIONS.on(db).find(session, id(text(selected, CONVERSATION))
                     .append(SCOPE, text(selected, SCOPE)).append(DELETED, false)).first();
@@ -218,11 +220,11 @@ final class MongoAiConversationStore implements AiConversationStore {
             return true;
         }
 
-        private Document select(ClientSession session, long now) {
+        private Optional<Document> select(ClientSession session, long now) {
             var attempts = AI_ATTEMPTS.on(db);
             if (cursor == null) {
-                return attempts.find(session, new Document(LEASE, new Document("$gt", 0L).append("$lte", now)))
-                        .sort(new Document(LEASE, 1)).first();
+                var expired = new Document(LEASE, new Document("$gt", 0L).append("$lte", now));
+                return Optional.ofNullable(attempts.find(session, expired).sort(new Document(LEASE, 1)).first());
             }
             var range = new Document("$lte", cursor.through());
             if (cursor.after() != null) range.append("$gt", cursor.after());
@@ -231,10 +233,10 @@ final class MongoAiConversationStore implements AiConversationStore {
             for (var row : page) {
                 visited = row.getObjectId(ID);
                 if (row.get(LEASE) instanceof Long lease && lease > 0 && lease <= now) {
-                    return attempts.find(session, new Document(ID, visited)).first();
+                    return Optional.ofNullable(attempts.find(session, new Document(ID, visited)).first());
                 }
             }
-            return null;
+            return Optional.empty();
         }
     }
 
@@ -348,7 +350,7 @@ final class MongoAiConversationStore implements AiConversationStore {
 
         private void expire(Document row, Document expired, Function<Expired, Interruption> interrupt) {
             Header h = head(row);
-            var attempt = attempt(h.id(), expired.getString(TURN), expired.getString(ATTEMPT)).orElseThrow();
+            var attempt = attempt(h.id(), text(expired, TURN), text(expired, ATTEMPT)).orElseThrow();
             var next = interrupt.apply(new Expired(h, attempt));
             if (!next.header().id().equals(h.id()) || next.header().version() != h.version() + 1
                     || !next.attempt().turn().equals(attempt.turn()) || !next.attempt().id().equals(attempt.id())
@@ -396,7 +398,8 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
         private String readPayload(Document d, String purpose) {
             if (!Integer.valueOf(1).equals(d.get(FORMAT)) || !owner.scope().equals(d.get(SCOPE))) throw invalid();
-            return unseal(purpose, d.getString(DATA));
+            if (!(d.get(DATA) instanceof String data)) throw unreadable(d, DATA);
+            return unseal(purpose, data);
         }
         private Document payload(Document d, String purpose, String data) {
             requireWrite();
@@ -527,7 +530,7 @@ final class MongoAiConversationStore implements AiConversationStore {
 
         @Override public Optional<Attempt> attempt(String conversation, String turn, String attempt) {
             return one(AI_ATTEMPTS, attemptKey(conversation, turn, attempt)).map(d ->
-                    new Attempt(turn, attempt, d.getLong(LEASE), readPayload(d, attemptPurpose(turn, attempt))));
+                    new Attempt(turn, attempt, number(d, LEASE), readPayload(d, attemptPurpose(turn, attempt))));
         }
         @Override public void save(String conversation, Attempt attempt) {
             var key = attemptKey(conversation, attempt.turn(), attempt.id());

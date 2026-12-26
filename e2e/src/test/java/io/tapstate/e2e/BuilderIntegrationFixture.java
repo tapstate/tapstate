@@ -18,7 +18,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class BuilderIntegrationFixture implements AutoCloseable {
     static final String PIPELINE = "builder_orders";
     static final String OUTPUT = "builder_orders_output";
-    static final String MYSQL_PASSWORD = "builder-local-mysql-fixture-only";
     private final AtomicBoolean closed = new AtomicBoolean();
     private MySQLContainer<?> mysql;
     private PreparedNativeStore storage;
@@ -36,7 +35,8 @@ final class BuilderIntegrationFixture implements AutoCloseable {
     BuilderIntegrationFixture(boolean measure) throws Exception {
         try {
             mysql = new MySQLContainer<>(DockerImageName.parse("mysql:8.0"))
-                    .withDatabaseName("builder_fixture").withUsername("builder").withPassword(MYSQL_PASSWORD);
+                    .withDatabaseName("builder_fixture").withUsername("builder")
+                    .withPassword(java.util.UUID.randomUUID().toString());
             ContainerLabels.configure(mysql);
             mysql.withLabel("io.tapstate.e2e.resource-owner", System.getProperty("tapstate.e2e.resource-owner", "builder-integration-fixture"));
             mysql.start();
@@ -98,6 +98,7 @@ final class BuilderIntegrationFixture implements AutoCloseable {
     }
 
     ControlPlane control() { return control; }
+    String sourcePassword() { return mysql.getPassword(); }
     InProcessServer server() { return server; }
     BuilderFixtureProvider provider() { return provider; }
     Map<String, Object> original() { return original; }

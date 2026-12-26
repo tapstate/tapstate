@@ -136,7 +136,7 @@ class ConversationHistoryTest {
                 Map.of("id", "r1", "sourceTurnId", "t1", "text", "Keep both line items"),
                 Map.of("id", "r2", "sourceTurnId", "t2", "text", "Only name and phone")));
         var dependencies = new HashSet<String>();
-        var resolved = f.history.requirements(f.db, "c", path, dependencies);
+        var resolved = f.history.requirements(f.db, "c", path, f.access.visibility(), dependencies::addAll);
         assertThat(dependencies).containsExactly("sales");
         assertThat(resolved.getFirst().modelContext()).containsEntry("references",
                 List.of(Map.of("sourceId", "sales", "table", "orders")));

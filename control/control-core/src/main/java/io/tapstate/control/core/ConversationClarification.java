@@ -13,7 +13,7 @@ import static io.tapstate.control.core.ConversationCodec.object;
 /** Reconstructs the visible question from the selected attempt. No browser-supplied history or tool frames. */
 public record ConversationClarification(Map<String,Object> context, List<Reference> choices, List<Reference> companions) {
     private static final String UNRESOLVED_TABLES = "unresolvedTables";
-    private static final String CHOICES = "choices";
+    private static final String CHOICES_FIELD = "choices";
 
     static ConversationClarification read(ConversationAccess a, Read db, String id, String turn,
                                           java.util.function.Predicate<Set<String>> visible, Set<String> dependencies) {
@@ -46,10 +46,10 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
             fields.put("originalRequest", goal.text());
         }
         if (!question.isEmpty()) fields.put("assistantQuestion", question.toString());
-        for (String key : List.of("reason", CHOICES, "diagnostics", UNRESOLVED_TABLES)) {
+        for (String key : List.of("reason", CHOICES_FIELD, "diagnostics", UNRESOLVED_TABLES)) {
             if (feedback.containsKey(key)) fields.put(key, feedback.get(key));
         }
-        return new ConversationClarification(Map.copyOf(fields), refs(feedback.get(CHOICES)), refs(feedback.get("companionTables")));
+        return new ConversationClarification(Map.copyOf(fields), refs(feedback.get(CHOICES_FIELD)), refs(feedback.get("companionTables")));
     }
 
     private static String text(Object value) { return value instanceof String s ? s : ""; }
@@ -64,7 +64,7 @@ public record ConversationClarification(Map<String,Object> context, List<Referen
     public static List<Reference> inventory(Map<String,Object> clarification, List<Reference> selected) {
         var available = new LinkedHashSet<>(selected);
         available.addAll(refs(clarification.get(UNRESOLVED_TABLES)));
-        var choices = refs(clarification.get(CHOICES));
+        var choices = refs(clarification.get(CHOICES_FIELD));
         if (selected.stream().noneMatch(choices::contains)) available.addAll(choices);
         return List.copyOf(available);
     }

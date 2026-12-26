@@ -64,7 +64,7 @@ class BuilderIntegrationFixtureIT {
         assertThat(fixture.provider().calls()).isEqualTo(2);
         assertThat(String.join("\n", fixture.provider().requests()))
                 .contains("orders", "customers", "order_items", "primaryKey")
-                .doesNotContain(BuilderIntegrationFixture.MYSQL_PASSWORD, "future-private-value", "555-0100", "Ada");
+                .doesNotContain(fixture.sourcePassword(), "future-private-value", "555-0100", "Ada");
         assertThat(control.pipelineDraft(BuilderIntegrationFixture.PIPELINE)).hasValue(fixture.original());
         try (var mongo = MongoClients.create(fixture.targetUri())) {
             var database = mongo.getDatabase(new ConnectionString(fixture.targetUri()).getDatabase());

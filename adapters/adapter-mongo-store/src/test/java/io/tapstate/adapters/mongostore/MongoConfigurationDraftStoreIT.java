@@ -1166,8 +1166,10 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
-    @Test
-    void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried() {
+    @ParameterizedTest
+    @CsvSource({"data,missing", "data,bson", "data,envelope", "turn,missing", "turn,bson", "attempt,missing",
+            "attempt,bson", "leaseUntil,bson", "conversation,missing", "conversation,bson", "scope,missing", "scope,bson"})
+    void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried(String field, String damage) {
         withConfiguration((domain, database) -> {
             domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
             domain.drafts().create(draft("retired", 1, PipelineDraft.Mode.WIZARD, null, null, null));
@@ -1197,9 +1199,12 @@ class MongoConfigurationDraftStoreIT {
             });
             domain.drafts().delete("retired", 1);
             var attempts = SystemCollections.AI_ATTEMPTS.on(database);
-            var poisonKey = new Document("conversation", "poison");
-            var original = attempts.find(poisonKey).first();
-            attempts.updateOne(poisonKey, new Document("$set", new Document("data", "unreadable-envelope")));
+            var original = attempts.find(new Document("conversation", "poison").append("turn", "turn")).first();
+            var poisonKey = new Document("_id", original.get("_id"));
+            Object corrupt = damage.equals("envelope") ? "unreadable-envelope" : field.equals("leaseUntil") ? 10.5 : 42;
+            var update = damage.equals("missing") ? new Document("$unset", new Document(field, ""))
+                    : new Document("$set", new Document(field, corrupt));
+            attempts.updateOne(poisonKey, update);
             var damaged = attempts.find(poisonKey).first();
             long now = System.currentTimeMillis();
             var recoveries = new java.util.ArrayList<String>();
@@ -1211,7 +1216,12 @@ class MongoConfigurationDraftStoreIT {
                         new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
                         new AiConversationStore.Part("turn", "1", 1, "finish"), 4096);
             };
-            assertThatThrownBy(() -> store.maintain(now, interrupt)).isInstanceOf(TapstateException.class);
+            String diagnosticField = damage.equals("envelope") ? "secret" : field;
+            assertThatThrownBy(() -> store.maintain(now, interrupt)).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(error.args()).containsEntry("field", diagnosticField);
+                assertThat(error.getMessage()).doesNotContain("unreadable-envelope", "running");
+            });
             assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "retired-chat")).first())
                     .containsEntry("deleted", true);
             assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isZero();

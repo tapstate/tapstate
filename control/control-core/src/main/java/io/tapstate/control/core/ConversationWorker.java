@@ -111,7 +111,7 @@ public final class ConversationWorker {
         if (!"accepted".equals(run.state()) || !run.basis().equals(a.basis(db, head.path()))) throw changed();
         var question = a.question(db.turn(id, accepted.turnId()).orElseThrow(ConversationState::missing));
         var dependencies = new java.util.HashSet<String>();
-        var requirements = new ConversationHistory(a, visible).requirements(db, id, head.path(), dependencies);
+        var requirements = new ConversationHistory(a).requirements(db, id, head.path(), visible, dependencies::addAll);
         Map<String,Object> candidate = Map.of();
         var proposal = head.path().proposal();
         if ("pending".equals(a.status(db, id, head))) {

@@ -6,6 +6,8 @@ import io.tapstate.spi.store.AiConversationStore.*;
 import java.util.*;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.MockMvc;
@@ -165,6 +167,81 @@ class PipelineConversationHttpTest {
             fixture.db.append(id, new Part("t", "1", sequence, json.writeValueAsString(part)));
         }
         return id;
+    }
+
+    private String scopedHistory() throws Exception {
+        String id = retainedReply(3);
+        var dependencies = ConversationDependencies.capture(Set.of("src"), Map.of("src", Set.of("orders")));
+        var path = ConversationState.Path.empty().advance("t", "main", null)
+                .decide("confirm", new ConversationState.Requirement("r", "t", "1"), 1);
+        var head = ConversationState.Head.empty(null, "digest").progress(1, path,
+                new ConversationState.Generation("t", "1", "completed"), dependencies, 0).nameIntent("Restricted order title");
+        fixture.db.update(new Header(id, "create", 3, 1, json.writeValueAsString(head)), 2);
+        fixture.db.append(id, new Turn("t", 1, "question", json.writeValueAsString(new ConversationState.Question(
+                "Restricted order question", "digest", null, "1", path, 2, null, List.of(), null, null))));
+        return id;
+    }
+
+    private String historyEndpoint(String id, String operation) {
+        return ROOT + switch (operation) {
+            case "list" -> "";
+            case "detail" -> "/" + id;
+            case "messages" -> "/" + id + "/messages";
+            case "snapshot" -> "/" + id + "/turns/t/attempts/1";
+            case "selected-snapshot" -> "/" + id + "/turns/t";
+            default -> throw new AssertionError(operation);
+        };
+    }
+
+    private void changeScopeAfterResponseRead(DeliveryScope scope, Runnable change) {
+        when(sources.conversationVisibility()).thenAnswer(call -> scope.projection.conversationVisibility());
+        doAnswer(call -> {
+            java.util.function.Function<Read, ?> action = call.getArgument(1);
+            Object response = action.apply(fixture.db);
+            change.run();
+            return response;
+        }).when(fixture.store).read(any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"list", "detail", "messages", "snapshot", "selected-snapshot"})
+    void synchronousHistoryCannotReturnContentRevokedDuringItsRead(String operation) throws Exception {
+        String id = scopedHistory();
+        var scope = new DeliveryScope();
+        changeScopeAfterResponseRead(scope, scope::removeOrders);
+        var response = request(client(), get(historyEndpoint(id, operation)), 404);
+        assertThat(response).containsEntry("code", ControlError.AI_CONVERSATION_NOT_FOUND.code());
+        assertThat(json.writeValueAsString(response)).doesNotContain("Restricted order", "restricted-proposal", "authorized-reply");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"list", "detail", "messages", "snapshot", "selected-snapshot"})
+    void synchronousHistoryAllowsAnUnrelatedTableToDisappearWithoutRepeatingTheRead(String operation) throws Exception {
+        String id = scopedHistory();
+        var scope = new DeliveryScope();
+        changeScopeAfterResponseRead(scope, () -> scope.tables = List.of(io.tapstate.core.model.TableRef.literal("orders")));
+        clearInvocations(fixture.store, fixture.db);
+        var response = request(client(), get(historyEndpoint(id, operation)), 200);
+        assertThat(json.writeValueAsString(response)).contains(operation.equals("list") || operation.equals("detail")
+                ? "Restricted order title" : "restricted-proposal");
+        verify(fixture.store, times(1)).read(any(), any());
+        verify(scope.artifacts, atMost(2)).resourceInventory("source");
+    }
+
+    @Test void freshAuthorizationCannotBorrowTableEvidenceFromADifferentHistoryRow() throws Exception {
+        String id = scopedHistory();
+        var path = ConversationState.Path.empty();
+        fixture.db.append(id, new Turn("legacy", 0, "legacy", json.writeValueAsString(new ConversationState.Question(
+                "Restricted legacy question", "legacy", null, "1", path, 1, null, List.of(), null, null))));
+        fixture.db.save(id, new Attempt("legacy", "1", 0, json.writeValueAsString(new ConversationState.Run(
+                new ConversationState.Basis("tag", "requirements"), "completed", 0, Set.of("src"), "answer", null, 0))));
+        fixture.db.select(id, new Turn("t", 1, "question", json.writeValueAsString(new ConversationState.Question(
+                "Restricted order question", "digest", "legacy", "1", path, 2, null, List.of(), null, null))));
+        var scope = new DeliveryScope();
+        scope.tables = null;
+        changeScopeAfterResponseRead(scope, () -> scope.tables = List.of(io.tapstate.core.model.TableRef.literal("orders")));
+        assertThat(request(client(), get(historyEndpoint(id, "messages")), 404))
+                .containsEntry("code", ControlError.AI_CONVERSATION_NOT_FOUND.code());
     }
 
     @Test void aQueuedEventBatchCannotDiscloseATableRemovedAfterItsInitialSnapshot() throws Exception {
