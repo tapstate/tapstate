@@ -73,11 +73,7 @@ final class LegacySharedCapture {
 
     static Optional<Retained> attached(PipelineIntentScope scope, SourceCaptureResolution source,
             CapturePreparation preparation, Supplier<SrsConsumerStore> consumers) {
-        var key = new SrsConsumerKey(preparation.chainId(), scope.pipelineId(), source.sourceId());
-        return consumers.get().findMembership(key)
-                .filter(member -> !member.detached() && member.context().key().equals(key)
-                        && member.context().stateGeneration() == scope.stateGeneration())
-                .map(member -> {
+        return member(scope, source.sourceId(), preparation, consumers.get()).map(member -> {
                     if (preparation.mode() != CapturePreparation.Mode.SHARED_SRS
                             || !preparation.scope().equals(new CacheBusinessScope(
                                     scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()))
@@ -87,6 +83,13 @@ final class LegacySharedCapture {
                         throw ThreeLayerStorePort.refused();
                     return new Retained(preparation, member);
                 });
+    }
+
+    static Optional<SrsConsumerMembership> member(PipelineIntentScope scope, String node,
+            CapturePreparation preparation, SrsConsumerStore consumers) {
+        var key = new SrsConsumerKey(preparation.chainId(), scope.pipelineId(), node);
+        return consumers.findMembership(key).filter(member -> !member.detached() && member.context().key().equals(key)
+                && member.context().stateGeneration() == scope.stateGeneration());
     }
 
     static boolean legacyCoordinate(SourceCaptureResolution source, CapturePreparation preparation) {

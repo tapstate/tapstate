@@ -499,17 +499,21 @@ class ThreeLayerSharedCaptureIT {
                 assertThat(bindings).isNotNull();
                 assertThat(bindings.getList("effective", Document.class)).extracting(row -> row.getString("purpose"))
                         .containsExactly("SYNC");
+                String captureHash = verifyReplacementUsage(control, replacement, null);
                 control.stop("reader_d", false);
                 Await.until("the new reader to stop on the recovered ring", BOUND,
                         () -> control.state("reader_d").filter(PipelineState.STOPPED::equals).isPresent(),
                         () -> control.failureCode("reader_d").toString());
+                control.registerConnector("mongodb", ObservedMongoConnectorJar.build(
+                        ConnectorJars.bytesFor("mongodb"), work.resolve("replacement-writes"), "9999.0"));
                 mongo.update(source, "orders", Map.of("id", 6L), Map.of("seq", 666L));
                 control.lifecycle("reader_d", LifecycleVerb.START);
                 Await.until("the new reader to replay from the recovered ring", BOUND, () -> {
                     if (control.state("reader_d").filter(PipelineState.FAILED::equals).isPresent())
-                        throw new AssertionError("resuming reader failed: " + control.failureCode("reader_d"));
+                        throw new AssertionError("resuming reader failed: " + control.pipelineStatus("reader_d").get("failure"));
                     return rows(mongo, source).equals(rows(mongo, d));
                 }, () -> control.state("reader_d").toString());
+                verifyReplacementUsage(control, replacement, captureHash);
                 verifyClearedReadersAndUnaffectedCapture(control, generations, cache, replacement, kept, cExecution);
             }
             try(var reopened=lossServer(configUri,cluster,staging)) {
@@ -744,6 +748,25 @@ class ThreeLayerSharedCaptureIT {
     private static Map<String, Object> sourceSettings(String uri, boolean preImage) {
         return preImage ? Map.of("isUri", true, "uri", uri, "preImage", true)
                 : Map.of("isUri", true, "uri", uri);
+    }
+
+    private static String verifyReplacementUsage(ControlPlane control, String replacement, String priorHash) {
+        var versions = (List<?>) control.pipelineStatus("reader_d").get("connectorVersions");
+        var source = (Map<?, ?>) versions.stream().filter(row -> "CAPTURE".equals(((Map<?, ?>) row).get("purpose")))
+                .findFirst().orElseThrow(() -> new AssertionError("Missing capture version: " + versions));
+        String hash = (String) source.get("sha256");
+        assertThat(source.get("chainId")).isEqualTo(replacement);
+        if (priorHash != null) {
+            assertThat(hash).isEqualTo(priorHash);
+            assertThat(versions).anyMatch(row -> "SYNC".equals(((Map<?, ?>) row).get("purpose"))
+                    && !hash.equals(((Map<?, ?>) row).get("sha256")));
+        }
+        var result = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(control.sourceRequest("GET",
+                "/api/connector-center/mongodb/versions/" + hash + "/usages?search=reader_d", null, null, 200).body());
+        var reader = (Map<?, ?>) ((List<?>) result.get("pipelines")).getFirst();
+        assertThat(reader.get("pipelineId")).isEqualTo("reader_d");
+        assertThat(((List<?>) reader.get("connectors")).contains(source)).isTrue();
+        return hash;
     }
 
     private static String target(String id,String uri) {

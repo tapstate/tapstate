@@ -191,6 +191,10 @@ final class NativePipelineRecovery {
             requireSame(plan,inspected);configuration.cacheRecoveries().authorizeFull(plan,id).requireActive();
         }
         pass.requirePipeline(id);
+        // Keep recovery authorization tied to the original inputs. Only planning may use the reader's snapshot.
+        if (!recovered.hasPreparedModels() && pipeline.sources().stream().anyMatch(ref ->
+                ref instanceof SourceRef.Spec spec && spec.srs() && "mongodb".equals(sources.get(ref.id()).connector())))
+            models = captures.retainedPlanningModels(pass, snapshot, models, guard -> false);
         return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models, recovered.targets());
     }
 

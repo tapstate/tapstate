@@ -3005,6 +3005,55 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void replacementWaitKeepsOnlyTheFirstAttachmentForFailedStartCleanup(boolean existing) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var intents = mock(PipelineIntentStore.class);
+            var bindings = mock(ConnectorBindingStore.class);
+            when(intents.guardedBy(any())).thenReturn(intents);
+            when(intents.connectorBindings()).thenReturn(bindings);
+            var pending = new ConnectorRunBindings.Handoff(2, ConnectorRunBindings.Phase.PREPARED, List.of(), List.of());
+            when(bindings.load(SCOPE)).thenReturn(Optional.of(new ConnectorRunBindings(SCOPE, 0, List.of(), pending)));
+            var executions = spy(new PipelineConnectorExecutions(intents, f.configuration, f.notes, f.sources,
+                    mock(LocalConnectorArtifacts.class), scope -> false, Duration.ofSeconds(30)));
+            doReturn(new PipelineConnectorExecutions.Selection(2, List.of(), List.of(), true)).when(executions).selection(eq(SCOPE), any());
+            f.coordinator.withConnectorExecutions(executions);
+            ownedShared(f, false, run -> {
+                var configured = (CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null);
+                var chain = configured.preparation().chainId();
+                var stores = f.sources.srs(BUSINESS, () -> {});
+                var consumers = stores.consumers();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 7);
+                var member = consumers.find(context.key()).orElseThrow();
+                if (!existing) {
+                    when(consumers.find(context.key())).thenReturn(Optional.empty(), Optional.of(member));
+                    when(consumers.attach(context, 0, member.tables(), PIPELINE, null)).thenReturn(Optional.of(member));
+                }
+                var owner = f.ownership.acquire(null);
+                when(f.ownership.acquire(any())).thenReturn(CaptureOwnership.Permit.denied(), owner);
+                when(stores.models().publishedForNewSnapshot(anyString(), anyMap())).thenReturn(Optional.empty());
+                assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+                var retry = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+                assertThatThrownBy(() -> retry.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
+                var successor = new WorkloadClaimFence(PIPELINE.key(), OWNER, PIPELINE.claimGeneration(),
+                        PIPELINE.executionGeneration() + 1, PIPELINE.topologyRevision());
+                var renewed = new SrsConsumerMembership(context, member.revision() + 1, false, member.tables(), successor);
+                when(consumers.attach(context, member.revision(), member.tables(), successor, null)).thenReturn(Optional.of(renewed));
+                when(f.authorization.require(new ExecutionFence(SCOPE, successor))).thenReturn(successor);
+                var next = f.coordinator.forRun(SCOPE, successor, new ExecutionFence(SCOPE, successor));
+                assertThatThrownBy(() -> next.startCapture("flow", f.snapshot(), f.models()))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.code()).isEqualTo(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN));
+                when(consumers.find(context.key())).thenReturn(Optional.of(renewed));
+                when(consumers.detach(context, renewed.revision(), successor)).thenReturn(Optional.of(renewed));
+                var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.RUNNING, "pinned"));
+                executions.abandon(intent, successor, () -> {});
+                verify(consumers, times(existing ? 0 : 1)).detach(context, renewed.revision(), successor);
+                verify(bindings).abort(SCOPE, 2);
+            }, () -> {});
+        }
+    }
+
     @Test void retainedPlanningUsesTheSnapshotOnTheVersionedRecoveryMember() {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
@@ -3039,8 +3088,30 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(stores.models().require(key)).thenReturn(new SrsModel(key, SrsRingbuffer.ringName(chain, "orders"), pinned, 0));
             var pass = mock(PipelineConvergencePass.class);
             when(pass.scope()).thenReturn(SCOPE);
-            var plan = f.coordinator.retainedPlanningModels(pass, f.snapshot(), f.models(), guard -> false);
+            when(pass.claim()).thenReturn(PIPELINE);
+            var configuration = mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
+            var recoveries = mock(CacheRecoveryStore.class);
+            when(configuration.cacheRecoveries()).thenReturn(recoveries);
+            when(recoveries.readForCaptureStartup("flow")).thenReturn(Optional.of(
+                    new PipelineCacheRecovery(UUID.randomUUID().toString(), null, SCOPE)));
+            when(configuration.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
+            when(configuration.requiredNotes()).thenReturn(f.notes);
+            when(f.notes.origin(privateNotes)).thenReturn(origin);
+            when(configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
+            var preparer = mock(PipelineFirstStatePreparer.class);
+            when(preparer.verifyRetainedSourcesAndInspectSinks(eq(SCOPE), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(PIPELINE), any()))
+                    .thenReturn(new PipelineCachePreparations.RetainedSinks(false, List.of()));
+            var auth = new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1);
+            var recovery = new NativePipelineRecovery(configuration, new CachePreparation("operation", auth), f.memory,
+                    preparer, f.connectors, mock(io.tapstate.runtime.engine.Engine.class), f.coordinator, f.authorization,
+                    () -> {}, () -> true, f.pipelines);
+            var plan = recovery.inspectCaptured(pass, ReadOnlyArtifactSnapshot.capture(f.memory.artifacts()), f.models()).models();
             assertThat(plan.modelForBinding("input", f.source).tables()).containsExactly(pinned);
+            when(preparer.verifyRetainedSourcesAndInspectSinks(eq(SCOPE), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(PIPELINE), any()))
+                    .thenReturn(new PipelineCachePreparations.RetainedSinks(true, List.of()));
+            var discovered = f.models();
+            assertThat(recovery.inspectCaptured(pass, ReadOnlyArtifactSnapshot.capture(f.memory.artifacts()), discovered).models())
+                    .isSameAs(discovered);
         }
     }
 

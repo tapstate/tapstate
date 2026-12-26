@@ -8,6 +8,9 @@ import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineNode;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.CaptureId;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -92,7 +95,11 @@ final class PipelineConnectorExecutions {
         }
     }
 
-    record Selection(long intentRevision, List<Binding> current, List<Binding> previous) {
+    record Selection(long intentRevision, List<Binding> current, List<Binding> previous, boolean prepared) {
+        Selection(long intentRevision, List<Binding> current, List<Binding> previous) {
+            this(intentRevision, current, previous, false);
+        }
+
         static final Selection EMPTY = new Selection(0, List.of(), List.of());
 
         Binding binding(String node, PipelineNode.Purpose purpose) {
@@ -114,6 +121,44 @@ final class PipelineConnectorExecutions {
     private final long captureWaitNanos;
     private final java.util.function.LongSupplier monotonicClock;
     private final Map<String, OriginWait> originWaits = new ConcurrentHashMap<>();
+
+    // A wait can span multiple execution fences. Only a witnessed first join and its exact renewals
+    // belong to this unpublished command. An existing member after process restart is never assumed new.
+    private record Join(String capture, SrsConsumerMembership member) {}
+    private record PendingJoins(PipelineIntentScope scope, long intent, Map<SrsConsumerKey, Join> members) {}
+    private final Map<String, PendingJoins> pendingJoins = new ConcurrentHashMap<>();
+
+    void joinedReplacement(PipelineIntentScope scope, long intent, String capture,
+            SrsConsumerMembership before, SrsConsumerMembership after) {
+        var context = after.context();
+        if (!context.key().pipelineId().equals(scope.pipelineId()) || context.stateGeneration() != scope.stateGeneration())
+            throw fenced();
+        pendingJoins.compute(scope.pipelineId(), (id, previous) -> {
+            var joins = new LinkedHashMap<SrsConsumerKey, Join>();
+            if (previous != null && previous.scope().equals(scope) && previous.intent() == intent)
+                joins.putAll(previous.members());
+            if (before == null || before.detached() || new Join(capture, before).equals(joins.get(context.key())))
+                joins.put(context.key(), new Join(capture, after));
+            return joins.isEmpty() ? null : new PendingJoins(scope, intent, Map.copyOf(joins));
+        });
+    }
+
+    private void finishJoins(PipelineIntentScope scope, Handoff handoff, WorkloadClaimFence claim,
+            Runnable guard, boolean keepPins) {
+        var pending = pendingJoins.get(scope.pipelineId());
+        if (pending == null || !pending.scope().equals(scope) || pending.intent() != handoff.intentRevision()) return;
+        if (handoff.phase() == Phase.PREPARED) {
+            var consumers = srs.srs(business(scope), guard).consumers();
+            for (var join : pending.members().values()) {
+                var member = join.member();
+                ScopedPipelineCaptureCoordinator.requireNotLater(new ExecutionFence(scope, member.commandFence()), claim);
+                if (consumers.find(member.context().key()).filter(member::equals).isEmpty()) continue;
+                if (keepPins && consumers.retainsUnpublishedSnapshot(member, join.capture(), claim)) continue;
+                if (consumers.detach(member.context(), member.revision(), claim).isEmpty()) throw fenced();
+            }
+        }
+        pendingJoins.remove(scope.pipelineId(), pending);
+    }
 
     private record OriginWait(PipelineIntentSnapshot intent, CapturePreparation preparation, long started) {}
 
@@ -162,7 +207,19 @@ final class PipelineConnectorExecutions {
                 value.effective(), List.of())).orElse(Selection.EMPTY);
     }
 
-    record StoppedArtifacts(Map<String, ConnectorRef> sources, Map<String, ConnectorRef> targets, Runnable requireCurrent) {
+    record StoppedArtifacts(Map<String, ConnectorRef> sources, Map<String, ConnectorRef> targets,
+            Map<String, CapturePreparation> replacements, Runnable requireCurrent) {
+        boolean matches(Selection selected, Node node, String physical) {
+            var binding = selected.binding(node.id(), node.purpose());
+            boolean capture = node.purpose() == PipelineNode.Purpose.CAPTURE;
+            if (binding == null) {
+                var replacement = replacements.get(node.id());
+                return selected.current().isEmpty() || capture && replacement != null && replacement.chainId().equals(physical);
+            }
+            var ref = capture ? source(node.id()) : target(node.id());
+            return binding.sha256().equals(ref.contentHash()) && (!capture || java.util.Objects.equals(physical, binding.chainId()));
+        }
+
         ConnectorRef source(String binding) {
             var ref = sources.get(binding);
             if (ref == null) throw noteScopeUnavailable();
@@ -184,7 +241,7 @@ final class PipelineConnectorExecutions {
         var sources = new LinkedHashMap<String, ConnectorRef>();
         var targets = new LinkedHashMap<String, ConnectorRef>();
         var origins = new LinkedHashMap<RequiredNoteScope, RequiredNoteOrigin>();
-        var replacements = new ArrayList<CapturePreparation>();
+        var replacements = new LinkedHashMap<String, CapturePreparation>();
         for (var node : nodes) {
             var binding = selection.binding(node.id(), node.purpose());
             boolean capture = node.purpose() == PipelineNode.Purpose.CAPTURE;
@@ -192,9 +249,9 @@ final class PipelineConnectorExecutions {
             // Stopped writer coverage supplies the physical chain of this generation's member.
             var replacement = binding == null && chain != null && node.canonicalSharedChain() != null
                     && !chain.equals(node.canonicalSharedChain()) && !chain.equals(node.subscriptionChain())
-                    ? stoppedReplacement(scope, node, chain, guard) : null;
+                    ? replacement(scope, node, chain, guard) : null;
             if (replacement != null) {
-                replacements.add(replacement);
+                replacements.put(node.id(), replacement);
                 chain = replacement.canonicalChainId();
             }
             if ((chain != null) != (node.canonicalSharedChain() != null)
@@ -220,32 +277,52 @@ final class PipelineConnectorExecutions {
             if (!hash.equals(ref.contentHash()) || (capture ? sources : targets).put(node.id(), ref) != null) throw fenced();
             origins.put(token, origin);
         }
-        return new StoppedArtifacts(Map.copyOf(sources), Map.copyOf(targets), () -> {
+        return new StoppedArtifacts(Map.copyOf(sources), Map.copyOf(targets), Map.copyOf(replacements), () -> {
             guard.run();
             if (!selection.equals(effective(scope, guard))) throw fenced();
-            for (var previous : replacements) {
-                if (captures.guardedBy(guard).read(previous.scope(), previous.captureId()).filter(previous::equals).isEmpty())
+            replacements.forEach((id, previous) -> {
+                if (captures.guardedBy(guard).read(previous.scope(), previous.captureId()).filter(previous::equals).isEmpty()
+                        || LegacySharedCapture.member(scope, id, previous, srs.srs(business(scope), guard).consumers()).isEmpty())
                     throw fenced();
-            }
+            });
             origins.forEach((token, origin) -> {
                 if (!origin.equals(fixed.origin(token))) throw noteScopeUnavailable();
             });
         });
     }
 
-    private CapturePreparation stoppedReplacement(PipelineIntentScope scope, Node node, String physical, Runnable guard) {
+    private CapturePreparation replacement(PipelineIntentScope scope, Node node, String physical, Runnable guard) {
         var subscription = node.subscription();
         for (var candidate : subscription == node ? List.of(node) : List.of(node, subscription)) {
             var canonical = candidate.canonicalSharedChain();
             var capture = SourceCaptureIdentity.sharedCapture(canonical);
             var preparation = captures.guardedBy(guard).read(business(scope), capture)
-                    .filter(value -> value.replacement() && physical.equals(value.chainId())
+                    .filter(value -> value.replacement() && (physical == null || physical.equals(value.chainId()))
                             && canonical.equals(value.canonicalChainId()) && capture.equals(value.captureId())
                             && business(scope).equals(value.scope()) && value.sourceIdentityHash().equals(
                                     SourceCaptureIdentity.physical(node.connectorId(), node.settings())));
-            if (preparation.isPresent()) return preparation.orElseThrow();
+            if (preparation.isPresent() && LegacySharedCapture.member(scope, node.id(), preparation.orElseThrow(),
+                    srs.srs(business(scope), guard).consumers()).isPresent()) return preparation.orElseThrow();
         }
         return null;
+    }
+
+    /** Read the exact published artifact without opening a connector or changing its retained notes. */
+    Optional<io.tapstate.control.core.ConnectorUsageQuery.Version> replacementVersion(PipelineIntentScope scope,
+            SourceRef reference, SourceResource source, Runnable guard) {
+        var node = new Node(reference.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
+                PipelineSourceConfig.settings(reference, source), PipelineSourceConfig.authoredChain(reference, source),
+                reference.nodeConfig(), null, null, source.id(), Set.of(), PipelineSourceConfig.chain(reference, source));
+        var prepared = replacement(scope, node, null, guard);
+        if (prepared == null) return Optional.empty();
+        var canonical = prepared.canonicalChainId();
+        var fixed = notes.guardedBy(guard);
+        var settings = canonical.equals(node.canonicalSharedChain()) ? node.nodeConfig() : node.subscription().nodeConfig();
+        return fixed.originIfPresent(fixed.open(chainOwner(scope, canonical)))
+                .filter(origin -> ConnectorNoteOrigin.matches(origin, node.connectorId(), origin.artifactHash(), node.settings(), settings))
+                .flatMap(origin -> connectors.artifactVersion(node.connectorId(), origin.artifactHash())
+                        .map(version -> new io.tapstate.control.core.ConnectorUsageQuery.Version(node.id(), node.purpose(),
+                                node.connectorId(), version, origin.artifactHash(), prepared.captureId(), prepared.chainId())));
     }
 
     Binding recoveryBinding(PipelineIntentScope scope, Node source, String sourceHash, String pipelineHash, Runnable guard) {
@@ -277,7 +354,7 @@ final class PipelineConnectorExecutions {
         var state = reading.bindings();
         var pending = state.handoff();
         if (pending != null && pending.phase() == Phase.PREPARED && pending.intentRevision() == reading.intentRevision())
-            return new Selection(pending.intentRevision(), pending.candidates(), state.effective());
+            return new Selection(pending.intentRevision(), pending.candidates(), state.effective(), true);
         return new Selection(state.effectiveIntentRevision(), state.effective(), List.of());
     }
 
@@ -351,6 +428,9 @@ final class PipelineConnectorExecutions {
         var bindings = store(guard);
         var scope = intent.scope();
         var state = bindings.load(scope).orElse(null);
+        var current = state == null ? null : state.handoff();
+        pendingJoins.computeIfPresent(scope.pipelineId(), (id, joins) ->
+                joins.scope().equals(scope) && current != null && joins.intent() == current.intentRevision() ? joins : null);
         if (state == null || state.handoff() == null) return;
         var pending = state.handoff();
         boolean retryStopped = retriesRetainedStop(intent, pending);
@@ -438,6 +518,7 @@ final class PipelineConnectorExecutions {
         if (state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()) return;
         if (state.handoff().phase() == Phase.PREPARED) state = bindings.publish(intent);
         if (state.handoff().phase() != Phase.PUBLISHED) throw fenced();
+        finishJoins(intent.scope(), state.handoff(), claim, guard, false);
         detach(intent.scope(), state.handoff().previous(), state.effective(), claim, guard);
         bindings.complete(intent.scope(), intent.intentRevision());
     }
@@ -454,6 +535,8 @@ final class PipelineConnectorExecutions {
         if (handoffRevision > intent.intentRevision()
                 || handoffRevision == intent.intentRevision() && intent.desired().targetState() == PipelineState.RUNNING) return;
         if (pending.phase() == Phase.PREPARED && PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) {
+            pendingJoins.computeIfPresent(intent.scope().pipelineId(), (id, joins) ->
+                    joins.scope().equals(intent.scope()) && joins.intent() == handoffRevision ? null : joins);
             // The clearing rebuild owns retirement of the entire original generation, including its pins.
             return;
         }
@@ -465,6 +548,7 @@ final class PipelineConnectorExecutions {
     private void settleKeepingStop(PipelineIntentSnapshot intent, ConnectorRunBindings state,
             WorkloadClaimFence claim, Runnable guard) {
         var pending = state.handoff();
+        finishJoins(intent.scope(), pending, claim, guard, true);
         var pinned = detach(intent.scope(), pending.candidates(), state.effective(), claim, guard, true);
         if (pinned.isEmpty()) store(guard).abort(intent.scope(), pending.intentRevision());
         else store(guard).retainForRetry(intent, pending, pinned);
@@ -478,6 +562,7 @@ final class PipelineConnectorExecutions {
     private void settle(PipelineIntentScope scope, ConnectorRunBindings state, WorkloadClaimFence claim, Runnable guard) {
         var pending = state.handoff();
         var bindings = store(guard);
+        finishJoins(scope, pending, claim, guard, false);
         if (pending.phase() == Phase.PUBLISHED) {
             detach(scope, pending.previous(), state.effective(), claim, guard);
             bindings.complete(scope, pending.intentRevision());
@@ -487,27 +572,14 @@ final class PipelineConnectorExecutions {
         }
     }
 
-    void abandon(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard,
-            List<SrsConsumerMembership> newMembers) {
+    void abandon(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {
         originWaits.remove(intent.scope().pipelineId());
         if (!(connectors instanceof LocalConnectorArtifacts)) return;
         var bindings = store(guard);
         var state = bindings.load(intent.scope()).orElse(null);
         if (state == null || state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()
                 || state.handoff().phase() == Phase.PUBLISHED) return;
-        detach(intent.scope(), state.handoff().candidates(), state.effective(), claim, guard);
-        if (!newMembers.isEmpty()) {
-            var consumers = srs.srs(business(intent.scope()), guard).consumers();
-            for (var member : newMembers) {
-                var context = member.context();
-                if (!context.key().pipelineId().equals(intent.scope().pipelineId())
-                        || context.stateGeneration() != intent.scope().stateGeneration()
-                        || !claim.equals(member.commandFence())) throw fenced();
-                if (consumers.find(context.key()).filter(member::equals).isPresent()
-                        && consumers.detach(context, member.revision(), claim).isEmpty()) throw fenced();
-            }
-        }
-        bindings.abort(intent.scope(), intent.intentRevision());
+        settle(intent.scope(), state, claim, guard);
     }
 
     private void detach(PipelineIntentScope scope, List<Binding> from, List<Binding> retained,
@@ -619,8 +691,7 @@ final class PipelineConnectorExecutions {
                 scope.stateGeneration());
         var consumers = srs.srs(business(scope), guard).consumers();
         // A CONFIG preparation alone does not establish that this reader ever had a CACHE chain.
-        var member = consumers.findMembership(context.key())
-                .filter(candidate -> !candidate.detached() && context.equals(candidate.context()))
+        var member = LegacySharedCapture.member(scope, node.id(), prep, consumers)
                 .flatMap(candidate -> consumers.find(context.key())).orElse(null);
         if (member == null || member.detached() || !context.equals(member.context())) return null;
         if (!prep.canonicalChainId().equals(canonical)

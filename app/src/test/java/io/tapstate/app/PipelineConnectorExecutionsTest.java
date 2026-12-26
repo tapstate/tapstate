@@ -117,7 +117,7 @@ class PipelineConnectorExecutionsTest {
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
         var candidate = f.member("mcv-candidate");
 
-        f.executions.abandon(START, CLAIM, ACTIVE, List.of());
+        f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers).detach(candidate.context(), candidate.revision(), CLAIM);
         verify(f.consumers, never()).find(key(CHAIN));
         verify(f.bindings).abort(SCOPE, 2);
@@ -135,11 +135,53 @@ class PipelineConnectorExecutionsTest {
         var prepared = state(1, List.of(), new Handoff(2, Phase.PREPARED, sink, List.of()));
         var published = state(2, sink, new Handoff(2, Phase.PUBLISHED, sink, List.of()));
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(published), Optional.of(prepared));
-        f.executions.abandon(START, CLAIM, ACTIVE, List.of(candidate));
+        f.executions.joinedReplacement(SCOPE, 2, "capture", null, candidate);
+        f.executions.joinedReplacement(SCOPE, 2, "capture", null, other);
+        f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers, never()).detach(any(), anyLong(), any());
-        f.executions.abandon(START, CLAIM, ACTIVE, List.of(candidate, other));
+        f.executions.abandon(START, CLAIM, ACTIVE);
         verify(f.consumers).detach(candidate.context(), candidate.revision(), CLAIM);
         verify(f.consumers, never()).detach(eq(other.context()), anyLong(), any());
+        verify(f.bindings).abort(SCOPE, 2);
+    }
+
+    @Test
+    void stopDuringReplacementWaitReleasesOnlyUnpinnedNewMembersAndForgetsTheCommand() {
+        var f = new Fixture();
+        var fresh = f.member("srs-recovery-new");
+        var pinned = f.member("later", "srs-recovery-pinned");
+        var existing = f.member("other", "srs-recovery-original");
+        var pending = new Handoff(2, Phase.PREPARED, List.of(privateBinding(TARGET, OLD_HASH)), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
+        f.executions.joinedReplacement(SCOPE, 2, "first", null, fresh);
+        f.executions.joinedReplacement(SCOPE, 2, "second", null, pinned);
+        f.executions.joinedReplacement(SCOPE, 2, "third", existing, existing);
+        when(f.consumers.retainsUnpublishedSnapshot(pinned, "second", CLAIM)).thenReturn(true);
+        f.executions.stopped(START, CLAIM, ACTIVE);
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+        f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+        verify(f.consumers).detach(fresh.context(), fresh.revision(), CLAIM);
+        verify(f.consumers, never()).detach(eq(pinned.context()), anyLong(), any());
+        verify(f.consumers, never()).detach(eq(existing.context()), anyLong(), any());
+        verify(f.bindings).abort(SCOPE, 2);
+        f.executions.abandon(START, CLAIM, ACTIVE);
+        verify(f.consumers, times(1)).detach(any(), anyLong(), any());
+    }
+
+    @Test
+    void generationChangeCannotTransferOrDiscardAnExistingReadersPosition() {
+        var f = new Fixture();
+        var member = f.member("srs-recovery-current");
+        var previous = new PipelineIntentScope("cluster", 1, "cache", "flow", 6);
+        var old = new SrsConsumerMembership(new SrsConsumerContext(member.context().key(), 6),
+                1, false, member.tables(), CLAIM);
+        f.executions.joinedReplacement(previous, 2, "first", null, old);
+        var pending = new Handoff(2, Phase.PREPARED, List.of(privateBinding(TARGET, OLD_HASH)), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
+        f.executions.prepare(START, List.of(), CLAIM, ACTIVE);
+        f.executions.joinedReplacement(SCOPE, 2, "first", member, member);
+        f.executions.abandon(START, CLAIM, ACTIVE);
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
         verify(f.bindings).abort(SCOPE, 2);
     }
 
@@ -253,7 +295,7 @@ class PipelineConnectorExecutionsTest {
                     new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
 
             if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
-            else f.executions.abandon(START, CLAIM, ACTIVE, List.of());
+            else f.executions.abandon(START, CLAIM, ACTIVE);
 
             verify(f.consumers).findMembership(key(CHAIN));
             verify(f.consumers, never()).find(key(CHAIN));
@@ -277,7 +319,7 @@ class PipelineConnectorExecutionsTest {
 
             assertThatThrownBy(() -> {
                 if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
-                else f.executions.abandon(START, CLAIM, ACTIVE, List.of());
+                else f.executions.abandon(START, CLAIM, ACTIVE);
             }).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
 
@@ -300,7 +342,7 @@ class PipelineConnectorExecutionsTest {
 
             assertThatThrownBy(() -> {
                 if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
-                else f.executions.abandon(START, CLAIM, ACTIVE, List.of());
+                else f.executions.abandon(START, CLAIM, ACTIVE);
             }).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
 
@@ -324,7 +366,7 @@ class PipelineConnectorExecutionsTest {
             when(f.consumers.find(key(CHAIN))).thenReturn(Optional.of(detached));
 
             if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
-            else f.executions.abandon(START, CLAIM, ACTIVE, List.of());
+            else f.executions.abandon(START, CLAIM, ACTIVE);
 
             verify(f.consumers).findMembership(key(CHAIN));
             verify(f.consumers).find(key(CHAIN));
@@ -348,7 +390,7 @@ class PipelineConnectorExecutionsTest {
 
             assertThatThrownBy(() -> {
                 if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
-                else f.executions.abandon(START, CLAIM, ACTIVE, List.of());
+                else f.executions.abandon(START, CLAIM, ACTIVE);
             }).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
 
@@ -966,9 +1008,14 @@ class PipelineConnectorExecutionsTest {
         when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(ref(OLD_HASH));
         var fence = new ExecutionFence(SCOPE, CLAIM);
         var nodes = List.of(node, TARGET);
+        f.member(node.id(), replacement.chainId());
         var stopped = f.executions.stopped(fence, nodes, Map.of(node.id(), replacement.chainId()), ACTIVE);
         assertThat(stopped.source(node.id()).contentHash()).isEqualTo(NEW_HASH);
         assertThat(stopped.target(TARGET.id()).contentHash()).isEqualTo(OLD_HASH);
+        var roster = new PipelineConnectorExecutions.Selection(2, List.of(output), List.of());
+        assertThat(stopped.matches(roster, node, replacement.chainId())).isTrue();
+        assertThat(stopped.matches(roster, node, original.chainId())).isFalse();
+        assertThat(stopped.matches(roster, TARGET, null)).isTrue();
         stopped.requireCurrent().run();
         verify(f.notes, never()).open(PipelineConnectorExecutions.chainOwner(SCOPE, replacement.chainId()));
         when(f.capture.read(original.scope(), original.captureId())).thenReturn(Optional.of(original));

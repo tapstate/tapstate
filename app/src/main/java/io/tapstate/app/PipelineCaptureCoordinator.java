@@ -55,11 +55,6 @@ interface PipelineCaptureCoordinator {
         throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED,java.util.Map.of(),null);
     }
 
-    /** Replacement logs cannot be represented by an ordinary prepared connector binding. */
-    default java.util.List<io.tapstate.spi.store.SrsConsumerMembership> newReplacementMembers() {
-        return java.util.List.of();
-    }
-
     /** Only a scoped successful start can supply the immutable source results for its deferred DAG. */
     default PipelineCaptureBindings captureBindings() {
         throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED,java.util.Map.of(),null);
