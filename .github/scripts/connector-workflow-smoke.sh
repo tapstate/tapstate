@@ -318,6 +318,7 @@ def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "if: inputs.mode == 'resume' || inputs.mode == 'pilot'" in publisher
     assert "needs.source.outputs.progress-sha" in publisher
     assert publisher.index("id: pilot") < publisher.index("\n  prepare:")
+    assert publisher.index('prepare-oracle-protoc') < publisher.index('scripts/build-real-connectors.sh')
 
 def check(text):
     # Conventional top-level job blocks; comments cannot supply an executable gate.
@@ -331,7 +332,9 @@ def check(text):
     jar_steps = re.split(r'^      - ', jars, flags=re.M)[1:]
     historical, = (step for step in jar_steps if step.startswith('name: Load connector branch resolver for a historical source'))
     assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && inputs.source-sha != github.workflow_sha" in historical
-    assert 'ref: ${{ github.workflow_sha }}' in historical and 'sparse-checkout: /.github/scripts/connector-branch.py' in historical
+    assert 'ref: ${{ github.workflow_sha }}' in historical
+    for script in ('connector-branch.py', 'nightly-maven-releases.py', 'maven_repository_sources.py'):
+        assert f'            /.github/scripts/{script}' in historical.splitlines()
     assert "if: steps.plan.outputs.requires_atlas == 'true'" in plan
     assert "jq -r '.requires_atlas_fixtures'" in plan and '.connector_deferrals' in plan
     assert plan.index('connector-witnesses.sh plan --input-mode') < plan.index('test -n "$TAPSTATE_ATLAS_TEST_URI"')
@@ -389,6 +392,9 @@ def check(text):
     assert jars.index('connector-cache.sh verify') < jars.index('name: Cache verified remote PDK dependencies')
     assert "if: env.CONNECTOR_INPUT_MODE == 'upstream' && (steps.pdk.outputs.cache-hit != 'true')" in jars
     assert 'connector-cache.sh prepare' in jars and 'connector-cache.sh seal' in jars and 'connector-cache.sh verify' in jars
+    assert 'timeout-minutes: 30' in jars
+    assert jars.index('Build current connector jars on a miss') < jars.index('prepare-oracle-protoc')
+    assert jars.index('prepare-oracle-protoc') < jars.index('scripts/build-real-connectors.sh --modules')
     selected = re.findall(r'^      CONNECTOR_MODULES: (.+)$', jars, re.M)
     assert len(selected) == 1
     assert set(selected[0].split(',')) == {
@@ -507,3 +513,5 @@ print(f'connector-workflow smoke: fixed check name, verified inputs, complete ac
 PY
 bash "$here/connector-maven-inputs-smoke.sh"
 python3 -B "$here/nightly-artifact-results-test.py"
+
+python3 -B "$here/nightly-maven-releases-smoke.py"
