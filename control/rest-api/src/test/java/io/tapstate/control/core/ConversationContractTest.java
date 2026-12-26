@@ -297,9 +297,13 @@ class ConversationContractTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void wireBudgetSelectionIsDurableAndRetainsItsOriginalGoal(boolean followup) throws Exception {
         var fixture = new QuotaFixture();
+        var catalog = List.of(Map.of("sourceId", "unused", "tables", List.of(Map.of("name", "orders"))));
         when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList()))
-                .thenReturn(Map.of("proposalEnabled", true));
-        when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(Set.of());
+                .thenReturn(Map.of("proposalEnabled", true, "sources", catalog));
+        when(fixture.assistant.dependencies(any(), anyMap())).thenAnswer(call -> {
+            Map<String, Object> context = call.getArgument(1);
+            return catalog.equals(context.get("sources")) ? Set.of("dst", "unused") : Set.of("dst");
+        });
         var draft = mock(PipelineDraft.class);
         when(draft.revision()).thenReturn(1L);
         when(draft.publishedDraftRevision()).thenReturn(null);
@@ -345,6 +349,12 @@ class ConversationContractTest {
         assertThat(ConversationCodec.object(status.get("data")))
                 .containsEntry("reason", "select-tables").containsEntry("originTurnId", followup ? "original" : "t");
         assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "completed");
+        when(fixture.db.parts("c", "t", "1", 0, run.through(), 2049)).thenReturn(List.copyOf(fixture.parts));
+        when(fixture.assistant.dependencyVisibility()).thenReturn(ids -> !ids.contains("unused"));
+        var choice = new ConversationTurns.Submit("choose", fixture.header.version(), "main", "pipeline-assist", 1,
+                fixture.basis.tag(), "Use orders", null, null, null, null, null, List.of(new Reference("src", "orders")));
+        assertThat(new ConversationTurns(fixture.scoped).accept("c", choice).dispatch()).isTrue();
+        assertThat(run.dependencies()).containsExactly("dst");
         verify(fixture.db, never()).replaceDraft(any());
     }
 
@@ -797,6 +807,12 @@ class ConversationContractTest {
         assertThat(boundary.accept(proposal, true)).isEqualTo(proposal);
         assertThat(sensitive(access.encode(Map.of("type", "data-proposal", "data", Map.of("description", proposal)))))
                 .isFalse();
+    }
+
+    @Test void credentialChecksVisitAdjacentLabelsWithoutMatchingPartialWords() {
+        assertThat(sensitive("note:password=value")).isTrue();
+        assertThat(sensitive("config=api   KEY : value")).isTrue();
+        assertThat(sensitive("meta:" + "x".repeat(24_000) + "cookie=value")).isFalse();
     }
 
     @Test void uriCredentialsAreConfinedToOneAuthority() {

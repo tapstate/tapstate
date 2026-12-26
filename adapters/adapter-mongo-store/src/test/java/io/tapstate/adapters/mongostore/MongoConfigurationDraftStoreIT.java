@@ -965,6 +965,47 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @Test
+    void reviewedSaveCannotCommitAfterItsSelectedSourceIsDeletedAtFinalAuthorization() {
+        withConfiguration((domain, database) -> {
+            var selected = source("selected", "secret");
+            assertThat(domain.artifacts().create(selected)).isEqualTo(io.tapstate.spi.store.ArtifactMutation.CREATED);
+            var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
+            assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
+            var candidate = new PipelineDraft(first.pipelineId(), first.schemaVersion(), 2, first.mode(),
+                    first.name(), first.description(), null,
+                    new PipelineDraft.Wizard(new PipelineDraft.Root("root", selected.id(), "orders", List.of(), List.of()),
+                            List.of(), List.of(), null),
+                    first.baseArtifactHash(), first.publishedDraftRevision(), first.publishedArtifactHash(),
+                    first.createdAt(), NOW.plusSeconds(1), "author");
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("local", "a", "orders");
+            store.create(actor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "title"));
+                return null;
+            });
+            var checks = new java.util.concurrent.atomic.AtomicInteger();
+            assertThatThrownBy(() -> store.write(actor, () -> {
+                if (domain.artifacts().get(selected.id()).isEmpty()) {
+                    throw new IllegalStateException("selected source is no longer visible");
+                }
+                if (checks.incrementAndGet() == 2) {
+                    // Delete after visibility succeeds and before the conversation's final fence.
+                    assertThat(domain.artifacts().delete(selected.id(), CanonicalHash.of(selected)))
+                            .isEqualTo(io.tapstate.spi.store.ArtifactMutation.DELETED);
+                }
+            }, tx -> {
+                assertThat(tx.replaceDraft(candidate)).isEqualTo(PipelineDraftMutation.REPLACED);
+                tx.recordReceipt("chat", "apply", "saved");
+                return null;
+            })).isInstanceOf(IllegalStateException.class).hasMessage("selected source is no longer visible");
+            assertThat(domain.artifacts().get(selected.id())).isEmpty();
+            assertThat(domain.drafts().get("orders")).contains(first);
+            boolean receiptAbsent = store.read(actor, tx -> tx.receipt("chat", "apply").isEmpty());
+            assertThat(receiptAbsent).isTrue();
+        });
+    }
+
+    @Test
     void privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation() {
         withConfiguration((domain, database) -> {
             var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);

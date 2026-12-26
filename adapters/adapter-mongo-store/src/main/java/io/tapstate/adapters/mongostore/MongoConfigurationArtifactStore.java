@@ -153,10 +153,14 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
             requireUnmanaged(stored);
             if ("source".equals(stored.get("kind"))) {
-                MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database,
-                        ciphers.current().activeKeyId()), stored, id);
+                String keyId = ciphers.currentForWrite().activeKeyId();
+                MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database, keyId), stored, id);
                 MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, id);
                 refuseLiveSharedReaders(session, id);
+                // As for create and replace, invalidate any reviewed write that observed this Source.
+                if (ciphers.requiresWriteFence() && !ciphers.fenceWrite(new SourceConfigWriteScope(session), keyId)) {
+                    throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_NOT_READY, Map.of(), null);
+                }
             }
             requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id), "pipeline".equals(stored.get("kind")));

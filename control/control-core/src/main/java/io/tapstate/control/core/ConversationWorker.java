@@ -125,9 +125,9 @@ public final class ConversationWorker {
             request = head.path().clarification();
             scope = head.path().answer();
         }
-        // A changed requirement invalidates the candidate. The branch's table choices are
-        // independent inputs, subject to fresh discovery and visibility checks.
-        if (scope.isEmpty() && request == null && ("pending".equals(status) || "stale".equals(status))) {
+        // Rejecting the proposed Wizard or changing a requirement does not undo the author's
+        // table choices. Revalidate those independently until the saved Wizard takes over.
+        if (scope.isEmpty() && request == null && proposal != null && !"applied".equals(status)) {
             scope = proposal.selections();
         }
         if (request != null) {
@@ -156,10 +156,7 @@ public final class ConversationWorker {
             return null;
         });
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(), input.candidate(), input.scope());
-        var dependencies = new java.util.HashSet<>(a.assistant().dependencies(draft, context));
-        dependencies.addAll(input.dependencies());
-        if (ConversationDependencies.sourceIds(dependencies).size() > 64 || dependencies.size() > 4224) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
-        sources = Set.copyOf(dependencies);
+        sources = dependencies(input, draft, context);
         selections = input.scope();
         Object reason = input.clarification().get("reason");
         if (input.clarification().isEmpty() || "select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
@@ -190,8 +187,18 @@ public final class ConversationWorker {
         try {
             generator.generate(draft, groups, input.question().text(), context, a.locale(), this::checkGeneration, this::emit);
         } catch (AssistantContextSelection.Required selection) {
+            // The provider did not receive the optional inventory. Keep only the scope of
+            // the selection prompt, including the saved Wizard and confirmed requirements.
+            sources = dependencies(input, draft, AssistantContextSelection.mandatory(context));
             selectTables(input);
         }
+    }
+
+    private Set<String> dependencies(Inputs input, PipelineDraft draft, Map<String, Object> context) {
+        var dependencies = new java.util.HashSet<>(a.assistant().dependencies(draft, context));
+        dependencies.addAll(input.dependencies());
+        if (ConversationDependencies.sourceIds(dependencies).size() > 64 || dependencies.size() > 4224) throw AiProviderService.error(ControlError.AI_CONTEXT_TOO_LARGE);
+        return Set.copyOf(dependencies);
     }
 
     private void selectTables(Inputs input) {

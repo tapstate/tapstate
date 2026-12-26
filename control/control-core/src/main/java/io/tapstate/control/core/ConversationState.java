@@ -13,8 +13,9 @@ public final class ConversationState {
 
     private static final Set<String> SECRET_NAMES = Set.of("password", "passwd", "secret", "token",
             "apikey", "authorization", "cookie", "privatekey", "credential", "credentials");
+    // Consume one boundary before each label and leave its delimiter available for the next one.
     private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
-            "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++(?:\\s++(?i:key))?)\\s*+(?:[\"']\\s*+)?[:=]");
+            "(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]++(?:\\s++(?i:key))?)\\s*+(?:[\"']\\s*+)?(?=[:=])");
     private static final Pattern LABEL_SEPARATOR = Pattern.compile("[\\s_-]");
     private static final Pattern URI_AUTHORITY = Pattern.compile("://([^/\\s]++)");
     private static final Pattern CREDENTIAL = Pattern.compile(

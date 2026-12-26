@@ -567,6 +567,36 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
+    @Test void discardingAProposalKeepsTheAuthorSelectedTableButDropsTheWorkingWizard() throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var contexts = new ArrayList<Map<String, Object>>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            contexts.add(call.getArgument(3));
+            return Optional.of(candidate());
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var selected = submission(head, "explicit");
+        selected.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        assertThat(send(first, path, selected)).contains("data-proposal");
+        var pending = request(first, get(path), 200);
+        var proposal = AssistantWizardJson.object(pending.get("proposal"));
+        request(first, body(post(path + "/proposals/" + proposal.get("id") + ":reject"),
+                Map.of("expectedVersion", pending.get("version"), "actionKey", "dismiss")), 204);
+
+        var reopened = client();
+        var followup = submission(request(reopened, get(path), 200), "next");
+        followup.put("text", "Design a different model using only the order id");
+        assertThat(send(reopened, path, followup)).contains("data-proposal", "completed").doesNotContain("select-tables");
+        assertThat(contexts).hasSize(2);
+        assertThat(contexts.getLast()).doesNotContainKey("workingWizard");
+        assertThat(contexts.getLast().get("sources").toString()).contains("src", "orders")
+                .doesNotContain("alternate", "other", "last");
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
     @Test void confirmingAReferenceFreeRequirementKeepsExplicitSelectionsWhenTheProposalBecomesStale() throws Exception {
         blankWizard("src", "alternate", "other", "last");
         enableModel();

@@ -249,6 +249,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "encryptsTopLevelSettingsAndLiftsLegacyWizardReadModeAcrossReopen"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "authorizationNeverWaitsForTheCatalogWhileHoldingTheSharedKey"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "reviewedSaveAuthorizesBeforeTakingTheSharedKey"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "reviewedSaveCannotCommitAfterItsSelectedSourceIsDeletedAtFinalAuthorization"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "privateHistorySharesReviewedSaveAndDoesNotFollowDraftRecreation"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "firstConversationCreationCannotSurviveConcurrentDraftDeletionAndRecreation"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "lostCommitAcknowledgementRetriesTheSameTransactionWithoutAdmittingAnotherQuestion"},
