@@ -1,5 +1,10 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.type.TapRaw;
+import io.tapdata.entity.schema.value.TapNumberValue;
+import io.tapdata.entity.schema.value.TapRawValue;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
@@ -24,10 +29,15 @@ class MongoIdentityKeysTest {
     @Test
     void everyImageAndEveryKeyRejectsValuesThatNativeEqualityCanCollapse() {
         var valid = Map.<String, Object>of("_id", "p", "k", 1L);
+        var unsupported = TapInsertRecordEvent.create().table("orders").after(Map.of(
+                "wide", TapNumberValue.ofNumber(BigInteger.ONE.shiftLeft(63)), "raw", new TapRawValue(42)));
+        var keys = TapEventCodec.decodeChange(unsupported, new TapCodecsRegistry(), Map.of()).after();
         for (Object invalid : Arrays.asList(null, List.of("a"), Map.of("x", "a"), new Object[] {"a"},
                 new byte[] {1}, 1, (short) 1, (byte) 1, 1.0, 1.0f, BigDecimal.ONE, BigInteger.ONE,
                 Instant.ofEpochSecond(0, 1), new ConvertedValue("a", "date", "TapDateValue", null, null),
                 new ConvertedValue("a", null, "TapRawValue", null, null), new ConvertedValue(1L, null, "unknown", null, null),
+                new ConvertedValue(new ConvertedValue(1L, null, "unknown", null, null), null, "ExactNumber", null, null),
+                keys.get("wide"), keys.get("raw"),
                 new ConvertedValue("A12345678901234567890123A", "OBJECT_ID"))) {
             for (String field : List.of("_id", "k")) {
                 Map<String, Object> bad = new LinkedHashMap<>(valid);
@@ -85,6 +95,9 @@ class MongoIdentityKeysTest {
         String time = "{\"seconds\":1700000000,\"nano\":123000000,\"origin\":0,\"fraction\":3}";
         assertThat(key(new ConvertedValue(instant, "DATE", "TapDateTimeValue", null, time))).isEqualTo(expected);
         for (Object invalid : List.of(Instant.MAX, new ConvertedValue(instant, "DATE", "TapDateTimeValue", null, "{}"),
+                new ConvertedValue(instant, "DATE", "TapDateTimeValue", null, null),
+                new ConvertedValue(instant, null, "ZonedDateTime", null, null),
+                new ConvertedValue(instant.plusNanos(1), null, "OffsetDateTime", "+04:00", null),
                 new ConvertedValue(instant, "DATE", "TapDateTimeValue", null, time.replace("123000000", "124000000")),
                 new ConvertedValue(instant, "DATE", "TapDateValue", null, "invalid"),
                 new ConvertedValue("not a date", "DATE", "TapStringValue", null, time))) {
@@ -93,31 +106,51 @@ class MongoIdentityKeysTest {
     }
 
     @Test
-    void exactPdkNumbersAndSourceZonedTimesRemainValidMongoKeys() {
-        var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
-        var conversions = new PdkValueConversions(codecs);
-        var numberEvent = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
-                .after(Map.of("original", "p", "k", io.tapdata.entity.schema.value.TapNumberValue.ofNumber(42L)));
-        var numberRow = TapEventCodec.decodeChange(numberEvent, codecs, Map.of()).after();
-        var numberEnvelope = Envelope.insert(1L, "orders", numberRow, null);
-        var number = numberRow.get("k");
-        assertThat(key(number)).isEqualTo(Map.of("$eq", Map.of("$numberLong", "42")));
-        MongoIdentityKeys.verifyEncoded(conversions, PLAN, numberEnvelope,
-                (io.tapdata.entity.event.dml.TapRecordEvent) TapEventCodec.encode(numberEnvelope, conversions));
-
-        var sourceTime = ZonedDateTime.ofInstant(Instant.ofEpochMilli(1700000000123L),
-                java.time.ZoneId.of("Asia/Kathmandu"));
-        for (Object temporal : List.of(sourceTime, sourceTime.toOffsetDateTime())) {
-            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
-                    .after(Map.of("original", "p", "k", temporal));
-            var row = TapEventCodec.decodeChange(event, codecs, Map.of()).after();
-            var envelope = Envelope.insert(1L, "orders", row, null);
-            assertThat(key(row.get("k")))
-                    .isEqualTo(Map.of("$eq", Map.of("$date", Map.of("$numberLong", "1700000000123"))));
-            MongoIdentityKeys.verifyEncoded(conversions, PLAN, envelope,
-                    io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
-                            .after(Map.of("original", "p", "k", new java.util.Date(1700000000123L))));
+    void exactPdkIntegersRetainNativeWidthThroughKeyProjection() {
+        for (Number number : List.<Number>of(42L, BigInteger.valueOf(42))) {
+            verifyKey(TapNumberValue.ofNumber(number), number, Map.of("$numberLong", "42"), 42);
         }
+    }
+
+    @Test
+    void nativeIntegerKeysRetainSourceWidth() {
+        for (Number number : List.<Number>of(42, (short) 42, (byte) 42)) {
+            verifyKey(number, number, Map.of("$numberLong", "42"), 42L);
+        }
+    }
+
+    @Test
+    void zoneBearingKeysKeepTheSourceClockAndMatchByInstant() {
+        var zone = ZonedDateTime.ofInstant(Instant.ofEpochMilli(1700000000123L), java.time.ZoneId.of("Asia/Kathmandu"));
+        var predicate = Map.of("$date", Map.of("$numberLong", "1700000000123"));
+        for (Object clock : List.of(zone, zone.toOffsetDateTime())) {
+            var type = new TapRaw();
+            type.setCannotWrite(true);
+            var typed = new TapRawValue(clock);
+            typed.setTapType(type);
+            typed.setOriginType("native-time");
+            for (Object source : List.of(clock, new TapRawValue(clock), typed)) {
+                verifyKey(source, clock, predicate, zone.plusNanos(1_000_000));
+            }
+        }
+    }
+
+    private static void verifyKey(Object source, Object expected, Object predicate, Object mismatch) {
+        var codecs = new TapCodecsRegistry();
+        var conversions = new PdkValueConversions(codecs);
+        var event = TapInsertRecordEvent.create().table("orders").after(Map.of("_id", "p", "k", source));
+        var change = TapEventCodec.decodeChange(event, codecs, Map.of());
+        var projected = TargetIdentityProjection.apply(PLAN, change);
+        assertThat(key(projected.after().get("k"))).isEqualTo(Map.of("$eq", predicate));
+        var encoded = (TapInsertRecordEvent) TapEventCodec.encode(projected, conversions);
+        assertThat(encoded.getAfter()).containsEntry("k", expected);
+        MongoIdentityKeys.verifyEncoded(conversions, PLAN, projected, encoded);
+        var wrong = TapInsertRecordEvent.create().table("orders").after(Map.of("original", "p", "k", mismatch));
+        assertThatThrownBy(() -> MongoIdentityKeys.verifyEncoded(conversions, PLAN, projected, wrong))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CONFLICT);
+                    assertThat(error.args()).containsEntry("reason", "key-representation-unsupported");
+                });
     }
 
     @Test
