@@ -37,6 +37,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -244,8 +246,8 @@ class RealDummyPipelineIT {
                         () -> "fixed input released=" + Files.exists(release) + "; fixed stream invocations="
                                 + rows(witness, "FIXED_INPUT_TAIL").size() + "; durable execution="
                                 + documents.pipelineExecutionGeneration(id) + "; " + control.logs(id));
-                assertFixedInputExecution(release, documents.pipelineExecutionGeneration(id));
-                assertThat(control.errorCount(id)).contains(0L);
+                assertFixedInputMetrics(release, deadline, () -> documents.pipelineExecutionGeneration(id),
+                        () -> control.errorCount(id));
                 control.stop(id, false);
                 awaitState(control, id, PipelineState.STOPPED);
                 var cdc = fixedInputCohort(witness, rows(witness, "CDC"));
@@ -289,6 +291,27 @@ class RealDummyPipelineIT {
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
+    }
+
+    static void assertFixedInputMetrics(Path release, long deadline, LongSupplier execution,
+            Supplier<Optional<Long>> errors) throws IOException {
+        long acknowledged = System.nanoTime();
+        long generation = execution.getAsLong();
+        assertFixedInputExecution(release, generation);
+        // The write callback can precede the first metrics publication. Only absence is retryable.
+        long count = Await.answered("fixed input metrics for execution " + generation,
+                Duration.ofNanos(Math.max(0, deadline - System.nanoTime())), () -> {
+                    var reading = errors.get();
+                    long observed = System.nanoTime();
+                    System.out.printf("Fixed Dummy execution %d after ACK confirmation at +%s: error count %s%n",
+                            generation, Duration.ofNanos(observed - acknowledged), reading);
+                    if (reading.isPresent()) {
+                        assertThat(observed - deadline).as("fixed input metrics before the original deadline").isNegative();
+                    }
+                    return reading;
+                });
+        assertFixedInputExecution(release, execution.getAsLong());
+        assertThat(count).as("fixed input error count").isZero();
     }
 
     static void assertFixedInputExecution(Path release, long currentExecution) throws IOException {
