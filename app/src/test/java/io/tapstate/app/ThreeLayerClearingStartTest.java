@@ -573,7 +573,6 @@ class ThreeLayerClearingStartTest {
         when(bound.preparation()).thenReturn(new CachePreparation("setup",
                 new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
         when(bound.cache()).thenReturn(cache);
-        when(cache.admittedStartSchemas(any(), any())).thenReturn(mock(SchemaStore.class));
         when(configuration.preparations()).thenReturn(preparations);
         var prepared = mock(PipelinePreparation.class);
         when(prepared.phase()).thenReturn(PipelinePreparation.Phase.COMPLETE);
@@ -593,11 +592,13 @@ class ThreeLayerClearingStartTest {
         }).desired();
         var retained = PipelinePreparationInputs.of(scope, pipeline, Map.of("input", source), Map.of("input", Set.of("orders")));
         when(cache.resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any()))
-                .thenAnswer(call -> call.<java.util.function.UnaryOperator<PipelinePreparationInputs>>getArgument(1).apply(retained));
+                .thenAnswer(call -> call.<io.tapstate.adapters.mongostore.MongoCacheDomain.RetainedSelection>getArgument(1)
+                        .resolve(retained, id -> Optional.empty()));
         when(configuration.commitRetainedResume(eq(scope), eq(7L), eq(running), any(), eq(false),
                 eq(PipelineIntentStore.RunAnalytics.NONE), any())).thenReturn(true);
         var stale = new DesiredState("pipeline", PipelineState.RUNNING, "e".repeat(64), false);
         assertFenced(() -> store.commitRetainedTransition(stale, original));
+        verify(cache, never()).resolveAndVerifyRetainedSelection(any(), any(), any(), anyBoolean(), any());
         verify(configuration, never()).commitRetainedResume(any(), anyLong(), any(), any(), anyBoolean(), any(), any());
 
         var reassembled = new DesiredState("pipeline", PipelineState.RUNNING, hash, false, null, true, null);
@@ -614,6 +615,15 @@ class ThreeLayerClearingStartTest {
         order.verify(cache).resolveAndVerifyRetainedSelection(eq(scope), any(), eq(ReadMode.SNAPSHOT_AND_CDC), eq(false), any());
         order.verify(configuration).commitRetainedResume(eq(scope), eq(7L), eq(reassembled), any(), eq(true),
                 eq(PipelineIntentStore.RunAnalytics.NONE), any());
+
+        assertThat(store.reassemblePausedSourceRoutes(pipeline, original)).isFalse();
+        var disabled = new SourceResource(source.id(), null, source.connector(), source.config(), source.mode(), source.tables(),
+                new io.tapstate.core.model.Srs(null, null, null, null, false), null);
+        when(configuration.artifacts()).thenReturn(new ReadOnlyArtifactSnapshot(List.of(disabled, pipeline), Optional.empty()));
+        assertThatThrownBy(() -> store.commitRetainedTransition(running, original))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(io.tapstate.control.core.SourceError.VERSION_CONFLICT));
+        verify(configuration, times(2)).commitRetainedResume(any(), anyLong(), any(), any(), anyBoolean(), any(), any());
     }
 
     private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {

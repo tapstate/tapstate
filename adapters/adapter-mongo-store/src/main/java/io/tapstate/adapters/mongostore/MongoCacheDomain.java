@@ -1244,16 +1244,24 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.PipelinePreparationInputs expected, io.tapstate.core.model.ReadMode expectedMode,
             boolean requireUnchangedSources, Runnable requireActive) {
-        resolveAndVerifyRetainedSelection(scope, ignored -> expected, expectedMode, requireUnchangedSources, requireActive);
+        resolveAndVerifyRetainedSelection(scope, (ignored, schemas) -> expected, expectedMode, requireUnchangedSources, requireActive);
     }
 
-    /** Resolve effective routes against the same retained claim used for the selection check. */
+    @FunctionalInterface
+    public interface RetainedSelection {
+        PipelinePreparationInputs resolve(PipelinePreparationInputs retained,
+                java.util.function.Function<String, Optional<io.tapstate.spi.store.DiscoveredSourceModel>> schemas);
+    }
+
+    /** Resolve effective routes and schema from one retained CACHE snapshot. */
     public PipelinePreparationInputs resolveAndVerifyRetainedSelection(PipelineIntentScope scope,
-            java.util.function.UnaryOperator<PipelinePreparationInputs> resolve, io.tapstate.core.model.ReadMode expectedMode,
+            RetainedSelection resolve, io.tapstate.core.model.ReadMode expectedMode,
             boolean requireUnchangedSources, Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).transaction(session -> {
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
-            var expected = resolve.apply(retained);
+            var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+            var schemas = new MongoCacheSchemaStore(metadataAccess(business, SystemCollections.CACHE_SOURCE_SCHEMAS, requireActive), true);
+            var expected = resolve.resolve(retained, id -> schemas.getInTransaction(session, id));
             MongoCachePipelinePreparations.verifyTableSelection(
                     scope, expected, retained, expectedMode, requireUnchangedSources);
             // The configuration transaction commits RUNNING only after this retained CACHE check.

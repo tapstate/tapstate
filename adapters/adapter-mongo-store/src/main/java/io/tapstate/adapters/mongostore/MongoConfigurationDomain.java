@@ -2244,7 +2244,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     public record ResumeSources(io.tapstate.spi.store.PipelinePreparationInputs inputs,
-            Function<String, TapstateException> conflict) {}
+            Function<String, TapstateException> conflict, Runnable verifyRetainedSelection) {}
 
     /** Check the admitted Sources in each CONFIG write attempt while preserving intent admission. */
     public boolean commitRetainedResume(io.tapstate.spi.store.PipelineIntentScope scope, long expected,

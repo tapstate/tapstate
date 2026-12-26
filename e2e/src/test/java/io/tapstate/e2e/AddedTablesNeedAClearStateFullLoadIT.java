@@ -365,25 +365,12 @@ class AddedTablesNeedAClearStateFullLoadIT {
                 control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
                 awaitState(control, PipelineState.PAUSED);
                 var original = intent(storage);
-                // The request has resolved its input tables when it reads the retained CACHE claim.
-                var gate = new MongoFindGate(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName(), BOUND);
-                int port = server.baseUrl().getPort();
-                ResumeRequests.gates.put(port, gate);
-                var result = CompletableFuture.supplyAsync(() -> control.sourceResponse("POST",
-                        "/api/pipelines/" + PIPELINE + ":resume", null, null, BOUND.plusSeconds(10)));
-                try {
-                    assertThat(gate.awaitEntry(BOUND)).isTrue();
+                var response = resumeDuring(server, control, storage, original, () -> {
                     String before = control.contentHash(SOURCE);
                     String file = SOURCE + ".tap.yml";
                     control.apply(Map.of(file, resources(source, target, shared, ORDERS + ", " + CUSTOMERS).get(file)));
                     assertThat(control.contentHash(SOURCE)).isNotEqualTo(before);
-                    assertThat(intent(storage)).isEqualTo(original);
-                } finally {
-                    ResumeRequests.gates.remove(port, gate);
-                    gate.release();
-                }
-                var response = result.get();
-                assertThat(gate.timedOut()).isFalse();
+                });
                 assertThat(response.statusCode()).as("concurrent edit: %s", response.body()).isEqualTo(412);
                 var conflict = ControlPlane.interpretRefusal(response.statusCode(), response.body(), "racing resume");
                 assertThat(conflict.code()).isEqualTo(SourceError.VERSION_CONFLICT.code());
@@ -402,6 +389,73 @@ class AddedTablesNeedAClearStateFullLoadIT {
                         : IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
                 assertThat(intent(storage)).isEqualTo(original);
             }
+        }
+    }
+
+    private static HttpResponse<String> resumeDuring(ServerHandle server, ControlPlane control,
+            PreparedNativeStore storage, PipelineIntentSnapshot original, Runnable edit) throws Exception {
+        // Freeze the request after the CACHE snapshot starts, before it reads its retained claim.
+        var gate = new MongoFindGate(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName(), BOUND);
+        int port = server.baseUrl().getPort();
+        ResumeRequests.gates.put(port, gate);
+        var result = CompletableFuture.supplyAsync(() -> control.sourceResponse("POST",
+                "/api/pipelines/" + PIPELINE + ":resume", null, null, BOUND.plusSeconds(10)));
+        try {
+            assertThat(gate.awaitEntry(BOUND)).isTrue();
+            edit.run();
+            assertThat(intent(storage)).isEqualTo(original);
+        } finally {
+            ResumeRequests.gates.remove(port, gate);
+            gate.release();
+        }
+        var response = result.get();
+        assertThat(gate.timedOut()).isFalse();
+        return response;
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void retainedSharedResumeRechecksDiscoveryAndCapture(boolean discovery) throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (var storage = PreparedNativeStore.create();
+                var documents = new NativeSrsDocuments(storage);
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + ResumeRequests.class.getName()))) {
+            String tables = "/^(orders|customers)$/";
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            startWithConfirmedChange(control, documents, connector, source, target, true, tables);
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(control, PipelineState.PAUSED);
+            var original = intent(storage);
+            var paused = state(documents, true, 1);
+            String before = control.contentHash(SOURCE);
+            HttpResponse<String> response;
+            if (discovery) {
+                FileEndpoints.replaceTable(source.resolve(CUSTOMERS + ".csv"), "id,priority\n1,additional\n");
+                response = resumeDuring(server, control, storage, original, () ->
+                        control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString())));
+                assertThat(control.contentHash(SOURCE)).isEqualTo(before);
+            } else {
+                Path other = Files.createDirectory(temporary.resolve("other"));
+                FileEndpoints.replaceTable(other.resolve(ORDERS + ".csv"), "id,priority\n1,other\n");
+                String file = SOURCE + ".tap.yml";
+                control.apply(Map.of(file, resources(other, target, true, tables).get(file)));
+                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", other.toString()));
+                assertThat(control.contentHash(SOURCE)).isNotEqualTo(before);
+                response = postLifecycle(server, control, LifecycleVerb.RESUME);
+            }
+            assertThat(response.statusCode()).as("retained response: %s", response.body()).isEqualTo(discovery ? 409 : 500);
+            assertThat(Document.parse(response.body())).containsEntry("code", discovery
+                    ? IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED.code() : IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+            assertThat(response.body()).contains("Clear all state", "full load").doesNotContain(temporary.toString());
+            assertThat(intent(storage)).isEqualTo(original);
+            assertThat(control.state(PIPELINE)).contains(PipelineState.PAUSED);
+            assertThat(state(documents, true, 1).cursor()).isEqualTo(paused.cursor());
+            awaitPriority(control, target, ORDERS, "1", "confirmed");
         }
     }
 
@@ -446,8 +500,14 @@ class AddedTablesNeedAClearStateFullLoadIT {
             NativeSrsDocuments documents, byte[] connector, Path source, Path target, boolean shared) throws Exception {
         ControlPlane control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
+        startWithConfirmedChange(control, documents, connector, source, target, shared, ORDERS);
+        return control;
+    }
+
+    private static void startWithConfirmedChange(ControlPlane control, NativeSrsDocuments documents,
+            byte[] connector, Path source, Path target, boolean shared, String tables) throws Exception {
         control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
-        control.apply(resources(source, target, shared, ORDERS));
+        control.apply(resources(source, target, shared, tables));
         control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         awaitState(control, PipelineState.RUNNING);
@@ -457,7 +517,6 @@ class AddedTablesNeedAClearStateFullLoadIT {
         awaitPriority(control, target, ORDERS, "1", "confirmed");
         Await.until("the original change to have an actual source-token acknowledgement", BOUND,
                 () -> hasCdcAck(state(documents, shared, 1)), () -> String.valueOf(state(documents, shared, 1)));
-        return control;
     }
 
     private void retainedStartsRejectAddedTablesAndOnlyAnExplicitFullLoadAppliesThem(

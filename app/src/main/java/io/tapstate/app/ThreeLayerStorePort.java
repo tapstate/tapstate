@@ -761,9 +761,12 @@ final class ThreeLayerStorePort implements StorePort {
             for (String id : pipeline.sourceIds()) sources.put(id, StoredArtifacts.requireSource(artifacts, id));
             if (sources.values().stream().allMatch(io.tapstate.core.model.SourceResource::srsEnabled)) return false;
             var retained = bound.cache().retainedSourceRoutes(scope, ThreeLayerStorePort.this::active);
+            var overrides = RetainedSourceRoutes.directOverrides(pipeline, PipelineInlining.inline(pipeline, artifacts), sources, retained);
+            return newDirectRoute(retained, overrides).isPresent();
+        }
+        private Optional<String> newDirectRoute(PipelinePreparationInputs retained, Set<String> overrides) {
             var alreadyDirect = retained.directChannels().stream().map(channel -> channel.context().sourceId()).toList();
-            return RetainedSourceRoutes.directOverrides(pipeline, PipelineInlining.inline(pipeline, artifacts), sources, retained)
-                    .stream().anyMatch(node -> !alreadyDirect.contains(node));
+            return overrides.stream().filter(node -> !alreadyDirect.contains(node)).findFirst();
         }
         @Override public ClearingStopIntent readForClearingStop(String pipeline) {
             active();
@@ -912,19 +915,29 @@ final class ThreeLayerStorePort implements StorePort {
             // Editing a Source can expand the selection without changing the Pipeline revision.
             var snapshot = ReadOnlyArtifactSnapshot.captureForStart(artifacts(), scope.pipelineId());
             var pipeline = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
+            if (!desired.revision().equals(io.tapstate.core.model.canonical.CanonicalHash.of(pipeline))) throw refused();
             var expanded = PipelineInlining.inline(pipeline, snapshot);
             var sources = new LinkedHashMap<String, io.tapstate.core.model.SourceResource>();
             for (String id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
-            var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), startSchemas());
-            if (!desired.revision().equals(io.tapstate.core.model.canonical.CanonicalHash.of(pipeline))) throw refused();
-            var inputs = bound.cache().resolveAndVerifyRetainedSelection(scope,
-                    retained -> models.withDirectOverrides(RetainedSourceRoutes.directOverrides(pipeline, expanded, sources, retained))
-                            .preparationInputs(scope, pipeline, expanded, sources),
+            Supplier<PipelinePreparationInputs> resolve = () -> bound.cache().resolveAndVerifyRetainedSelection(scope,
+                    (retained, schemas) -> {
+                        var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), schemas);
+                        var overrides = RetainedSourceRoutes.directOverrides(pipeline, expanded, sources, retained);
+                        if (!explicitStart) newDirectRoute(retained, overrides).ifPresent(node -> {
+                            throw sourceConflict(pipeline.sourceReference(node).id());
+                        });
+                        return models.withDirectOverrides(overrides).preparationInputs(scope, pipeline, expanded, sources);
+                    },
                     io.tapstate.core.model.ReadMode.effective(pipeline), false, ThreeLayerStorePort.this::active);
-            var admitted = new MongoConfigurationDomain.ResumeSources(inputs, id -> new TapstateException(
-                    io.tapstate.control.core.SourceError.VERSION_CONFLICT, Map.of("id", id), null));
+            var inputs = resolve.get();
+            var admitted = new MongoConfigurationDomain.ResumeSources(inputs, this::sourceConflict, () -> {
+                if (!inputs.equals(resolve.get())) throw refused();
+            });
             return configuration.commitRetainedResume(scope, revision, desired, admitted, explicitStart, analytics,
                     ThreeLayerStorePort.this::active);
+        }
+        private TapstateException sourceConflict(String id) {
+            return new TapstateException(io.tapstate.control.core.SourceError.VERSION_CONFLICT, Map.of("id", id), null);
         }
         private void prepareForStart(PipelineIntentScope original, long revision, DesiredState desired,
                 Optional<StartPreparation> captured) {
