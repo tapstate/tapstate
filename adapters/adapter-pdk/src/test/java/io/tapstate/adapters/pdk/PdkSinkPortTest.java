@@ -119,9 +119,10 @@ class PdkSinkPortTest {
                 target.calls.clear();
                 try (var writer = target.writer(List.of())) {
                     writer.reconcile(two, 2, variants(one, 2, 2), () -> {});
-                    if (pair.getFirst() instanceof Map<?, ?> || pair.getFirst() instanceof java.time.ZonedDateTime)
-                        assertThat(target.calls).containsExactly("lookup", "lookup");
-                    else assertThat(target.calls).containsExactly("lookup");
+                    if (pair.getFirst() instanceof Long && pair.getLast() instanceof Integer)
+                        assertThat(target.calls).containsExactly("lookup");
+                    else assertThat(target.calls).containsExactly("lookup", "lookup");
+                    assertThat(target.rows).containsExactlyInAnyOrder(first, first, second, second);
                     writer.reconcile(one, 0, variants(two, 2, 2), () -> {});
                     assertThat(target.rows).containsExactly(second, second);
                 }
