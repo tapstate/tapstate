@@ -351,7 +351,7 @@ final class PipelineConnectorExecutions {
     List<Version> recoveredVersions(String pipelineId, Runnable guard) {
         return intents.guardedBy(guard).load(pipelineId).filter(intent -> !intent.deleted())
                 .map(PipelineIntentSnapshot::scope).filter(recoveryPinned)
-                .filter(scope -> store(guard).load(scope).isEmpty())
+                .filter(scope -> store(guard).load(scope).map(state -> state.effectiveIntentRevision() == 0).orElse(true))
                 .map(scope -> memberVersions(scope, null, guard)).orElseGet(List::of);
     }
 
@@ -530,7 +530,19 @@ final class PipelineConnectorExecutions {
         var current = state == null ? null : state.handoff();
         pendingJoins.computeIfPresent(scope.pipelineId(), (id, joins) ->
                 joins.scope().equals(scope) && current != null && joins.intent() == current.intentRevision() ? joins : null);
-        if (state == null || state.handoff() == null) return;
+        if (state == null) return;
+        if (state.handoff() == null) {
+            // A failed start can abort its handoff just before the process loses the failure write.
+            // Retrying the same intent still has to admit every new, unbound shared subscription.
+            if (!(connectors instanceof LocalConnectorArtifacts)) return;
+            for (var node : nodes) {
+                if (node.sourceSharedChain() == null || state.find(node.id(), node.purpose()).isPresent()
+                        || recoveryPinned.test(scope)) continue;
+                if (LegacySharedCapture.published(scope, node.id(), srs.srs(business(scope), guard).consumers()).isEmpty())
+                    newSubscription(scope, node, notes.guardedBy(guard), guard);
+            }
+            return;
+        }
         var pending = state.handoff();
         boolean retryStopped = retriesRetainedStop(intent, pending);
         if (!(connectors instanceof LocalConnectorArtifacts) || pending.phase() == Phase.PUBLISHED
@@ -879,7 +891,7 @@ final class PipelineConnectorExecutions {
         // A direct interval retains the shared member and its checkpoint in this generation.
         var returning = old != null && old.chainId() == null && node.canonicalSharedChain() != null
                 ? publishedCapture(scope, authored, fixed, guard, true) : null;
-        if (returning == null && (old == null || old.chainId() == null) && node.sourceSharedChain() != null
+        if (returning == null && old != null && old.chainId() == null && node.sourceSharedChain() != null
                 && !node.sourceSharedChain().equals(node.canonicalSharedChain())) {
             throw settingsConflict(scope, node);
         }
@@ -907,15 +919,22 @@ final class PipelineConnectorExecutions {
             return old;
         }
 
-        var ref = connectors.resolve(node.connectorId());
-        if (node != authored && !ConnectorNoteOrigin.inheritsNodeSettings(
-                node.connectorId(), ref, node.settings(), authored.nodeConfig())) throw settingsConflict(scope, authored);
-        if (old == null && node.sourceSharedChain() != null && node.nodeConfig() != null)
-            requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
+        var ref = old == null && node.sourceSharedChain() != null
+                ? newSubscription(scope, authored, fixed, guard) : connectors.resolve(node.connectorId());
         connectors.retain(ref);
         var hash = ref.contentHash();
         if (old != null && old.connectorId().equals(node.connectorId()) && old.sha256().equals(hash)) return old;
         return selectArtifactBinding(scope, revision, node, old, hash, fixed, guard);
+    }
+
+    private ConnectorRef newSubscription(PipelineIntentScope scope, Node authored, RequiredNoteStore fixed, Runnable guard) {
+        var node = authored.subscription();
+        if (!node.sourceSharedChain().equals(node.canonicalSharedChain())) throw settingsConflict(scope, node);
+        var ref = connectors.resolve(node.connectorId());
+        if (node != authored && !ConnectorNoteOrigin.inheritsNodeSettings(
+                node.connectorId(), ref, node.settings(), authored.nodeConfig())) throw settingsConflict(scope, authored);
+        if (node.nodeConfig() != null) requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
+        return ref;
     }
 
     private Binding selectArtifactBinding(PipelineIntentScope scope, long revision, Node node, Binding old,
@@ -950,7 +969,10 @@ final class PipelineConnectorExecutions {
                 || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings()))) return;
         var token = fixed.open(chainOwner(scope, preparation.canonicalChainId()));
         var origin = startupOrigin(fixed, token, preparation).orElseThrow(PipelineConnectorExecutions::noteScopeUnavailable);
-        if (ConnectorNoteOrigin.sourcePreImageMatches(origin, ref, node.settings(), node.nodeConfig())) return;
+        if (ConnectorNoteOrigin.sourcePreImageMatches(origin, ref, node.settings(), node.nodeConfig())) {
+            if (!origin.artifactHash().equals(ref.contentHash())) throw settingsConflict(scope, node);
+            return;
+        }
         var topology = srs.srs(business(scope), guard).consumers().attached(preparation.chainId());
         var pipelines = topology.consumers().stream().map(member -> member.context().key().pipelineId())
                 .distinct().sorted().collect(java.util.stream.Collectors.joining(", "));

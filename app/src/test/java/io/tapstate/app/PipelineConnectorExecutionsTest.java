@@ -721,6 +721,45 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void aRetriedStartAfterAbortCannotBypassTheSourceSettings() {
+        var f = new Fixture();
+        var reader = preImageSource(Map.of("preImage", false));
+        var first = intent(SCOPE, 1, PipelineState.RUNNING);
+        var requested = state(0, List.of(), new Handoff(1, Phase.REQUESTED, List.of(), List.of()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(requested));
+        assertThatThrownBy(() -> f.executions.prepare(first, List.of(reader), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        f.executions.abandon(first, CLAIM, ACTIVE);
+        verify(f.bindings).abort(SCOPE, 1);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), null)));
+        assertThatThrownBy(() -> f.executions.prepare(first, List.of(reader), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.capture, never()).issueFirstCreate(any());
+    }
+
+    @Test
+    void anAbortedReaderCanRetryOnlyOnTheSameSourceArtifact() {
+        var f = new Fixture();
+        var reader = preImageSource(Map.of("preImage", true));
+        retainPreFixCapture(f, reader);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), null)));
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        var previous = new ConnectorRef(List.of(), "unused", "1.0", null, preImageRef().spec(), OLD_HASH, false);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(
+                ConnectorNoteOrigin.capturePipeline(CONNECTOR, previous, reader.settings(), Map.of())));
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(reader), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(previous);
+        f.executions.prepare(START, List.of(reader), CLAIM, ACTIVE);
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.connectors, never()).retain(any());
+    }
+
+    @Test
     void incompatibleFalseIsRefusedAndCompatibleSettingsReuseTheSourceLog() {
         var f = new Fixture();
         var disabled = preImageSource(Map.of("preImage", false));
@@ -1286,6 +1325,14 @@ class PipelineConnectorExecutionsTest {
         when(progress.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
         assertThat(query.forPipeline(SCOPE.pipelineId())).extracting(version -> version.captureId()).containsExactly(capture);
         assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+        for (var roster : List.of(state(0, List.of(), new Handoff(2, Phase.REQUESTED, List.of(), List.of())),
+                state(0, List.of(), null))) {
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(roster));
+            when(f.bindings.loadCurrent(SCOPE.pipelineId())).thenReturn(Optional.of(roster));
+            when(f.bindings.loadAll()).thenReturn(Map.of(SCOPE.pipelineId(), roster));
+            assertThat(query.forPipeline(SCOPE.pipelineId())).extracting(version -> version.captureId()).containsExactly(capture);
+            assertThat(query.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
+        }
         when(progress.membershipRevision()).thenReturn(member.revision() - 1);
         assertThat(query.forPipeline(SCOPE.pipelineId())).isEmpty();
     }

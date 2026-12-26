@@ -75,8 +75,8 @@ final class PipelineConnectorUsage implements ConnectorUsageQuery {
                         value.version(), value.sha256(), value.captureId(), value.chainId()));
         }
         try {
-            if (state == null) versions.addAll(executions.recoveredVersions(pipelineId, active));
-            else if (state.effectiveIntentRevision() > 0) versions.addAll(executions.replacementVersions(state, active));
+            if (state == null || state.effectiveIntentRevision() == 0) versions.addAll(executions.recoveredVersions(pipelineId, active));
+            else versions.addAll(executions.replacementVersions(state, active));
         } catch (TapstateException unavailable) {
             // Additional membership evidence is optional. Keep the effective bindings, but never mask a lost business scope.
             active.run();
