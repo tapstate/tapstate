@@ -497,8 +497,13 @@ jobs:
           (inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '')
         env:
           JARS_RESULT: ${{ needs.connector-jars.result }}
+          MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}
         run: |
-          reason="Connector input identity unavailable (connector-jars: $JARS_RESULT)."
+          if [[ "$MISSING_IDENTITY_PREFIX" == true ]]; then
+            reason="Connector input identity unavailable: missing artifact prefix (connector-jars: $JARS_RESULT)."
+          else
+            reason="Connector JAR producer did not succeed (connector-jars: $JARS_RESULT)."
+          fi
           echo "::error::$reason"
           {
             printf '## Blocked connector witnesses\n%s\n' "$reason"
