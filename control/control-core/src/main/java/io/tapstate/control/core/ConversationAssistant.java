@@ -10,11 +10,7 @@ import java.util.Set;
 /** Scoped Builder capabilities used by the conversation service. */
 public interface ConversationAssistant {
     void checkReferences(PipelineDraft base, List<Reference> refs);
-    boolean dependenciesVisible(Set<String> ids);
     ConversationDependencies.Snapshot sourceSnapshot();
-    default java.util.function.Predicate<Set<String>> dependencyVisibility() {
-        return sourceSnapshot();
-    }
     Set<String> dependencies(PipelineDraft base, Map<String,Object> context);
     Map<String,Object> authorizedContext(PipelineDraft draft, List<Map<String,Object>> requirements,
             Map<String,Object> clarification, Map<String,Object> candidate, List<Reference> refs);

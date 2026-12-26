@@ -44,7 +44,7 @@ public final class ConversationReview {
         if (input.draft() == null) throw invalid();
         PipelineDraft base = a.current(input.draftETag());
         var validated = validate(id, proposal, input, base);
-        var visible = a.assistant().sourceSnapshot().checkedAgainst(validated);
+        var visible = a.visibility().checkedAgainst(validated);
         return a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             if (!DraftVersionTag.format(db.draft()).equals(input.draftETag())) throw changed();
@@ -55,7 +55,7 @@ public final class ConversationReview {
     }
 
     private ConversationDependencies.Snapshot validate(String id, String proposal, Review input, PipelineDraft base) {
-        var visible = a.assistant().sourceSnapshot();
+        var visible = a.visibility();
         var view = a.read(db -> {
             var head = pending(db, a.header(db, id), input.expectedVersion(), proposal, true, visible);
             var p = head.path().proposal();

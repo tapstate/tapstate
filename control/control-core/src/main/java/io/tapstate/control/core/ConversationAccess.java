@@ -179,11 +179,12 @@ public final class ConversationAccess {
         db.update(next, old.version());
         return next;
     }
-    Predicate<Set<String>> visibility() { return assistant.dependencyVisibility(); }
+    ConversationDependencies.Snapshot visibility() { return assistant.sourceSnapshot(); }
     private Predicate<Set<String>> visibility(ConversationDependencies.Snapshot validated) {
-        return validated == null ? visibility() : assistant.sourceSnapshot().checkedAgainst(validated);
+        var current = visibility();
+        return validated == null ? current : current.checkedAgainst(validated);
     }
-    boolean visible(Set<String> ids) { return ids.isEmpty() || assistant.dependenciesVisible(ids); }
+    boolean visible(Set<String> ids) { return ids.isEmpty() || visibility().test(ids); }
     static void version(Header h, long expected) { if (h.version() != expected) throw changed(); }
     static void idle(Head h) {
         if (h.generation().active()) throw AiProviderService.error(ControlError.AI_CONVERSATION_BUSY);

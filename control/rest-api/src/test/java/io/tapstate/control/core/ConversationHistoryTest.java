@@ -206,8 +206,8 @@ class ConversationHistoryTest {
         Fixture() {
             super(new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD,
                     "Orders", "", 1L, null, null, null, Instant.EPOCH, Instant.EPOCH, "author"));
-            when(assistant.dependencyVisibility()).thenAnswer(call ->
-                    (java.util.function.Predicate<Set<String>>) dependencies -> java.util.Collections.disjoint(dependencies, revoked));
+            when(assistant.sourceSnapshot()).thenAnswer(call ->
+                    visibility(dependencies -> java.util.Collections.disjoint(dependencies, revoked)));
         }
 
         Header header(String id, long version, long activity, Head head) {

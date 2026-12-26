@@ -18,6 +18,12 @@ public class ConversationStoreFixture {
     private final List<Part> parts = new ArrayList<>();
     private final Map<String, String> receipts = new HashMap<>();
 
+    static ConversationDependencies.Snapshot visibility(java.util.function.Predicate<Set<String>> granted) {
+        var snapshot = mock(ConversationDependencies.Snapshot.class);
+        when(snapshot.test(anySet())).thenAnswer(call -> granted.test(call.getArgument(0)));
+        return snapshot;
+    }
+
     public ConversationStoreFixture(PipelineDraftSummary draft) {
         when(db.draft()).thenReturn(draft);
         when(db.epoch()).thenReturn("epoch");

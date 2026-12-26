@@ -540,17 +540,17 @@ class PipelineAssistantControllerTest {
         var dependencies = controller.dependencies(base, missingInventory);
         assertThat(io.tapstate.control.core.ConversationDependencies.sourceIds(dependencies))
                 .containsExactlyInAnyOrder("src0", "src1", "dst");
-        assertThat(controller.dependenciesVisible(dependencies)).isTrue();
+        assertThat(controller.sourceSnapshot().test(dependencies)).isTrue();
         var withCustomerSchema = controller.dependencies(base, Map.of("sources", List.of(Map.of(
                 "sourceId", "src0", "tables", List.of(Map.of("name", "customers"))))));
         var withCustomerCandidate = controller.dependencies(base, Map.of("workingWizard", Map.of(
                 "root", Map.of("source", "src0", "table", "customers", "keys", List.of("id")),
                 "relations", List.of(), "transforms", List.of())));
         artifacts.seed("version: tapstate/v1\nkind: source\nid: src0\nconnector: mysql\nmode: cdc\nconfig: {}\ntables: [orders]\n");
-        assertThat(controller.dependenciesVisible(dependencies)).isTrue();
-        assertThat(controller.dependenciesVisible(withCustomerSchema)).isFalse();
-        assertThat(controller.dependenciesVisible(withCustomerCandidate)).isFalse();
-        assertThat(controller.dependenciesVisible(Set.of("src0"))).isFalse();
+        assertThat(controller.sourceSnapshot().test(dependencies)).isTrue();
+        assertThat(controller.sourceSnapshot().test(withCustomerSchema)).isFalse();
+        assertThat(controller.sourceSnapshot().test(withCustomerCandidate)).isFalse();
+        assertThat(controller.sourceSnapshot().test(Set.of("src0"))).isFalse();
         artifacts.seed("version: tapstate/v1\nkind: source\nid: src0\nconnector: mysql\nmode: cdc\nconfig: {}\n");
         var response = controller.assistant("union", Map.of("revision", 1,
                 "messages", List.of(Map.of("role", "user", "text", "Add a filter to orders"))),

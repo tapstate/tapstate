@@ -350,7 +350,8 @@ class ConversationContractTest {
                 .containsEntry("reason", "select-tables").containsEntry("originTurnId", followup ? "original" : "t");
         assertThat(access.fields(fixture.parts.getLast().data())).containsEntry("state", "completed");
         when(fixture.db.parts("c", "t", "1", 0, run.through(), 2049)).thenReturn(List.copyOf(fixture.parts));
-        when(fixture.assistant.dependencyVisibility()).thenReturn(ids -> !ids.contains("unused"));
+        when(fixture.assistant.sourceSnapshot()).thenAnswer(call ->
+                ConversationStoreFixture.visibility(ids -> !ids.contains("unused")));
         var choice = new ConversationTurns.Submit("choose", fixture.header.version(), "main", "pipeline-assist", 1,
                 fixture.basis.tag(), "Use orders", null, null, null, null, null, List.of(new Reference("src", "orders")));
         assertThat(new ConversationTurns(fixture.scoped).accept("c", choice).dispatch()).isTrue();
@@ -405,7 +406,7 @@ class ConversationContractTest {
 
     @Test void acceptedReferenceReplayNeedsAuthorizationButNotSchemaDiscovery() {
         var f = new QuotaFixture();
-        when(f.assistant.dependencyVisibility()).thenReturn(ignored -> true);
+        when(f.assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> true));
         var draft = mock(PipelineDraft.class);
         when(draft.revision()).thenReturn(1L);
         when(draft.publishedDraftRevision()).thenReturn(null);
@@ -421,7 +422,7 @@ class ConversationContractTest {
         assertThat(replay.result()).isEqualTo(first.result());
         assertThat(replay.dispatch()).isFalse();
         verify(f.assistant, times(1)).checkReferences(draft, refs);
-        when(f.assistant.dependencyVisibility()).thenReturn(ignored -> false);
+        when(f.assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> false));
         assertThatThrownBy(() -> turns.accept("c", request)).isInstanceOfSatisfying(TapstateException.class,
                 e -> assertThat(e.code()).isEqualTo(ControlError.AI_CONVERSATION_NOT_FOUND));
         assertThat(f.turns).hasSize(1);
@@ -432,9 +433,9 @@ class ConversationContractTest {
     void tableRevocationCannotCommitAnActionOrChargeTheConversation(String operation) {
         var f = new QuotaFixture();
         var granted = new java.util.concurrent.atomic.AtomicBoolean(true);
-        when(f.assistant.dependencyVisibility()).thenAnswer(call -> {
+        when(f.assistant.sourceSnapshot()).thenAnswer(call -> {
             boolean visible = granted.get();
-            return (java.util.function.Predicate<Set<String>>) ids -> visible;
+            return ConversationStoreFixture.visibility(ids -> visible);
         });
         var dependencies = ConversationDependencies.capture(Set.of("src"), Map.of("src", Set.of("orders")));
         String state = switch (operation) {
@@ -505,7 +506,7 @@ class ConversationContractTest {
             when(db.draft()).thenReturn(new PipelineDraftSummary("orders-sync", PipelineDraft.Mode.WIZARD,
                     "Orders", "", 1L, null, null, null, now, now, "author"));
             when(db.epoch()).thenReturn("epoch");
-            when(assistant.dependenciesVisible(anySet())).thenReturn(true);
+            when(assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> true));
             when(store.read(eq(access.scope()), any())).thenAnswer(call -> {
                 java.util.function.Function<Read,?> read = call.getArgument(1);
                 return read.apply(db);
@@ -648,8 +649,6 @@ class ConversationContractTest {
         var inventory = new java.util.concurrent.atomic.AtomicReference<>(full);
         when(assistant.sourceSnapshot()).thenAnswer(call ->
                 ConversationDependencies.visibility(Map.of("sales", inventory.get())));
-        when(assistant.dependenciesVisible(anySet())).thenAnswer(call ->
-                ConversationDependencies.visibility(Map.of("sales", inventory.get())).test(call.getArgument(0)));
         var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", Set.of("customers")));
         var path = Path.empty().advance("t", "main", null);
         var basis = new Basis(DraftVersionTag.format(summary), scoped.digest(List.of(path.historyFloor(), path.requirements())));
@@ -953,7 +952,7 @@ class ConversationContractTest {
         var done = new Run(basis, "completed", 66, Set.of("orders"), "answer", null, 2096);
         when(db.attempt("c","t","1")).thenReturn(Optional.of(new Attempt("t","1",999,scoped.encode(active))))
                 .thenReturn(Optional.of(new Attempt("t","1",0,scoped.encode(done))));
-        when(assistant.dependenciesVisible(Set.of("orders"))).thenReturn(true);
+        when(assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> true));
         var history = new ConversationHistory(scoped);
         when(db.seal(eq("cursor/snapshot/c/t/1"), anyString())).thenAnswer(c -> c.getArgument(1));
         when(db.unseal(eq("cursor/snapshot/c/t/1"), anyString())).thenAnswer(c -> c.getArgument(1));
@@ -976,7 +975,7 @@ class ConversationContractTest {
         assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.1.63")).isInstanceOf(TapstateException.class);
         assertThatThrownBy(() -> history.snapshot("c","t","1",null,"t.2.63")).isInstanceOf(TapstateException.class);
         assertThat(history.detail("c").toString()).contains("Order details");
-        when(assistant.dependenciesVisible(Set.of("orders"))).thenReturn(false);
+        when(assistant.sourceSnapshot()).thenAnswer(call -> ConversationStoreFixture.visibility(ignored -> false));
         assertThat(history.detail("c").toString()).contains("Tapstate AI").doesNotContain("Order details", "generation");
         assertThatThrownBy(() -> history.snapshot("c","t","1",null,null)).isInstanceOf(TapstateException.class);
         verify(store, never()).write(any(), any(), any());
@@ -1002,7 +1001,7 @@ class ConversationContractTest {
                 List.of(io.tapstate.core.model.TableRef.literal("orders"), io.tapstate.core.model.TableRef.literal("customers")), null, null);
         var narrowed = new io.tapstate.core.model.SourceResource("sales", null, "mongodb", Map.of(), null,
                 List.of(io.tapstate.core.model.TableRef.literal("orders")), null, null);
-        when(assistant.dependencyVisibility()).thenReturn(ConversationDependencies.visibility(Map.of("sales", narrowed)));
+        when(assistant.sourceSnapshot()).thenReturn(ConversationDependencies.visibility(Map.of("sales", narrowed)));
         var path = Path.empty().advance("t", "main", null);
         var head = Head.empty(null, "first").progress(1, path,
                 new Generation("t", "1", "completed"), dependencies, 0).nameIntent("Customer model");
@@ -1017,7 +1016,7 @@ class ConversationContractTest {
         when(db.attempts(anyList())).thenReturn(Map.of(new Ref("c", "t", "1"), attempt));
         assertThat(ConversationWorker.eligible(run, question, dependencies,
                 ConversationDependencies.visibility(Map.of("sales", full)))).isTrue();
-        assertThat(ConversationWorker.eligible(run, question, dependencies, assistant.dependencyVisibility())).isFalse();
+        assertThat(ConversationWorker.eligible(run, question, dependencies, assistant.sourceSnapshot())).isFalse();
         var history = new ConversationHistory(scoped);
         assertThat(history.detail("c").toString()).doesNotContain("Customer model", "generation");
         assertThat(history.messages("c", null, null, 10).toString())

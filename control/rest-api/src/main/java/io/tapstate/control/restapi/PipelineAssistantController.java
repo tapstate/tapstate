@@ -239,10 +239,6 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
                 : projection.conversationVisibility();
     }
 
-    @Override public boolean dependenciesVisible(Set<String> ids) {
-        return ids.isEmpty() || dependencyVisibility().test(ids);
-    }
-
     @Override public Map<String, Object> validateAuthorized(PipelineDraft base, Map<String, Object> candidate,
             Map<String, Object> authorizedContext, Locale locale) {
         Map<String, Object> validated = validate(base, base.pipelineId(), base.revision(), candidate, authorizedContext, locale);
