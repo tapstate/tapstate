@@ -425,6 +425,19 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void recoveryAcceptsEquivalentLegacySharedAndPipelineOrigins() {
+        var f = new Fixture();
+        var node = preImageSource(Map.of());
+        var token = new RequiredNoteScope(node.privateOwner(SCOPE), 1);
+        var required = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), Map.of());
+        when(f.notes.origin(token)).thenReturn(required);
+        when(f.connectors.resolveRetained(f.notes, token, required)).thenReturn(preImageRef());
+        when(f.capture.inspectSharedOrigin(PipelineConnectorExecutions.business(SCOPE), node.id(),
+                "source-hash", SCOPE.pipelineId(), "pipeline-hash")).thenReturn(Optional.of(origin(node, NEW_HASH)));
+        assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isNull();
+    }
+
+    @Test
     void recoveryCannotCreateASeparateChainForTheRetainedPrivateHash() {
         var f = new Fixture();
         var scope = PipelineConnectorExecutions.business(SCOPE);

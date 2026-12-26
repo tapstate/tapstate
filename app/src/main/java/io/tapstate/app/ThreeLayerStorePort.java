@@ -354,7 +354,9 @@ final class ThreeLayerStorePort implements StorePort {
                 .map(CapturePreparation::captureId);
     }
 
-    Optional<String> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
+    record StartArtifact(String hash, LegacySharedCapture.Retained retained) {}
+
+    Optional<StartArtifact> startRetainedArtifact(PipelineIntentScope scope, SourceCaptureResolution selected,
             SourceCaptureResolution canonical, Map<String, Object> requested) {
         active();
         var previous = LegacySharedCapture.find(scope, canonical,
@@ -374,7 +376,7 @@ final class ThreeLayerStorePort implements StorePort {
         return notes.originIfPresent(notes.open(owner)).filter(origin ->
                 io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
                         origin.artifactHash(), selected.config().settings(), settings))
-                .map(io.tapstate.spi.store.RequiredNoteOrigin::artifactHash);
+                .map(origin -> new StartArtifact(origin.artifactHash(), retained.orElseThrow()));
     }
 
     boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected,

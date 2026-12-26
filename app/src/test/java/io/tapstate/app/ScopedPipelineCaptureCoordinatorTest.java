@@ -2309,40 +2309,86 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test void aCompletedRecoveryOpensTheOriginalAuthoredRingWithoutRunBindings() {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aPreviousDirectBindingCanOnlyJoinAMatchingReplacement(boolean compatible) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var token = new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
+                    PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1);
+            var direct = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "fixture", "1.0",
+                    "a".repeat(64), token, null, null);
+            var executions = mock(PipelineConnectorExecutions.class);
+            when(executions.selection(eq(SCOPE), any())).thenReturn(new PipelineConnectorExecutions.Selection(
+                    2, List.of(), List.of(direct)));
+            f.coordinator.withConnectorExecutions(executions);
+            var owner = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, SHARED_CHAIN), 1);
+            when(f.sources.supportsAdmittedCaptureStartup()).thenReturn(true);
+            var origin = ConnectorNoteOrigin.capture("fixture", compatible ? direct.sha256() : "b".repeat(64), f.source.config());
+            when(f.notes.origin(owner)).thenReturn(origin);
+            when(f.notes.originIfPresent(owner)).thenReturn(Optional.of(origin));
+            when(f.notes.openCaptureScopes(any(), any())).thenCallRealMethod();
+            when(f.notes.prepareSharedOrigin(any(), any())).thenCallRealMethod();
+            var artifact = f.connectors.resolve("fixture");
+            when(f.connectors.resolveRetained(f.notes, owner, origin)).thenReturn(artifact);
+            if (!compatible) {
+                assertThatThrownBy(() -> ownedShared(f)).isInstanceOf(TapstateException.class);
+                verifyNoInteractions(f.cache);
+                return;
+            }
+            var held = ownedShared(f);
+            verify(f.cache).commitRoutes(eq(SCOPE), any(), eq(PIPELINE),
+                    argThat(values -> values.get("input").preparation().chainId().equals(held.chain())), eq(false));
+            var logged = held.run().captureBindings().logged().get("input");
+            assertThat(logged.run().miningChainId()).isEqualTo(held.chain());
+            assertThat(logged.recoveryAfter()).containsEntry("orders", 9L);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aCompletedRecoveryOpensTheOriginalAuthoredRingWithoutRunBindings(boolean versioned) {
+        openRecoveredRing(versioned, false);
+    }
+
+    @Test void fullRecoveryOpensLegacySourceNotesWithAnEquivalentPrivateOrigin() {
+        openRecoveredRing(false, true);
+    }
+
+    private void openRecoveredRing(boolean versioned, boolean legacy) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
         try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores, true)) {
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             var ref = pipeline.sourceReference("input");
-            String chain = PipelineSourceConfig.authoredChain(ref, f.source);
+            String base = legacy ? PipelineSourceConfig.chain(ref, f.source) : PipelineSourceConfig.authoredChain(ref, f.source);
+            String chain = versioned ? SourceCaptureIdentity.versionedSharedChain(base, "a".repeat(64), null) : base;
             var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
             var privateNotes = new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
                     PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1);
             var artifact = f.connectors.resolve("fixture");
-            var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), ref.nodeConfig());
+            var origin = legacy ? ConnectorNoteOrigin.capture("fixture", artifact.contentHash(), f.source.config())
+                    : ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), ref.nodeConfig());
             var inherited = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
-            when(f.notes.origin(privateNotes)).thenReturn(origin);
+            when(f.notes.origin(privateNotes)).thenReturn(legacy ? inherited : origin);
             when(f.notes.origin(notes)).thenReturn(origin);
             when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
             when(f.configuration.guardedBy(any())).thenReturn(f.configuration);
             when(f.configuration.inspectSharedOrigin(eq(BUSINESS), eq("input"), anyString(), anyString(), anyString()))
-                    .thenReturn(Optional.of(inherited));
+                    .thenReturn(Optional.of(legacy ? origin : inherited));
             var intents = mock(PipelineIntentStore.class);
             when(intents.guardedBy(any())).thenReturn(intents);
             var local = mock(LocalConnectorArtifacts.class);
             when(local.resolveRetained(eq(f.notes), any(), eq(origin))).thenReturn(artifact);
+            when(local.resolveRetained(eq(f.notes), any(), eq(inherited))).thenReturn(artifact);
             when(local.artifactVersion("fixture", artifact.contentHash())).thenReturn(Optional.of("1.0"));
             when(f.connectors.resolveRetained(eq(f.notes), any(), eq(origin))).thenReturn(artifact);
             var executions = new PipelineConnectorExecutions(intents, f.configuration, f.notes, f.sources,
                     local, ignored -> true, Duration.ofSeconds(30));
             f.coordinator.withConnectorExecutions(executions);
             var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
-                    () -> {}, false, PIPELINE, null, chain);
+                    () -> {}, false, legacy ? null : PIPELINE, null, chain);
             var logged = held.run().captureBindings().logged().get("input");
             assertThat(logged.run().miningChainId()).isEqualTo(chain);
             assertThat(logged.run().context().stateGeneration()).isEqualTo(SCOPE.stateGeneration());
-            verify(f.configuration, never()).issueFirstCreate(any());
+            if (!legacy) verify(f.configuration, never()).issueFirstCreate(any());
         }
     }
 
@@ -2393,6 +2439,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         var cursor=new ConsumerOffset(context.key().consumerId(),Map.of("orders",-1L),null,List.of(),null,0,Map.of(),ConsumerProgressKind.SRS);
         var progress=new AtomicReference<>(new SrsConsumerProgress(context,revision,0,cursor,null));
         when(f.configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
+        when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
         when(f.configuration.inspectSharedHistory(eq(prepared),anyString(),anyString(),anyString(),anyString())).thenReturn(new CaptureSharedHistory(prepared,true));
         when(f.cache.load(prepared)).thenReturn(new CaptureCacheState(prepared,WorkloadClaimFence.from(capture),Optional.of(chain.get())));
         org.mockito.Mockito.doAnswer(call -> f.ownership.acquire(call.getArgument(0))).when(f.ownership).acquireInitial(any());
@@ -2421,11 +2468,28 @@ class ScopedPipelineCaptureCoordinatorTest {
         when(chains.publishServingTables(eq(physical),eq(1L),anySet(),any())).thenReturn(true);
         var model=new SrsModel(new SrsModelKey(physical,"orders","cache",1,0),SrsRingbuffer.ringName(physical,"orders"),
                 new SourceTable("orders",List.of(),List.of(),List.of()),0);
+        if (f.sources.supportsAdmittedCaptureStartup()) {
+            when(chains.openServingEpoch(eq(physical), eq(0L), eq(Set.of("orders")), any())).thenAnswer(call -> {
+                chain.set(new SrsChainState(physical, captureId, "1h", 1, Set.of("orders"), Set.of("orders"), 0, null, null, 1, revision));
+                return Optional.of(chain.get());
+            });
+            when(f.sources.withCaptureStartup(eq(BUSINESS), any())).thenCallRealMethod();
+            when(f.cache.commitRoutes(eq(SCOPE), any(), eq(PIPELINE), anyMap(), eq(false))).thenAnswer(call -> {
+                progress.set(new SrsConsumerProgress(context, revision, 1, cursor, null, null, Map.of("orders", 9L)));
+                return Set.of("input");
+            });
+            when(consumers.startupSnapshot(eq(context), eq(Map.of()), anyBoolean())).thenAnswer(call -> Optional.of(
+                    new SrsConsumerStore.StartupSnapshot(chain.get(), progress.get(), Optional.empty(), Map.of())));
+            when(consumers.startupSnapshot(eq(context), anyMap())).thenAnswer(call -> Optional.of(
+                    new SrsConsumerStore.StartupSnapshot(chain.get(), progress.get(), Optional.of(Map.of("orders", model)), Map.of())));
+        }
         when(models.publishedForNewSnapshot(anyString(),anyMap())).thenReturn(Optional.of(Map.of("orders",model)));
         when(f.sources.srs(any(),any())).thenReturn(new SrsStores(chains,models,mock(SrsLogStore.class),consumers));
         doReturn(-1L).when(f.runtime).initialReadAfter(any(),anyString(),anyString(),any(),anyString(),any());
         doNothing().when(f.runtime).retain(any(),anyString(),any(),any());
         var tail=mock(NativeSrsCaptureRunUnit.Tail.class);when(tail.health()).thenReturn(new CaptureHealth());
+        if (f.sources.supportsAdmittedCaptureStartup())
+            doReturn(tail).when(f.runtime).startTail(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
         if (!realTail) doAnswer(call->{
             if(openPort){f.tailGuard.set(call.getArgument(6));java.util.function.Function<SrsCaptureWriter,CapturePort> factory=call.getArgument(5);factory.apply(mock(SrsCaptureWriter.class));afterPort.run();}
             return tail;

@@ -255,6 +255,11 @@ final class PipelineConnectorExecutions {
         var normalized = source.subscription();
         if (normalized != source) {
             var retained = attachedCapture(scope, source, source.canonicalSharedChain(), fixed, guard);
+            if (retained == null) {
+                var versioned = SourceCaptureIdentity.versionedSharedChain(
+                        source.canonicalSharedChain(), required.artifactHash(), null);
+                retained = attachedCapture(scope, source, versioned, fixed, guard);
+            }
             if (retained != null) {
                 if (!required.equals(retained.origin())) {
                     if (!ConnectorNoteOrigin.matches(required, source.connectorId(), retained.origin().artifactHash(),
@@ -270,6 +275,11 @@ final class PipelineConnectorExecutions {
                 && !source.sourceSharedChain().equals(source.canonicalSharedChain())) throw settingsConflict(scope, source);
         if (original.isEmpty() || original.orElseThrow().equals(required)) return null;
         var ref = connectors.resolveRetained(fixed, privateScope, required);
+        if (ConnectorNoteOrigin.matchesLegacy(original.orElseThrow(), source.connectorId(), ref.contentHash(),
+                source.settings(), source.nodeConfig()) && ConnectorNoteOrigin.matches(required, source.connectorId(),
+                ref.contentHash(), source.settings(), source.nodeConfig())
+                && ConnectorNoteOrigin.sourcePreImageMatches(original.orElseThrow(), ref, source.settings(), source.nodeConfig()))
+            return null;
         String chain = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), ref.contentHash(), null);
         var attached = attachedCapture(scope, source, chain, fixed, guard);
         if (attached != null && attached.origin().artifactHash().equals(ref.contentHash())) return attached.binding();
@@ -590,7 +600,8 @@ final class PipelineConnectorExecutions {
         // A replacement may use the same canonical notes with a different physical chain.
         // That case is resolved directly by the capture coordinator from the existing member.
         var known = prep.chainId().equals(canonical)
-                ? binding(node, origin.artifactHash(), token, prep.captureId(), prep.chainId(), canonical) : null;
+                ? binding(node, origin.artifactHash(), token, prep.captureId(), prep.chainId(),
+                        canonical.startsWith("mcv-") ? node.canonicalSharedChain() : canonical) : null;
         return new AttachedCapture(known, origin, artifact);
     }
 

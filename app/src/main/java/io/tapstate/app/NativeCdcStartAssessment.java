@@ -87,7 +87,7 @@ final class NativeCdcStartAssessment {
         }
     }
 
-    private Optional<String> startArtifact(StoreBackedDagSource.CdcStartInput first, SourceCaptureResolution selected,
+    private Optional<ThreeLayerStorePort.StartArtifact> startArtifact(StoreBackedDagSource.CdcStartInput first, SourceCaptureResolution selected,
             io.tapstate.spi.store.ConnectorRunBindings.Binding pinned, LocalConnectorArtifacts local) {
         var canonical = first.selection();
         var connector = selected.config().connectorId();
@@ -95,10 +95,11 @@ final class NativeCdcStartAssessment {
             var retained = store.startRetainedArtifact(scope, selected, canonical,
                     pipeline.sourceReference(canonical.sourceId()).nodeConfig());
             if (retained.isPresent())
-                return retained.filter(hash -> hash.equals(local.resolve(connector, hash).contentHash()));
+                return retained.filter(value -> value.hash().equals(local.resolve(connector, value.hash()).contentHash()));
         }
         String hash = pinned != null && pinned.chainId() != null ? pinned.sha256() : local.resolve(connector).contentHash();
-        return store.startReadsSameCapture(scope, selected, canonical, hash) ? Optional.of(hash) : Optional.empty();
+        return store.startReadsSameCapture(scope, selected, canonical, hash)
+                ? Optional.of(new ThreeLayerStorePort.StartArtifact(hash, null)) : Optional.empty();
     }
 
     private List<StartFinding> assessSource(List<StoreBackedDagSource.CdcStartInput> inputs, boolean clearsFirst,

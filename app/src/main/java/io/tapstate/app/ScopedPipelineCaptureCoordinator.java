@@ -1017,9 +1017,24 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     session.inputs.sourceHashes().get(reference.binding()), session.inputs.pipelineHash(), () -> requireSession(session));
         }
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
-        if (shared && previous != null && binding == null) throw refused();
         var opportunity = binding == null || binding.captureId() == null ? null
                 : MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(), stores.scope(), binding.captureId()).orElse(null);
+        if (shared && previous != null && binding == null) {
+            // Only an existing replacement can omit the shared candidate on a direct route change.
+            // commitRoutes still has to prove the exact committed boundary before attachment.
+            var resolution = selected.orElseThrow();
+            String canonical = resolution.chainId().value();
+            if (previous.chainId() != null) throw refused();
+            opportunity = MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(),
+                    stores.scope(), SourceCaptureIdentity.sharedCapture(canonical))
+                    .filter(value -> value.replacement() && canonical.equals(value.canonicalChainId())).orElseThrow(
+                            ScopedPipelineCaptureCoordinator::refused);
+            requirePlanningPreparation(opportunity, canonical, PipelineSourceConfig.effective(reference, definition));
+            var notes = stores.notes().guardedBy(() -> requireSession(session));
+            var token = notes.open(PipelineConnectorExecutions.chainOwner(session.original.scope(), canonical));
+            if (!io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(notes.origin(token), definition.connector(),
+                    previous.sha256(), resolution.config().settings(), resolution.config().nodeConfig())) throw refused();
+        }
         boolean switching = previous != null && previous.chainId() != null && shared && !binding.chainId().equals(previous.chainId());
         var resolutionBeforePreparation = selected.orElseThrow();
         if (shared && binding != null && !reference.nodeConfig().isEmpty()
@@ -1030,7 +1045,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
         LegacySharedCapture.Retained legacy = null;
         if (shared && !switching) {
-            if (binding == null) {
+            if (binding == null && opportunity == null) {
                 legacy = LegacySharedCapture.find(session.original.scope(), resolutionBeforePreparation,
                         id -> stores.configuration().read(stores.scope(), id), consumers).orElse(null);
                 if (legacy != null) {
@@ -1038,9 +1053,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     if (opportunity.canonicalChainId().equals(resolutionBeforePreparation.priorAuthoredChain()))
                         selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel);
                 }
-            } else if (SourceCaptureIdentity.sharedCapture(resolutionBeforePreparation.config().directCoordinate())
+            } else if (binding != null && (SourceCaptureIdentity.sharedCapture(resolutionBeforePreparation.config().directCoordinate())
                             .equals(binding.captureId())
-                    || legacyArtifactBinding(session, resolutionBeforePreparation, binding)) {
+                    || legacyArtifactBinding(session, resolutionBeforePreparation, binding))) {
                 if (opportunity == null) throw refused();
                 legacy = LegacySharedCapture.attached(session.original.scope(), resolutionBeforePreparation,
                         opportunity, consumers).orElseThrow(ScopedPipelineCaptureCoordinator::refused);

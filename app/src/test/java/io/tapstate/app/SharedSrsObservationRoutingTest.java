@@ -224,8 +224,8 @@ class SharedSrsObservationRoutingTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,false"})
-    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored) {
+    @org.junit.jupiter.params.provider.CsvSource({"true,true,true", "true,false,true", "false,false,true", "false,false,false", "true,false,false"})
+    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored, boolean upgrade) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         var saved = new SourceResource("input", null, "mongo", Map.of("preImage", true), SourceMode.CDC,
                 List.of(TableRef.literal("orders")), source.srs(), null);
@@ -252,8 +252,8 @@ class SharedSrsObservationRoutingTest {
         when(notes.originIfPresent(token)).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
                 saved.connector(), artifact, saved.config(), authored ? ref.nodeConfig() : Map.of())));
         var local = mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class);
-        when(local.resolve("mongo")).thenReturn(new io.tapstate.adapters.pdk.ConnectorRef(
-                List.of(), "unused", "2.0", null, null, "b".repeat(64), false));
+        when(local.resolve("mongo")).thenReturn(upgrade ? new io.tapstate.adapters.pdk.ConnectorRef(
+                List.of(), "unused", "2.0", null, null, "b".repeat(64), false) : artifact);
         when(local.resolve("mongo", artifact.contentHash())).thenReturn(artifact);
         var cursor = new ConsumerOffset(key.consumerId(), Map.of("orders", 9L), null, List.of(),
                 null, 0, Map.of(), ConsumerProgressKind.SRS);
