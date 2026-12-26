@@ -217,37 +217,41 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public Optional<DiscoveredSourceModel> get(String id) {
-        return readDiscovery(id, null);
+        return access.read(session -> getInTransaction(session, id));
+    }
+
+    Optional<DiscoveredSourceModel> getInTransaction(ClientSession session, String id) {
+        return readDiscovery(session, id, null);
     }
 
     @Override public Optional<DiscoveredSourceModel> getForConfiguration(String id, String configurationHash) {
-        return readDiscovery(id, Objects.requireNonNull(configurationHash));
+        Objects.requireNonNull(configurationHash);
+        return access.read(session -> readDiscovery(session, id, configurationHash));
     }
 
-    private Optional<DiscoveredSourceModel> readDiscovery(String id, String configurationHash) {
-        Objects.requireNonNull(id, CONNECTION_ID); ownedKeys(id);
-        // The envelope and its complete generation are read in one original CACHE snapshot.
-        return access.read(session -> {
-            Document captured = startPlanning ? startRows(session, id) : null;
-            Document envelope = captured == null ? current(session, id) : captured.get("envelope", Document.class);
-            if (captured != null && envelope != null) {
-                if (!access.inScope(envelope, id)) return Optional.empty();
-                validate(envelope, id);
-            }
-            if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
-            String generation = envelope.getString(GENERATION);
-            if (configurationHash != null) {
-                var witness = scoped(new Document("_id", provenanceKey(id)).append(GENERATION, generation)
-                        .append("configurationHash", configurationHash));
-                if (rows.find(session, witness).projection(new Document("_id", 1)).first() == null)
-                    return Optional.empty();
-            }
-            if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
-            try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
-                    .sort(generationOrder()).iterator()) {
-                return decodeDiscovered(id, envelope, cursor);
-            }
-        });
+    private Optional<DiscoveredSourceModel> readDiscovery(ClientSession session, String id, String configurationHash) {
+        Objects.requireNonNull(id, CONNECTION_ID);
+        ownedKeys(id);
+        // Read the envelope and its complete generation from the caller's CACHE snapshot.
+        Document captured = startPlanning ? startRows(session, id) : null;
+        Document envelope = captured == null ? current(session, id) : captured.get("envelope", Document.class);
+        if (captured != null && envelope != null) {
+            if (!access.inScope(envelope, id)) return Optional.empty();
+            validate(envelope, id);
+        }
+        if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
+        String generation = envelope.getString(GENERATION);
+        if (configurationHash != null) {
+            var witness = scoped(new Document("_id", provenanceKey(id)).append(GENERATION, generation)
+                    .append("configurationHash", configurationHash));
+            if (rows.find(session, witness).projection(new Document("_id", 1)).first() == null)
+                return Optional.empty();
+        }
+        if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
+        try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
+                .sort(generationOrder()).iterator()) {
+            return decodeDiscovered(id, envelope, cursor);
+        }
     }
 
     @Override public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
