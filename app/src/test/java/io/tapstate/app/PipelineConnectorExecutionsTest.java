@@ -817,6 +817,28 @@ class PipelineConnectorExecutionsTest {
         verifyNoInteractions(f.consumers);
     }
 
+    @Test
+    void enteringSharedModeChecksTheEffectivePreImageOfTheRetainedLog() {
+        var f = new Fixture();
+        var source = preImageSource(Map.of("preImage", true));
+        var preparation = retainPreFixCapture(f, source);
+        var old = privateBinding(source, OLD_HASH);
+        var retained = new ConnectorRef(List.of(), "unused", "2.0.11", null, preImageRef().spec(), OLD_HASH, false);
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, retained, source.settings(), source.nodeConfig());
+        when(f.notes.origin(old.notes())).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, old.notes(), origin)).thenReturn(retained);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(old),
+                new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        when(f.consumers.attached(CHAIN)).thenReturn(new io.tapstate.spi.store.SrsConsumerTopology(
+                preparation.scope(), CHAIN, 1, List.of()));
+        prepareEmptySelection(f);
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
     private static ConnectorRef preImageRef() {
         return new ConnectorRef(List.of(), "unused", "2.0.11", null,
                 "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", NEW_HASH, false);

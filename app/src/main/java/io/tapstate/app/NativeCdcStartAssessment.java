@@ -98,12 +98,12 @@ final class NativeCdcStartAssessment {
         var selected = store.startPlanningDescriptor(scope, pipeline, first.source(), first.selection());
         if (selected.isEmpty()) return unknown(inputs);
         var resolved = selected.orElseThrow();
-        // A new connector selection can open a new physical chain even with the same source settings.
-        if (!(connectors instanceof LocalConnectorArtifacts local)
-                || !store.startReadsSameCapture(scope, resolved, first.selection(),
-                        local.resolve(resolved.config().connectorId()).contentHash())) {
-            return unknown(inputs);
-        }
+        if (!(connectors instanceof LocalConnectorArtifacts local)) return unknown(inputs);
+        // The active catalog may already have advanced past this reader's retained capture.
+        var pinned = store.captureBinding(scope, resolved);
+        String artifact = pinned != null && pinned.chainId() != null ? pinned.sha256()
+                : local.resolve(resolved.config().connectorId()).contentHash();
+        if (!store.startReadsSameCapture(scope, resolved, first.selection(), artifact)) return unknown(inputs);
         String chain = resolved.chainId().value();
         var srs = store.startPlanningSrs();
         var planning = srs.consumers().planningProgress(scope, chain, Set.of(binding));
@@ -143,8 +143,10 @@ final class NativeCdcStartAssessment {
                         window = CdcStartReplay.read(srs.log(), ring, floor, verify);
                     }
                     var history = selectedInputs.stream().map(input -> historyDecision(input, window)).toList();
-                    if (!store.startReadsSameCapture(scope, resolved, first.selection(),
-                            local.resolve(resolved.config().connectorId()).contentHash())) return unknown(selectedInputs);
+                    if (!java.util.Objects.equals(pinned, store.captureBinding(scope, resolved))
+                            || pinned == null && !artifact.equals(local.resolve(resolved.config().connectorId()).contentHash())
+                            || !store.startReadsSameCapture(scope, resolved, first.selection(), artifact))
+                        return unknown(selectedInputs);
                     for (int index = 0; index < selectedInputs.size(); index++) {
                         var replay = history.get(index);
                         if (replay.decision() == CdcStartEvidence.Decision.BLOCK) {

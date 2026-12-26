@@ -224,6 +224,8 @@ final class PipelineConnectorExecutions {
         var privateScope = fixed.open(source.privateOwner(scope));
         var required = fixed.origin(privateScope);
         var original = captures.guardedBy(guard).inspectSharedOrigin(business(scope), source.id(), sourceHash, scope.pipelineId(), pipelineHash);
+        if (original.isEmpty() && source.sourceSharedChain() != null
+                && !source.sourceSharedChain().equals(source.canonicalSharedChain())) throw settingsConflict(scope, source);
         if (original.isEmpty() || original.orElseThrow().equals(required)) return null;
         var ref = connectors.resolveRetained(fixed, privateScope, required);
         String chain = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), ref.contentHash(), null);
@@ -581,6 +583,8 @@ final class PipelineConnectorExecutions {
                     && !(old.chainId() != null && inherited && ConnectorNoteOrigin.matches(
                             origin, node.connectorId(), old.sha256(), node.settings(), Map.of())))
                 throw rebuildRequired(scope);
+            if (node.canonicalSharedChain() != null && node.sourceSharedChain() != null && node.nodeConfig() != null)
+                requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
             return selectArtifactBinding(scope, revision, node, null, old.sha256(), fixed, guard);
         }
         if (old == null && node.legacySharedChain() != null) {

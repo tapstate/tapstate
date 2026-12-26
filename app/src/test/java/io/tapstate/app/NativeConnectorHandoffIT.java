@@ -138,8 +138,15 @@ class NativeConnectorHandoffIT {
             assertDelivered(first, 3, "while-a-stopped");
             assertThat(first.find(new Document("_id", 99L)).first()).containsEntry("payload", "existing-target-state");
             await().atMost(Duration.ofSeconds(45)).untilAsserted(() -> {
-                if (shared) assertThat(chain(cache, "reader_a")).isNotEqualTo(oldChain);
-                assertThat(effectiveHashes(config, "reader_a")).containsOnly(newHash);
+                if (shared) {
+                    assertThat(chain(cache, "reader_a")).isEqualTo(oldChain);
+                    assertThat(effectiveBindings(config, "reader_a")).extracting(
+                            node -> node.getString("purpose"), node -> node.getString("sha256"))
+                            .containsExactlyInAnyOrder(org.assertj.core.api.Assertions.tuple("CAPTURE", oldHash),
+                                    org.assertj.core.api.Assertions.tuple("SYNC", newHash));
+                } else {
+                    assertThat(effectiveHashes(config, "reader_a")).containsOnly(newHash);
+                }
             });
             if (shared) assertThat(chain(cache, "reader_b")).isEqualTo(oldChain);
             else assertThat(cache.getCollection("srs_consumers").countDocuments()).isZero();
@@ -398,13 +405,17 @@ class NativeConnectorHandoffIT {
     }
 
     private static List<String> effectiveHashes(MongoDatabase config, String reader) {
+        return effectiveBindings(config, reader).stream().map(node -> node.getString("sha256")).toList();
+    }
+
+    private static List<Document> effectiveBindings(MongoDatabase config, String reader) {
         var generation = config.getCollection("operator_generations").find(new Document("_id", reader)).first();
         assertThat(generation).isNotNull();
         var bindings = generation.get("connectorBindings", Document.class);
         assertThat(bindings).isNotNull();
         var effective = bindings.getList("effective", Document.class);
         assertThat(effective).hasSize(2);
-        return effective.stream().map(node -> node.getString("sha256")).toList();
+        return effective;
     }
 
     private static long execution(MongoDatabase cache, String reader) {

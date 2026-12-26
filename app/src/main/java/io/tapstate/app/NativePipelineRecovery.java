@@ -157,7 +157,10 @@ final class NativePipelineRecovery {
         for(var ref:pipeline.sources()) {
             var namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
             contexts.put(namespace, io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
-            nodeConfigs.put(namespace, ref.nodeConfig());
+            var selected = ref instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs()
+                    && readMode(authored) != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY
+                    ? io.tapstate.core.model.PipelineSourceConfig.sharedReference(ref, sources.get(ref.id())) : ref;
+            nodeConfigs.put(namespace, selected.nodeConfig());
         }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())
             contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));

@@ -384,7 +384,7 @@ final class StoreBackedDagSource implements DagSource {
         return List.copyOf(nodes);
     }
 
-    private static PipelineConnectorExecutions.Node captureConnectorNode(PipelineResource pipeline,
+    static PipelineConnectorExecutions.Node captureConnectorNode(PipelineResource pipeline,
             io.tapstate.core.model.SourceRef reference, SourceResource source, SourceCaptureResolution selection, boolean bounded) {
         boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
         return new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,

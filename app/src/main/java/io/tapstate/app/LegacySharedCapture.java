@@ -19,6 +19,11 @@ final class LegacySharedCapture {
 
     static Optional<Retained> find(PipelineIntentScope scope, SourceCaptureResolution source,
             Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
+        if (source.priorAuthoredChain() != null) {
+            var authored = read.apply(SourceCaptureIdentity.sharedCapture(source.priorAuthoredChain()))
+                    .flatMap(preparation -> find(scope, source, preparation, consumers));
+            if (authored.isPresent()) return authored;
+        }
         String legacy = source.config().directCoordinate();
         if (legacy == null || legacy.equals(source.chainId().value())) return Optional.empty();
         return read.apply(SourceCaptureIdentity.sharedCapture(legacy))
@@ -50,7 +55,8 @@ final class LegacySharedCapture {
     }
 
     static boolean legacyCoordinate(SourceCaptureResolution source, CapturePreparation preparation) {
-        return preparation.canonicalChainId().equals(source.config().directCoordinate())
+        return (preparation.canonicalChainId().equals(source.config().directCoordinate())
+                || preparation.canonicalChainId().equals(source.priorAuthoredChain()))
                 && !preparation.canonicalChainId().equals(source.chainId().value());
     }
 }

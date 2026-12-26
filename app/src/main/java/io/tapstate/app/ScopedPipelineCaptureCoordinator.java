@@ -254,7 +254,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (grandfathered && legacy.isEmpty() && LegacySharedCapture.find(scope, resolution, original, consumers).isEmpty())
             throw refused();
         var authoredChain = PipelineSourceConfig.authoredChain(reference, source);
-        boolean authored = PipelineConnectorExecutions.usesAuthoredChain(held, authoredChain);
+        boolean authored = PipelineConnectorExecutions.usesAuthoredChain(held, authoredChain)
+                || original.canonicalChainId().equals(resolution.priorAuthoredChain());
         requirePlanningPreparation(original, grandfathered ? original.canonicalChainId() : authored ? authoredChain : canonical,
                 io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
         var notes = stores.notes().guardedBy(guard);
@@ -1012,9 +1013,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (binding == null && shared && connectorExecutions != null && stores.recoveryPinned().test(session.original.scope())) {
             var selectedSource = selected.orElseThrow();
             binding = connectorExecutions.recoveryBinding(session.original.scope(),
-                    new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
-                            definition.connector(), io.tapstate.core.model.PipelineSourceConfig.settings(reference, definition),
-                            selectedSource.chainId().value(), selectedSource.config().nodeConfig(), selectedSource.config().directCoordinate()),
+                    StoreBackedDagSource.captureConnectorNode(pipeline, reference, definition, selectedSource, false).subscription(),
                     session.inputs.sourceHashes().get(reference.binding()), session.inputs.pipelineHash(), () -> requireSession(session));
         }
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
@@ -1034,7 +1033,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (binding == null) {
                 legacy = LegacySharedCapture.find(session.original.scope(), resolutionBeforePreparation,
                         id -> stores.configuration().read(stores.scope(), id), consumers).orElse(null);
-                if (legacy != null) opportunity = legacy.preparation();
+                if (legacy != null) {
+                    opportunity = legacy.preparation();
+                    if (opportunity.canonicalChainId().equals(resolutionBeforePreparation.priorAuthoredChain()))
+                        selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel);
+                }
             } else if (SourceCaptureIdentity.sharedCapture(resolutionBeforePreparation.config().directCoordinate())
                             .equals(binding.captureId())
                     || legacyArtifactBinding(session, resolutionBeforePreparation, binding)) {

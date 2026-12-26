@@ -375,7 +375,7 @@ final class ThreeLayerStorePort implements StorePort {
                         artifactHash, selected.config().settings(), selected.config().nodeConfig())).isPresent();
     }
 
-    private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
+    ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
         return configuration.intents().connectorBindings().load(scope)
                 .flatMap(value -> value.find(canonical.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE)).orElse(null);
     }

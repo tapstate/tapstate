@@ -119,19 +119,36 @@ final class PipelineRecoveryInspector {
                     && (pipeline.settings()==null || pipeline.settings().readMode()!=ReadMode.SNAPSHOT_ONLY);
             if(shared) {
                 var bound = predecessor == null ? null : predecessor.find(ref.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
-                if (bound != null && bound.chainId() != null) {
+                String hash = artifacts.get(source.connector());
+                var effective = PipelineSourceConfig.settings(ref, source);
+                var normalized = PipelineSourceConfig.sharedReference(ref, source);
+                var connector = connectors.resolve(source.connector(), hash);
+                boolean equivalent = normalized != ref && ConnectorNoteOrigin.inheritsNodeSettings(
+                        source.connector(), connector, effective, ref.nodeConfig());
+                RequiredNoteOrigin origin;
+                boolean attached = bound != null && bound.chainId() != null;
+                if (attached) {
                     var notes = configuration.requiredNotes().guardedBy(active);
-                    var origin = notes.origin(bound.notes());
-                    if (!ConnectorNoteOrigin.matches(origin, source.connector(), bound.sha256(),
-                            PipelineSourceConfig.settings(ref, source), ref.nodeConfig()))
+                    origin = notes.origin(bound.notes());
+                    if (!hash.equals(bound.sha256()) || !hash.equals(origin.artifactHash()))
                         throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
                     connectors.resolveRetained(notes, bound.notes(), origin);
                 } else {
-                    var retained=configuration.capturePreparations().inspectSharedOrigin(new CacheBusinessScope(auth.clusterId(),auth.bindingVersion(),auth.cacheIncarnation()),ref.binding(),CanonicalHash.of(source),pipeline.id(),CanonicalHash.of(authored));
-                    if(retained.isPresent() && !ConnectorNoteOrigin.matches(retained.orElseThrow(), source.connector(),
-                            artifacts.get(source.connector()), PipelineSourceConfig.settings(ref, source), ref.nodeConfig()))
-                        throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH,Map.of(),null);
+                    origin = configuration.capturePreparations().inspectSharedOrigin(
+                            new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation()),
+                            ref.binding(), CanonicalHash.of(source), pipeline.id(), CanonicalHash.of(authored)).orElse(null);
                 }
+                if (origin != null && !ConnectorNoteOrigin.matches(origin, source.connector(), hash, effective, ref.nodeConfig())
+                        && !(equivalent && ConnectorNoteOrigin.matches(origin, source.connector(), hash, effective, Map.of())))
+                    throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
+                if (!attached && !ref.nodeConfig().isEmpty() && !equivalent
+                        || origin != null && !ConnectorNoteOrigin.sourcePreImageMatches(origin, connector, effective, ref.nodeConfig())) {
+                    String chain = PipelineSourceConfig.chain(SourceRef.bare(source.id()), source);
+                    throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
+                            "capture", io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain),
+                            "pipelines", id), null);
+                }
+                if (equivalent) nodeConfigs.put(namespace, Map.of());
             }
         }
         var targets=new ArrayList<Target>();

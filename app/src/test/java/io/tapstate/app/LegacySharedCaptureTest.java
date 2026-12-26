@@ -1,5 +1,10 @@
 package io.tapstate.app;
 
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.MiningChainId;
 import io.tapstate.spi.capture.CaptureConfig;
@@ -38,6 +43,36 @@ class LegacySharedCaptureTest {
             new CacheBusinessScope("cluster", 1, "cache"), CapturePreparation.Mode.SHARED_SRS,
             KEY.miningChainId(), OLD_CAPTURE, SourceCaptureIdentity.physical(CONNECTOR, SETTINGS),
             UUID.randomUUID().toString(), LEGACY, UUID.randomUUID().toString());
+
+    @Test
+    void unboundReassemblyFindsTheAuthoredChainOnlyForTheSameAttachedGeneration() {
+        var options = Map.<String, Object>of("preImage", true);
+        var source = new SourceResource("input", null, "mongodb", options, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), null, null);
+        var ref = new SourceRef.Spec("input", true, options);
+        var pipeline = new PipelineResource("flow", null, List.of(ref), null, null, null, null, null);
+        var current = SourceCaptureResolution.forSelectedTables(pipeline, ref, source, List.of("orders"))
+                .orElseThrow().forNativeScope(pipeline, source);
+        String former = SourceCaptureIdentity.pipelineShared("mongodb", options, null, options);
+        assertThat(current.chainId().value()).isNotEqualTo(former);
+        var previous = new CapturePreparation(RETAINED.scope(), RETAINED.mode(), former,
+                SourceCaptureIdentity.sharedCapture(former), SourceCaptureIdentity.physical("mongodb", options),
+                UUID.randomUUID().toString());
+        var consumers = mock(SrsConsumerStore.class);
+        var key = new SrsConsumerKey(former, "flow", "input");
+        var member = new SrsConsumerMembership(new SrsConsumerContext(key, ORIGINAL.stateGeneration()),
+                3, false, Set.of("orders"), membership(7, false).commandFence());
+        when(consumers.findMembership(key)).thenReturn(Optional.of(member));
+        java.util.function.Function<String, Optional<CapturePreparation>> read =
+                id -> previous.captureId().equals(id) ? Optional.of(previous) : Optional.empty();
+        assertThat(LegacySharedCapture.find(ORIGINAL, current, read, () -> consumers))
+                .contains(new LegacySharedCapture.Retained(previous, member));
+        var next = new PipelineIntentScope("cluster", 1, "cache", "flow", ORIGINAL.stateGeneration() + 1);
+        assertThat(LegacySharedCapture.find(next, current, read, () -> consumers)).isEmpty();
+        when(consumers.findMembership(key)).thenReturn(Optional.of(
+                new SrsConsumerMembership(member.context(), 4, true, Set.of(), member.commandFence())));
+        assertThat(LegacySharedCapture.find(ORIGINAL, current, read, () -> consumers)).isEmpty();
+    }
 
     @Test
     void keepsTheOriginalMembershipWhenAnExplicitValueMatchesTheOldSourceSetting() {

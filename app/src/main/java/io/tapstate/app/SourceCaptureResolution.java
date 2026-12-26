@@ -28,6 +28,7 @@ import java.util.stream.Stream;
  * @param config   the connector, its settings, and the selected streams to read
  * @param tables   the selected tables in deterministic selector/discovery order
  * @param srsKey   the explicit mining-chain key, or null to derive from the config hash
+ * @param priorAuthoredChain the pre-normalization coordinate to check for an existing member
  * @param chainId  the mining-chain id both the writer and the reader key the ring under
  */
 record SourceCaptureResolution(
@@ -35,7 +36,12 @@ record SourceCaptureResolution(
         CaptureConfig config,
         List<String> tables,
         String srsKey,
-        MiningChainId chainId) {
+        MiningChainId chainId,
+        String priorAuthoredChain) {
+
+    SourceCaptureResolution(String sourceId, CaptureConfig config, List<String> tables, String srsKey, MiningChainId chainId) {
+        this(sourceId, config, tables, srsKey, chainId, null);
+    }
 
     static SourceCaptureResolution of(SourceResource source) {
         return of(source, null);
@@ -70,7 +76,10 @@ record SourceCaptureResolution(
             return this;
         var reference = pipeline.sourceReference(sourceId);
         var shared = PipelineSourceConfig.sharedReference(reference, source);
-        return (shared == reference ? this : withTables(source, tables, shared)).nativeShared();
+        if (shared == reference) return nativeShared();
+        var normalized = withTables(source, tables, shared).nativeShared();
+        return new SourceCaptureResolution(sourceId, normalized.config(), tables, srsKey, normalized.chainId(),
+                PipelineSourceConfig.authoredChain(reference, source));
     }
 
     private SourceCaptureResolution nativeShared() {
