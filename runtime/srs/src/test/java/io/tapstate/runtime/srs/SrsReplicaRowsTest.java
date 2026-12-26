@@ -12,6 +12,7 @@ import io.tapstate.core.event.SourceOrder;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -138,6 +139,40 @@ class SrsReplicaRowsTest {
                 "source", "capture", "sales", "", "orders");
         assertThat(new SrsReplicaLookup(store, rows).selected(id, 1, 1, -1, Map.of("ref", Map.of("order", 7))))
                 .contains(Map.of("ref", source));
+    }
+
+    @Test
+    void boundedSelectionsKeepBothKeyPartsAndDistinguishOverflowFromUnavailable() {
+        var rows = new SrsReplicaRows(TARGET, List.of("hospital", "case"), ID, PRESERVED);
+        var source = Map.<String, Object>of("hospital", "H1", "case", 7, ID, "original", "name", "A");
+        var physical = rows.snapshot(Envelope.read(1, "cases", source, null)).after();
+        var replica = new io.tapstate.spi.store.SrsReplicaId(new io.tapstate.spi.store.CacheBusinessScope("site", 1, "cache"),
+                "source", "capture", "sales", "", "cases");
+        var store = new io.tapstate.spi.store.SrsReplicaLookup.Bounded() {
+            public Optional<List<Map<String, Object>>> matching(io.tapstate.spi.store.SrsReplicaId id,
+                    long generation, long version, long required, List<String> fields, List<Map<String, Object>> keys) {
+                throw new AssertionError("unexpected unbounded query");
+            }
+            public Optional<Batch> matchingWithin(io.tapstate.spi.store.SrsReplicaId id, long generation, long version,
+                    long required, List<String> fields, List<Map<String, Object>> keys, int limit, long bytes) {
+                assertThat(id).isEqualTo(replica);
+                assertThat(fields).containsExactly(ID);
+                assertThat(required).isEqualTo(18);
+                assertThat(limit).isEqualTo(2);
+                assertThat(keys).hasSize(2).contains(Map.of(ID, physical.get(ID)));
+                if (generation != 3 || version != 1) return Optional.empty();
+                return Optional.of(bytes < 100 ? new Batch(List.of(), true) : new Batch(List.of(physical), false));
+            }
+        };
+        var lookup = new SrsReplicaLookup(store, rows);
+        Map<Object, Map<String, Object>> picks = Map.of("one", Map.of("hospital", "H1", "case", 7),
+                "two", Map.of("hospital", "H2", "case", 7));
+        assertThat(lookup.selectedWithin(replica, 3, 1, 18, picks, 100).orElseThrow().rows())
+                .containsOnlyKeys("one").containsEntry("one", source);
+        assertThat(lookup.selectedWithin(replica, 3, 1, 18, picks, 99))
+                .contains(new SrsReplicaLookup.Selection(Map.of(), true));
+        assertThat(lookup.selectedWithin(replica, 4, 1, 18, picks, 100)).isEmpty();
+        assertThat(lookup.selectedWithin(replica, 3, 2, 18, picks, 100)).isEmpty();
     }
 
     @Test

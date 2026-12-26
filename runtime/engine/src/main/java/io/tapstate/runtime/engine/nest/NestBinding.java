@@ -99,6 +99,10 @@ public record NestBinding(
         default void check() {}
         void await(Envelope event);
         Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys);
+        /** Empty requests the standard small pages. A successful read must check replica health and generation. */
+        default Optional<Map<Object, Map<String, Object>>> tryReadGroup(Map<Object, Map<String, Object>> keys) {
+            return Optional.empty();
+        }
         default Map<String, Object> physical(Map<String, Object> selection) { return selection; }
         default Map<String, Object> project(Map<String, Object> row) { return row; }
     }

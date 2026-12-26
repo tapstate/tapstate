@@ -42,11 +42,6 @@ final class NestRelations {
         return sources.get(alias).key();
     }
 
-    void check() {
-        var checked = new LinkedHashSet<>();
-        for (var reader : sources.values()) if (checked.add(reader.scope())) reader.check();
-    }
-
     void await(String alias, Envelope event) {
         sources.get(alias).await(event);
     }
@@ -71,6 +66,7 @@ final class NestRelations {
     /** Coalesce physical reads before applying each alias's projection and membership test. */
     final class Batch {
         private static final int READ_KEYS = 16;
+        private static final int GROUP_KEYS = 256;
         private final Map<Object, Group> groups = new LinkedHashMap<>();
         private long bytes;
 
@@ -96,27 +92,53 @@ final class NestRelations {
             });
         }
 
+        private static Map<Object, Map<String, Object>> take(
+                Iterator<Map.Entry<Object, Map<String, Object>>> keys, int limit) {
+            var selected = new LinkedHashMap<Object, Map<String, Object>>();
+            while (keys.hasNext() && selected.size() < limit) {
+                var key = keys.next();
+                selected.put(key.getKey(), key.getValue());
+            }
+            return selected;
+        }
+
+        private boolean collect(Group group, Map<Object, Map<String, Object>> found) {
+            for (var row : found.values()) {
+                bytes += PayloadBytes.ofRow(row);
+                if (bytes > 32L * 1024 * 1024) return false;
+            }
+            group.found.putAll(found);
+            return true;
+        }
+
         void resolve() {
             if (!resolveWithinBudget())
                 throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", namespace), null);
         }
 
         boolean resolveWithinBudget() {
+            // A physical read checks the replica in the same transaction as the rows.
+            // Inputs with no selected rows still need a fresh check on every settlement.
+            var checked = new LinkedHashSet<>(groups.keySet());
+            for (var reader : sources.values()) if (checked.add(reader.scope())) reader.check();
             for (var group : groups.values()) {
                 group.found = new LinkedHashMap<>();
                 var keys = group.keys.entrySet().iterator();
                 while (keys.hasNext()) {
-                    var selected = new LinkedHashMap<Object, Map<String, Object>>();
-                    while (keys.hasNext() && selected.size() < READ_KEYS) {
-                        var key = keys.next();
-                        selected.put(key.getKey(), key.getValue());
+                    var chunk = take(keys, GROUP_KEYS);
+                    if (chunk.size() <= READ_KEYS) {
+                        if (!collect(group, group.reader.readPhysical(chunk))) return false;
+                        continue;
                     }
-                    var found = group.reader.readPhysical(selected);
-                    for (var row : found.values()) {
-                        bytes += PayloadBytes.ofRow(row);
-                        if (bytes > 32L * 1024 * 1024) return false;
+                    var combined = group.reader.tryReadGroup(chunk);
+                    if (combined.isPresent()) {
+                        if (!collect(group, combined.orElseThrow())) return false;
+                        continue;
                     }
-                    group.found.putAll(found);
+                    var remaining = chunk.entrySet().iterator();
+                    while (remaining.hasNext()) {
+                        if (!collect(group, group.reader.readPhysical(take(remaining, READ_KEYS)))) return false;
+                    }
                 }
             }
             // No assembly sees a partial hydration when the caller must split independent roots.

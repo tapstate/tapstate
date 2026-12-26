@@ -35,7 +35,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
     private static final int KEYS_PER_QUERY = 256;
-    private static final int QUERIES_PER_HEALTH_CHECK = Math.max(1, 256 / KEYS_PER_QUERY);
+    private static final int SELECTED_KEYS_PER_PAGE = 16;
+    private static final int QUERIES_PER_HEALTH_CHECK = 256 / SELECTED_KEYS_PER_PAGE;
     private static final long WAIT_MILLIS = 100;
     static final long TREE_BYTES = 32L * 1024 * 1024;
     private static final long SELECTED_BYTES_PER_QUERY = 8L * 1024 * 1024;
@@ -125,7 +126,11 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         @Override public List<String> key() { return projection.key(); }
         @Override public Object scope() { return reader; }
-        @Override public void check() { reader.readScope(); }
+        @Override public void check() { reader.check(); }
+
+        @Override public Optional<Map<Object, Map<String, Object>>> tryReadGroup(Map<Object, Map<String, Object>> keys) {
+            return reader.tryReadGroup(keys);
+        }
 
         @Override public boolean advancedBeyond(SourceOrder order) {
             // A finite load has no tail that can supply a later withdrawal.
@@ -341,9 +346,15 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             require(Math.max(input.floor(), position.order().seq()));
         }
 
+        private synchronized void check() {
+            require(input.floor());
+        }
+
         @Override
         public synchronized Object readScope() {
-            require(input.floor());
+            // Group only pinned readers. The following physical read checks health and
+            // validates this generation together with the rows, even on a warm reader.
+            ready(input.floor());
             return List.of(input, generation);
         }
 
@@ -377,7 +388,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 resolved.put(key, Map.of());
                 if (row.isEmpty()) continue;
                 long rowBytes = PayloadBytes.ofRow(row);
-                if (!batch.isEmpty() && (batch.size() == KEYS_PER_QUERY
+                if (!batch.isEmpty() && (batch.size() == SELECTED_KEYS_PER_PAGE
                         || rowBytes > SELECTED_BYTES_PER_QUERY - batchBytes)) {
                     readBatch(batch, resolved, pages++);
                     batch.clear();
@@ -424,6 +435,24 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 }
             }
             return result;
+        }
+
+        synchronized Optional<Map<Object, Map<String, Object>>> tryReadGroup(Map<Object, Map<String, Object>> keys) {
+            if (!(stores.rows() instanceof io.tapstate.spi.store.SrsReplicaLookup.Bounded)) return Optional.empty();
+            long remaining = SELECTED_BYTES_PER_QUERY;
+            for (var key : keys.values()) {
+                remaining -= PayloadBytes.ofRow(key);
+                if (remaining < 0) return Optional.empty();
+            }
+            ready(input.floor());
+            try {
+                var selected = readReplica(() -> lookup.selectedWithin(id, generation, input.keyVersion(), input.floor(),
+                        keys, TREE_BYTES), true);
+                return selected.budgetExceeded() ? Optional.empty() : Optional.of(selected.rows());
+            } catch (SrsReplicaRows.Failure invalid) {
+                throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
+                        Map.of("source", id.sourceId(), "table", id.table()), invalid);
+            }
         }
 
         private void readBatch(Map<Object, Map<String, Object>> batch,

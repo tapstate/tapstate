@@ -841,6 +841,19 @@ class PreparedSrsSnapshotIT {
                     var failedJob = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
                     var keys = new java.util.LinkedHashMap<Object, Map<String, Object>>();
                     for (int n = 1; n <= 64; n++) keys.put(n, Map.of("_id", n));
+                    var projection = new ScopedNestReplicaLookups.Projection(input, table, List.of("_id"), List.of(), false);
+                    var bound = new ScopedNestReplicaLookups(Map.of(), Map.of(owner, List.of(selection)), null, Map.of(),
+                            Map.of(), Map.of(owner, Map.of(table, projection)), Map.of());
+                    var source = bound.bindRows(hz, tree.assembler()).get(table);
+                    source.check();
+                    healthChecks.set(0);
+                    assertThat(source.tryReadGroup(keys).orElseThrow()).containsOnlyKeys(42).containsEntry(42, latest);
+                    assertThat(healthChecks.get()).isOne();
+                    terminalFailure.set(failedJob);
+                    assertThatThrownBy(() -> source.tryReadGroup(keys)).isSameAs(failedJob);
+                    assertThatThrownBy(source::check).isSameAs(failedJob);
+                    assertThat(consumers.progress(run.context())).contains(unchanged);
+                    terminalFailure.set(null);
                     pages.set(0);
                     healthChecks.set(0);
                     assertThat(reader.selected(1, keys)).containsEntry(42, latest);

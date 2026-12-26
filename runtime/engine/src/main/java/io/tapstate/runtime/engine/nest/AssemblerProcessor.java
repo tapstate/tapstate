@@ -108,7 +108,6 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private boolean loadRowsWithinBudget(Collection<RootAssembly> roots) {
         if (relations == null || roots.isEmpty()) return true;
-        relations.check();
         var batch = relations.new Batch();
         roots.forEach(root -> root.requestRows(batch));
         return batch.resolveWithinBudget();

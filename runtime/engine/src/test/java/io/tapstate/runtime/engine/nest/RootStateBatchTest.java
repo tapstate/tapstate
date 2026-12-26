@@ -287,6 +287,53 @@ class RootStateBatchTest {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void boundedReadsKeepTheUnselectedScopeFencedAcrossPages(boolean overBudget) {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var calls = new ArrayList<String>();
+        var readers = new java.util.LinkedHashMap<String, NestBinding.RowSource>();
+        for (var alias : List.of("orders", "items")) readers.put(alias, new NestBinding.RowSource() {
+            public Object scope() { return alias; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public void check() { calls.add("check " + alias); }
+            public Optional<Map<Object, Map<String, Object>>> tryReadGroup(Map<Object, Map<String, Object>> keys) {
+                calls.add("bounded " + alias + " " + keys.size());
+                return overBudget ? Optional.empty() : Optional.of(keys);
+            }
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+                calls.add("page " + alias + " " + keys.size());
+                return keys;
+            }
+        });
+        var relations = new NestRelations(tree, readers);
+        for (int pass = 0; pass < 2; pass++) {
+            calls.clear();
+            var batch = relations.new Batch();
+            var delivered = new ArrayList<Map<String, Object>>();
+            int count = pass == 0 ? 48 : 560;
+            for (int id = 1; id <= count; id++) {
+                batch.add(List.of("items"), row("id", id, "order_id", 1), new SourceOrder(1, id), delivered::add);
+            }
+            batch.resolve();
+            assertThat(delivered).extracting(row -> row.get("id"))
+                    .containsExactlyElementsOf(java.util.stream.IntStream.rangeClosed(1, count).boxed().toList());
+            var expected = new ArrayList<>(List.of("check orders"));
+            if (pass == 1) {
+                for (int i = 0; i < 2; i++) {
+                    expected.add("bounded items 256");
+                    if (overBudget) expected.addAll(java.util.Collections.nCopies(16, "page items 16"));
+                }
+            }
+            expected.add("bounded items 48");
+            if (overBudget) expected.addAll(java.util.Collections.nCopies(3, "page items 16"));
+            assertThat(calls).containsExactlyElementsOf(expected);
+        }
+    }
+
     @Test void anOversizedHydrationBatchHasNoPartialDeliveryAcrossAliases() {
         var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
                 embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
