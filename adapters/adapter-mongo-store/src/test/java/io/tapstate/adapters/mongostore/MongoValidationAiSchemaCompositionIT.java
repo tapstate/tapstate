@@ -20,6 +20,62 @@ class MongoValidationAiSchemaCompositionIT {
     private static final String OWNER=JsonWriter.write(List.of("cloud","organization","cluster"));
     private static final AiProviderSettingsStore.Settings SETTING=new AiProviderSettingsStore.Settings("openai-compatible","https://api.example/v1","model","private-fixture-key");
 
+    @Test
+    void existingStoreDoesNotCreateHistoryUntilOfflinePreparationAndRetainsItsFeatureLevel() {
+        try (var f = new MongoValidationSchemaIT.Fixture(0, StorageBinding.Mode.OP, true)) {
+            var legacy = f.configSchema();
+            SystemCollections.AI_TURNS.on(f.configDb).drop();
+            try (var old = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(old.drafts().conversations()).isEmpty();
+                assertThat(f.configDb.listCollectionNames().into(new ArrayList<>()))
+                        .doesNotContain(SystemCollections.AI_TURNS.collectionName());
+            }
+            assertThat(MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster")).isTrue();
+            assertThat(MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster")).isFalse();
+            var enabled = f.configSchema();
+            assertThat(MongoStartAdmissionSchema.baseVersion(enabled)).isEqualTo(MongoStartAdmissionSchema.baseVersion(legacy));
+            assertThat(MongoStartAdmissionSchema.enabled(enabled)).isEqualTo(MongoStartAdmissionSchema.enabled(legacy));
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.drafts().conversations()).isPresent();
+            }
+        }
+    }
+
+    @Test
+    void interruptedConversationPreparationRechecksStoppedBusinessBeforeResuming() {
+        try (var f = new MongoValidationSchemaIT.Fixture(0, StorageBinding.Mode.OP, true)) {
+            var turns = SystemCollections.AI_TURNS.on(f.configDb);
+            turns.insertOne(new Document("_id", "preparation-blocker"));
+            assertThatThrownBy(() -> MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster"))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            var interrupted = f.configSchema();
+            var marker = interrupted.get(MongoAiConversationSchema.FIELD, Document.class);
+            assertThat(marker).containsEntry("phase", "PREPARING").containsEntry("cursor", 2);
+            turns.deleteOne(new Document("_id", "preparation-blocker"));
+
+            try (var business = MongoConfigurationDomain.openForBusinessStartup(f.settings, "cluster")) {
+                assertThat(business.drafts().conversations()).isEmpty();
+                var claims = f.cache.workloadClaims(f.scope);
+                var node = claims.acquire(f.nodeKey(), f.nodeOwner(), 1, java.time.Duration.ofMinutes(5)).claim();
+                try {
+                    assertThatThrownBy(() -> MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster"))
+                            .isInstanceOfSatisfying(TapstateException.class, error ->
+                                    assertThat(error.code()).isEqualTo(StoreError.INITIALIZATION_REFUSED));
+                    assertThat(f.configSchema()).isEqualTo(interrupted);
+                } finally {
+                    assertThat(claims.release(node)).isTrue();
+                }
+            }
+            assertThat(MongoConfigurationDomain.enableBuilderConversations(f.settings, "cluster")).isTrue();
+            assertThat(f.configSchema().get(MongoAiConversationSchema.FIELD, Document.class))
+                    .containsEntry("operationId", marker.getString("operationId")).containsEntry("phase", "READY");
+            try (var reopened = MongoConfigurationDomain.openForBusinessStartup(f.settings, "cluster")) {
+                assertThat(reopened.drafts().conversations()).isPresent();
+            }
+        }
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void offlineStopCompletionPreservesTheFirstClearSwitchAndComponentVersion(boolean firstClear) {

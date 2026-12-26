@@ -46,12 +46,344 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.*;
 
 class PipelineAssistantControllerTest {
+    @Test void keylessInputCanAppendButCannotInventAnUpsertKey() {
+        var context = Map.<String,Object>of("sources", List.of(Map.of("sourceId", "src", "tables", List.of(
+                Map.of("name", "events", "primaryKey", List.of(), "fields", List.of(Map.of("name", "type", "type", "text")))))));
+        var root = new PipelineDraft.Root("root", "src", "events", List.of(), List.of());
+        var append = new PipelineDraft.Output("source", Map.of("writeMode", "append"));
+        var upsert = new PipelineDraft.Output("source", Map.of("writeMode", "upsert"));
+        var invented = new PipelineDraft.Root("root", "src", "events", List.of("type"), List.of());
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root, List.of(), List.of(), append), context)).isTrue();
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root, List.of(), List.of(), upsert), context)).isFalse();
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(invented, List.of(), List.of(), append), context)).isFalse();
+    }
+
+    @Test void validatedProposalRequiresAGuardForAnOptionalChildProjection() throws Exception {
+        var mapper = JsonMapper.builder().build();
+        var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var draft = AssistantWizardJson.object(fixture.get("draft"));
+        var base = PipelineDraftJson.read(mapper, draft, "orders-sync", 1, "author");
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+        org.mockito.Mockito.when(service.find("orders-sync")).thenReturn(Optional.of(base));
+        org.mockito.Mockito.when(service.preview("orders-sync", 1)).thenReturn(compiler.compile(base));
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders-sync"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenAnswer(call -> compiler.compile(call.getArgument(1)));
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(draft.get("wizard")));
+        var fields = List.of("id", "customer_id", "order_id", "name").stream()
+                .map(name -> Map.of("name", name, "type", "int")).toList();
+        var tables = List.of("orders", "customers", "order_items").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", fields)).toList();
+        Map<String,Object> context = Map.of("proposalEnabled", true,
+                "sources", List.of(Map.of("sourceId", "orders_mysql", "tables", tables)));
+        var assistant = controller(service);
+        String projection = "{'name': after.customer.name}";
+        for (String expr : List.of(projection, "has(after.customer) ? " + projection + " : dyn(null)")) {
+            var rule = Map.of("outputField", "customer", "ruleType", "compute", "value", "=" + expr);
+            candidate.put("transforms", List.of(Map.of("id", "project", "type", "map", "enabled", true,
+                    "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))))));
+            var result = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+            if (expr.equals(projection)) {
+                assertThat(result).containsEntry("valid", false);
+                continue;
+            }
+            assertThat(result).containsEntry("valid", true);
+            var paths = AssistantWizardJson.list(result.get("outputFields")).stream()
+                    .map(row -> AssistantWizardJson.object(row).get("path")).toList();
+            assertThat(paths).contains("items", "customer");
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void ambiguousUnionRequiresASelectedOrPersistedSourceBeforeReview(boolean beforeJoin) {
+        var base = draft();
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiler.compile(base));
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenAnswer(call -> compiler.compile(call.getArgument(1)));
+        var mapper = JsonMapper.builder().build();
+        var original = AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard"));
+        var candidate = AssistantWizardJson.view(original);
+        var owner = beforeJoin
+                ? new java.util.LinkedHashMap<>(AssistantWizardJson.object(candidate.get("root"))) : candidate;
+        if (beforeJoin) candidate.put("root", owner);
+        owner.put("transforms", List.of(Map.of("id", "merge", "type", "union", "enabled", true,
+                "config", Map.of("union", Map.of("from", List.of("east.archive"))))));
+        var fields = List.of(Map.of("name", "id", "type", "int"));
+        var orders = Map.of("name", "orders", "primaryKey", List.of("id"), "fields", fields);
+        var archive = Map.of("name", "archive", "primaryKey", List.of("id"), "fields", fields);
+        var context = new java.util.LinkedHashMap<String,Object>();
+        context.put("proposalEnabled", true);
+        context.put("sources", List.of(Map.of("sourceId", "src", "tables", List.of(orders)),
+                Map.of("sourceId", "east", "tables", List.of(archive)),
+                Map.of("sourceId", "west", "tables", List.of(archive))));
+        var east = Map.of("sourceId", "east", "table", "archive");
+        var west = Map.of("sourceId", "west", "table", "archive");
+        var assistant = controller(service);
+        var locale = java.util.Locale.ENGLISH;
+        var result = assistant.validateAuthorized(base, candidate, context, locale);
+        assertThat(result).containsEntry("valid", false).doesNotContainKey("candidateWizard");
+        assertThat(AssistantWizardJson.object(result.get("clarification"))).containsEntry("choices", List.of(east, west));
+        context.put("references", List.of(west));
+        assertThat(assistant.validateAuthorized(base, candidate, context, locale)).containsKey("clarification");
+        context.put("references", List.of(east));
+        // Selecting a Source resolves the ambiguity, but a Union before a join still
+        // cannot prove an upsert key. The independent key check must remain in force.
+        assertThat(assistant.validateAuthorized(base, candidate, context, locale))
+                .doesNotContainKey("clarification").containsEntry("valid", !beforeJoin);
+        var body = new java.util.LinkedHashMap<>(PipelineDraftJson.write(mapper, base));
+        body.put("wizard", AssistantWizardJson.wire(candidate, original));
+        var saved = PipelineDraftJson.read(mapper, body, "orders", 1, "author");
+        context.remove("references");
+        context.put("currentWizard", candidate);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(saved));
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiler.compile(saved));
+        assertThat(assistant.validateAuthorized(saved, candidate, context, locale))
+                .doesNotContainKey("clarification").containsEntry("valid", !beforeJoin);
+    }
+
+    @Test void durableValidatedCandidateExposesOnlyTheAuthoritativeModelQueryIdentity() {
+        var base = draft();
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(base);
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiled);
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
+        var mapper = JsonMapper.builder().build();
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
+        var context = new java.util.LinkedHashMap<String, Object>();
+        context.put("proposalEnabled", true);
+        context.put("sources", List.of(Map.of("sourceId", "src", "tables", List.of(
+                Map.of("name", "orders", "primaryKey", List.of("id"),
+                        "fields", List.of(Map.of("name", "id", "type", "int")))))));
+        var result = controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+        assertThat(result).containsEntry("valid", true).containsEntry("comparisonBase", "draft")
+                .containsEntry("modelQuery", Map.of("revision", 1L, "nodeIds", List.of("dst_orders")))
+                .doesNotContainKeys("outputShape", "modelShape");
+        context.put("workingWizard", candidate);
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .containsEntry("comparisonBase", "proposal");
+    }
+
+    @Test void durableMapDeletionDoesNotAuthorizeCredentialsInOtherRulesOrNestedValues() {
+        var base = draft();
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiler.compile(base));
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class)))
+                .thenAnswer(call -> compiler.compile(call.getArgument(1, PipelineDraft.class)));
+        var mapper = JsonMapper.builder().build();
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
+        Map<String,Object> context = Map.of("proposalEnabled", true, "sources", List.of(Map.of("sourceId", "src",
+                "tables", List.of(Map.of("name", "orders", "primaryKey", List.of("id"), "fields", List.of(
+                        Map.of("name", "id", "type", "int"), Map.of("name", "refresh_token", "type", "string")))))));
+        var assistant = controller(service);
+        var drop = Map.of("outputField", "refresh_token", "ruleType", "delete");
+        var rules = new java.util.ArrayList<Map<String,String>>();
+        rules.add(drop);
+        candidate.put("transforms", List.of(Map.of("id", "redact", "type", "map", "enabled", true,
+                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", rules)))));
+        assertThat(assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH)).containsEntry("valid", true);
+        for (var unsafe : List.of(
+                Map.of("outputField", "client_secret", "ruleType", "literal", "value", "\"example\""),
+                Map.of("outputField", "info", "ruleType", "literal", "value", "{\"client_secret\":\"example\"}"),
+                Map.of("outputField", "description", "ruleType", "literal", "value", "\"client_secret=example\""))) {
+            rules.add(unsafe);
+            var rejected = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+            assertThat(rejected).containsEntry("valid", false).doesNotContainKey("candidateWizard");
+            assertThat(rejected.toString()).doesNotContain("example");
+            rules.removeLast();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void durableDestinationEditPreservesAnAuthoredFallbackWithoutAuthorizingNewOnes(
+            boolean childFilter, boolean nestedFallback) throws Exception {
+        var mapper = JsonMapper.builder().build();
+        var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
+                .readAllBytes(), Map.class));
+        var draft = AssistantWizardJson.object(fixture.get("draft"));
+        draft.put("pipelineId", "orders");
+        var wizard = AssistantWizardJson.object(draft.get("wizard"));
+        var customer = AssistantWizardJson.object(AssistantWizardJson.list(wizard.get("related")).getFirst());
+        var relation = AssistantWizardJson.object(customer.get("relation"));
+        relation.put("orOn", List.of(Map.of("id", "id")));
+        if (nestedFallback) {
+            var items = AssistantWizardJson.object(AssistantWizardJson.list(wizard.get("related")).get(1));
+            items.put("parentId", "customer");
+            AssistantWizardJson.object(items.get("relation")).put("orOn", List.of(Map.of("id", "id")));
+        }
+        var base = PipelineDraftJson.read(mapper, draft, "orders", 1, "author");
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(base);
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiled);
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
+        var candidate = AssistantWizardJson.view(wizard);
+        candidate.put("destinationTable", "archived_orders");
+        var customerView = AssistantWizardJson.object(AssistantWizardJson.list(candidate.get("relations")).getFirst());
+        if (childFilter) {
+            customerView.put("transforms", List.of(Map.of("id", "positive-customers", "type", "filter", "enabled", true,
+                    "config", Map.of("filter", Map.of("expr", "after.id > 0")))));
+        }
+        var fields = List.of(Map.of("name", "id", "type", "int"), Map.of("name", "customer_id", "type", "int"),
+                Map.of("name", "order_id", "type", "int"));
+        var tables = List.of("orders", "customers", "order_items").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", fields)).toList();
+        Map<String,Object> context = Map.of("proposalEnabled", true,
+                "sources", List.of(Map.of("sourceId", "orders_mysql", "tables", tables)));
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .containsEntry("valid", true);
+        assertThat(AssistantModelEvidence.supports(base.wizard(), context)).isFalse();
+
+        customerView.put("conditions", List.of(Map.of("childKey", "id", "parentKey", "order_id")));
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .as("an existing fallback does not authorize a changed primary join")
+                .containsEntry("valid", false).doesNotContainKey("candidateWizard");
+        customerView.put("conditions", List.of(Map.of("childKey", "id", "parentKey", "customer_id")));
+        customerView.put("transforms", List.of(Map.of("id", "replace-customer-key", "type", "map", "enabled", true,
+                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(
+                        Map.of("outputField", "id", "ruleType", "literal", "value", "1")))))));
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .as("an existing fallback does not authorize overwritten join-key provenance")
+                .containsEntry("valid", false).doesNotContainKey("candidateWizard");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = PipelineDraft.Shape.class, names = {"ARRAY", "OBJECT"})
+    void durableDestinationEditAcceptsReorderedJoinKeysAndExtraEqualityPredicates(PipelineDraft.Shape shape) {
+        var root = new PipelineDraft.Root("root", "src", "orders", List.of("id", "region"), List.of());
+        var on = shape.holdsRows()
+                ? List.of(new PipelineDraft.FieldPair("order_region", "region"),
+                        new PipelineDraft.FieldPair("order_id", "id"), new PipelineDraft.FieldPair("tenant", "tenant"))
+                : List.of(new PipelineDraft.FieldPair("region", "customer_region"),
+                        new PipelineDraft.FieldPair("id", "customer_id"), new PipelineDraft.FieldPair("tenant", "tenant"));
+        var relation = new PipelineDraft.Relation(on, shape, "customers", List.of("id", "region"), List.of());
+        var related = new PipelineDraft.Related("customers", "root", "src", "customers", relation, List.of());
+        var wizard = new PipelineDraft.Wizard(root, List.of(related), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "target", "table", "orders", "writeMode", "upsert")));
+        var original = draft();
+        var base = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                wizard, null, null, null, original.createdAt(), original.updatedAt(), "author");
+        var fields = List.of("id", "region", "tenant", "order_id", "order_region", "customer_id", "customer_region")
+                .stream().map(name -> Map.of("name", name, "type", "int")).toList();
+        var tables = List.of("orders", "customers").stream().map(name -> Map.of("name", name,
+                "primaryKey", List.of("id", "region"), "fields", fields)).toList();
+        Map<String, Object> context = Map.of("proposalEnabled", true,
+                "sources", List.of(Map.of("sourceId", "src", "tables", tables)));
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        org.mockito.Mockito.when(service.find("orders")).thenReturn(Optional.of(base));
+        var compiled = new io.tapstate.control.core.PipelineDraftCompiler().compile(base);
+        org.mockito.Mockito.when(service.preview("orders", 1)).thenReturn(compiled);
+        org.mockito.Mockito.when(service.previewCandidate(org.mockito.ArgumentMatchers.eq("orders"),
+                org.mockito.ArgumentMatchers.any(PipelineDraft.class))).thenReturn(compiled);
+        var mapper = JsonMapper.builder().build();
+        var candidate = AssistantWizardJson.view(AssistantWizardJson.object(PipelineDraftJson.write(mapper, base).get("wizard")));
+        candidate.put("destinationTable", "archived_orders");
+        assertThat(controller(service).validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH))
+                .containsEntry("valid", true);
+
+        var incomplete = new PipelineDraft.Relation(on.subList(1, on.size()), shape, "customers",
+                List.of("id", "region"), List.of());
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root,
+                List.of(new PipelineDraft.Related("customers", "root", "src", "customers", incomplete, List.of())),
+                List.of(), wizard.output()), context, wizard)).isFalse();
+        var changed = new PipelineDraft.Related("customers", "root", "src", "customers", relation,
+                List.of(new PipelineDraft.Transform("replace-tenant", "map", Map.of("tenant", "=1"))));
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(root, List.of(changed), List.of(),
+                wizard.output()), context, wizard)).isFalse();
+    }
+
+    @Test void inheritedAssemblyKeyCannotBeRedirectedToAnotherColumnWithTheSameType() {
+        var root = new PipelineDraft.Root("root", "src", "orders", List.of("id"), List.of());
+        var relation = new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                PipelineDraft.Shape.ARRAY, "items", List.of("id"), List.of("item_key"));
+        var source = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "target", "table", "orders", "writeMode", "upsert"));
+        java.util.function.Function<String, PipelineDraft.Wizard> model = column -> {
+            var alias = new PipelineDraft.Transform("alias", "map", Map.of("item_key", "$" + column));
+            var items = new PipelineDraft.Related("items", "root", "src", "items", relation, List.of(alias));
+            return new PipelineDraft.Wizard(root, List.of(items), List.of(), source);
+        };
+        var fields = List.of("id", "order_id", "line_number", "quantity").stream()
+                .map(name -> Map.of("name", name, "type", "int")).toList();
+        var tables = List.of("orders", "items").stream()
+                .map(name -> Map.of("name", name, "primaryKey", List.of("id"), "fields", fields)).toList();
+        Map<String,Object> context = Map.of("sources", List.of(Map.of("sourceId", "src", "tables", tables)));
+        var saved = model.apply("line_number");
+        assertThat(AssistantModelEvidence.supports(saved, context, saved)).isTrue();
+        assertThat(AssistantModelEvidence.supports(model.apply("quantity"), context, saved))
+                .as("lines 1 and 2 can both have quantity 1; the assembly key must still distinguish them").isFalse();
+    }
+
+    @Test void savedRootAndFortyAdditionalInputsExceedTheCombinedTableBudget() {
+        var service = org.mockito.Mockito.mock(PipelineDraftService.class);
+        var assistant = controller(service);
+        var refs = java.util.stream.IntStream.range(0, 40)
+                .mapToObj(i -> new io.tapstate.control.core.ConversationState.Reference("src", "table_" + i)).toList();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                assistant.checkReferences(draft(), refs, Map.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                assistant.authorizedContext(draft(), List.of(), Map.of(), Map.of(), refs))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+    }
+
+    @Test void durableGenerationUsesTheBudgetedBoundaryAndNeverPersistsReasoning() {
+        var beans = new DefaultListableBeanFactory();
+        var assistant = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
+                beans.getBeanProvider(SourceProjectionService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class), null,
+                new OpenAiCompatibleClient(), JsonMapper.builder().build());
+        var calls = new AtomicInteger();
+        var guards = new AtomicInteger();
+        AiProviderClient provider = new AiProviderClient() {
+            public void check(AiProviderSettings settings) { throw new AssertionError("no connection probe"); }
+            public Optional<Map<String, Object>> propose(AiProviderSettings settings, List<Map<String, String>> messages,
+                    Map<String, Object> context, java.util.function.Consumer<String> output) {
+                throw new AssertionError("durable generation must not use the legacy boundary");
+            }
+            public Optional<Map<String, Object>> proposeBudgeted(AiProviderSettings settings,
+                    List<List<Map<String, String>>> history, String latest, Map<String, Object> context, Output output) {
+                calls.incrementAndGet();
+                assertThat(latest).isEqualTo("Explain the output");
+                assertThat(history).hasSize(1);
+                output.reasoning(new Reasoning("r", Reasoning.Phase.START, ""));
+                output.reasoning(new Reasoning("r", Reasoning.Phase.DELTA, "HIDDEN_SENTINEL"));
+                output.reasoning(new Reasoning("r", Reasoning.Phase.END, ""));
+                output.accept("Visible answer");
+                return Optional.empty();
+            }
+        };
+        var events = java.util.Collections.synchronizedList(new java.util.ArrayList<Map<String, Object>>());
+        var route = new AiProviderController.Route(new AiProviderSettings("openai-compatible", "https://api.openai.com/v1",
+                "test", "sk-test"), provider);
+        assistant.generateTurn(draft(), route, List.of(List.of(Map.of("role", "user", "content", "Previous"),
+                Map.of("role", "assistant", "content", "Previous answer"))), "Explain the output", Map.of(),
+                java.util.Locale.ENGLISH, guards::incrementAndGet, events::add);
+        assertThat(calls).hasValue(1);
+        assertThat(guards.get()).isGreaterThanOrEqualTo(3);
+        assertThat(events.toString()).contains("Visible answer", "finish").doesNotContain("HIDDEN_SENTINEL", "reasoning");
+    }
+
     @Test
     void assistantCandidatesKeepNodeSettingsOnTheSameInputAndHideThemFromProviderContext() {
         var config = Map.of("custom-root", Map.of("preImage", false), "child", Map.of("preImage", true));
@@ -320,6 +652,22 @@ class PipelineAssistantControllerTest {
                 beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
                 providerController(fake), fake, mapper);
 
+        var missingInventory = Map.<String, Object>of("currentWizard", Map.of("destinationSourceId", "dst"));
+        var dependencies = controller.dependencies(base, missingInventory);
+        assertThat(io.tapstate.control.core.ConversationDependencies.sourceIds(dependencies))
+                .containsExactlyInAnyOrder("src0", "src1", "dst");
+        assertThat(controller.sourceSnapshot().test(dependencies)).isTrue();
+        var withCustomerSchema = controller.dependencies(base, Map.of("sources", List.of(Map.of(
+                "sourceId", "src0", "tables", List.of(Map.of("name", "customers"))))));
+        var withCustomerCandidate = controller.dependencies(base, Map.of("workingWizard", Map.of(
+                "root", Map.of("source", "src0", "table", "customers", "keys", List.of("id")),
+                "relations", List.of(), "transforms", List.of())));
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: src0\nconnector: mysql\nmode: cdc\nconfig: {}\ntables: [orders]\n");
+        assertThat(controller.sourceSnapshot().test(dependencies)).isTrue();
+        assertThat(controller.sourceSnapshot().test(withCustomerSchema)).isFalse();
+        assertThat(controller.sourceSnapshot().test(withCustomerCandidate)).isFalse();
+        assertThat(controller.sourceSnapshot().test(Set.of("src0"))).isFalse();
+        artifacts.seed("version: tapstate/v1\nkind: source\nid: src0\nconnector: mysql\nmode: cdc\nconfig: {}\n");
         var response = controller.assistant("union", Map.of("revision", 1,
                 "messages", List.of(Map.of("role", "user", "text", "Add a filter to orders"))),
                 new MockHttpServletRequest("POST", "/pipelines/union/draft:assistant"), new org.springframework.mock.web.MockHttpServletResponse());
@@ -1300,10 +1648,7 @@ class PipelineAssistantControllerTest {
                 List.of("item_id"), List.of());
         var schema = new DiscoveredSourceModel("src", "mysql", 1,
                 new io.tapstate.spi.store.SourceModel(List.of(ordersTable, itemsTable)));
-        SchemaStore schemaStore = new SchemaStore() {
-            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
-            public Optional<DiscoveredSourceModel> get(String id) { return "src".equals(id) ? Optional.of(schema) : Optional.empty(); }
-        };
+        SchemaStore schemaStore = discoveredSchema(schema);
         var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
         var services = new PipelineApiTest.TestApp();
         var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
@@ -1325,6 +1670,9 @@ class PipelineAssistantControllerTest {
                 "config", Map.of("filter", Map.of("expr", "after.id > 0")))));
         proposal.put("root", root);
 
+        var authorized = controller.authorizedContext(base, List.of(), Map.of(), Map.of());
+        assertThat(controller.validateAuthorized(base, proposal, authorized, java.util.Locale.ROOT))
+                .containsEntry("valid", true);
         Map<String, Object> result = controller.validate("orders", 1, proposal);
         assertThat(result).containsEntry("valid", true);
         Map<String, Object> candidateRelation = AssistantWizardJson.object(
@@ -1468,29 +1816,25 @@ class PipelineAssistantControllerTest {
         assertThat(store.get("orders")).contains(unfinished);
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({
-        "false,125000,true", "true,115000,true", "true,50000,true", "true,115000,false"
-    })
-    void oversizedDiscoveredSchemaIsOmittedFromProviderContext(boolean managed, int fieldLength,
-            boolean oversizedSelectedTable) throws Exception {
-        var store = new PipelineApiTest.FakePipelineDraftStore();
-        PipelineDraft base = draft(); store.create(base);
+    private static SchemaStore discoveredSchema(DiscoveredSourceModel schema) {
+        return new SchemaStore() {
+            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
+            public Optional<DiscoveredSourceModel> get(String id) {
+                return schema.connectionId().equals(id) ? Optional.of(schema) : Optional.empty();
+            }
+            public Optional<DiscoveredSourceModel> getForConfiguration(String id, String configurationHash) {
+                return get(id);
+            }
+        };
+    }
+
+    private static PipelineAssistantController schemaController(PipelineApiTest.FakePipelineDraftStore store,
+            List<io.tapstate.spi.store.SourceTable> tables, AiProviderClient fake) {
         var artifacts = new PipelineApiTest.FakeArtifactStore();
         artifacts.seed("version: tapstate/v1\nkind: source\nid: src\nconnector: mysql\nmode: cdc\nconfig: {}\n");
         artifacts.seed("version: tapstate/v1\nkind: source\nid: dst\nconnector: mongodb\nconfig: {}\n");
-        String oversizedField = "field_" + (fieldLength == 50_000 ? "\u4e2d" : "x").repeat(fieldLength);
-        String prompt = managed ? "Explain this schema. " + "x".repeat(23_000) : "How do I start?";
-        var largeTable = new io.tapstate.spi.store.SourceTable(oversizedSelectedTable ? "orders" : "archive",
-                List.of(new io.tapstate.spi.store.SourceField(oversizedField, "string")), List.of(), List.of());
-        var tables = oversizedSelectedTable ? List.of(largeTable) : List.of(largeTable,
-                new io.tapstate.spi.store.SourceTable("orders",
-                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of(), List.of()));
         var schema = new DiscoveredSourceModel("src", "mysql", 1, new io.tapstate.spi.store.SourceModel(tables));
-        SchemaStore schemaStore = new SchemaStore() {
-            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
-            public Optional<DiscoveredSourceModel> get(String id) { return Optional.of(schema); }
-        };
+        SchemaStore schemaStore = discoveredSchema(schema);
         var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
         var services = new PipelineApiTest.TestApp();
         var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
@@ -1503,6 +1847,59 @@ class PipelineAssistantControllerTest {
         beans.registerSingleton("drafts", new PipelineDraftService(store, services.artifactQueryService(artifacts), audit, apply));
         beans.registerSingleton("sources", sources);
         beans.registerSingleton("schemas", schemas);
+        return new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
+                beans.getBeanProvider(SourceProjectionService.class),
+                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
+                providerController(fake), fake, JsonMapper.builder().build());
+    }
+
+    @Test void blankDesignCanNarrowAWideOptionalSchemaBeforeGeneration() {
+        var blank = new PipelineDraft("blank", 1, 1, PipelineDraft.Mode.WIZARD, "Blank", null, null,
+                new PipelineDraft.Wizard(null, List.of(), List.of(), draft().wizard().output()),
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        store.create(blank);
+        var fields = java.util.stream.IntStream.range(0, 1600).mapToObj(i ->
+                new io.tapstate.spi.store.SourceField("history_" + "x".repeat(50) + i, "string")).toList();
+        var tables = List.of(
+                new io.tapstate.spi.store.SourceTable("archive", fields, List.of(), List.of()),
+                new io.tapstate.spi.store.SourceTable("orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()));
+        var controller = schemaController(store, tables, org.mockito.Mockito.mock(AiProviderClient.class));
+        var pending = controller.authorizedContext(blank, List.of(), Map.of(), Map.of());
+        assertThat(pending).containsEntry("scopeSelectionRequired", true)
+                .containsEntry("proposalEnabled", false).containsEntry("sources", List.of())
+                .doesNotContainKey("schemaUnavailable");
+        assertThat(io.tapstate.core.common.JsonWriter.write(pending.get("availableSources")))
+                .contains("orders", "archive").doesNotContain("history_");
+
+        var orders = new io.tapstate.control.core.ConversationState.Reference("src", "orders");
+        var selected = controller.authorizedContext(blank, List.of(), Map.of(), Map.of(), List.of(orders));
+        assertThat(selected).containsEntry("proposalEnabled", true).doesNotContainKey("scopeSelectionRequired");
+        assertThat(io.tapstate.core.common.JsonWriter.write(selected.get("sources")))
+                .contains("orders", "integer").doesNotContain("archive");
+        var archive = new io.tapstate.control.core.ConversationState.Reference("src", "archive");
+        assertThatThrownBy(() -> controller.authorizedContext(blank, List.of(), Map.of(), Map.of(), List.of(archive)))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+        assertThat(store.get("blank")).contains(blank);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+        "false,125000,true", "true,115000,true", "true,50000,true", "true,115000,false"
+    })
+    void oversizedDiscoveredSchemaIsOmittedFromProviderContext(boolean managed, int fieldLength,
+            boolean oversizedSelectedTable) throws Exception {
+        var store = new PipelineApiTest.FakePipelineDraftStore();
+        PipelineDraft base = draft(); store.create(base);
+        String oversizedField = "field_" + (fieldLength == 50_000 ? "\u4e2d" : "x").repeat(fieldLength);
+        String prompt = managed ? "Explain this schema. " + "x".repeat(23_000) : "How do I start?";
+        var largeTable = new io.tapstate.spi.store.SourceTable(oversizedSelectedTable ? "orders" : "archive",
+                List.of(new io.tapstate.spi.store.SourceField(oversizedField, "string")), List.of(), List.of());
+        var tables = oversizedSelectedTable ? List.of(largeTable) : List.of(largeTable,
+                new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of(), List.of()));
         var bedrock = io.tapstate.control.core.ManagedAiProvider.bedrock("ap-southeast-1",
                 "global.moonshotai.kimi-k3", 30, (request, uri, json) -> {
                     throw new AssertionError("measuring the request must not sign it");
@@ -1523,10 +1920,7 @@ class PipelineAssistantControllerTest {
                 return Optional.empty();
             }
         };
-        var controller = new PipelineAssistantController(beans.getBeanProvider(PipelineDraftService.class),
-                beans.getBeanProvider(SourceProjectionService.class),
-                beans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
-                providerController(fake), fake, JsonMapper.builder().build());
+        var controller = schemaController(store, tables, fake);
         var response = controller.assistant("orders", Map.of("revision", 1,
                 "messages", List.of(Map.of("role", "user", "text", prompt))),
                 new MockHttpServletRequest("POST", "/pipelines/orders/draft:assistant"), new org.springframework.mock.web.MockHttpServletResponse());
@@ -1953,10 +2347,7 @@ class PipelineAssistantControllerTest {
                 List.of("item_id"), List.of());
         var schema = new DiscoveredSourceModel("mysql", "mysql", 1,
                 new io.tapstate.spi.store.SourceModel(List.of(ordersTable, itemsTable)));
-        SchemaStore schemaStore = new SchemaStore() {
-            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
-            public Optional<DiscoveredSourceModel> get(String id) { return "mysql".equals(id) ? Optional.of(schema) : Optional.empty(); }
-        };
+        SchemaStore schemaStore = discoveredSchema(schema);
         var audit = new AuditGate(new PipelineApiTest.RecordingAuditStore(), Clock.systemUTC());
         var services = new PipelineApiTest.TestApp();
         var apply = new ApplyService(TapstateCatalog::load, artifacts, audit, schemaStore,
@@ -2009,6 +2400,14 @@ class PipelineAssistantControllerTest {
                 new MockHttpServletRequest("POST", "/pipelines/orders/draft:assistant"),
                 new MockHttpServletResponse()).getBody().writeTo(out);
 
+        var current = stored.wizard();
+        var withSettings = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", null, null,
+                new PipelineDraft.Wizard(current.root(), current.related(), current.transforms(), current.output(),
+                        Map.of("root", Map.of("preImage", true))),
+                null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        var followUp = controller.authorizedContext(withSettings, List.of(), Map.of(), clearedWorkingWizard);
+        assertThat(followUp).containsKey("workingWizard");
+        assertThat(mapper.writeValueAsString(followUp)).doesNotContain("sourceNodeConfigs", "preImage");
         Map<String, Object> forwarded = capturedWorkingWizard.get();
         assertThat(forwarded)
                 .containsEntry("destinationCreateMatchIndex", false)

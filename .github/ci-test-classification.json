@@ -2422,6 +2422,24 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.BuilderCloudConversationIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: B-CORE, L3 product gap. Private conversation reads and actions must remain isolated across Cloud organizations and users, with independent continuation after restart."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.BuilderConversationIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: B-CORE, L3 product gap. Lost responses and concurrent user actions must never repeat a reviewed draft write, leak conversations or replay a provider call."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.BuilderIntegrationFixtureIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: B-CORE, L3 product gap. Actual nested order projection, preview isolation and explicit publication and start must agree with the records written on the pinned run."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.CaptureRunsOnOneMemberOnlyIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. oneSourceIsReadOnceHoweverManyMembersAndPipelinesReadIt, twoPipelinesOnOneServerShareTheTailAndKeepItAfterTheFirstStops"

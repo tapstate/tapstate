@@ -81,6 +81,22 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void largeDiscoveryKeepsConfigurationEvidenceWithoutPublishingAnUnboundedDirectory() {
+        withFixture(f -> {
+            var tables = java.util.stream.IntStream.rangeClosed(0, 8192)
+                    .mapToObj(i -> new SourceTable("table_" + i, List.of(), List.of(), List.of()))
+                    .toList();
+            var source = new DiscoveredSourceModel("wide", "mysql", 1L, new SourceModel(tables));
+            var provenance = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var store = f.store();
+            store.save(source, provenance);
+            assertThat(store.getForConfiguration("wide", provenance.configurationHash()).map(
+                    model -> model.model().tables().getLast().name())).contains("table_8192");
+            assertThat(store.getForConfiguration("wide", "c".repeat(64))).isEmpty();
+            assertThat(store.observedTable("wide", "table_8192", provenance, Duration.ofSeconds(3))).isEmpty();
+        });
+    }
+
     @Test void exactTableReadsRequireThePublishedConfigurationAndArtifact() {
         withFixture(f -> {
             var store = f.store();
@@ -89,8 +105,11 @@ class MongoCacheSchemaStoreIT {
             var limit = Duration.ofSeconds(3);
             store.save(original);
             assertThat(store.observedTable("source-a", "first.orders", expected, limit)).isEmpty();
+            assertThat(store.getForConfiguration("source-a", expected.configurationHash())).isEmpty();
             store.save(original, expected);
             assertThat(store.get("source-a")).contains(original);
+            assertThat(store.getForConfiguration("source-a", expected.configurationHash())).contains(original);
+            assertThat(store.getForConfiguration("source-a", "b".repeat(64))).isEmpty();
             assertThat(store.observedTable("source-a", "first.orders", expected, limit)).get()
                     .satisfies(found -> assertThat(found.table()).isEqualTo(original.model().tables().getFirst()));
             assertThat(store.observedTable("source-a", "missing", expected, limit)).isEmpty();
@@ -101,6 +120,7 @@ class MongoCacheSchemaStoreIT {
             var witness = f.rows().find(new Document("_id",new Document("discoverySource","source-a"))).first();
             assertThat(witness.keySet()).containsExactlyInAnyOrder("_id","generation","configurationHash","artifactHash","ordinals","cacheScope");
             store.save(original);
+            assertThat(store.getForConfiguration("source-a", expected.configurationHash())).isEmpty();
             assertThat(store.observedTable("source-a", "first.orders", expected, limit)).isEmpty();
         });
     }

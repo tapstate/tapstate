@@ -209,6 +209,19 @@ class RootAssemblyTest {
     }
 
     @Test
+    void deletingTheOnlyObjectElementOmitsTheFieldAndDeclaresItsRemoval() {
+        RootAssembly assembly = new RootAssembly();
+        assembly.applyRoot(row("id", 7), at(1));
+        assembly.applyElement(item("i1"), row("sku", "a"), at(2), noPositions());
+        assertThat(assembly.render(ITEMS_OBJECT).orElseThrow()).containsEntry(ITEMS, row("sku", "a"));
+
+        assembly.deleteElement(item("i1"), at(3), noPositions());
+        var document = assembly.render(ITEMS_OBJECT).orElseThrow();
+        assertThat(document).containsExactlyEntriesOf(row("id", 7));
+        assertThat(assembly.embedsNotRendered(ITEMS_OBJECT, document)).containsExactly(ITEMS);
+    }
+
+    @Test
     void anObjectEmbedHoldingSeveralRowsShowsTheLatestOrdered() {
         RootAssembly assembly = new RootAssembly();
         assembly.applyRoot(row("id", 7), at(1));

@@ -188,7 +188,9 @@ class AiProviderController {
         }
     }
 
-    record Workspace(String owner, Runnable requireActive) { }
+    record Workspace(String owner, Runnable requireActive, Runnable requireSession) {
+        Workspace(String owner, Runnable requireActive) { this(owner, requireActive, () -> {}); }
+    }
     String owner(HttpServletRequest request) { return workspace(request).owner(); }
     Workspace workspace(HttpServletRequest request) {
         if (mode == AuthenticationMode.ON_PREM) {
@@ -205,7 +207,8 @@ class AiProviderController {
         String cookie = CloudSessionCookies.read(request).orElseThrow(() -> AiProviderService.error(ControlError.UNAUTHENTICATED));
         var context = authentication.clusterContextView(cookie).orElseThrow(() -> AiProviderService.error(ControlError.UNAUTHENTICATED));
         active.run();
-        return new Workspace(JsonWriter.write(java.util.List.of("cloud", context.organizationId(), context.clusterId())), active);
+        return new Workspace(JsonWriter.write(java.util.List.of("cloud", context.organizationId(), context.clusterId())),
+                active, () -> authentication.requireActiveSession(cookie));
     }
     AiProviderService service() {
         AiProviderService service = services.getIfAvailable();

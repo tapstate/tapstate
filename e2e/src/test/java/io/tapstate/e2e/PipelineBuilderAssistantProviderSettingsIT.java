@@ -308,15 +308,18 @@ class PipelineBuilderAssistantProviderSettingsIT {
         assertThat(closed).hasValue(1);
     }
 
-    private static Map<String, Object> seedDraft(io.tapstate.spi.store.ArtifactStore artifacts, io.tapstate.spi.store.SchemaStore schemas, ControlPlane control) {
-        artifacts.save(new io.tapstate.core.model.SourceResource("orders_src", null, "mysql",
-                Map.of(), io.tapstate.core.model.SourceMode.CDC, null, null, null));
+    static Map<String, Object> seedDraft(io.tapstate.spi.store.ArtifactStore artifacts, io.tapstate.spi.store.SchemaStore schemas, ControlPlane control) {
+        var orders = new io.tapstate.core.model.SourceResource("orders_src", null, "mysql",
+                Map.of(), io.tapstate.core.model.SourceMode.CDC, null, null, null);
+        artifacts.save(orders);
         artifacts.save(new io.tapstate.core.model.SourceResource("destination", null, "mongodb",
                 Map.of(), null, null, null, null));
         schemas.save(new io.tapstate.spi.store.DiscoveredSourceModel("orders_src", "mysql", 1,
                 new io.tapstate.spi.store.SourceModel(java.util.List.of(new io.tapstate.spi.store.SourceTable("orders",
                     java.util.List.of(new io.tapstate.spi.store.SourceField("id", "integer")),
-                    java.util.List.of("id"), java.util.List.of())))));
+                    java.util.List.of("id"), java.util.List.of())))),
+                new io.tapstate.spi.store.SchemaStore.Provenance(
+                        io.tapstate.core.model.canonical.CanonicalHash.of(orders), "b".repeat(64)));
         Map<String, Object> wizard = new LinkedHashMap<>();
         wizard.put("root", null);
         wizard.put("related", java.util.List.of());
@@ -354,7 +357,7 @@ class PipelineBuilderAssistantProviderSettingsIT {
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
-    private static Map<String, Object> object(String body) {
+    static Map<String, Object> object(String body) {
         Object value = JsonReader.parse(body);
         assertThat(value).isInstanceOf(Map.class);
         Map<String, Object> result = new LinkedHashMap<>();

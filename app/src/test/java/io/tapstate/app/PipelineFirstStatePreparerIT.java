@@ -694,7 +694,8 @@ class PipelineFirstStatePreparerIT {
             var schemas = f.configDatabase.getCollection("schema_migrations");
             var schema = schemas.find(new Document("_id", "config")).first();
             schemas.updateOne(new Document("_id", "config"), new Document("$set", new Document("installedVersion", 2))
-                    .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")));
+                    .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")
+                                .append("builderConversations", "").append("conversationBaseVersion", "")));
             assertThat(intents.compareAndSet(f.scope, pending.intent().intentRevision(), stop)).isTrue();
             var historical = intents.load(id).orElseThrow();
             assertThat(intents.pendingFirstClear(id)).isEmpty();

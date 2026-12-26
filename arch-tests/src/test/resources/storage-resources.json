@@ -1,6 +1,13 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "builder-conversations-v1": {
+      "goal": "Preserve committed private history, terminal outcomes, deletion fences and reviewed draft receipts across restarts. No replay of provider or business actions.",
+      "entry": "Prepare on an isolated CONFIG with the original operation and verify the seven structures before publishing readiness. Reopen only against the original cluster, key and matching binding. Interrupt expired attempts and resume bounded cleanup without dispatch.",
+      "prerequisites": [
+        "The original configuration backup including drafts, keys, conversation resources and account identities is intact and deletion records have been reconciled. Unknown layouts, mixed restoration and missing authority are denied."
+      ]
+    },
     "unopened-shared-config": {
       "goal": "Retain the last cancelled preparation and generation floors without granting a new capture.",
       "entry": "Resume pending cancellation on shared startup using the original binding, target and exact CACHE receipt. Never backfill missing history.",
@@ -1630,6 +1637,10 @@
     }
   },
   "consistencyProfiles": {
+    "builder-conversations-v1": {
+      "atomicDomain": "CONFIG",
+      "fencing": "Use the same Mongo client, session and transaction for configuration version, key, live draft epoch, conversation version, current attempt, action and usage changes. The reviewed draft replacement participates in that transaction. Check the current authenticated scope and permissions before delivery. No call to an external provider inside a retryable transaction."
+    },
     "unopened-shared-config": {
       "atomicDomain": "CONFIG",
       "fencing": "Advance configuration version and compare the exact birth and pristine note scope before freezing the scope. Remove the scope and preparation only after matching CACHE completion. Later grants use higher note and claim generations."
@@ -3087,23 +3098,25 @@
     },
     {
       "id": "mongo.config.schema_migrations",
-      "resourceVersion": 9,
-      "proposalVersion": 16,
+      "resourceVersion": 10,
+      "proposalVersion": 17,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "schema_migrations"
       ],
-      "responsibility": "Existing CONFIG composition 1/2/3 and original migration ownership. Validation marker format 2 positively records task-row-format 2 scheduled-admission coverage and one bounded controlled-upgrade operation while retaining original validation birth/scope facts. Ordinary open, startup and APIs never upgrade or repair the marker. Version two AI-only identity is explicitly recorded by one Boolean. Versions with positive Validation markers retain their established identity. Fresh CONFIG installations record pipelineKeyMoveWindowVersion=1 in the original config schema document in the same transaction as collection creation. Legacy installations without the marker remain read-only for this capability. CONFIG v4 publishes the version-1 first clearing Stop enablement and preserves the component composition in a separate effective version. Original writers must be stopped and isolated before the offline CONFIG activation; fresh authorized bootstrap publishes the gate with its schema. The original CONFIG preimage and cluster are verified in the activation transaction. Validation composition preserves the global fence and activation marker when its effective component version advances. CONFIG installed version 5 gates durable Stop completion. Fresh installations record the new version with the original CONFIG bootstrap. For a retained installation, the existing offline CONFIG maintenance pattern checks the original cluster, bound CACHE and quiet writer set before raising the existing version in CONFIG. Preserve the effective component version and the presence or absence of first clearing Stop enablement. Startup refuses a newer installed version. The matching CONFIG gate must be active before writing Stop format in either domain. CONFIG installed version 6 gates new explicit START admission phases. Offline activation preserves the prior version as startAdmissionBaseVersion, retaining all component and Stop gates for the existing installation. Later component activation updates the underlying version without lowering the binary fence. Ordinary CONFIG opening never activates this format.",
+      "responsibility": "Existing CONFIG composition 1/2/3 and original migration ownership. Validation marker format 2 positively records task-row-format 2 scheduled-admission coverage and one bounded controlled-upgrade operation while retaining original validation birth/scope facts. Ordinary open, startup and APIs never upgrade or repair the marker. Version two AI-only identity is explicitly recorded by one Boolean. Versions with positive Validation markers retain their established identity. Fresh CONFIG installations record pipelineKeyMoveWindowVersion=1 in the original config schema document in the same transaction as collection creation. Legacy installations without the marker remain read-only for this capability. CONFIG v4 publishes the version-1 first clearing Stop enablement and preserves the component composition in a separate effective version. Original writers must be stopped and isolated before the offline CONFIG activation; fresh authorized bootstrap publishes the gate with its schema. The original CONFIG preimage and cluster are verified in the activation transaction. Validation composition preserves the global fence and activation marker when its effective component version advances. CONFIG installed version 5 gates durable Stop completion. Fresh installations record the new version with the original CONFIG bootstrap. For a retained installation, the existing offline CONFIG maintenance pattern checks the original cluster, bound CACHE and quiet writer set before raising the existing version in CONFIG. Preserve the effective component version and the presence or absence of first clearing Stop enablement. Startup refuses a newer installed version. The matching CONFIG gate must be active before writing Stop format in either domain. CONFIG installed version 6 gates new explicit START admission phases. Offline activation preserves the prior version as startAdmissionBaseVersion, retaining all component and Stop gates for the existing installation. Later component activation updates the underlying version without lowering the binary fence. Ordinary CONFIG opening never activates this format. CONFIG feature level 7 preserves the installed component level and independent start admission setting and binds one private conversation preparation to a cluster, key, operation and verified structure cursor. Do not downgrade or infer readiness from collection existence.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDomain",
-        "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffPreparation"
+        "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffPreparation",
+        "io.tapstate.adapters.mongostore.MongoAiConversationSchema"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDomain",
         "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffPreparation",
-        "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffStore"
+        "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffStore",
+        "io.tapstate.adapters.mongostore.MongoAiConversationSchema"
       ],
       "recovery": "composed-validation-alert-source-schema-v1",
       "consistency": "composed-validation-alert-source-schema-v1",
@@ -3605,14 +3618,14 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts. Both DAG and Wizard drafts may store an optional settings object (readMode, startFrom, sourceStartFrom keyed by source binding) inside the encrypted draft body while keeping the summary payload unchanged; legacy wizard.readMode is lifted on read and drafts omitting settings retain their existing shape and default Pipeline read mode.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts. Both DAG and Wizard drafts may store an optional settings object (readMode, startFrom, sourceStartFrom keyed by source binding) inside the encrypted draft body while keeping the summary payload unchanged; legacy wizard.readMode is lifted on read and drafts omitting settings retain their existing shape and default Pipeline read mode. The document shape is unchanged. A reviewed replacement checks the original publication and revision and settles its conversation receipt in the same CONFIG transaction. Deletion invalidates the associated conversation epoch.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
@@ -6091,6 +6104,181 @@
       "growth": "At most one small document per original CONFIG cluster. One optional record per registered operation, each with at most three scalar overrides. No attempt history, active timers or execution state.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationArtifactStoreIT.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_pipeline_bindings",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_pipeline_bindings"
+      ],
+      "responsibility": "Fence conversation access by the current saved Wizard incarnation.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One live binding per workspace and draft identifier. Retired epochs retain a bounded cleanup marker until their last live head is retired. Replace the epoch on recreation. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_conversations",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_conversations"
+      ],
+      "responsibility": "Encrypted title, visible scope, activity, active attempt and bounded branch references.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One bounded header per create key. No embedded transcript. Bind accounting hashes and pipeline epoch to the scoped conversation with one bounded authenticated owner proof. Deleted headers retain only limited replay and verified accounting metadata until bounded child cleanup releases quota. Missing or damaged ownership evidence cannot release quota. Remove cleaned markers after the create replay window. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_turns",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_turns"
+      ],
+      "responsibility": "Encrypted user submissions, requirement sources, parent and selected reply for the active branch.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One bounded row per accepted question, unique client key and sequence. User input limited to 24000 UTF-16 units. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_attempts",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_attempts"
+      ],
+      "responsibility": "Attempt outcome, proposal basis, disposition, expiring worker ownership and committed high water mark.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One bounded row per explicit attempt. Expired writers cannot publish. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_parts",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_parts"
+      ],
+      "responsibility": "Encrypted contiguous user-visible reply events and terminal markers.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One size-limited event per committed sequence with bounded snapshot pages. Excludes credentials, reasoning and raw samples. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_actions",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_actions"
+      ],
+      "responsibility": "Deduplicate explicit state changes and record reviewed-save outcomes.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One bounded receipt per scope and action key, including original outcome and request digest. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.config.ai_usage_limits",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "ai_usage_limits"
+      ],
+      "responsibility": "Fence concurrent generation and account for reserved and retained data.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoAiConversationStore"
+      ],
+      "recovery": "builder-conversations-v1",
+      "consistency": "builder-conversations-v1",
+      "growth": "One counter per account and workspace total. No prompt or reply content. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
+        "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"
       ]
     }
   ]

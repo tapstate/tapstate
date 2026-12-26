@@ -29,20 +29,15 @@ final class DraftEntityTag {
     }
 
     static String format(PipelineDraft draft) {
-        return format(draft.revision(), draft.publishedDraftRevision(), draft.publishedArtifactHash());
+        return io.tapstate.control.core.DraftVersionTag.format(draft);
     }
 
     static String format(PipelineDraftSummary summary) {
-        return format(summary.revision(), summary.publishedDraftRevision(), summary.publishedArtifactHash());
+        return io.tapstate.control.core.DraftVersionTag.format(summary);
     }
 
     static String format(long revision, Long publishedDraftRevision, String publishedArtifactHash) {
-        if (publishedDraftRevision == null && publishedArtifactHash == null) {
-            return "\"" + revision + "\"";
-        }
-        return "\"" + revision + ":"
-                + (publishedDraftRevision == null ? "" : publishedDraftRevision) + ":"
-                + (publishedArtifactHash == null ? "" : publishedArtifactHash) + "\"";
+        return io.tapstate.control.core.DraftVersionTag.format(revision, publishedDraftRevision, publishedArtifactHash);
     }
 
     static Parsed parsePrecondition(String id, String header) {

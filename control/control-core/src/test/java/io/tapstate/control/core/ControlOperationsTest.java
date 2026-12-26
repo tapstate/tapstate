@@ -23,6 +23,9 @@ class ControlOperationsTest {
                         "ai-provider.get", "ai-provider.replace", "ai-provider.select", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
                         "retry-settings.get", "retry-settings.replace",
                         "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
+                        "ai-conversation.read", "ai-conversation.create", "ai-conversation.rename", "ai-conversation.delete",
+                        "ai-conversation.submit", "ai-conversation.retry", "ai-conversation.stop",
+                        "ai-conversation.review", "ai-conversation.reject",
                         "system.version", "system.pdk-version",
                         "artifact.apply",
                         "artifact.validate",
@@ -270,11 +273,18 @@ class ControlOperationsTest {
                 && !"pipeline.id-availability".equals(op.id())
                 && !"pipeline.run-progress".equals(op.id()) && !"view.health".equals(op.id())
                 && !"ai-provider.select".equals(op.id()) && !"source.discover-schema".equals(op.id())
+                && !op.id().startsWith("ai-conversation.")
                 && !op.id().startsWith("retry-settings.")
                 && !op.id().startsWith("validation.") && !op.id().startsWith("alert.")
                 && !op.id().startsWith("connector-center.")).allSatisfy(op ->
 
                 assertThat(op.exposure()).as(op.id()).containsEntry(Frontend.CLI, Maturity.CURRENT));
+        assertThat(registry.all()).filteredOn(op -> op.id().startsWith("ai-conversation.")).hasSize(9).allSatisfy(op -> {
+            assertThat(op.exposure()).as(op.id()).containsExactlyEntriesOf(Map.of(Frontend.REST, Maturity.CURRENT));
+            boolean read = op.id().equals("ai-conversation.read");
+            assertThat(op.scope()).as(op.id()).isEqualTo(read ? Scope.READ : Scope.WRITE);
+            assertThat(op.audited()).as(op.id()).isEqualTo(!read && !op.id().equals("ai-conversation.review"));
+        });
         assertThat(registry.all()).filteredOn(op -> op.id().startsWith("alert.")).hasSize(15).allSatisfy(op ->
                 assertThat(op.exposure()).containsOnlyKeys(Frontend.REST));
         assertThat(registry.resolve("source.reveal-config").exposure()).isEmpty();
@@ -348,6 +358,9 @@ class ControlOperationsTest {
                         "ai-provider.get", "ai-provider.replace", "ai-provider.select", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
                         "retry-settings.get", "retry-settings.replace",
                         "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
+                        "ai-conversation.read", "ai-conversation.create", "ai-conversation.rename", "ai-conversation.delete",
+                        "ai-conversation.submit", "ai-conversation.retry", "ai-conversation.stop",
+                        "ai-conversation.review", "ai-conversation.reject",
                         "sample-source.list", "sample-source.install", "source.discover-schema", "state-store.connect", "state-store.connection-uri",
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",

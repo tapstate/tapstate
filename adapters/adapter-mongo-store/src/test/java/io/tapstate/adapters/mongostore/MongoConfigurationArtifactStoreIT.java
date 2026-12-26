@@ -883,6 +883,109 @@ class MongoConfigurationArtifactStoreIT {
         });
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ordinary-open", "offline-operation", "absent-marker", "different-setup-cluster"})
+    void startupDoesNotInventConversationPreparationAuthority(String mode) {
+        withStore((unused, database) -> {
+            SystemCollections.CONFIGURATION_VERSION.on(database).drop();
+            SystemCollections.SCHEMA_MIGRATIONS.on(database).drop();
+            var settings = settings(configurationUri(database));
+            try (var original = MongoConfigurationBootstrap.prepare(settings, "cluster-a", "installation-a", "setup-a", 1)) {
+                assertThat(original.drafts().conversations()).isPresent();
+            }
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var schema = schemas.find(new Document("_id", "config")).first();
+            var marker = schema.get(MongoAiConversationSchema.FIELD, Document.class);
+            marker.put("phase", "PREPARING"); marker.put("cursor", 0);
+            if (mode.equals("offline-operation")) marker.put("operationId", "offline-upgrade");
+            if (mode.equals("absent-marker")) {
+                schema.put("installedVersion", schema.remove(MongoAiConversationSchema.BASE));
+                schema.remove(MongoAiConversationSchema.FIELD);
+            }
+            schemas.replaceOne(new Document("_id", "config"), schema);
+            if (mode.equals("different-setup-cluster")) SystemCollections.STORAGE_SETUP.on(database)
+                    .updateOne(new Document("_id", "cluster"), new Document("$set", new Document("clusterId", "other-cluster")));
+            var originalSchema = schemas.find(new Document("_id", "config")).first();
+            if (mode.equals("different-setup-cluster")) {
+                assertThatThrownBy(() -> MongoConfigurationDomain.openForBusinessStartup(settings, "cluster-a"))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            } else {
+                try (var reopened = mode.equals("ordinary-open") ? MongoConfigurationDomain.open(settings, "cluster-a")
+                        : MongoConfigurationDomain.openForBusinessStartup(settings, "cluster-a")) {
+                    assertThat(reopened.drafts().conversations()).isEmpty();
+                }
+            }
+            assertThat(schemas.find(new Document("_id", "config")).first()).isEqualTo(originalSchema);
+        });
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,none", "true,none", "false,operation", "false,cursor", "false,extra", "false,schema"})
+    void sameConversationPreparationAcceptsAPeerFinishingAfterItsCursorRead(boolean collectionMissing, String damage) {
+        withStore((unused, database) -> {
+            SystemCollections.CONFIGURATION_VERSION.on(database).drop();
+            SystemCollections.SCHEMA_MIGRATIONS.on(database).drop();
+            var settings = settings(configurationUri(database));
+            try (var bootstrapped = MongoConfigurationBootstrap.prepare(settings, "cluster-a", "installation-a", "setup-a", 1);
+                    var peer = MongoConnection.forConfiguration(settings)) {
+                peer.verifyConnectivity();
+                var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+                var marker = schemas.find(new Document("_id", "config")).first()
+                        .get(MongoAiConversationSchema.FIELD, Document.class);
+                marker.put("phase", "PREPARING"); marker.put("cursor", 0);
+                schemas.updateOne(new Document("_id", "config"),
+                        new Document("$set", new Document(MongoAiConversationSchema.FIELD, marker)));
+                if (collectionMissing) MongoAiConversationSchema.TABLES.getFirst().on(database).drop();
+                var observedDatabase = org.mockito.Mockito.spy(peer.database());
+                var observedConnection = org.mockito.Mockito.mock(MongoConnection.class);
+                org.mockito.Mockito.when(observedConnection.database()).thenReturn(observedDatabase);
+                org.mockito.Mockito.when(observedConnection.client()).thenReturn(peer.client());
+                var peerRan = new java.util.concurrent.atomic.AtomicBoolean();
+                org.mockito.Mockito.doAnswer(call -> {
+                    var names = database.listCollectionNames().into(new java.util.HashSet<String>());
+                    if (peerRan.compareAndSet(false, true)) {
+                        MongoAiConversationSchema.prepare(peer, "cluster-a", "setup-a");
+                        if (!damage.equals("none")) {
+                            String field = switch (damage) {
+                                case "operation" -> MongoAiConversationSchema.FIELD + ".operationId";
+                                case "cursor" -> MongoAiConversationSchema.FIELD + ".cursor";
+                                case "extra" -> MongoAiConversationSchema.FIELD + ".unexpected";
+                                default -> "unexpected";
+                            };
+                            Object value = damage.equals("cursor") ? 0 : "changed";
+                            schemas.updateOne(new Document("_id", "config"), new Document("$set", new Document(field, value)));
+                        }
+                    }
+                    var snapshot = org.mockito.Mockito.mock(com.mongodb.client.ListCollectionNamesIterable.class);
+                    org.mockito.Mockito.when(snapshot.into(org.mockito.ArgumentMatchers.any())).thenAnswer(into -> {
+                        @SuppressWarnings("unchecked") var destination = (java.util.Collection<String>) into.getArgument(0);
+                        destination.addAll(names); return destination;
+                    });
+                    return snapshot;
+                }).when(observedDatabase).listCollectionNames();
+
+                if (!damage.equals("none")) {
+                    assertThatThrownBy(() -> MongoAiConversationSchema.prepare(observedConnection, "cluster-a", "setup-a"))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+                    assertThat(peerRan).isTrue();
+                    return;
+                }
+                MongoAiConversationSchema.prepare(observedConnection, "cluster-a", "setup-a");
+
+                assertThat(peerRan).isTrue();
+                assertThat(schemas.find(new Document("_id", "config")).first()
+                        .get(MongoAiConversationSchema.FIELD, Document.class))
+                        .containsEntry("phase", "READY").containsEntry("cursor", MongoAiConversationSchema.TABLES.size())
+                        .containsEntry("operationId", "setup-a");
+                try (var reopened = MongoConfigurationDomain.open(settings, "cluster-a")) {
+                    assertThat(reopened.drafts().conversations()).isPresent();
+                }
+            }
+        });
+    }
+
     @Test
     void concurrentBootstrapProcessesChooseOnePersistentKeyAndOneOperation() {
         withStore((unused, database) -> {
@@ -925,7 +1028,8 @@ class MongoConfigurationArtifactStoreIT {
                             "alert_rules", "alert_receivers", "alert_subscriptions", "alert_silences", "alert_instances",
                             "alert_episodes", "alert_transitions", "alert_notification_schedules", "alert_delivery_intents",
                             "alert_target_limits", "alert_test_quotas", "alert_node_lifecycles", "ai_provider_settings",
-                            "retry_settings", "pipeline_key_move_windows", "srs_replica_settings");
+                            "retry_settings", "pipeline_key_move_windows", "srs_replica_settings",
+                            "ai_pipeline_bindings", "ai_conversations", "ai_turns", "ai_attempts", "ai_parts", "ai_actions", "ai_usage_limits");
             assertThat(SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database).countDocuments()).isZero();
             assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(database).countDocuments()).isZero();
             assertThat(SystemCollections.PDK_NOTE_ORIGINS.on(database).countDocuments()).isZero();

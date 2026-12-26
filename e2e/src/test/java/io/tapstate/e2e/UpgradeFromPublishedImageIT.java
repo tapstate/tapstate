@@ -74,8 +74,8 @@ class UpgradeFromPublishedImageIT {
             assertOfflineInspection(installation, jar, client, 4, explicitUri);
 
             SystemCollections.SCHEMA_MIGRATIONS.on(config).updateOne(new Document("_id", "config"),
-                    new Document("$set", new Document("installedVersion", 7)));
-            assertOfflineInspection(installation, jar, client, 7, explicitUri);
+                    new Document("$set", new Document("installedVersion", 8)));
+            assertOfflineInspection(installation, jar, client, 8, explicitUri);
         }
     }
 
@@ -84,7 +84,7 @@ class UpgradeFromPublishedImageIT {
         var stopped = snapshot(client);
         var stoppedFiles = installation.fileHashes();
         assertThat(stoppedFiles).as("files in the stopped installation").isNotEmpty();
-        String qualifier = installed < 6 ? " (manual CONFIG activations excluded)" : "";
+        String qualifier = installed < 7 ? " (manual CONFIG activations excluded)" : "";
         for (var args : List.of(List.of("migrate", "--status"), List.of("migrate", "--dry-run"),
                 List.of("migrate", "--status", explicitUri))) {
             String report = installation.runCommand(jar, args.toArray(String[]::new));
@@ -96,7 +96,7 @@ class UpgradeFromPublishedImageIT {
                         .hasSize(14).endsWith("           V12EncryptSourceConfigs");
             } else {
                 assertThat(lines).as("offline CONFIG inspection with %s", args)
-                        .containsExactly("installed: " + installed, "supported: 6",
+                        .containsExactly("installed: " + installed, "supported: 7",
                                 (args.contains("--dry-run") ? "would run: none" : "pending:   none") + qualifier);
             }
             assertThat(snapshot(client)).as("%s leaves the stopped databases intact", args)
@@ -138,6 +138,15 @@ class UpgradeFromPublishedImageIT {
             }
 
             releasedExample.requireTargetRows();
+            // Running an older installation does not opt it into private history.
+            assertThat(UpgradeStoreImage.configVersion(config)).doesNotContainKey("conversationBaseVersion");
+            // Bring the retained installation to the same optional features as a fresh setup
+            // before comparing all collections and indexes, including validation handoffs.
+            upgraded.runCommand(jar, "migrate", "--enable-stop-completion");
+            upgraded.runCommand(jar, "migrate", "--prepare-validation-alerts=" + java.util.UUID.randomUUID());
+            upgraded.runCommand(jar, "migrate", "--enable-builder-conversations");
+            assertThat(UpgradeStoreImage.configVersion(config)).containsEntry("installedVersion", 7)
+                    .containsEntry("conversationBaseVersion", 5);
 
             var freshExample = new Example("fresh");
             try (var candidate = fresh.install(workspace, jar, USER, PASSWORD)) {

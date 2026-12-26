@@ -595,6 +595,95 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
+    /** Finds member reads of after-image columns, excluding locally bound macro variables. */
+    public static boolean readsAfterColumnMember(String expression, Set<String> columns) {
+        return readsAfterColumnMember(valueAst(expression), columns);
+    }
+
+    /** Predicates use a boolean result constraint and the same row bindings as computed fields. */
+    public static boolean predicateReadsAfterColumnMember(String expression, Set<String> columns) {
+        return readsAfterColumnMember(predicateAst(expression), columns);
+    }
+
+    private static boolean readsAfterColumnMember(CelAbstractSyntaxTree ast, Set<String> columns) {
+        return CelNavigableAst.fromAst(ast).getRoot().allNodes()
+                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT)
+                .anyMatch(node -> {
+                    String column = directAfterColumn(node.expr().select().operand());
+                    return column != null && columns.contains(column) && !isComprehensionVariable(node, AFTER);
+                });
+    }
+
+    /** Only unconditional member values of a direct map literal. Conditional values may guard absence. */
+    public static boolean projectsMissingMember(String expression, Set<String> optional) {
+        var root = valueAst(expression).getExpr();
+        if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return false;
+        for (var entry : root.map().entries()) {
+            var value = entry.value();
+            if (value.getKind() != CelExpr.ExprKind.Kind.SELECT || value.select().testOnly()) continue;
+            var field = directAfterColumn(value.select().operand());
+            if (field != null && optional.contains(field)) return true;
+        }
+        return false;
+    }
+
+    /** A joined object can be absent. A previous projection may also have materialized it as null. */
+    public static Optional<List<String>> directObjectProjection(String expr, String field, boolean nullable) {
+        var result = VALUE.compile(expr);
+        if (result.hasError()) return Optional.empty();
+        var root = checked(result).getExpr();
+        if (root.getKind() != CelExpr.ExprKind.Kind.CALL
+                || !guardsObjectProjection(root.call(), field, nullable)) return Optional.empty();
+        root = root.call().args().get(1);
+        if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return Optional.empty();
+        var keys = new LinkedHashSet<String>();
+        for (var entry : root.map().entries()) {
+            if (entry.optionalEntry() || !stringLiteral(entry.key())
+                    || entry.value().getKind() != CelExpr.ExprKind.Kind.SELECT) return Optional.empty();
+            var read = entry.value().select();
+            if (read.testOnly() || !field.equals(directAfterColumn(read.operand()))
+                    || !entry.key().constant().stringValue().equals(read.field())
+                    || !keys.add(read.field())) return Optional.empty();
+        }
+        return Optional.of(List.copyOf(keys));
+    }
+
+    private static boolean guardsObjectProjection(CelExpr.CelCall call, String field, boolean nullable) {
+        if (call.target().isPresent() || !Operator.CONDITIONAL.getFunction().equals(call.function())
+                || call.args().size() != 3 || !isDynamicNull(call.args().getLast())) return false;
+        var test = call.args().getFirst();
+        if (presenceTest(test, field)) return !nullable;
+        if (!binary(test, Operator.LOGICAL_AND)) return false;
+        var check = test.call().args().getLast();
+        return presenceTest(test.call().args().getFirst(), field) && binary(check, Operator.NOT_EQUALS)
+                && field.equals(directAfterColumn(check.call().args().getFirst()))
+                && nullLiteral(check.call().args().getLast());
+    }
+
+    private static boolean binary(CelExpr expr, Operator operator) {
+        return expr.getKind() == CelExpr.ExprKind.Kind.CALL && expr.call().target().isEmpty()
+                && operator.getFunction().equals(expr.call().function()) && expr.call().args().size() == 2;
+    }
+
+    private static boolean presenceTest(CelExpr test, String field) {
+        return test.getKind() == CelExpr.ExprKind.Kind.SELECT && test.select().testOnly()
+                && field.equals(test.select().field())
+                && test.select().operand().getKind() == CelExpr.ExprKind.Kind.IDENT
+                && AFTER.equals(test.select().operand().ident().name());
+    }
+
+    private static boolean isDynamicNull(CelExpr fallback) {
+        if (fallback.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
+        var call = fallback.call();
+        if (call.target().isPresent() || !"dyn".equals(call.function()) || call.args().size() != 1) return false;
+        return nullLiteral(call.args().getFirst());
+    }
+
+    private static boolean nullLiteral(CelExpr value) {
+        return value.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && value.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.NULL_VALUE;
+    }
+
     /** A pure read of the current image, suitable for tracking row identity. */
     public static String movedAfterColumn(String expr) {
         CelValidationResult result = VALUE.compile(expr);

@@ -294,5 +294,13 @@
   "TS0480073": {
     "message": "Pipeline {pipeline} cannot distinguish Join results using the selected target key.",
     "solution": "Choose non-null fields that distinguish every result, or prepare a compatible table for repeated rows. Verify existing results before rebuilding."
+  },
+  "TS0480074": {
+    "message": "The active reply limit has been reached.",
+    "solution": "Wait for a reply to finish or stop one of your active replies before trying again."
+  },
+  "TS0480075": {
+    "message": "The conversation history limit has been reached.",
+    "solution": "Delete unneeded conversations and wait for cleanup, or ask your workspace administrator for help."
   }
 }

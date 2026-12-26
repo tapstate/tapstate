@@ -24,6 +24,74 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.*;
 
 class OpenAiCompatibleClientTest {
+    @SuppressWarnings("unchecked")
+    @Test void outputModelGuidanceGuardsAnUnmatchedNestedObject() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "Keep customer name and phone."), "stop")
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var out = exchange.getResponseBody()) { out.write(response); }
+        });
+        server.start();
+        try {
+            var client = new OpenAiCompatibleClient(base -> URI.create(base + "/chat/completions"),
+                    Duration.ofSeconds(5), null, 0, ManagedAiProvider.DEFAULT_REASONING_EFFORT,
+                    ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS,
+                    ignored -> new AssistantRequestBudget.Capacity(60000, 8192, 2048, 524288));
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            client.proposeBudgeted(settings, List.of(), "Keep only customer name and phone.",
+                    Map.of("proposalEnabled", true), ignored -> { });
+            var messages = (List<Map<String, Object>>) captured.get().get("messages");
+            assertThat((String) messages.getFirst().get("content"))
+                    .contains("has(after.customer) && after.customer != null ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)");
+        } finally { server.stop(0); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2})
+    void optionalCatalogWireOverflowRequiresSelectionWithoutDispatch(int scenario) throws Exception {
+        String fields = scenario == 0 ? "\u4e2d".repeat(30000) : "x".repeat(scenario == 1 ? 25000 : 48000);
+        String latest = scenario == 1 ? "Design orders " + "x".repeat(23000) : "Design orders";
+        var context = Map.<String, Object>of("proposalEnabled", true, "inputSelectionPending", true,
+                "sources", List.of(Map.of("sourceId", "src", "tables",
+                        List.of(Map.of("name", "orders", "fields", fields)))));
+        assertThat(JsonWriter.write(context).length()).isLessThan(120000);
+        var dispatched = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            dispatched.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            byte[] reply = (chunk(Map.of("content", "Choose a table."), "stop") + "data: [DONE]\n\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, reply.length);
+            try (var out = exchange.getResponseBody()) { out.write(reply); }
+        });
+        server.start();
+        try {
+            var client = new OpenAiCompatibleClient(URI::create, Duration.ofSeconds(5), null, 0,
+                    ManagedAiProvider.DEFAULT_REASONING_EFFORT, ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS,
+                    ignored -> new AssistantRequestBudget.Capacity(60000, 8192, 2048, 524288));
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            assertThat(client.reducedContext(settings, latest, context).orElseThrow())
+                    .as("wire overflow scenario %s", scenario)
+                    .containsEntry("scopeSelectionRequired", true)
+                    .containsEntry("proposalEnabled", false);
+            var mandatory = new LinkedHashMap<>(context);
+            mandatory.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+            assertThatThrownBy(() -> client.reducedContext(settings, latest, mandatory))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_CONTEXT_TOO_LARGE));
+            assertThat(dispatched).hasValue(0);
+            assertThat(context).doesNotContainKey("scopeSelectionRequired");
+        } finally { server.stop(0); }
+    }
+
     @Test void streamsToolExplanationBeforeTheCandidateCompletes() throws Exception {
         CountDownLatch visibleText = new CountDownLatch(1);
         CountDownLatch releaseCandidate = new CountDownLatch(1);

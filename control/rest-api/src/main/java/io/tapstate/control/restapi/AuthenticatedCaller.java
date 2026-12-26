@@ -19,8 +19,12 @@ final class AuthenticatedCaller {
         return principal().subject();
     }
 
+    static CredentialType credentialType() {
+        return principal().credentialType();
+    }
+
     static boolean isCloudSession() {
-        return principal().credentialType() == CredentialType.CLOUD_SESSION;
+        return credentialType() == CredentialType.CLOUD_SESSION;
     }
 
     static boolean permits(Scope scope) {

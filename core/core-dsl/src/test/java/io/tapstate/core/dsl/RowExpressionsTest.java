@@ -9,6 +9,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The public CEL compilation surface shared by the validate layer (diagnostic strings) and the
@@ -17,6 +18,44 @@ import java.util.Map;
  * time is the same one that evaluates at runtime — the two can never drift.
  */
 class RowExpressionsTest {
+    @Test
+    void memberProjectionDistinguishesArrayFieldsFromElementBindings() {
+        var arrays = Set.of("items");
+        assertThat(RowExpressions.readsAfterColumnMember("[{'name': after.items.name}]", arrays)).isTrue();
+        assertThat(RowExpressions.readsAfterColumnMember("after.items.map(item, item.name)", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("after.items.map(after, after.items.name)", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("string(after.items.name)", arrays)).isTrue();
+        assertThat(RowExpressions.readsAfterColumnMember("after.customer.name", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("before.items.name", arrays)).isFalse();
+        assertThat(RowExpressions.readsAfterColumnMember("after.items", arrays)).isFalse();
+    }
+
+    @Test
+    void directObjectProjectionRecognizesOnlyTheMatchingPresenceGuardAndNullFallback() {
+        String projection = "{'name': after.customer.name, 'phone': after.customer.phone}";
+        String guarded = "has(after.customer) ? " + projection + " : dyn(null)";
+        String nullable = "has(after.customer) && after.customer != null ? " + projection + " : dyn(null)";
+        assertThat(RowExpressions.directObjectProjection(guarded, "customer", false))
+                .hasValue(java.util.List.of("name", "phone"));
+        assertThat(RowExpressions.directObjectProjection(nullable, "customer", true))
+                .hasValue(java.util.List.of("name", "phone"));
+        for (String unsafe : java.util.List.of(guarded, projection, nullable.replace("!= null", "!= 0"),
+                nullable.replace("after.customer !=", "after.other !="), nullable.replace("&&", "||"))) {
+            assertThat(RowExpressions.directObjectProjection(unsafe, "customer", true)).as(unsafe).isEmpty();
+        }
+        for (String uncertain : java.util.List.of(projection,
+                "has(after.other) ? " + projection + " : dyn(null)",
+                "has(before.customer) ? " + projection + " : dyn(null)",
+                "has(after.customer.name) ? " + projection + " : dyn(null)",
+                "has(after.customer) ? " + projection + " : dyn({})",
+                "has(after.customer) ? dyn(null) : " + projection,
+                "true ? " + projection + " : dyn(null)",
+                "has(after.customer) ? {'name': after.other.name} : dyn(null)")) {
+            assertThat(RowExpressions.directObjectProjection(uncertain, "customer", false))
+                    .as("unproven projection: %s", uncertain).isEmpty();
+        }
+    }
+
 
     @Test
     void imageReplayRequiresNamedFieldsAndAnEventDefinedClock() {

@@ -95,6 +95,21 @@ public final class RequestErrorDefinitions {
     public static final ProductErrorDefinition STORAGE_CACHE_PROFILE_REFRESH_REQUIRED =
             DEFINITIONS.define(40, Severity.ERROR, Set.of());
 
+    public static final ProductErrorDefinition AI_MODEL_UNSUPPORTED =
+            DEFINITIONS.define(41, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition AI_CONTEXT_TOO_LARGE =
+            DEFINITIONS.define(42, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition AI_CONVERSATION_NOT_FOUND =
+            DEFINITIONS.define(43, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition AI_CONVERSATION_CONFLICT =
+            DEFINITIONS.define(44, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition AI_CONVERSATION_CHANGED =
+            DEFINITIONS.define(45, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition AI_CONVERSATION_BUSY =
+            DEFINITIONS.define(46, Severity.ERROR, Set.of());
+    public static final ProductErrorDefinition AI_CONVERSATION_UNAVAILABLE =
+            DEFINITIONS.define(47, Severity.ERROR, Set.of());
+
     private RequestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

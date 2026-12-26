@@ -1,0 +1,139 @@
+{
+  "candidateWizard": {
+    "root": {
+      "source": "orders_mysql",
+      "table": "orders",
+      "primaryKey": "id",
+      "keys": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "customer_id"
+      ],
+      "rowCount": "",
+      "transforms": []
+    },
+    "relations": [
+      {
+        "id": "customer",
+        "type": "sub_doc",
+        "source": "orders_mysql",
+        "table": "customers",
+        "key": "id",
+        "parentTable": "orders",
+        "parentKey": "customer_id",
+        "targetField": "customer",
+        "primaryKey": [
+          "id"
+        ],
+        "preProcessing": [],
+        "transforms": [],
+        "children": []
+      },
+      {
+        "id": "items",
+        "type": "sub_array",
+        "source": "orders_mysql",
+        "table": "order_items",
+        "key": "order_id",
+        "parentTable": "orders",
+        "parentKey": "id",
+        "targetField": "items",
+        "primaryKey": [
+          "id"
+        ],
+        "preProcessing": [],
+        "transforms": [],
+        "children": []
+      }
+    ],
+    "transforms": [],
+    "destinationSourceId": "analytics_mongo",
+    "destinationTable": "orders",
+    "destinationWriteMode": "upsert",
+    "destinationMatchFields": [
+      "id"
+    ]
+  },
+  "draft": {
+    "pipelineId": "orders-sync",
+    "mode": "wizard",
+    "name": "orders-sync",
+    "description": null,
+    "graph": null,
+    "wizard": {
+      "root": {
+        "id": "root",
+        "sourceId": "orders_mysql",
+        "table": "orders",
+        "key": [
+          "id"
+        ],
+        "preTransforms": []
+      },
+      "related": [
+        {
+          "id": "customer",
+          "parentId": "root",
+          "sourceId": "orders_mysql",
+          "table": "customers",
+          "relation": {
+            "shape": "object",
+            "path": "customer",
+            "key": [
+              "id"
+            ],
+            "rollup": null,
+            "on": [
+              {
+                "childField": "id",
+                "parentField": "customer_id"
+              }
+            ]
+          },
+          "preTransforms": []
+        },
+        {
+          "id": "items",
+          "parentId": "root",
+          "sourceId": "orders_mysql",
+          "table": "order_items",
+          "relation": {
+            "shape": "array",
+            "path": "items",
+            "key": [
+              "id"
+            ],
+            "rollup": null,
+            "on": [
+              {
+                "childField": "order_id",
+                "parentField": "id"
+              }
+            ]
+          },
+          "preTransforms": []
+        }
+      ],
+      "output": {
+        "kind": "source",
+        "config": {
+          "sourceId": "analytics_mongo",
+          "table": "orders",
+          "writeMode": "upsert",
+          "matchFields": [
+            "id"
+          ],
+          "inputTable": "orders",
+          "syncId": "preserved-output"
+        }
+      },
+      "transforms": []
+    },
+    "settings": {
+      "readMode": "snapshot_and_cdc"
+    },
+    "baseArtifactHash": null
+  }
+}

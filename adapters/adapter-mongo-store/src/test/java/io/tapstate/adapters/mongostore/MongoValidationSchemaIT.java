@@ -1417,7 +1417,8 @@ class MongoValidationSchemaIT {
                 // Retain the legacy inputs to the existing composition and recovery tests.
                 SystemCollections.SCHEMA_MIGRATIONS.on(configDb).updateOne(new Document("_id", "config"),
                         new Document("$set", new Document("installedVersion", nativeAi ? 2 : 1))
-                                .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")));
+                                .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")
+                                .append("builderConversations", "").append("conversationBaseVersion", "")));
                 if (!nativeAi) {
                     SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(configDb).drop();
                 }

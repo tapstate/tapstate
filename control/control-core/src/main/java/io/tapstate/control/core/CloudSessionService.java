@@ -148,6 +148,18 @@ public final class CloudSessionService {
         return value;
     }
 
+    /** Rechecks an asynchronous caller without extending the session or writing storage. */
+    public void requireActiveSession(String cookie) {
+        var now = clock.instant();
+        boolean active = parse(cookie).flatMap(parts -> sessions.find(identity, parts.jwtId())
+                .filter(session -> identity.equals(session.identity()) && !session.revoked()
+                        && session.idleExpiresAt().isAfter(now)
+                        && session.createdAt().isAfter(now.minus(absoluteTtl))
+                        && secrets.matches(parts.secret(), session.secretHash())))
+                .isPresent();
+        if (!active) throw new TapstateException(ControlError.UNAUTHENTICATED, Map.of(), null);
+    }
+
     public boolean logout(String cookie) {
         return parse(cookie).map(parsed -> sessions.logout(
                 identity, parsed.jwtId(), secrets.hash(parsed.secret()), clock.instant())).orElse(false);

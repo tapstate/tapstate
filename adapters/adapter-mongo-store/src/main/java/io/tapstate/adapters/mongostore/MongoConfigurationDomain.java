@@ -74,7 +74,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private static final List<SystemCollections> DISPLAY_FOREIGN_KINDS = List.of(
             SystemCollections.TRANSFORM_DEFINITIONS, SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS);
     static final String LAYOUT = "three-layer-v1";
-    static final int SCHEMA_VERSION = MongoStartAdmissionSchema.VERSION;
+    static final int SCHEMA_VERSION = MongoAiConversationSchema.VERSION;
     private final MongoConnection connection;
     private final MongoConfigurationArtifactStore artifacts;
     private final MongoConfigurationCatalogStore catalog;
@@ -88,6 +88,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private final PersistentKey configurationKey;
     private final String clusterId;
     private final int installedSchemaVersion;
+    private final boolean admissionEnabled;
     private final boolean firstClearingStopEnabled;
     private final boolean durableStopCompletion;
     private final boolean openedWithAiOnlySchema;
@@ -112,6 +113,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
         }
         this.installedSchemaVersion = installed;
+        this.admissionEnabled = MongoStartAdmissionSchema.enabled(schema);
         this.firstClearingStopEnabled = MongoFirstClearingStopSchema.enabled(schema, clusterId);
         this.durableStopCompletion = MongoStartAdmissionSchema.baseVersion(schema) == MongoStopReservation.CONFIG_VERSION;
         this.openedWithAiOnlySchema = MongoValidationSchema.isAiOnlyVersion(schema);
@@ -143,6 +145,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 SystemCollections.CONFIGURATION_VERSION.on(database));
         this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
+        if (MongoAiConversationSchema.ready(schema, clusterId, key.current().activeKeyId())) {
+            MongoAiConversationSchema.verify(database);
+            drafts.attach(new MongoAiConversationStore(connection.client(), database, key, clusterId, firstAdmin, drafts));
+        }
     }
 
     private static int verifiedSchemaVersion(Document identity, Document schema, String clusterId) {
@@ -232,6 +238,29 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     /** Activates new admission records on an isolated installation. */
     public static boolean enableStartAdmission(MongoConnectionSettings settings, String expectedClusterId) {
         return activateOffline(settings, expectedClusterId, (schema, cluster) -> MongoStartAdmissionSchema.enablement(schema));
+    }
+
+    /** Isolated maintenance only. A retry resumes the original persisted operation. */
+    public static boolean enableBuilderConversations(MongoConnectionSettings settings, String expectedClusterId) {
+        try (var config = expectedClusterId == null ? openExisting(settings) : open(settings, expectedClusterId)) {
+            var connection = config.connection;
+            var cluster = config.clusterId;
+            var schema = openingFacts(connection.client(), connection.database()).schema();
+            var key = config.configurationKey.current().activeKeyId();
+            if (MongoAiConversationSchema.ready(schema, cluster, key)) return false;
+            String operation = schema.containsKey(MongoAiConversationSchema.FIELD)
+                    ? schema.get(MongoAiConversationSchema.FIELD, Document.class).getString("operationId")
+                    : UUID.randomUUID().toString();
+            activateOffline(settings, cluster, (current, id) -> {
+                if (!current.equals(schema)) throw startIntentFenced();
+                // A retained operation must satisfy the same offline prerequisites as its first attempt.
+                return current.containsKey(MongoAiConversationSchema.FIELD)
+                        ? new Document(MongoAiConversationSchema.FIELD, current.get(MongoAiConversationSchema.FIELD))
+                        : MongoAiConversationSchema.begin(current, id, key, operation);
+            });
+            MongoAiConversationSchema.prepare(connection, cluster, operation);
+            return true;
+        }
     }
 
     private static boolean activateOffline(MongoConnectionSettings settings, String expectedClusterId,
@@ -325,7 +354,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
     }
 
-    /** Continues only a retained, original Validation preparation before ordinary CONFIG opening. */
+    /** Resumes only retained initial preparations before ordinary CONFIG opening. */
     public static MongoConfigurationDomain openForBusinessStartup(MongoConnectionSettings settings, String expectedClusterId) {
         var connection = MongoConnection.forConfiguration(settings);
         try {
@@ -334,6 +363,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (facts.identity() == null || !(facts.identity().get("clusterId") instanceof String cluster)
                     || cluster.isBlank() || expectedClusterId != null && !expectedClusterId.equals(cluster)
                     || !LAYOUT.equals(facts.identity().get(LAYOUT_ID_FIELD))) throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
+            resumeInitialBuilderConversations(connection, facts, cluster);
             if (MongoValidationSchema.configurationDeclaresValidation(facts.schema())) {
                 var marker = MongoValidationSchema.configurationMarker(facts.schema());
                 if ("PREPARING".equals(marker.get("phase"))) {
@@ -355,10 +385,29 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
     }
 
+    private static void resumeInitialBuilderConversations(MongoConnection connection, OpeningFacts facts, String cluster) {
+        var schema = facts.schema();
+        if (schema == null || !schema.containsKey(MongoAiConversationSchema.FIELD)) return;
+        if (facts.key() == null || !(facts.key().get("keyId") instanceof String key))
+            throw MongoAiConversationSchema.refused();
+        if (MongoAiConversationSchema.ready(schema, cluster, key)) return;
+        // Only the original unbound installation may continue here. Offline opt-in has its own operation.
+        if (!Long.valueOf(0).equals(facts.identity().get(BINDING_VERSION_FIELD))) return;
+        var marker = schema.get(MongoAiConversationSchema.FIELD, Document.class);
+        var setup = StoreIo.call(() -> SystemCollections.STORAGE_SETUP.on(connection.database())
+                .find(new Document("_id", CLUSTER_ROW_ID)).first());
+        if (setup == null || !cluster.equals(setup.get("clusterId"))
+                || !MongoConfigurationBootstrap.PREPARED.equals(setup.get("phase"))
+                || !(setup.get("installationId") instanceof String installation) || installation.isBlank()
+                || !(setup.get("generation") instanceof Long generation) || generation < 1
+                || !marker.get("operationId").equals(setup.get("operationId"))) return;
+        MongoAiConversationSchema.prepare(connection, cluster, marker.getString("operationId"));
+    }
+
     public String clusterId() { requireOpen(); return clusterId; }
     /** The CONFIG schema fact verified when this domain was opened, not a CACHE readiness signal. */
     public int schemaVersion() { requireOpen(); return installedSchemaVersion; }
-    public boolean startAdmissionEnabled() { return schemaVersion() == MongoStartAdmissionSchema.VERSION; }
+    public boolean startAdmissionEnabled() { requireOpen(); return admissionEnabled; }
     public boolean durableStopCompletionEnabled() { requireOpen(); return durableStopCompletion; }
 
     public io.tapstate.spi.store.SrsReplicaSettingsStore srsReplicaSettings() {
@@ -384,24 +433,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var schema = StoreIo.call(() -> SystemCollections.SCHEMA_MIGRATIONS.on(budget.database(database))
                 .find(new Document("_id", "config")).first());
         var skipped = java.util.EnumSet.noneOf(SystemCollections.class);
-        if (schema != null) {
-            if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
-                required.add(SystemCollections.SRS_REPLICA_SETTINGS);
-            }
-            var installed = MongoFirstClearingStopSchema.componentVersion(schema);
-            if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
-                    || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
-                required.add(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS);
-            if (schema.get("validation") instanceof Document marker && "READY".equals(marker.getString("phase"))) {
-                required.addAll(MongoValidationSchema.CONFIG);
-                if (MongoValidationSuccessHandoffPreparation.ready(marker))
-                    required.add(SystemCollections.VALIDATION_SUCCESS_HANDOFFS);
-            } else skipped.addAll(MongoValidationSchema.CONFIG);
-            if (schema.get(MongoAlertStorageSchema.FIELD) instanceof Document marker
-                    && Integer.valueOf(MongoAlertStorageSchema.VERSION).equals(marker.get("installedVersion")))
-                required.addAll(MongoAlertStorageSchema.COLLECTIONS);
-            else skipped.addAll(MongoAlertStorageSchema.COLLECTIONS);
-        }
+        if (schema != null) selectActivatedCollections(schema, required, skipped);
         var selected = java.util.Arrays.stream(SystemCollections.values())
                 .filter(table -> table.database() == SystemCollections.Database.CONFIG && !skipped.contains(table))
                 .toList();
@@ -412,6 +444,34 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         observationCollectionsInspected = result.stream().noneMatch(difference -> MongoPipelineObservationConfig.COLLECTIONS.stream()
                 .anyMatch(table -> table.collectionName().equals(difference.collection())));
         return result;
+    }
+
+    private void selectActivatedCollections(Document schema, java.util.Set<SystemCollections> required,
+            java.util.Set<SystemCollections> skipped) {
+        if (Integer.valueOf(1).equals(schema.get(MongoSrsReplicaSettingsStore.SCHEMA_FIELD))) {
+            required.add(SystemCollections.SRS_REPLICA_SETTINGS);
+        }
+        var installed = MongoFirstClearingStopSchema.componentVersion(schema);
+        if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
+                || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
+            required.add(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS);
+        selectValidationCollections(schema, required, skipped);
+        if (schema.get(MongoAlertStorageSchema.FIELD) instanceof Document marker
+                && Integer.valueOf(MongoAlertStorageSchema.VERSION).equals(marker.get("installedVersion")))
+            required.addAll(MongoAlertStorageSchema.COLLECTIONS);
+        else skipped.addAll(MongoAlertStorageSchema.COLLECTIONS);
+        if (MongoAiConversationSchema.ready(schema, clusterId, configurationKey.current().activeKeyId()))
+            required.addAll(MongoAiConversationSchema.TABLES);
+        else skipped.addAll(MongoAiConversationSchema.TABLES);
+    }
+
+    private static void selectValidationCollections(Document schema, java.util.Set<SystemCollections> required,
+            java.util.Set<SystemCollections> skipped) {
+        if (schema.get("validation") instanceof Document marker && "READY".equals(marker.getString("phase"))) {
+            required.addAll(MongoValidationSchema.CONFIG);
+            if (MongoValidationSuccessHandoffPreparation.ready(marker))
+                required.add(SystemCollections.VALIDATION_SUCCESS_HANDOFFS);
+        } else skipped.addAll(MongoValidationSchema.CONFIG);
     }
 
     /** Feature schema validation is load-only and does not change the global CONFIG version. */

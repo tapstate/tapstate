@@ -53,7 +53,7 @@ class PipelineDraftControllerNodeModelsTest {
         var nodeModels = new DraftNodeModels(() -> modelStore, (d, n, t) -> List.of());
 
         var controller = new PipelineDraftController(provider(service), new ObjectMapper(), provider(nodeModels),
-                MessageCatalog.bundled());
+                MessageCatalog.bundled(), org.mockito.Mockito.mock(ConversationRequests.class));
         var body = new LinkedHashMap<String, Object>();
         body.put("revision", 1);
         body.put("nodeIds", List.of("target"));

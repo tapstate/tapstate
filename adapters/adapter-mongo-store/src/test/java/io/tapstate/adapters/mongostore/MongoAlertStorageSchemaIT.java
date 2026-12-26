@@ -314,10 +314,11 @@ class MongoAlertStorageSchemaIT {
 
     @Test void firstInstallationPublishesTheWholeFeatureWithoutChangingTheGlobalConfigVersion() {
         withConfiguration(false, fixture -> {
-            assertThat(fixture.domain().schemaVersion()).isEqualTo(5);
+            assertThat(fixture.domain().schemaVersion()).isEqualTo(MongoAiConversationSchema.VERSION);
             assertThat(fixture.domain().alertSchemaVersion()).isEqualTo(MongoAlertStorageSchema.VERSION);
             var configSchema = schema(fixture);
-            assertThat(configSchema.getInteger("installedVersion")).isEqualTo(5);
+            assertThat(configSchema.getInteger("installedVersion")).isEqualTo(MongoAiConversationSchema.VERSION);
+            assertThat(configSchema.getInteger(MongoAiConversationSchema.BASE)).isEqualTo(5);
             assertThat(configSchema.getInteger("componentVersion")).isEqualTo(2);
             assertThat(configSchema.get(MongoAlertStorageSchema.FIELD, Document.class).getString("operationId"))
                     .isEqualTo("setup-a");

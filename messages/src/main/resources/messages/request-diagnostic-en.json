@@ -158,5 +158,33 @@
   "TS0210040": {
     "message": "CACHE is slow and this client cannot confirm the result.",
     "solution": "Refresh the setup page and test CACHE again before confirming initialization."
+  },
+  "TS0210041": {
+    "message": "The selected model has no verified context limit.",
+    "solution": "Select a supported model and retry."
+  },
+  "TS0210042": {
+    "message": "The required Pipeline inputs exceed the available model context.",
+    "solution": "Select fewer tables or use a model with a larger context window."
+  },
+  "TS0210043": {
+    "message": "The conversation or requested record is unavailable.",
+    "solution": "Refresh the conversation list for this Pipeline."
+  },
+  "TS0210044": {
+    "message": "This action conflicts with the current conversation.",
+    "solution": "Refresh the conversation and check the previous action before continuing."
+  },
+  "TS0210045": {
+    "message": "The conversation or draft changed.",
+    "solution": "Reload the conversation and review the current draft before trying again."
+  },
+  "TS0210046": {
+    "message": "A reply is already in progress in this conversation.",
+    "solution": "Wait for the reply or explicitly stop it first."
+  },
+  "TS0210047": {
+    "message": "Persistent conversation storage is unavailable.",
+    "solution": "Check the installation and storage status before retrying."
   }
 }
