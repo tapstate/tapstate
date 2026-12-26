@@ -141,7 +141,67 @@ class CloudConfigurationInitializationDiagnosticsTest {
     }
 
     @Test
-    void theFirstPreparationFailureRemainsDiagnosableWhenTheNextEntryCanOnlyResume() {
+    void aRejectedAuthenticationKeepsTheCreationGrantForTheNextEntry() {
+        assertCreationIsRetried(new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of(), null));
+    }
+
+    @Test
+    void aTransientDriverFailureKeepsTheCreationGrantForTheNextEntry() {
+        assertCreationIsRetried(new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "MongoSocketException code=91"), null));
+    }
+
+    @Test
+    void anUnreachableStoreKeepsTheCreationGrantForTheNextEntry() {
+        assertCreationIsRetried(new TapstateException(StoreError.UNREACHABLE,
+                Map.of("target", "cluster0.example.invalid:27017"), null));
+    }
+
+    private void assertCreationIsRetried(TapstateException failure) {
+        var settings = new MongoConnectionSettings("mongodb://fixture/config", null, Duration.ofSeconds(1));
+        var properties = new CloudProperties();
+        properties.setBaseUrl("https://cloud.example"); properties.setToken("token-secret-sentinel");
+        properties.setClusterId("cluster"); properties.setAtlasUri(settings.uri());
+        var cloud = CloudRuntimeSettings.resolve(properties);
+        var bridge = mock(CloudSdkBridge.class);
+        var alertScope = new io.tapstate.core.alerting.AlarmKey.Scope("organization", "cluster");
+        when(bridge.alertScope()).thenReturn(java.util.Optional.of(alertScope));
+        when(bridge.claimConfiguration(anyString(), anyString())).thenAnswer(call ->
+                new CloudSdkBridge.ConfigurationInitialization("cluster", OPERATION, "CLAIMED", call.getArgument(1), true));
+        var created = mock(MongoConfigurationDomain.class);
+        var setup = mock(StorageSetupStateStore.class);
+        when(created.setupStates()).thenReturn(setup);
+        when(setup.load()).thenReturn(new StorageSetupStateStore.Status(
+                new StorageSetupScope("cluster", "cloud-cluster", OPERATION, 1),
+                StorageSetupStateStore.Phase.CONFIG_PREPARED, 0));
+        try (var logs = new Logs(); var domains = mockStatic(MongoConfigurationDomain.class);
+                var bootstrap = mockStatic(MongoConfigurationBootstrap.class);
+                var initialization = new CloudConfigurationInitialization(settings, cloud, bridge, BootId.fresh())) {
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(settings, "cluster"))
+                    .thenThrow(new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null));
+            bootstrap.when(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
+                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED))
+                    .thenThrow(failure).thenReturn(created);
+            bootstrap.when(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1))
+                    .thenAnswer(call -> { throw new AssertionError("an unused creation grant must not degrade to resume"); });
+
+            assertThat(catchThrowable(initialization::open)).isSameAs(failure);
+            assertThat(initialization.open()).isSameAs(created);
+
+            assertThat(logs.events.list).singleElement().satisfies(event ->
+                    assertThat(event.getFormattedMessage()).contains("stage=prepare", failure.code().code(),
+                            "creationGranted=true", "creationInvoked=true"));
+            assertSafe(logs);
+            verify(bridge, times(1)).claimConfiguration(anyString(), anyString());
+            verify(bridge, times(1)).completeConfiguration(eq(OPERATION), anyString());
+            bootstrap.verify(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
+                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED), times(2));
+            bootstrap.verify(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1), never());
+        }
+    }
+
+    @Test
+    void theFirstPreparationFailureRemainsDiagnosableWhenTheNextEntryRetries() {
         var settings = new MongoConnectionSettings("mongodb://fixture/config", null, Duration.ofSeconds(1));
         var properties = new CloudProperties();
         properties.setBaseUrl("https://cloud.example"); properties.setToken("token-secret-sentinel");
@@ -161,7 +221,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
                 var initialization = new CloudConfigurationInitialization(settings, cloud, bridge, BootId.fresh())) {
             domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(settings, "cluster")).thenThrow(later);
             bootstrap.when(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
-                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)).thenThrow(first);
+                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)).thenThrow(first).thenThrow(later);
             bootstrap.when(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1)).thenThrow(later);
 
             assertThat(catchThrowable(initialization::open)).isSameAs(first);
@@ -169,8 +229,40 @@ class CloudConfigurationInitializationDiagnosticsTest {
             assertThat(logs.events.list).hasSize(2);
             assertThat(logs.events.list.get(0).getFormattedMessage()).contains("stage=prepare", "TS0480001",
                     "MongoCommandException code=24", "creationGranted=true", "creationInvoked=true");
-            assertThat(logs.events.list.get(1).getFormattedMessage()).contains("stage=resume", later.code().code());
+            assertThat(logs.events.list.get(1).getFormattedMessage()).contains("stage=prepare", later.code().code());
             assertSafe(logs);
+            verify(bridge, times(1)).claimConfiguration(anyString(), anyString());
+            bootstrap.verify(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
+                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED), times(2));
+            bootstrap.verify(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1), never());
+        }
+    }
+
+    @Test
+    void aRefusedPreparationKeepsTheResumePathInsteadOfCreatingAgain() {
+        var settings = new MongoConnectionSettings("mongodb://fixture/config", null, Duration.ofSeconds(1));
+        var properties = new CloudProperties();
+        properties.setBaseUrl("https://cloud.example"); properties.setToken("token-secret-sentinel");
+        properties.setClusterId("cluster"); properties.setAtlasUri(settings.uri());
+        var cloud = CloudRuntimeSettings.resolve(properties);
+        var bridge = mock(CloudSdkBridge.class);
+        var alertScope = new io.tapstate.core.alerting.AlarmKey.Scope("organization", "cluster");
+        when(bridge.alertScope()).thenReturn(java.util.Optional.of(alertScope));
+        when(bridge.claimConfiguration(anyString(), anyString())).thenAnswer(call ->
+                new CloudSdkBridge.ConfigurationInitialization("cluster", OPERATION, "CLAIMED", call.getArgument(1), true));
+        var refused = new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null);
+        try (var domains = mockStatic(MongoConfigurationDomain.class);
+                var bootstrap = mockStatic(MongoConfigurationBootstrap.class);
+                var initialization = new CloudConfigurationInitialization(settings, cloud, bridge, BootId.fresh())) {
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(settings, "cluster")).thenThrow(refused);
+            bootstrap.when(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
+                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)).thenThrow(refused);
+            bootstrap.when(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1))
+                    .thenThrow(refused);
+
+            assertThat(catchThrowable(initialization::open)).isSameAs(refused);
+            assertThat(catchThrowable(initialization::open)).isSameAs(refused);
+
             verify(bridge, times(1)).claimConfiguration(anyString(), anyString());
             bootstrap.verify(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
                     alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED), times(1));
