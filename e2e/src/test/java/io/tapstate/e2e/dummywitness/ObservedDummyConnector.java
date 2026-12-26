@@ -28,8 +28,8 @@ import java.util.function.Consumer;
 /** Observes bounded correctness runs while delegating to the unchanged release artifact. */
 @TapConnectorClass("observed-dummy-spec.json")
 public final class ObservedDummyConnector implements TapConnector {
-    private final ThreadLocal<String> readerIdentity = new ThreadLocal<>();
     private final TapConnector delegate;
+    private final ThreadLocal<String> readerIdentity = new ThreadLocal<>();
     private final Path witness;
     private final boolean countsOnly;
 
