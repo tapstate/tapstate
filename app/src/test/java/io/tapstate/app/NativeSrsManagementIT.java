@@ -81,17 +81,16 @@ class NativeSrsManagementIT {
             fixture.applyAggregate(true);
             fixture.command("start");
             await().atMost(BOUND).untilAsserted(() -> {
-                var status = fixture.get("/api/pipelines/" + PIPELINE + "/status");
+                Map<String, Object> status = fixture.http.get().uri("/api/pipelines/" + PIPELINE + "/status")
+                        .header("Accept-Language", "en").retrieve().body(new ParameterizedTypeReference<>() {});
                 assertThat(status).containsEntry("state", "FAILED");
                 var failure = (Map<?, ?>) status.get("failure");
                 assertThat(failure.get("code")).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT.code());
                 var params = Map.<String, Object>of("source", "input", "capture", capture, "pipelines", PIPELINE);
                 assertThat(failure.get("params")).isEqualTo(params);
                 assertThat(failure.toString()).doesNotContain("mongodb://", "mongodb+srv://");
-                var rendered = io.tapstate.messages.MessageCatalog.bundled().render(
-                        (String) failure.get("code"), params, java.util.Locale.ENGLISH);
-                assertThat(rendered.message()).contains("input", capture, PIPELINE);
-                assertThat(rendered.solution()).contains("Source settings", "full reload", "checkpoints");
+                assertThat((String) failure.get("message")).contains("input", capture, PIPELINE);
+                assertThat((String) failure.get("solution")).contains("Source settings", "full reload", "checkpoints");
             });
             assertThat(SystemCollections.SRS_CHAINS.on(fixture.cache).countDocuments()).isOne();
             assertThat(SystemCollections.SRS_CONSUMERS.on(fixture.cache).countDocuments()).isZero();
@@ -151,6 +150,12 @@ class NativeSrsManagementIT {
     @Timeout(180)
     void anAggregateAndACopyShareOnlyTheSelectedTableAndResumeIndependently() throws Exception {
         withApp("srs_overlap", Set.of(TABLE, OTHER), true, Set.of(), fixture -> {
+            // A reader can open orders before the saved Source has added items to its capture.
+            var chains = SystemCollections.SRS_CHAINS.on(fixture.cache);
+            await().atMost(BOUND).untilAsserted(() -> {
+                assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING");
+                assertThat(chains.find().first().getList("servingTables", String.class)).contains(TABLE, OTHER);
+            });
             fixture.applyAggregate(true);
             fixture.command("start");
             var totals = fixture.target.getCollection("totals");
@@ -179,7 +184,6 @@ class NativeSrsManagementIT {
                     .containsEntry("payload", "selected"));
             fixture.command("resume");
             await().atMost(BOUND).untilAsserted(() -> assertThat(number(totals.find(group).first(), "order_count")).isEqualTo(2));
-            var chains = SystemCollections.SRS_CHAINS.on(fixture.cache);
             assertThat(chains.countDocuments()).isOne();
             String chain = chains.find().first().getString("_id");
             var members = SystemCollections.SRS_CONSUMERS.on(fixture.cache);

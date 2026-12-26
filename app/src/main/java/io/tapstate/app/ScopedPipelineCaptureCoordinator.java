@@ -1013,7 +1013,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (binding == null && shared && connectorExecutions != null && stores.recoveryPinned().test(session.original.scope())) {
             var selectedSource = selected.orElseThrow();
             binding = connectorExecutions.recoveryBinding(session.original.scope(),
-                    StoreBackedDagSource.captureConnectorNode(pipeline, reference, definition, selectedSource, false).subscription(),
+                    StoreBackedDagSource.captureConnectorNode(pipeline, reference, definition, selectedSource, false),
                     session.inputs.sourceHashes().get(reference.binding()), session.inputs.pipelineHash(), () -> requireSession(session));
         }
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);

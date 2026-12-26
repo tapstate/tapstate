@@ -223,15 +223,16 @@ class SharedSrsObservationRoutingTest {
         assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, hash)).isFalse();
     }
 
-    @Test
-    void unboundAuthoredReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade() {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,false"})
+    void unboundReaderBlocksOnItsPendingUpdateEvenAfterAnUpgrade(boolean repeated, boolean authored) {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         var saved = new SourceResource("input", null, "mongo", Map.of("preImage", true), SourceMode.CDC,
                 List.of(TableRef.literal("orders")), source.srs(), null);
-        var ref = new SourceRef.Spec("input", true, Map.of("preImage", true), null);
+        var ref = new SourceRef.Spec("input", true, repeated ? Map.of("preImage", true) : Map.of(), null);
         var flow = new PipelineResource("flow", null, List.of(ref), null, null, null, null, null);
         var selection = SourceCaptureResolution.forPipeline(flow, saved, model).orElseThrow().forNativeScope(flow, saved);
-        String chain = PipelineSourceConfig.authoredChain(ref, saved);
+        String chain = authored ? PipelineSourceConfig.authoredChain(ref, saved) : PipelineSourceConfig.chain(ref, saved);
         var old = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
                 SourceCaptureIdentity.sharedCapture(chain), SourceCaptureIdentity.physical(saved.connector(), saved.config()),
                 UUID.randomUUID().toString());
@@ -249,7 +250,7 @@ class SharedSrsObservationRoutingTest {
         when(notes.open(token.owner())).thenReturn(token);
         var artifact = new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, "a".repeat(64), false);
         when(notes.originIfPresent(token)).thenReturn(Optional.of(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capturePipeline(
-                saved.connector(), artifact, saved.config(), ref.nodeConfig())));
+                saved.connector(), artifact, saved.config(), authored ? ref.nodeConfig() : Map.of())));
         var local = mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class);
         when(local.resolve("mongo")).thenReturn(new io.tapstate.adapters.pdk.ConnectorRef(
                 List.of(), "unused", "2.0", null, null, "b".repeat(64), false));

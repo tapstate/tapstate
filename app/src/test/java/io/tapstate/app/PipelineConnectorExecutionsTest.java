@@ -873,6 +873,99 @@ class PipelineConnectorExecutionsTest {
         pinned.requireCurrent().run();
     }
 
+    @Test
+    void recoveredSourceKeepsItsPhysicalRingAndCanonicalNotesOutsideTheHandoff() {
+        var f = new Fixture();
+        var node = preImageSource(Map.of("preImage", true));
+        var original = retainPreFixCapture(f, node);
+        var replacement = new CapturePreparation(original.scope(), CapturePreparation.Mode.SHARED_SRS,
+                "srs-recovery-" + "c".repeat(64), original.captureId(), original.sourceIdentityHash(),
+                UUID.randomUUID().toString(), CHAIN, UUID.randomUUID().toString());
+        when(f.capture.read(original.scope(), original.captureId())).thenReturn(Optional.of(replacement));
+        var owner = PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN);
+        var token = new RequiredNoteScope(owner, 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(
+                ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), Map.of())));
+        prepareEmptySelection(f);
+        f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, List.of());
+        var output = privateBinding(TARGET, OLD_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(START.intentRevision(), List.of(output), null)));
+        when(f.notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, preImageRef(), node.settings(), Map.of()));
+        when(f.notes.origin(output.notes())).thenReturn(origin(TARGET, OLD_HASH));
+        when(f.connectors.resolve(CONNECTOR, NEW_HASH)).thenReturn(preImageRef());
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(ref(OLD_HASH));
+        var fence = new ExecutionFence(SCOPE, CLAIM);
+        var nodes = List.of(node, TARGET);
+        var stopped = f.executions.stopped(fence, nodes, Map.of(node.id(), replacement.chainId()), ACTIVE);
+        assertThat(stopped.source(node.id()).contentHash()).isEqualTo(NEW_HASH);
+        assertThat(stopped.target(TARGET.id()).contentHash()).isEqualTo(OLD_HASH);
+        stopped.requireCurrent().run();
+        verify(f.notes, never()).open(PipelineConnectorExecutions.chainOwner(SCOPE, replacement.chainId()));
+        when(f.capture.read(original.scope(), original.captureId())).thenReturn(Optional.of(original));
+        assertThatThrownBy(stopped.requireCurrent()::run).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> f.executions.stopped(fence, nodes, Map.of(node.id(), replacement.chainId()), ACTIVE))
+                .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void recoveryKeepsTheExistingAuthoredMemberBeforeCheckingTheSourceDefault() {
+        var f = new Fixture();
+        var node = preImageSource(Map.of("preImage", true));
+        var required = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), node.nodeConfig());
+        var inherited = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), Map.of());
+        var privateNotes = new RequiredNoteScope(node.privateOwner(SCOPE), 1);
+        when(f.notes.origin(privateNotes)).thenReturn(required);
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        when(f.capture.inspectSharedOrigin(scope, node.id(), "source-hash", SCOPE.pipelineId(), "pipeline-hash"))
+                .thenReturn(Optional.of(inherited));
+        var chain = node.canonicalSharedChain();
+        var retained = shared(node, chain, NEW_HASH);
+        var old = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
+                chain, retained.captureId(), SourceCaptureIdentity.physical(CONNECTOR, node.settings()), UUID.randomUUID().toString());
+        when(f.capture.read(scope, old.captureId())).thenReturn(Optional.of(old));
+        when(f.notes.origin(retained.notes())).thenReturn(required);
+        when(f.connectors.resolveRetained(f.notes, privateNotes, required)).thenReturn(preImageRef());
+        when(f.connectors.resolveRetained(f.notes, retained.notes(), required)).thenReturn(preImageRef());
+        f.member(node.id(), chain);
+        assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isEqualTo(retained);
+        when(f.notes.origin(privateNotes)).thenReturn(inherited);
+        assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isEqualTo(retained);
+        when(f.notes.origin(privateNotes)).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, ref(OLD_HASH), node.settings(), Map.of()));
+        assertThatThrownBy(() -> f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @Test
+    void anAttachedReplacementKeepsItsPinnedVersionWhileANewReaderCannotJoinIt() {
+        var f = new Fixture();
+        var node = preImageSource(Map.of());
+        var original = retainPreFixCapture(f, node);
+        var replacement = new CapturePreparation(original.scope(), CapturePreparation.Mode.SHARED_SRS,
+                "srs-recovery-" + "c".repeat(64), original.captureId(), original.sourceIdentityHash(),
+                UUID.randomUUID().toString(), CHAIN, UUID.randomUUID().toString());
+        when(f.capture.read(original.scope(), original.captureId())).thenReturn(Optional.of(replacement));
+        var owner = PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN);
+        var token = new RequiredNoteScope(owner, 1);
+        var old = new ConnectorRef(List.of(), "unused", "1.0", null, preImageRef().spec(), OLD_HASH, false);
+        var origin = ConnectorNoteOrigin.capturePipeline(CONNECTOR, old, node.settings(), Map.of());
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(origin));
+        when(f.notes.origin(token)).thenReturn(origin);
+        when(f.connectors.resolveRetained(f.notes, token, origin)).thenReturn(old);
+        prepareEmptySelection(f);
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        f.member(node.id(), replacement.chainId());
+        f.executions.prepare(START, List.of(node), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, List.of());
+        verify(f.notes, never()).open(PipelineConnectorExecutions.chainOwner(SCOPE, replacement.chainId()));
+    }
+
     private static ConnectorRef preImageRef() {
         return new ConnectorRef(List.of(), "unused", "2.0.11", null,
                 "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", NEW_HASH, false);

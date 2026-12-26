@@ -374,6 +374,8 @@ class ThreeLayerSharedCaptureIT {
         String targetAUri=DATA.getReplicaSetUrl("loss_a_"+suffix),targetBUri=DATA.getReplicaSetUrl("loss_b_"+suffix),targetCUri=DATA.getReplicaSetUrl("loss_c_"+suffix);
         NativeMongoStorageFixture.prepare(configUri,new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
                 CACHE.getReplicaSetUrl(cacheDb),cacheDb,null),targetAUri,cluster);
+        var targetDUri = DATA.getReplicaSetUrl("loss_d_" + suffix);
+        var d = EndpointAddress.uri(targetDUri);
         var source=EndpointAddress.uri(sourceUri);var second=EndpointAddress.uri(secondUri);
         var a=EndpointAddress.uri(targetAUri);var b=EndpointAddress.uri(targetBUri);var c=EndpointAddress.uri(targetCUri);
         try(var mongo=new MongoEndpoints();var cacheClient=MongoClients.create(CACHE.getReplicaSetUrl());var configClient=MongoClients.create(CONFIG.getReplicaSetUrl())) {
@@ -454,8 +456,35 @@ class ThreeLayerSharedCaptureIT {
                     assertThat(membership(cache,id,"input")).containsEntry("stateGeneration",2L);
                     assertThat(membership(cache,id,"input").get("_id",Document.class)).containsEntry("chain",replacement);
                 }
+                resources.put("target_d.tap.yml", target("target_d", targetDUri));
+                resources.put("reader_d.tap.yml", pipeline("reader_d", List.of("input"), "target_d", List.of("orders"), true));
+                control.apply(resources);
+                control.lifecycle("reader_d", LifecycleVerb.START);
+                Await.until("new reader to join the recovered shared log", BOUND, () -> {
+                    if (control.state("reader_d").filter(PipelineState.FAILED::equals).isPresent())
+                        throw new AssertionError("new reader failed: " + control.failureCode("reader_d"));
+                    return rows(mongo, source).equals(rows(mongo, d));
+                }, () -> control.state("reader_d").toString());
+                assertThat(membership(cache, "reader_d", "input").get("_id", Document.class)).containsEntry("chain", replacement);
                 mongo.update(source,"orders",Map.of("id",4L),Map.of("seq",444L));awaitRows(mongo,source,a,BOUND);awaitRows(mongo,source,b,BOUND);
                 awaitRows(mongo,second,a,"items",BOUND);awaitRows(mongo,second,c,"items",BOUND);
+                awaitRows(mongo, source, d, BOUND);
+                // Delivery can also succeed on a retry after the handoff was abandoned.
+                var bindings = generations.find(new Document("_id", "reader_d")).first().get("connectorBindings", Document.class);
+                assertThat(bindings).isNotNull();
+                assertThat(bindings.getList("effective", Document.class)).extracting(row -> row.getString("purpose"))
+                        .containsExactly("SYNC");
+                control.stop("reader_d", false);
+                Await.until("the new reader to stop on the recovered ring", BOUND,
+                        () -> control.state("reader_d").filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.failureCode("reader_d").toString());
+                mongo.update(source, "orders", Map.of("id", 6L), Map.of("seq", 666L));
+                control.lifecycle("reader_d", LifecycleVerb.START);
+                Await.until("the new reader to replay from the recovered ring", BOUND, () -> {
+                    if (control.state("reader_d").filter(PipelineState.FAILED::equals).isPresent())
+                        throw new AssertionError("resuming reader failed: " + control.failureCode("reader_d"));
+                    return rows(mongo, source).equals(rows(mongo, d));
+                }, () -> control.state("reader_d").toString());
                 verifyClearedReadersAndUnaffectedCapture(control, generations, cache, replacement, kept, cExecution);
             }
             try(var reopened=lossServer(configUri,cluster,staging)) {
@@ -465,6 +494,8 @@ class ThreeLayerSharedCaptureIT {
                         () -> control.state(id).filter(PipelineState.RUNNING::equals).isPresent(),() -> control.failureCode(id).toString());
                 mongo.update(source,"orders",Map.of("id",5L),Map.of("seq",555L));mongo.update(second,"items",Map.of("id",4L),Map.of("seq",444L));
                 awaitRows(mongo,source,a,BOUND);awaitRows(mongo,source,b,BOUND);awaitRows(mongo,second,a,"items",BOUND);awaitRows(mongo,second,c,"items",BOUND);
+                awaitRows(mongo, source, d, BOUND);
+                assertThat(membership(cache, "reader_d", "input").get("_id", Document.class)).containsEntry("chain", replacement);
                 verifyDurableRecovery(generations, cache, config, replacement, operation);
             }
         }

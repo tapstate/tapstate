@@ -91,8 +91,8 @@ final class NativeCdcStartAssessment {
             io.tapstate.spi.store.ConnectorRunBindings.Binding pinned, LocalConnectorArtifacts local) {
         var canonical = first.selection();
         var connector = selected.config().connectorId();
-        if (pinned == null && canonical.priorAuthoredChain() != null) {
-            var retained = store.startAuthoredArtifact(scope, selected, canonical,
+        if (pinned == null) {
+            var retained = store.startRetainedArtifact(scope, selected, canonical,
                     pipeline.sourceReference(canonical.sourceId()).nodeConfig());
             if (retained.isPresent())
                 return retained.filter(hash -> hash.equals(local.resolve(connector, hash).contentHash()));
