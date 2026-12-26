@@ -57,6 +57,29 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void aContainingArrayKeepsTheOtherColumnsOfItsOwnContribution(@TempDir Path dir) throws Exception {
+        var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        for (var pair : List.<List<?>>of(List.of(25, 25L), List.of(25L, 25), List.of(stamp, stamp.toOffsetDateTime()),
+                List.of(Map.of("n", List.of(25)), Map.of("n", List.of(25L))))) {
+            var scalar = Map.<String, Object>of("id", pair.getFirst(), "value", "x");
+            var peer = Map.<String, Object>of("id", pair.getLast(), "value", List.of("x"));
+            var codecs = new TapCodecsRegistry();
+            var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(scalar),
+                    codecs, Map.of()).after();
+            var committed = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders").after(peer),
+                    codecs, Map.of()).after();
+            try (var target = new JoinTransactionTarget(dir, List.of(scalar, peer));
+                    var writer = target.writer(List.of())) {
+                writer.reconcile(projection, 0, new RetainedJoinPeers(committed), () -> {});
+                assertThat(target.rows).containsExactly(peer);
+                target.calls.clear();
+                writer.reconcile(projection, 0, new RetainedJoinPeers(committed), () -> {});
+                assertThat(target.calls).containsExactly("lookup", "lookup");
+            }
+        }
+    }
+
+    @Test
     void countedReconciliationKeepsEachPhysicalPeerAcrossReplayAndRetraction(@TempDir Path dir) throws Exception {
         var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
         for (var pair : List.<List<?>>of(List.of(25L, 25), List.of(new java.math.BigDecimal("25.0"),

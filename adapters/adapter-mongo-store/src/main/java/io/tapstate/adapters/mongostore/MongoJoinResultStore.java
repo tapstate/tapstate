@@ -706,6 +706,21 @@ public final class MongoJoinResultStore {
         });
     }
 
+    /** Until settlement the active keyed image is the previous delivery. A durable target
+     * receipt already covers the replacement even if the contribution has not advanced. */
+    public Optional<byte[]> keyedBeforeImage(String operation) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = intent(session, state(session), operation);
+            if (!head.getBoolean("keyed")) throw refused();
+            if (head.getBoolean("target") || head.getLong("count") == 0L) return Optional.empty();
+            var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
+            var previous = results.find(session, new Document("_id", id)).first();
+            if (previous == null || head.get("row").equals(checked(previous).get("row"))) return Optional.empty();
+            return Optional.of(previous.get("row", Binary.class).getData());
+        });
+    }
+
     private static Document removePeerMarker() {
         return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
     }

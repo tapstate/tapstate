@@ -1011,6 +1011,17 @@ class MongoCacheOperatorStateStoreIT {
                 code(() -> writer.load(at.mapName(), "second"), IoError.JOIN_STATE_REBUILD_REQUIRED);
                 assertThat(f.snapshot()).isEqualTo(before);
                 assertThat(rows.find(old).first()).isEqualTo(saved);
+                for (Object invalid : List.of(4L, 4.0, List.of(4))) {
+                    rows.updateOne(old, new Document("$set", new Document("formatVersion", invalid)));
+                    var invalidSnapshot = f.snapshot();
+                    code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
+                    code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE,
+                            ignored -> { throw new AssertionError("unexpected schema lookup"); },
+                            (columns, row) -> { throw new AssertionError("unexpected row decode"); }),
+                            IoError.DOCUMENT_UNREADABLE);
+                    assertThat(f.snapshot()).isEqualTo(invalidSnapshot);
+                    assertThat(rows.find(old).first()).containsEntry("formatVersion", invalid);
+                }
                 writer.save(at.mapName(), "second", MongoJoinStateFixture.payload(kind, 2));
                 f.domain.requireCompatibleJoin(SCOPE, ACTIVE);
             }

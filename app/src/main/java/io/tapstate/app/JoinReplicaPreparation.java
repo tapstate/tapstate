@@ -135,7 +135,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
                 var scan = new SrsReplicaScan.Table(id, generation, keyVersion, floor,
-                        needsNumericProof(plan, alias.name(), associations, model.table().fields()));
+                        needsNumericProof(plan, alias.name(), associations, key.fields(), model.table().fields()));
                 scan.requireCompatible(current);
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
                         scan, rows, run.miningChainId(),
@@ -203,16 +203,18 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
     // A disjunction can reference more than one column on the same physical dimension.
     // Only a known nonnumeric association rules out a rounded number in an older replica.
     private static boolean needsNumericProof(JoinPlan plan, String alias, Map<String, List<String>> associations,
-            List<io.tapstate.spi.store.SourceField> fields) {
+            List<String> identity, List<io.tapstate.spi.store.SourceField> fields) {
+        // A collapsed physical row key can erase a row even when the lookup uses only text.
+        var keys = new java.util.LinkedHashSet<>(identity);
         for (var branch : plan.from().sources()) {
-            if (!branch.declared().equals(alias)) continue;
-            for (String column : associations.get(branch.name())) {
-                var field = fields.stream().filter(candidate -> candidate.name().equals(column)).findFirst();
-                if (field.isEmpty()) return true;
-                switch (field.get().type()) {
-                    case STRING, BOOLEAN, BINARY, DATE, TIME, DATETIME -> { }
-                    default -> { return true; }
-                }
+            if (branch.declared().equals(alias)) keys.addAll(associations.get(branch.name()));
+        }
+        for (String column : keys) {
+            var field = fields.stream().filter(candidate -> candidate.name().equals(column)).findFirst();
+            if (field.isEmpty()) return true;
+            switch (field.get().type()) {
+                case STRING, BOOLEAN, BINARY, DATE, TIME, DATETIME -> { }
+                default -> { return true; }
             }
         }
         return false;

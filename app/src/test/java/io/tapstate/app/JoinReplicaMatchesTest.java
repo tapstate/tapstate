@@ -438,7 +438,7 @@ class JoinReplicaMatchesTest {
         verify(store, never()).settle(any());
         verify(store, never()).confirmPrivate(any(), anyBoolean());
         assertThat(load.resume("41", null)).isTrue();
-        verify(writer, times(2)).reconcile(any(), eq(1L), any(), any());
+        verify(writer, times(2)).reconcile(any(), eq(1L), any(), any(), org.mockito.ArgumentMatchers.isNull());
         verify(store).settle("op");
         verify(store).confirmPrivate("41", false);
     }
@@ -555,7 +555,7 @@ class JoinReplicaMatchesTest {
             if (count == 0) visible.remove(row.get("id"));
             else visible.put(row.get("id"), count);
             return null;
-        }).when(writer).reconcile(anyMap(), anyLong(), any(), any());
+        }).when(writer).reconcile(anyMap(), anyLong(), any(), any(), any());
         when(matches.enumerate(any(), any())).thenAnswer(call -> {
             Consumer<JoinReplicaMatches.Result> emit = call.getArgument(1);
             boolean accepted = attempt.incrementAndGet() == 2;

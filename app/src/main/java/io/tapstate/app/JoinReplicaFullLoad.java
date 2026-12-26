@@ -250,11 +250,13 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     private void apply(Effect effect) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
-        store.clearPeers(effect.operation());
+        Map<String, Object> previous = null;
+        if (effect.keyed()) previous = store.keyedBeforeImage(effect.operation()).map(JoinStateEncoding::decodeRow).orElse(null);
+        else store.clearPeers(effect.operation());
         writer.reconcile(JoinStateEncoding.decodeRow(effect.row()), effect.desired(), peers(effect.operation()), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
-        });
+        }, previous);
         store.committed(effect.operation());
         store.settle(effect.operation());
     }

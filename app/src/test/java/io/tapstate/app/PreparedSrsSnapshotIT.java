@@ -204,7 +204,12 @@ class PreparedSrsSnapshotIT {
         replicaJoin(JoinScenario.OLD_DIMENSION);
     }
 
+    @Test void keyedDeliveryReplacesOnlyTheChangedRepresentation(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(JoinScenario.KEYED_DELIVERY, dir);
+    }
+
     private enum JoinScenario {
+        KEYED_DELIVERY,
         OLD_DIMENSION,
         EMPTY, OVERSIZED, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, MIXED,
@@ -223,6 +228,7 @@ class PreparedSrsSnapshotIT {
     }
 
     private void replicaJoin(JoinScenario scenario, Path directory) throws Exception {
+        boolean delivery = scenario == JoinScenario.KEYED_DELIVERY;
         boolean order = scenario == JoinScenario.MAP_ORDER;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
@@ -270,11 +276,12 @@ class PreparedSrsSnapshotIT {
             assertThat(controls.replace(reserved, building)).isTrue();
             var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
                     io.tapstate.core.common.TapstateType.INT64, false),
-                    new io.tapstate.core.sql.SourceColumn("amount", json || order
+                    new io.tapstate.core.sql.SourceColumn("amount", json || order || delivery
                             ? io.tapstate.core.common.TapstateType.JSON : io.tapstate.core.common.TapstateType.INT64, false),
                     new io.tapstate.core.sql.SourceColumn("stamp", io.tapstate.core.common.TapstateType.DATETIME, false));
             var plan = io.tapstate.core.sql.SqlFrontEnd.derive(
-                    scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                    delivery ? "SELECT o.code, o.amount FROM t1 o JOIN t2 c ON o.code=c.code"
+                            : scenario.pendingNumber() ? "SELECT o.code, c.amount FROM t1 o JOIN t2 c ON o.code=c.code"
                             : wideKey || order ? "SELECT o.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
                             : keyed ? "SELECT o.stamp FROM t1 o JOIN t2 c ON o.code=c.code"
                             : mixed || unsigned ? "SELECT c.amount AS code FROM t1 o JOIN t2 c ON o.code=c.code"
@@ -300,7 +307,7 @@ class PreparedSrsSnapshotIT {
                 if (mixed && totals.size() == 2) throw new IllegalStateException("interrupt second delivery");
                 return null;
             }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
-                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
             java.util.function.Supplier<Optional<JoinReplicaPreparation>> open = () ->
                     JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, (replica, chain) -> {}, () -> {});
             assertThat(open.get()).isEmpty();
@@ -310,7 +317,7 @@ class PreparedSrsSnapshotIT {
             org.mockito.Mockito.when(settings.get(identity)).thenReturn(
                     Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             var left = new Document("_id", 1).append("code", 7);
-            var right = new Document("_id", 2).append("code", keyed || wideKey || order ? 8 : 7);
+            var right = new Document("_id", 2).append("code", keyed || wideKey || order || delivery ? 8 : 7);
             var min = new java.math.BigDecimal("9223372036854775808");
             var max = new java.math.BigDecimal("18446744073709551615");
             if (unsigned) {
@@ -420,9 +427,9 @@ class PreparedSrsSnapshotIT {
                     : json ? new io.tapstate.spi.sink.TargetTable("physical",
                     List.of(new io.tapstate.spi.sink.TargetField("code", "json", false)), List.of(), null,
                     List.of("code"), null, false, false)
-                    : new io.tapstate.spi.sink.TargetTable("physical", scenario.pendingNumber() ? List.of(
+                    : new io.tapstate.spi.sink.TargetTable("physical", scenario.pendingNumber() || delivery ? List.of(
                     new io.tapstate.spi.sink.TargetField("code", "integer", true),
-                    new io.tapstate.spi.sink.TargetField("amount", "decimal", false)) : List.of(
+                    new io.tapstate.spi.sink.TargetField("amount", delivery ? "json" : "decimal", false)) : List.of(
                     keyed ? new io.tapstate.spi.sink.TargetField("stamp", "datetime", true)
                             : new io.tapstate.spi.sink.TargetField("code", "integer", wideKey || refusal)));
             var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
@@ -430,12 +437,14 @@ class PreparedSrsSnapshotIT {
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
             var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
             var targetRows = new ArrayList<Map<String, Object>>();
+            var withdrawals = new ArrayList<Map<String, Object>>();
             var calls = new ArrayList<String>();
             if (refusal) targetRows.add(Map.of("code", "private-target-record"));
             if (directory != null) {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenAnswer(invocation ->
                         io.tapstate.adapters.pdk.SyntheticSinkJars.joinWriter(directory, table.writeKey(), targetRows,
-                                calls, scenario.lookupFails(), nativeKey));
+                                calls, scenario.lookupFails(), nativeKey, delivery ? List.of("code", "amount") : List.of("code"),
+                                withdrawals));
             } else {
                 org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, table.writeKey())).thenReturn(target);
             }
@@ -466,6 +475,35 @@ class PreparedSrsSnapshotIT {
                     .isInstanceOf(TapstateException.class);
             org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, table.writeKey());
             long scan = load.beginScan();
+            if (delivery) {
+                try (load) {
+                    var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+                    var offset = stamp.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);
+                    var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+                    for (Object value : List.of(25, 25L, 25, stamp, offset, stamp,
+                            Map.of("qty", List.of(25)), Map.of("qty", List.of(25L)))) {
+                        var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                                .after(Map.of("code", 7L, "amount", value));
+                        var image = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event, codecs, Map.of()).after();
+                        var prior = List.copyOf(targetRows);
+                        withdrawals.clear();
+                        calls.clear();
+                        assertThat(load.fact("41", image)).isTrue();
+                        assertThat(withdrawals).isEqualTo(prior);
+                        assertThat(targetRows).containsExactly(Map.of("code", 7L, "amount", value));
+                        assertThat(calls).containsExactly("lookup", "begin", "commit", "lookup");
+                        calls.clear();
+                        assertThat(load.fact("41", image)).isTrue();
+                        assertThat(calls).containsExactly("lookup");
+                    }
+                    var last = List.copyOf(targetRows);
+                    withdrawals.clear();
+                    assertThat(load.fact("41", null)).isTrue();
+                    assertThat(withdrawals).isEqualTo(last);
+                    assertThat(targetRows).isEmpty();
+                }
+                return;
+            }
             if (keyed) {
                 var first = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
                 var other = first.toOffsetDateTime().withOffsetSameInstant(java.time.ZoneOffset.UTC);

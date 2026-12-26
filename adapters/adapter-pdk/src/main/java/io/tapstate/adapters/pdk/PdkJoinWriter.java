@@ -94,7 +94,12 @@ public final class PdkJoinWriter implements AutoCloseable {
     public record Peer(String identity, Map<String, Object> image, long count) {}
 
     /** The dispatch fence is checked inside the serialized interval, including on replay. */
-    public synchronized void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence) {
+    public void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence) {
+        reconcile(projection, desired, peers, fence, null);
+    }
+
+    public synchronized void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence,
+            Map<String, Object> previous) {
         try {
             if (stopped || desired < 0 || !keys.isEmpty() && desired > 1 || !projection.keySet().containsAll(fields))
                 throw refused("invalid Join dispatch");
@@ -106,7 +111,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                 if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
                     throw refused("another row occupies the selected key");
-                if (current.exact == required && (keys.isEmpty() || current.total == desired)) {
+                // Logical readback cannot prove delivery of a changed width or zone. A settled
+                // contribution with identical bytes still takes the lookup-only replay path.
+                if (previous == null && current.exact == required && (keys.isEmpty() || current.total == desired)) {
                     if (current.total != current.exact) {
                         read(projection, encoded, peers, true);
                         if (peers.next(null) != null) throw refused("unconfirmed target peers");
@@ -120,7 +127,8 @@ public final class PdkJoinWriter implements AutoCloseable {
                     // Some connectors remove one occurrence, others remove the entire group.
                     // Repeating the same deletion before any insert covers both behaviors.
                     for (long i = 0; i < current.total; i++) {
-                        write(TapDeleteRecordEvent.create().table(table.getId()).before(targetRow(projection)));
+                        write(TapDeleteRecordEvent.create().table(table.getId()).before(
+                                targetRow(previous == null ? projection : previous)));
                     }
                     for (var peer = peers.next(null); peer != null; peer = peers.next(peer.identity()))
                         insert(peer.image(), peer.count());
@@ -267,14 +275,11 @@ public final class PdkJoinWriter implements AutoCloseable {
                 if (structuresMatch && fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) {
                     group.exact++;
                 } else if (keys.isEmpty()) {
-                    if (!structuresMatch && !matchesNative(stored, raw)) {
-                        // The peer may contain native types absent from this input. Only a
-                        // confirmed contribution reproducing the entire target row can replace it.
-                        if (!peers.recordConfirmed(candidate -> matchesNative(candidate, raw), verify))
-                            throw refused("unconfirmed target peer image");
-                    } else {
-                        peers.record(stored, verify);
-                    }
+                    // The filter can also return a containing array. An equal field must
+                    // never borrow the requested row's representation for that other row.
+                    if (peers.recordConfirmed(candidate -> matchesNative(candidate, raw), verify)) continue;
+                    if (!matchesNative(stored, raw)) throw refused("unconfirmed target peer image");
+                    peers.record(stored, verify);
                 } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
                     throw refused("target key equivalence conflict");
                 }
@@ -296,7 +301,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     private boolean matchesNative(Map<String, Object> candidate, Map<String, Object> raw) {
         if (!candidate.keySet().containsAll(fields)) return false;
         var encoded = targetRow(candidate);
-        return fields.stream().allMatch(field -> same(encoded.get(field), raw.get(field)));
+        return fields.stream().allMatch(field -> Objects.deepEquals(encoded.get(field), raw.get(field)));
     }
 
     // A lookup can also match a containing array. Keep its own shape and nested

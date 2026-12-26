@@ -174,9 +174,11 @@ to a binary that cannot read this field or remove it to bypass the check.
 
 An older connector value can leave two adjacent integers indistinguishable in a
 physical dimension. A restart, a Job handoff or an index rebuild cannot recover
-the lost digits. A Join checks every alternative association with that dimension.
-A known text or date key can still use an older generation. Numeric keys and
-keys whose type cannot rule out numbers require a verified generation.
+the lost digits. A Join checks the configured replica row key and every alternative association.
+A rounded row key can overwrite another row even when their text labels differ.
+An older generation remains usable when all these keys exclude numbers, for
+example when they contain only text or dates. Numeric keys and keys whose
+type cannot rule out numbers require a verified generation.
 
 If you see `TS0480074`, take these steps.
 

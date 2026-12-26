@@ -956,6 +956,18 @@ class MongoCacheSrsStoresIT {
             var inserted = second.dispatch(second.staged().orElseThrow());
             second.committed(inserted.operation());
             second.settle(inserted.operation());
+            second.checkKeyedReplacements((before, after) -> assertThat(before).isNotEqualTo(after));
+            byte[] priorImage = keyed.row();
+            for (var bytes : List.of(new byte[]{4}, keyed.row())) {
+                second.restartFact("41@2");
+                var changed = second.dispatch(new MongoJoinResultStore.Change("41@2", "new-key", bytes, 1, true));
+                assertThat(second.keyedBeforeImage(changed.operation()).orElseThrow()).isEqualTo(priorImage);
+                second.committed(changed.operation());
+                var acknowledged = second.pending().orElseThrow();
+                assertThat(second.keyedBeforeImage(acknowledged.operation())).isEmpty();
+                priorImage = bytes;
+                second.settle(acknowledged.operation());
+            }
             second.restartFact("41@2");
             var staleKey = second.dispatch(second.stale().orElseThrow());
             assertThat(staleKey.desired()).isZero();

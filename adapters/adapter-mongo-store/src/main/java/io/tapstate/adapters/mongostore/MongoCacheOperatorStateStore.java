@@ -675,7 +675,11 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     }
 
     private static Document incompatibleJoinVersion() {
-        return new Document(FORMAT_VERSION_FIELD, new Document("$ne", MongoJoinStateDocument.FORMAT));
+        // Query equality accepts other numeric BSON types and arrays containing the version.
+        return new Document("$or", List.of(
+                new Document(FORMAT_VERSION_FIELD, new Document("$ne", MongoJoinStateDocument.FORMAT)),
+                new Document("$expr", new Document("$ne", List.of(
+                        new Document("$type", "$" + FORMAT_VERSION_FIELD), "int")))));
     }
 
     // The first header cannot vouch for a placement that contains rows of different ages.

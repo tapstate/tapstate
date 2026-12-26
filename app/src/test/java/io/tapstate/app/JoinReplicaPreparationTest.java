@@ -87,6 +87,19 @@ class JoinReplicaPreparationTest {
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
                         assertThat(error.code()).isEqualTo(IoError.JOIN_REPLICA_REBUILD_REQUIRED));
 
+        var numericIdentity = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED,
+                List.of("id", "other"));
+        when(settings.get(identity)).thenReturn(Optional.of(
+                new SrsReplicaSettingsStore.Settings(identity, true, numericIdentity, 1)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> JoinReplicaPreparation.prepare(cache, settings,
+                "step", SqlFrontEnd.derive(statement, tables), Map.of("f", factInput, "d", dimensionInput),
+                "output", authority, health, active))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+                    assertThat(error.code().code()).isEqualTo("TS0480074");
+                    assertThat(error.args()).containsOnly(Map.entry("source", id.sourceId()), Map.entry("table", id.table()));
+                });
+        when(settings.get(identity)).thenReturn(Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
+
         var failure = new io.tapstate.core.common.TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
                 Map.of("chain", dimension.miningChainId()), null);
         doThrow(failure).when(health).accept(id, dimension.miningChainId());
