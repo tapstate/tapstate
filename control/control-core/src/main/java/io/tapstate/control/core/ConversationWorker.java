@@ -65,7 +65,7 @@ public final class ConversationWorker {
 
     private record Inputs(Question question, long sequence, Basis basis, List<Map<String,Object>> requirements,
                           Map<String,Object> candidate, Map<String,Object> clarification, List<Reference> scope,
-                          Set<String> dependencies, Map<String,SourceSchemaQueryService.DiscoveryBinding> discovery) {}
+                          Set<String> dependencies, Proposal pending) {}
 
     public ConversationWorker(ConversationAccess access, ConversationTurns.Accepted accepted) {
         this.a = access;
@@ -143,12 +143,12 @@ public final class ConversationWorker {
         }
         var selected = new java.util.LinkedHashSet<>(scope);
         Map<String,Object> candidate = Map.of();
-        Map<String,SourceSchemaQueryService.DiscoveryBinding> discovery = Map.of();
+        Proposal pending = null;
         if (proposal != null && "pending".equals(status)) {
             if (!visible.test(proposal.dependencies())) throw changed();
             dependencies.addAll(proposal.dependencies());
             candidate = ConversationReview.candidate(a, db, id, proposal);
-            discovery = proposal.discovery();
+            pending = proposal;
             // Keep explicit choices used by the working Wizard. Discovery alone
             // cannot confirm a same-named table.
             if (request == null && !candidate.isEmpty()) {
@@ -158,7 +158,7 @@ public final class ConversationWorker {
         for (var requirement : requirements) selected.addAll(requirement.references());
         return new Inputs(question, head.lastSeq(), run.basis(),
                 requirements.stream().map(ConversationHistory.ResolvedRequirement::modelContext).toList(),
-                candidate, clarification, List.copyOf(selected), Set.copyOf(dependencies), discovery);
+                candidate, clarification, List.copyOf(selected), Set.copyOf(dependencies), pending);
     }
 
     private boolean exceedsComparisonBudget(List<?> rows) {
@@ -183,10 +183,18 @@ public final class ConversationWorker {
             appendStage(db, attempt, run, "started");
             return null;
         });
+        var pending = input.pending();
+        var discovery = new SourceSchemaQueryService.DiscoveryRead(pending == null ? Map.of() : pending.discovery());
         var context = a.assistant().authorizedContext(draft, input.requirements(), input.clarification(),
-                input.candidate(), input.scope(), input.discovery());
+                input.candidate(), input.scope(), discovery);
         // Select the catalog once, before authorizing history or publishing any model output.
         if (!Boolean.TRUE.equals(context.get("scopeSelectionRequired"))) {
+            if (pending != null) {
+                // Reuse the exact inventory going to the generator. A stale rename can still compile.
+                var prior = a.assistant().workingProjection(draft, input.candidate(), context);
+                ConversationReview.checkEvidence(a, pending, prior, context,
+                        visible.connectionDigest(pending.dependencies(), a));
+            }
             context = generator.reducedContext(input.question().text(), context).orElse(context);
         }
         sources = dependencies(input, draft, context);
@@ -200,15 +208,7 @@ public final class ConversationWorker {
         if (!historyVisibility.checkedAgainst(visible).test(sources)) throw missing();
         generationContext = context;
         generationConnections = visible.connectionDigest(sources, a);
-        var discovery = new LinkedHashMap<>(visible.discoveryBindings(sources));
-        input.discovery().forEach((id, previous) -> {
-            var current = discovery.get(id);
-            if (current != null && current.withoutSelectors().equals(previous.withoutSelectors())) {
-                // Keep the discovered generation across successive selector-only refinements.
-                discovery.put(id, previous);
-            }
-        });
-        generationDiscovery = Map.copyOf(discovery);
+        generationDiscovery = discovery.usedBy(ConversationDependencies.sourceIds(sources));
         var groups = a.read(db -> history(db, input.question(), input.sequence(), historyVisibility));
         a.write(db -> {
             var h = a.header(db, id);

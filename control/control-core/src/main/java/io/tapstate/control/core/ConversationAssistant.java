@@ -16,7 +16,8 @@ public interface ConversationAssistant {
     Set<String> dependencies(PipelineDraft base, Map<String,Object> context);
     Map<String,Object> authorizedContext(PipelineDraft draft, List<Map<String,Object>> requirements,
             Map<String,Object> clarification, Map<String,Object> candidate, List<Reference> refs,
-            Map<String,SourceSchemaQueryService.DiscoveryBinding> discovery);
+            SourceSchemaQueryService.DiscoveryRead discovery);
+    Map<String,Object> workingProjection(PipelineDraft base, Map<String,Object> wizard, Map<String,Object> context);
     Map<String,Object> inputEvidence(Map<String,Object> validated, Map<String,Object> context);
     Map<String,Object> reviewContext(PipelineDraft draft, Map<String,Object> candidate, ConversationState.Proposal original);
     Map<String,Object> validateAuthorized(PipelineDraft base, Map<String,Object> candidate,

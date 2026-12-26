@@ -68,10 +68,10 @@ public final class ConversationReview {
         java.util.function.Supplier<Map<String,Object>> discovery = () ->
                 a.assistant().reviewContext(base, view.wizard(), original);
         var context = discovery.get();
+        String connections = visible.connectionDigest(original.dependencies(), a);
         var result = a.assistant().validateAuthorized(base, view.wizard(), context, a.locale());
         if (!Boolean.TRUE.equals(result.get("valid"))) throw changed();
-        String connections = visible.connectionDigest(original.dependencies(), a);
-        if (!ConversationDependencies.proposalDigest(connections, result, a.assistant().inputEvidence(result, context), a).equals(original.bindingDigest())) throw changed();
+        checkEvidence(a, original, result, context, connections);
         a.json().checkMutation(base, ConversationCodec.object(result.get("candidateWizard")), input.draft(), a.actor());
         // Discovery can change independently of the Source configuration. Recheck the
         // selected tables, keys and columns at the write boundary without a model call.
@@ -79,6 +79,14 @@ public final class ConversationReview {
         return new Validation(visible, a.digest(List.of(connections, evidence)), () -> {
             if (!java.util.Objects.equals(evidence, discovery.get().getOrDefault("sources", List.of()))) throw changed();
         });
+    }
+
+    static void checkEvidence(ConversationAccess a, Proposal original, Map<String,Object> result,
+            Map<String,Object> context, String connections) {
+        var evidence = a.assistant().inputEvidence(result, context);
+        if (!ConversationDependencies.proposalDigest(connections, result, evidence, a).equals(original.bindingDigest())) {
+            throw changed();
+        }
     }
 
     private void dispose(Write db, Header h, Head head, String disposition) {

@@ -131,8 +131,9 @@ class BuilderConversationIT {
             var current = get(device, path);
             var reviewed = review(device, path, current, mutation);
             // A selector outside the reviewed model cannot change its connection or used tables.
-            fixture.includeAuditTable();
             for (int refinement = 0; refinement < 2; refinement++) {
+                fixture.includeAuditTable("audit_log_" + refinement);
+                if (refinement == 0) fixture.rediscoverOrders();
                 var refined = post(device, path + "/turns", submit(get(device, path), "Keep the same customer name and phone."), 202);
                 String refinedAttempt = attempt(path, refined);
                 reader.read(device, refinedAttempt);
@@ -158,6 +159,8 @@ class BuilderConversationIT {
                 }
             }
             fixture.pointOrdersAt("builder_fixture");
+            // Later conversations start without the proposal's discovery binding.
+            fixture.rediscoverOrders();
             assertThat(save(http, fixture, reviewed, changed, action).statusCode()).isEqualTo(409);
             var receipt = get(author, path + "/actions/" + action);
             assertThat(receipt).containsEntry("status","applied").containsEntry("revision",2L);
@@ -175,7 +178,7 @@ class BuilderConversationIT {
             device.sourceRequest("GET", attempt, null, null, 404);
             String other = COLLECTION + "/" + sibling.get("id");
             assertThat(get(device, other)).containsEntry("title","Second conversation");
-            retryAndStop(fixture, device, other);
+            retryAndStop(fixture, device, other, reader);
             verifyWindowAndReplay(fixture, device);
             verifyRejectionRace(fixture, device, http);
             verifyContestedDeletionAndPageBudget(fixture, device);
@@ -644,7 +647,7 @@ class BuilderConversationIT {
         return accepted;
     }
 
-    private static void retryAndStop(BuilderIntegrationFixture fixture, ControlPlane device, String path) throws Exception {
+    private static void retryAndStop(BuilderIntegrationFixture fixture, ControlPlane device, String path, EventReader reader) throws Exception {
         var author = fixture.control();
         var provider = fixture.provider();
         int before = provider.calls();
@@ -687,7 +690,8 @@ class BuilderConversationIT {
         var edited = submit(get(author, path), "Rebuild the order model.");
         edited.put("editedTurnId", submitted.get("turnId"));
         var branch = post(author, path + "/turns", edited, 202);
-        device.sourceRequest("GET", attempt(path, branch) + "/events", null, null, 200);
+        assertThat(reader.read(device, attempt(path, branch)))
+                .contains("data-proposal");
         var messages = get(device, path + "/messages");
         String previous = (String)object(((List<?>)messages.get("items")).getFirst()).get("previousBranchId");
         var head = get(author, path);

@@ -501,6 +501,11 @@ class PipelineConversationHttpTest {
         var put = reviewedCustomerUpdate(client, path, initial, List.of(rename),
                 beforeReview ? withdraw : () -> {}, beforeReview ? 412 : 200);
         if (beforeReview) {
+            var refinement = submission(request(client, get(path), 200), "refine");
+            refinement.put("text", "Keep the rename and the existing customer fields.");
+            assertThat(send(client, path, refinement)).contains(ControlError.AI_CONVERSATION_CHANGED.code())
+                    .doesNotContain("data-proposal");
+            verify(model, times(1)).proposeBudgeted(any(), anyList(), anyString(), anyMap(), any());
             verify(fixture.db, never()).replaceDraft(any());
             return;
         }

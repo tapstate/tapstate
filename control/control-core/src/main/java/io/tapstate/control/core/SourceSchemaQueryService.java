@@ -6,7 +6,9 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.SchemaStore;
 
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -42,28 +44,46 @@ public final class SourceSchemaQueryService {
         }
     }
 
-    /** Builder evidence must belong to the current Source, even across a same-connector replacement. */
-    public Optional<SchemaReport> findForCurrentConfiguration(String sourceId, DiscoveryBinding previous) {
-        return find(sourceId, true, previous);
+    /** Request-local record of the configurations that actually supplied the selected tables. */
+    public static final class DiscoveryRead {
+        private final Map<String, DiscoveryBinding> previous;
+        private final Map<String, DiscoveryBinding> used = new HashMap<>();
+
+        public DiscoveryRead(Map<String, DiscoveryBinding> previous) {
+            this.previous = Map.copyOf(previous);
+        }
+
+        Map<String, DiscoveryBinding> usedBy(Set<String> sourceIds) {
+            var selected = new HashMap<>(used);
+            selected.keySet().retainAll(sourceIds);
+            return Map.copyOf(selected);
+        }
     }
 
-    private Optional<SchemaReport> find(String sourceId, boolean requireCurrent, DiscoveryBinding previous) {
+    /** Builder evidence must belong to the current Source, even across a same-connector replacement. */
+    public Optional<SchemaReport> findForCurrentConfiguration(String sourceId, DiscoveryRead read) {
+        return find(sourceId, true, read);
+    }
+
+    private Optional<SchemaReport> find(String sourceId, boolean requireCurrent, DiscoveryRead read) {
         Objects.requireNonNull(sourceId, "sourceId");
         SourceResource source = artifacts.readableInventory("source", sourceId).resources().stream().findFirst()
                 .filter(SourceResource.class::isInstance)
                 .map(SourceResource.class::cast)
                 .orElseThrow(() -> new TapstateException(SourceError.NOT_FOUND, Map.of("id", sourceId), null));
+        var current = requireCurrent ? DiscoveryBinding.capture(source) : null;
         var discovery = requireCurrent
-                ? schemas.getForConfiguration(source.id(), CanonicalHash.of(source))
+                ? schemas.getForConfiguration(source.id(), current.configuration())
                 : schemas.get(source.id());
-        if (discovery.isEmpty() && previous != null) {
-            var current = DiscoveryBinding.capture(source);
-            if (!current.configuration().equals(previous.configuration())
+        if (read != null) {
+            var previous = read.previous.get(sourceId);
+            if (discovery.isEmpty() && previous != null && !current.configuration().equals(previous.configuration())
                     && current.withoutSelectors().equals(previous.withoutSelectors())) {
-                // The published generation must still belong to the original configuration.
-                // Always project it through the current table permissions below.
+                // Project the published generation through the current table permissions below.
                 discovery = schemas.getForConfiguration(source.id(), previous.configuration());
+                current = previous;
             }
+            if (discovery.isPresent()) read.used.put(sourceId, current);
         }
         return discovery
                 .filter(discovered -> discovered.connectorId().equals(source.connector()))

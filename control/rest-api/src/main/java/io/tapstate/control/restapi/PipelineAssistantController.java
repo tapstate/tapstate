@@ -15,7 +15,7 @@ import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
-import io.tapstate.control.core.SourceSchemaQueryService.DiscoveryBinding;
+import io.tapstate.control.core.SourceSchemaQueryService.DiscoveryRead;
 import io.tapstate.control.core.SourceView;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateErrorCode;
@@ -187,7 +187,22 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
     Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
             Map<String, Object> workingCandidate, List<Reference> refs) {
-        return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, refs, Map.of());
+        return authorizedContext(base, effectiveRequirements, necessaryClarification, workingCandidate, refs, new DiscoveryRead(Map.of()));
+    }
+
+    @Override public Map<String,Object> workingProjection(PipelineDraft base, Map<String,Object> candidate,
+            Map<String,Object> context) {
+        // The pending Wizard was already validated. Rebuild only its evidence, without
+        // treating a newly referenced, same-named table as a change to its selections.
+        var current = readCandidate(base, AssistantWizardJson.wire(candidate, wizard(base)));
+        return Map.of("candidateWizard", candidate,
+                "outputFields", AssistantModelEvidence.outputFields(null, current.wizard(), context));
+    }
+
+    private PipelineDraft readCandidate(PipelineDraft base, Map<String,Object> wire) {
+        var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
+        input.put(WIZARD, wire);
+        return PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());
     }
 
     @Override public Map<String,Object> inputEvidence(Map<String,Object> validated, Map<String,Object> context) {
@@ -211,12 +226,12 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
 
     @Override public Map<String, Object> reviewContext(PipelineDraft base, Map<String, Object> candidate,
             ConversationState.Proposal original) {
-        return authorizedContext(base, List.of(), Map.of(), candidate, original.selections(), original.discovery());
+        return authorizedContext(base, List.of(), Map.of(), candidate, original.selections(), new DiscoveryRead(original.discovery()));
     }
 
     @Override public Map<String, Object> authorizedContext(PipelineDraft base,
             List<Map<String, Object>> effectiveRequirements, Map<String, Object> necessaryClarification,
-            Map<String, Object> workingCandidate, List<Reference> refs, Map<String, DiscoveryBinding> discovery) {
+            Map<String, Object> workingCandidate, List<Reference> refs, DiscoveryRead discovery) {
         if (AssistantWizardSafety.sensitive(wizard(base))) throw ConversationState.invalid();
         var inventory = new LinkedHashSet<>(io.tapstate.control.core.ConversationClarification.inventory(necessaryClarification, refs));
         // Only the authorized server-side proposal may extend discovery. Its tables are
@@ -279,9 +294,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
             return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,
                     base.pipelineId(), locale)));
         }
-        var input = new LinkedHashMap<>(PipelineDraftJson.write(json, base));
-        input.put(WIZARD, wire);
-        var normalized = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy());
+        var normalized = readCandidate(base, wire);
         var clarification = AssistantModelEvidence.ambiguity(selectedInputScope(normalized).tables(),
                 selectedInputScope(base).tables(), authorizedContext);
         if (!clarification.isEmpty()) return Map.of(VALID, false, "clarification", clarification);
@@ -298,8 +311,7 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         result.put("comparisonBase", fromProposal ? "proposal" : "draft");
         if (fromProposal) {
             var prior = AssistantWizardJson.object(authorizedContext.get(WORKING_WIZARD));
-            input.put(WIZARD, AssistantWizardJson.wire(prior, wizard(base)));
-            comparison = PipelineDraftJson.read(json, input, base.pipelineId(), base.revision(), base.updatedBy()).wizard();
+            comparison = readCandidate(base, AssistantWizardJson.wire(prior, original)).wizard();
         }
         var fields = AssistantModelEvidence.outputFields(comparison, normalized.wizard(), authorizedContext);
         if (!fields.isEmpty()) result.put("outputFields", fields);
@@ -506,12 +518,12 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         }
         return Map.of("kind", kind);
     }
-    private record SchemaRead(boolean persistent, Map<String, DiscoveryBinding> bindings) {
-        static final SchemaRead LEGACY = new SchemaRead(false, Map.of());
-        static final SchemaRead CURRENT = new SchemaRead(true, Map.of());
+    private record SchemaRead(boolean persistent, DiscoveryRead discovery) {
+        static final SchemaRead LEGACY = new SchemaRead(false, null);
+        static final SchemaRead CURRENT = new SchemaRead(true, null);
 
         Optional<SchemaReport> find(SourceSchemaQueryService service, String id) {
-            return persistent ? service.findForCurrentConfiguration(id, bindings.get(id)) : service.find(id);
+            return persistent ? service.findForCurrentConfiguration(id, discovery) : service.find(id);
         }
     }
 

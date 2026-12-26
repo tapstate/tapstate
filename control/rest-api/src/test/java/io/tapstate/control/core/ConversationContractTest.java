@@ -248,7 +248,7 @@ class ConversationContractTest {
         var tables = java.util.stream.IntStream.range(0, 2300).mapToObj(i -> "table" + i + "x".repeat(245))
                 .collect(java.util.stream.Collectors.toSet());
         var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", tables));
-        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), anyMap())).thenReturn(Map.of());
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), any())).thenReturn(Map.of());
         when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(dependencies);
         var draft = mock(PipelineDraft.class);
         when(draft.revision()).thenReturn(1L);
@@ -299,7 +299,7 @@ class ConversationContractTest {
     void wireBudgetSelectionIsDurableAndRetainsItsOriginalGoal(boolean followup) throws Exception {
         var fixture = new QuotaFixture();
         var catalog = List.of(Map.of("sourceId", "unused", "tables", List.of(Map.of("name", "orders"))));
-        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), anyMap()))
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), any()))
                 .thenReturn(Map.of("proposalEnabled", true, "sources", catalog));
         when(fixture.assistant.dependencies(any(), anyMap())).thenAnswer(call -> {
             Map<String, Object> context = call.getArgument(1);
@@ -366,7 +366,7 @@ class ConversationContractTest {
         var tables = java.util.stream.IntStream.range(0, 4000).mapToObj(i -> "table" + i + "x".repeat(245))
                 .collect(java.util.stream.Collectors.toSet());
         var dependencies = ConversationDependencies.capture(Set.of("sales"), Map.of("sales", tables));
-        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), anyMap())).thenReturn(Map.of());
+        when(fixture.assistant.authorizedContext(any(), anyList(), anyMap(), anyMap(), anyList(), any())).thenReturn(Map.of());
         when(fixture.assistant.dependencies(any(), anyMap())).thenReturn(dependencies);
         var draft = mock(PipelineDraft.class);
         when(draft.revision()).thenReturn(1L);

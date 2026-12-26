@@ -28,7 +28,7 @@ import static org.mockito.Mockito.when;
 
 class ConversationMaintenanceTest {
     @ParameterizedTest
-    @ValueSource(strings = {"scope", "cleaned", "formatVersion", "data", "inconsistent-generation"})
+    @ValueSource(strings = {"scope", "cleaned", "formatVersion", "data", "seq", "retired", "deleted", "inconsistent-generation"})
     void scheduledFailureRetainsSafeFieldAndStableRecordIdentityWithoutPrivateMaterial(String field) {
         @SuppressWarnings("unchecked")
         var drafts = (ObjectProvider<PipelineDraftService>) mock(ObjectProvider.class);

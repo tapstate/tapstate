@@ -331,8 +331,9 @@ final class MongoAiConversationStore implements AiConversationStore {
                 beginCleanupRecovery(session);
                 throw unreadable(retirement, damage);
             }
+            // A missing or malformed deletion flag must retain the retirement for repair.
             var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
-                    .append(DELETED, false)).first();
+                    .append(DELETED, new Document("$ne", true))).first();
             if (live == null) bindings.deleteOne(session, retirement);
             else cleanHeader(session, key, live, now);
         }

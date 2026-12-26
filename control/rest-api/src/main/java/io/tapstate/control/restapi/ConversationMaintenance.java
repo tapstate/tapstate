@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
 /** A lost lease can produce only an empty interruption. It never resumes a provider or a business action. */
 final class ConversationMaintenance implements InitializingBean, DisposableBean {
     private static final Set<String> DIAGNOSTIC_FIELDS = Set.of("_id", "data", "secret", "scope", "conversation", "turn", "attempt", "leaseUntil",
-                "version", "activity", "deleted", "cleaned", "formatVersion", "workspace", "account", "epoch", "createKey", "ownerProof", "active", "bytes");
+                "version", "activity", "deleted", "cleaned", "seq", "retired", "formatVersion", "workspace", "account", "epoch", "createKey", "ownerProof", "active", "bytes");
     private final ObjectProvider<PipelineDraftService> drafts;
     private final ObjectMapper json;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(

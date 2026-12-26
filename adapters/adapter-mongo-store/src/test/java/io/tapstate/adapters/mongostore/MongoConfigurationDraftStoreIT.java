@@ -1622,6 +1622,53 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "nonboolean"})
+    void unreadableDeletionFlagRetainsRetirementUntilRepairWithoutStarvingHealthyCleanup(String damage) {
+        withConfiguration((domain, database) -> {
+            var store = domain.drafts().conversations().orElseThrow();
+            for (var pipeline : List.of("damaged", "healthy")) {
+                domain.drafts().create(draft(pipeline, 1, PipelineDraft.Mode.WIZARD, null, null, null));
+                store.create(new AiConversationStore.Scope("space", "account", pipeline), () -> {}, tx -> {
+                    tx.create(new AiConversationStore.Header(pipeline, pipeline, 1, 1, "title"));
+                    tx.append(pipeline, new AiConversationStore.Turn("turn-" + pipeline, 1, "key", "question"));
+                    tx.reserve(pipeline, 1, 8192);
+                    tx.save(pipeline, new AiConversationStore.Attempt("turn-" + pipeline, "1", 200, "running"));
+                    return null;
+                });
+                domain.drafts().delete(pipeline, 1);
+            }
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var key = new Document("_id", "damaged");
+            var original = heads.find(key).first();
+            var marker = new Document("_id", "retired/" + original.getString("epoch"));
+            var bindings = SystemCollections.AI_PIPELINE_BINDINGS.on(database);
+            heads.updateOne(key, damage.equals("missing") ? new Document("$unset", new Document("deleted", ""))
+                    : new Document("$set", new Document("deleted", "false")));
+            int failures = 0;
+            for (int i = 0; i < 24; i++) {
+                try { store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
+                catch (TapstateException failure) {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsEntry("field", "deleted");
+                    failures++;
+                }
+            }
+            assertThat(failures).isPositive();
+            assertThat(bindings.find(marker).first()).as("damaged retirement remains recoverable").isNotNull();
+            assertThat(heads.find(new Document("_id", "healthy")).first()).containsEntry("cleaned", true);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments(new Document("conversation", "damaged"))).isOne();
+            heads.replaceOne(key, original);
+            for (int i = 0; i < 24; i++) store.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker);
+            assertThat(heads.find(key).first()).containsEntry("cleaned", true);
+            assertThat(bindings.find(marker).first()).isNull();
+            for (var name : List.of(SystemCollections.AI_TURNS, SystemCollections.AI_ATTEMPTS, SystemCollections.AI_PARTS))
+                assertThat(name.on(database).countDocuments()).as(name.name()).isZero();
+            for (var usage : SystemCollections.AI_USAGE_LIMITS.on(database).find())
+                assertThat(usage).containsEntry("active", 0).containsEntry("bytes", 0L);
+        });
+    }
+
     @Test
     void unreadableRetirementAtEndOfSweepCannotStarveExpiredWorkers() {
         withConfiguration((domain, database) -> {
