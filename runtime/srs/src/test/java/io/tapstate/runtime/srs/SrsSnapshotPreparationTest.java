@@ -464,6 +464,89 @@ class SrsSnapshotPreparationTest {
         }
     }
 
+    @Test void cancellationBeforeTheReceiptIsDeliveredFencesTheCallback() throws Exception {
+        var f = new Fixture();
+        try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember())) {
+            var runs = registered(unit);
+            var cancelled = new AtomicBoolean();
+            Runnable guard = () -> {
+                if (!runs.isEmpty() && cancelled.compareAndSet(false, true)) unit.stopSnapshot(runs.iterator().next());
+            };
+            assertThatThrownBy(() -> unit.beginSnapshot(RUN, config(), 2, owner -> new Port(f, owner),
+                    CaptureHandoff.of(row -> fail("a cancelled load cannot deliver rows")), guard, freshFull(f),
+                    java.time.Instant.EPOCH, receipt -> fail("a cancelled opening cannot start a tail")))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThat(cancelled).isTrue();
+            assertThat(f.closedSessions).isOne();
+            assertThat(runs).isEmpty();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aTransientSessionFailureCanBeRetriedThroughTheCancelledRun(boolean deferred) throws Exception {
+        var completion = new CompletableFuture<Void>();
+        var f = new Fixture();
+        var refused = new IllegalStateException("fixture close failed");
+        var port = new java.util.concurrent.atomic.AtomicReference<Port>();
+        try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember())) {
+            var runs = registered(unit);
+            assertThatThrownBy(() -> unit.beginSnapshot(RUN, config(), 2, owner -> {
+                var source = new Port(f, owner);
+                if (deferred) source.closeCompletion = completion;
+                else source.sessionFailure = refused;
+                port.set(source);
+                return source;
+            }, CaptureHandoff.of(row -> fail("cancelled before delivery")), () -> {}, freshFull(f),
+                    java.time.Instant.EPOCH, receipt -> {
+                        var run = runs.iterator().next();
+                        if (deferred) {
+                            try {
+                                assertThatThrownBy(() -> unit.stopSnapshot(run)).isInstanceOf(SnapshotSession.PendingClose.class);
+                            } finally { completion.complete(null); }
+                        } else {
+                            assertThatThrownBy(() -> unit.stopSnapshot(run)).isSameAs(refused);
+                            port.get().sessionFailure = null;
+                        }
+                        unit.stopSnapshot(run);
+                        assertThat(f.closedSessions).isEqualTo(2);
+                        assertThat(f.batchCloseAttempts).isOne();
+                    })).isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThat(runs).isEmpty();
+            assertThat(pendingCloseCount(unit)).isZero();
+        }
+    }
+
+    @Test void concurrentLoadDisposalDoesNotCloseTheSessionTwice() throws Exception {
+        var f = new Fixture();
+        var owner = f.owner();
+        var port = new Port(f, owner);
+        var entered = new CountDownLatch(1);
+        var release = new CompletableFuture<Void>();
+        port.beforeSessionClose = () -> {
+            if (f.closedSessions > 1) fail("concurrent session close");
+            entered.countDown();
+            release.join();
+        };
+        try (var load = SnapshotPhase.openPrepared(port, config(), owner);
+                var calls = Executors.newSingleThreadExecutor()) {
+            var closing = calls.submit(load::close);
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var pending = catchThrowableOfType(SnapshotSession.PendingClose.class, load::close);
+                assertThat(pending.code()).isEqualTo(CaptureError.STILL_ENDING);
+                assertThat(pending.completion().toCompletableFuture()).isNotDone();
+                release.complete(null);
+                pending.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
+                closing.get(5, TimeUnit.SECONDS);
+                assertThat(f.closedSessions).isOne();
+                assertThat(f.batchCloseAttempts).isOne();
+            } finally { release.complete(null); }
+        }
+    }
+
     @Test void shutdownWaitsForTheFailedFreshFullOpeningToCloseOnce() throws Exception {
         var f = new Fixture();
         var closingThread = new CompletableFuture<Long>();
@@ -471,7 +554,7 @@ class SrsSnapshotPreparationTest {
         var shutdownThread = new CompletableFuture<Long>();
         var failure = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", "chain"), null);
         try (var unit = new NativeSrsCaptureRunUnit(RUN.cacheScope(), new SrsStores(f, f, f, f), unusedMember());
-                var calls = Executors.newFixedThreadPool(2)) {
+                var calls = Executors.newFixedThreadPool(3)) {
             var opening = calls.submit(() -> unit.beginSnapshot(RUN, config(), 2, owner -> {
                 var port = new Port(f, owner);
                 port.beforeSessionClose = () -> {
@@ -488,6 +571,12 @@ class SrsSnapshotPreparationTest {
                     unit.close();
                 });
                 awaitContendedClose(shutdownThread.get(5, TimeUnit.SECONDS), owner, shutdown);
+                var other = calls.submit(() -> unit.beginSnapshot(RUN, config(), 2, source -> {
+                    throw new AssertionError("a shut down unit cannot open a connector");
+                }, CaptureHandoff.of(row -> fail("no delivery")), () -> {}));
+                assertThatThrownBy(() -> other.get(3, TimeUnit.SECONDS)).cause()
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
                 release.complete(null);
                 shutdown.get(5, TimeUnit.SECONDS);
                 assertThatThrownBy(() -> opening.get(5, TimeUnit.SECONDS)).hasCauseReference(failure);
