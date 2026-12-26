@@ -99,13 +99,15 @@ public final class SyntheticSinkJars {
 
     /** Read and write actual target images through the transactional Join callback. */
     public static PdkJoinWriter joinWriter(Path directory, List<String> keys, List<Map<String, Object>> rows,
-            List<String> calls, boolean lookupFails) {
+            List<String> calls, boolean lookupFails, boolean nativeKey) {
         var spec = """
                 {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
                 "credential":{"type":"string","x-component":"Password"}}}}}
                 """;
         var ref = new ConnectorRef(List.of(Synthetic.countingSink(directory)), "synthetic.CountingSink", "2.0.8", null, spec);
         var connector = PdkConnector.open("demo", ref, Map.of("credential", "private-password"));
+        if (nativeKey) connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapNumberValue.class,
+                number -> "exact:" + number.numberValue());
         connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
                 .supportTransactionCommitFunction(ctx -> calls.add("commit"))
                 .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
@@ -113,7 +115,8 @@ public final class SyntheticSinkJars {
                     calls.add("lookup");
                     if (lookupFails) throw new IllegalStateException("query refused for private-password");
                     var result = new io.tapdata.pdk.apis.entity.FilterResults();
-                    result.setResults(List.copyOf(rows));
+                    result.setResults(nativeKey ? rows.stream()
+                            .filter(row -> row.get("code").equals(filter.getMatch().get("code"))).toList() : List.copyOf(rows));
                     consumer.accept(result);
                 }).supportWriteRecord((ctx, events, table, consumer) -> {
                     for (var event : events) {

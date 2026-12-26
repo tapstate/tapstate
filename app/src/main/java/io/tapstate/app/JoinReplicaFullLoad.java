@@ -50,6 +50,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.store = store;
         this.keys = List.copyOf(keys);
         if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(JoinStateEncoding.decodeRow(bytes), bytes));
+        else store.checkKeyedReplacements((prior, next) ->
+                writer.requireSameKey(JoinStateEncoding.decodeRow(prior), JoinStateEncoding.decodeRow(next)));
         this.writer = writer;
         this.cleanup = cleanup;
     }

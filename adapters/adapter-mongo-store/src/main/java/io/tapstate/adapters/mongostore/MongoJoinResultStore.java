@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 import static io.tapstate.adapters.mongostore.SystemCollections.*;
@@ -39,6 +40,12 @@ public final class MongoJoinResultStore {
     private volatile String writer;
     private java.util.List<MongoJoinResultStore> destinations = java.util.List.of(this);
     private Function<byte[], byte[]> countedIdentity;
+    private BiConsumer<byte[], byte[]> checkReplacement;
+
+    /** Verify changed images against the active contribution before creating any target intent. */
+    public void checkKeyedReplacements(BiConsumer<byte[], byte[]> check) {
+        checkReplacement = Objects.requireNonNull(check);
+    }
 
     /** The writer owns the row codec. Only unequal delivery images need a full identity comparison. */
     public void useCountedIdentity(Function<byte[], byte[]> identity) {
@@ -588,7 +595,13 @@ public final class MongoJoinResultStore {
                     var contribution = checked(cursor.next());
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
                     if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
-                    if (change.fact().equals(contribution.get("fact"))) continue;
+                    if (change.fact().equals(contribution.get("fact"))) {
+                        if (change.keyed() && change.count() != 0 && !row.equals(contribution.get("row"))) {
+                            if (checkReplacement == null) throw keyConflict();
+                            checkReplacement.accept(contribution.get("row", Binary.class).getData(), change.row());
+                        }
+                        continue;
+                    }
                     if (change.keyed()) throw keyConflict();
                     desired = Math.addExact(desired, contribution.getLong("count"));
                 }

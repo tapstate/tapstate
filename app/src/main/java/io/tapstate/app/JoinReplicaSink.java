@@ -155,7 +155,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
 
         private static final Set<TapstateErrorCode> REFUSALS = Set.of(
                 IoError.JOIN_RESULT_KEY_CONFLICT, IoError.JOIN_STATE_REBUILD_REQUIRED,
-                IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STAGING_CAPACITY,
+                IoError.JOIN_TARGET_UNPROVEN, IoError.JOIN_STAGING_CAPACITY, IoError.DOCUMENT_TOO_LARGE,
                 RowValueError.INTEGER_NOT_EXACT, RowValueError.DECIMAL_NOT_EXACT);
         private TapstateException refusal;
         private FailureFact targetFailure;
@@ -170,23 +170,27 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             try {
                 return deliver(records);
             } catch (TapstateException failure) {
-                if (targetFailure != null && targetFailure.cause() == failure) {
-                    // Jet logs and serializes the failed stage, including the connector's cause.
-                    // Keep the owner's redacted trace and expose only its catalog parameters.
-                    var safe = targetFailure.publicFailure().params();
-                    var args = new java.util.LinkedHashMap<String, Object>();
-                    failure.code().placeholders().forEach(key ->
-                            args.put(key, safe.getOrDefault(key, "[diagnostic unavailable]")));
-                    refusal = failure.withoutCause(args);
-                    targetFailure = new FailureFact(refusal, targetFailure.diagnostic(), targetFailure.publicFailure());
-                } else if (REFUSALS.contains(failure.code())) {
-                    refusal = failure;
-                } else {
-                    throw failure;
-                }
                 // The sink processor records failed stages before Jet discards the typed cause.
-                return CompletableFuture.failedFuture(refusal);
+                return CompletableFuture.failedFuture(recordRefusal(failure));
             }
+        }
+
+        private TapstateException recordRefusal(TapstateException failure) {
+            if (targetFailure != null && targetFailure.cause() == failure) {
+                // Jet logs and serializes the failure, including the connector's cause.
+                // Keep the owner's redacted trace and expose only its catalog parameters.
+                var safe = targetFailure.publicFailure().params();
+                var args = new java.util.LinkedHashMap<String, Object>();
+                failure.code().placeholders().forEach(key ->
+                        args.put(key, safe.getOrDefault(key, "[diagnostic unavailable]")));
+                refusal = failure.withoutCause(args);
+                targetFailure = new FailureFact(refusal, targetFailure.diagnostic(), targetFailure.publicFailure());
+            } else if (REFUSALS.contains(failure.code())) {
+                refusal = failure;
+            } else {
+                throw failure;
+            }
+            return refusal;
         }
 
         private CompletionStage<WriteResult> deliver(List<Envelope> records) {
@@ -228,10 +232,14 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             if (refusal != null) throw refusal;
             // Only the driving stream owns the scan. A dimension bound cannot retire unseen facts.
             if (!fact.stream().equals(stream)) return;
-            open();
-            if (!complete) {
-                load.covered(scan);
-                complete = true;
+            try {
+                open();
+                if (!complete) {
+                    load.covered(scan);
+                    complete = true;
+                }
+            } catch (TapstateException failure) {
+                throw recordRefusal(failure);
             }
         }
 

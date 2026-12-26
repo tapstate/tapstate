@@ -139,12 +139,35 @@ public final class PdkJoinWriter implements AutoCloseable {
                 return null;
             });
         } catch (Throwable failure) {
-            stopped = true;
-            var reported = failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
-            if (failureObserver != null && reported.code() instanceof ConnectorError)
-                failureObserver.accept(connector.failureFact(reported));
-            throw reported;
+            throw report(failure);
         }
+    }
+
+    // A custom reverse codec can map equivalent logical keys to different native identifiers.
+    // Only compare their converted forms here. No target lookup or write is permitted.
+    public synchronized void requireSameKey(Map<String, Object> prior, Map<String, Object> next) {
+        if (keys.stream().allMatch(key -> Objects.deepEquals(prior.get(key), next.get(key)))) return;
+        try {
+            connector.underLoader(() -> {
+                var previous = targetRow(prior);
+                var replacement = targetRow(next);
+                for (var key : keys) {
+                    if (previous.get(key) == null || !sameLogicalValue(previous.get(key), replacement.get(key)))
+                        throw refused("target key equivalence conflict");
+                }
+                return null;
+            });
+        } catch (Throwable failure) {
+            throw report(failure);
+        }
+    }
+
+    private TapstateException report(Throwable failure) {
+        stopped = true;
+        var reported = failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
+        if (failureObserver != null && reported.code() instanceof ConnectorError)
+            failureObserver.accept(connector.failureFact(reported));
+        return reported;
     }
 
     // A target may expose all integers as Long or all offsets as one instant. Rebuild
