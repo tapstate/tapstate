@@ -31,9 +31,12 @@ final class SrsModelCache implements AutoCloseable {
 
     private record Identity(String cluster, String node) {}
     private static volatile Identity admitted;
+    private static volatile boolean conflictingIdentity;
 
     static synchronized void bind(String cluster, String node) {
-        if (admitted == null) admitted = new Identity(cluster, node);
+        var next = new Identity(cluster, node);
+        if (admitted == null) admitted = next;
+        else if (!admitted.equals(next)) conflictingIdentity = true;
     }
 
     private static final class Node {
@@ -45,7 +48,7 @@ final class SrsModelCache implements AutoCloseable {
                 Runtime.getRuntime().addShutdownHook(new Thread(() -> INSTANCE.close(), "srs-model-cache-close"));
                 var cache = new SrsModelCache(256);
                 var identity = admitted;
-                if (identity != null) cache.openDisk(System.getProperty("java.io.tmpdir"), identity.cluster(), identity.node(), 128);
+                if (identity != null && !conflictingIdentity) cache.openDisk(System.getProperty("java.io.tmpdir"), identity.cluster(), identity.node(), 128);
                 return cache;
             } catch (RuntimeException unavailable) {
                 // The first publication may already have committed when shutdown starts.
@@ -87,6 +90,10 @@ final class SrsModelCache implements AutoCloseable {
         }
     }
 
+    private boolean diskAvailable() {
+        return disk != null && !conflictingIdentity && directory.held();
+    }
+
     // The content hash covers the exact chain, incarnation, table, epoch, version, ring and sequence.
     static String token(CacheBusinessScope scope, String hash) {
         return CanonicalHash.ofText(new Document("cluster", scope.clusterId()).append("binding", scope.bindingVersion())
@@ -97,7 +104,7 @@ final class SrsModelCache implements AutoCloseable {
         if (closed || token == null) return null;
         try {
             var hit = heap.get(token);
-            if (hit != null || disk == null) return hit;
+            if (hit != null || !diskAvailable()) return hit;
             var bytes = disk.get(token);
             if (bytes == null || bytes.length > MAX_ENTRY_BYTES) return null;
             var model = restore(scope, token, bytes);
@@ -116,7 +123,7 @@ final class SrsModelCache implements AutoCloseable {
         if (closed) return;
         try {
             heap.remove(token);
-            if (disk != null) disk.remove(token);
+            if (diskAvailable()) disk.remove(token);
         } catch (RuntimeException unavailable) {
             // Authority is always determined outside the cache.
         }
@@ -144,7 +151,7 @@ final class SrsModelCache implements AutoCloseable {
             var bytes = row.toJson(JSON).getBytes(StandardCharsets.UTF_8);
             if (bytes.length > MAX_ENTRY_BYTES) return null;
             heap.put(token, model);
-            if (disk != null) disk.put(token, bytes);
+            if (diskAvailable()) disk.put(token, bytes);
             return token;
         } catch (RuntimeException unavailable) {
             // Cache admission cannot turn a successful database commit into a failed write.
@@ -165,14 +172,19 @@ final class SrsModelCache implements AutoCloseable {
     private void closeDisk() {
         disk = null;
         try {
-            if (files != null) {
+            // Even close deletes tier files. If ownership was lost, leave the isolated
+            // manager inactive and let process exit release its remaining handles.
+            if (files != null && directory.canCloseTier()) {
                 files.close();
-                files.destroy();
+                if (!directory.held()) return;
+                Files.deleteIfExists(directory.data().resolve("file"));
+                if (!directory.held()) return;
                 Files.deleteIfExists(directory.data().resolve(".clean"));
+                if (!directory.held()) return;
                 Files.deleteIfExists(directory.data());
                 directory.record();
             }
-        } catch (IOException | org.ehcache.CachePersistenceException | RuntimeException ignored) {
+        } catch (IOException | RuntimeException ignored) {
             // Leave incomplete teardown for the next ownership check.
         } finally {
             if (directory != null) {

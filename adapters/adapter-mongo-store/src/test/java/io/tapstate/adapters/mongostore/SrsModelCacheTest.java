@@ -68,6 +68,61 @@ class SrsModelCacheTest {
         }
     }
 
+    @Test void firstInventoryMustNotAdoptUnexpectedFiles(@TempDir Path root) throws Exception {
+        try (var slot = SrsCacheDirectory.acquire(root, "cluster", "node")) {
+            Files.createDirectory(slot.data());
+            var foreign = Files.writeString(slot.data().resolve("unrelated"), "keep");
+            assertThat(slot.record()).isFalse();
+            assertThat(foreign).hasContent("keep");
+        }
+        try (var restart = open(root, "node")) {
+            assertThat(resident(restart)).isOne();
+        }
+    }
+
+    @org.junit.jupiter.api.Timeout(60)
+    @Test void replacingTheMarkerCannotTransferAnActiveSlot(@TempDir Path root) throws Exception {
+        var holder = child(root, "first");
+        try {
+            assertThat(holder.inputReader().readLine()).isEqualTo("ready");
+            Path slot = slot(root, root);
+            var marker = slot.resolve("owner");
+            var moved = Files.move(marker, root.resolve("original"));
+            Files.copy(moved, marker);
+            var dataKey = Files.readAttributes(slot.resolve("data"),
+                    java.nio.file.attribute.BasicFileAttributes.class).fileKey();
+            try (var contender = open(root, "first")) {
+                assertThat(resident(contender)).isOne();
+                assertThat(Files.readAttributes(slot.resolve("data"),
+                        java.nio.file.attribute.BasicFileAttributes.class).fileKey()).isEqualTo(dataKey);
+                assertThat(marker).hasSameBinaryContentAs(moved);
+            }
+            holder.getOutputStream().write(1);
+            holder.getOutputStream().close();
+            assertThat(holder.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(holder.exitValue()).isEqualTo(35);
+        } finally {
+            if (holder.isAlive()) holder.destroyForcibly().waitFor();
+        }
+    }
+
+    @Test void interruptedRecordCannotAuthorizeCleanup(@TempDir Path root) throws Exception {
+        try (var slot = SrsCacheDirectory.acquire(root, "cluster", "node")) {
+            Thread.currentThread().interrupt();
+            try {
+                org.assertj.core.api.Assertions.assertThatThrownBy(slot::record)
+                        .isInstanceOf(java.nio.channels.ClosedByInterruptException.class);
+            } finally {
+                Thread.interrupted();
+            }
+            assertThat(slot.held()).isFalse();
+            assertThat(slot.canCloseTier()).isFalse();
+        }
+        try (var restart = open(root, "node")) {
+            assertThat(resident(restart)).isOne();
+        }
+    }
+
     private static Path slot(Path root, Path legacy) throws Exception {
         try (var children = Files.list(root)) {
             return children.filter(path -> !path.equals(legacy)).findFirst().orElseThrow();
@@ -97,8 +152,8 @@ class SrsModelCacheTest {
             var cache = open(Path.of(args[0]), args[1]);
             assertThat(resident(cache)).isEqualTo(3);
             System.out.println("ready");
-            System.in.read();
-            assertThat(resident(cache)).isEqualTo(3);
+            boolean replaced = System.in.read() == 1;
+            assertThat(resident(cache)).isEqualTo(replaced ? 1 : 3);
             Runtime.getRuntime().halt(35);
         }
     }

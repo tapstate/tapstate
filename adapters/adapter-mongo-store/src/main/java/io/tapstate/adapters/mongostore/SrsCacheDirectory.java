@@ -16,7 +16,6 @@ import java.util.Set;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
-import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
 
@@ -28,12 +27,22 @@ final class SrsCacheDirectory implements AutoCloseable {
     private final FileChannel owner;
     private final FileLock lock;
     private final String header;
+    private final Object markerKey;
+    private final Object rootKey;
+    // A layout change in the pinned Ehcache release must fail closed, not expand ownership.
+    private static final Path BODY = Path.of("file", "bodies_97caeec49f2aa12eac0a9eb9494ca9da1fb3a92d");
+    private static final Path STORE = BODY.resolve("offheap-disk-store");
+    private static final Set<Path> DIRECTORIES = Set.of(Path.of(""), Path.of("file"), BODY, STORE);
+    private static final Set<Path> FILES = Set.of(Path.of(".lock"), STORE.resolve("ehcache-disk-store.meta"),
+            STORE.resolve("ehcache-disk-store.data"));
 
-    private SrsCacheDirectory(Path root, FileChannel owner, FileLock lock, String header) {
+    private SrsCacheDirectory(Path root, FileChannel owner, FileLock lock, String id, Object rootKey, Object markerKey) {
         this.root = root;
         this.owner = owner;
         this.lock = lock;
-        this.header = header;
+        this.rootKey = rootKey;
+        this.markerKey = markerKey;
+        this.header = id + ":" + rootKey + ":" + markerKey + ":";
     }
 
     static SrsCacheDirectory acquire(Path parent, String cluster, String node) throws IOException {
@@ -58,30 +67,43 @@ final class SrsCacheDirectory implements AutoCloseable {
         if (!attrs.isDirectory() || !attrs.permissions().equals(privateMode) || attrs.fileKey() == null
                 || !attrs.owner().getName().equals(System.getProperty("user.name"))) return null;
         Path marker = root.resolve("owner");
-        if (!fresh && (!Files.isRegularFile(marker, NOFOLLOW_LINKS) || !safe(marker, root))) return null;
+        if (fresh) Files.createFile(marker);
+        if (!Files.isRegularFile(marker, NOFOLLOW_LINKS) || !safe(marker, root)) return null;
         if (!HELD.add(root)) return null;
         SrsCacheDirectory slot = null;
         try {
-            slot = lock(root, marker, fresh, id + ":" + attrs.fileKey() + ":");
+            slot = lock(root, marker, fresh, id, attrs.fileKey());
             return slot;
         } finally {
             if (slot == null) HELD.remove(root);
         }
     }
 
-    private static SrsCacheDirectory lock(Path root, Path marker, boolean fresh, String header) throws IOException {
-        var channel = fresh ? FileChannel.open(marker, CREATE_NEW, READ, WRITE, NOFOLLOW_LINKS)
-                : FileChannel.open(marker, READ, WRITE, NOFOLLOW_LINKS);
+    private static SrsCacheDirectory lock(Path root, Path marker, boolean fresh, String id, Object rootKey) throws IOException {
+        Object markerKey = key(marker);
+        var channel = FileChannel.open(marker, READ, WRITE, NOFOLLOW_LINKS);
         boolean acquired = false;
         try {
             var lock = channel.tryLock();
             if (lock == null) return null;
-            var slot = new SrsCacheDirectory(root, channel, lock, header);
-            if (!fresh && !slot.reset()) return null;
+            var slot = new SrsCacheDirectory(root, channel, lock, id, rootKey, markerKey);
+            if (!slot.held() || (!fresh && !slot.reset())) return null;
             acquired = true;
             return slot;
         } finally {
             if (!acquired) channel.close();
+        }
+    }
+
+    private static Object key(Path path) throws IOException {
+        return Files.readAttributes(path, PosixFileAttributes.class, NOFOLLOW_LINKS).fileKey();
+    }
+
+    boolean held() {
+        try {
+            return lock.isValid() && rootKey.equals(key(root)) && markerKey.equals(key(root.resolve("owner")));
+        } catch (IOException | RuntimeException missing) {
+            return false;
         }
     }
 
@@ -106,10 +128,11 @@ final class SrsCacheDirectory implements AutoCloseable {
     }
 
     private String fingerprint(List<Path> paths) throws IOException {
-        if (paths.size() > 32) return null;
+        if (!paths.isEmpty() && paths.size() != DIRECTORIES.size() + FILES.size()) return null;
         var names = new StringBuilder();
         for (var path : paths) {
-            if (Files.isSymbolicLink(path) || !safe(path, root)) return null;
+            var expected = Files.isDirectory(path, NOFOLLOW_LINKS) ? DIRECTORIES : FILES;
+            if (!expected.contains(data().relativize(path)) || !safe(path, root)) return null;
             names.append(root.relativize(path)).append(':')
                     .append(Files.readAttributes(path, PosixFileAttributes.class, NOFOLLOW_LINKS).fileKey()).append('\n');
         }
@@ -117,29 +140,54 @@ final class SrsCacheDirectory implements AutoCloseable {
     }
 
     boolean record() throws IOException {
+        if (!held() || !expectedEntries()) return false;
         String digest = fingerprint(contents());
-        if (digest == null || !lock.isValid()) return false;
+        if (digest == null || !held()) return false;
         var bytes = ByteBuffer.wrap((header + digest).getBytes(UTF_8));
         owner.truncate(0);
         while (bytes.hasRemaining()) owner.write(bytes);
         owner.force(true);
-        return true;
+        // An interrupt during force may leave the full digest but release the channel lock.
+        return held() && owner.write(ByteBuffer.wrap(new byte[]{'\n'})) == 1 && held();
     }
 
     private boolean reset() throws IOException {
-        if (owner.size() > 512) return false;
-        var bytes = ByteBuffer.allocate(512);
-        if (owner.read(bytes) != owner.size()) return false;
-        String proof = UTF_8.decode(bytes.flip()).toString();
-        if (!proof.startsWith(header) || proof.length() != header.length() + 64) return false;
-        try (var entries = Files.list(root)) {
-            if (entries.anyMatch(p -> !p.equals(data()) && !p.equals(root.resolve("owner")))) return false;
-        }
+        if (!recognized()) return false;
         var paths = contents();
+        if (!matches(paths)) return false;
+        for (var path : paths) {
+            if (!held()) return false;
+            Files.delete(path);
+        }
+        return held();
+    }
+
+    boolean canCloseTier() throws IOException {
+        return recognized() && matches(contents());
+    }
+
+    private boolean recognized() throws IOException {
+        if (!held() || owner.size() > 512) return false;
+        var bytes = ByteBuffer.allocate(512);
+        if (owner.read(bytes, 0) != owner.size()) return false;
+        String proof = UTF_8.decode(bytes.flip()).toString();
+        if (!proof.startsWith(header) || proof.length() != header.length() + 65) return false;
+        return expectedEntries() && held();
+    }
+
+    private boolean expectedEntries() throws IOException {
+        try (var entries = Files.list(root)) {
+            return entries.allMatch(p -> p.equals(data()) || p.equals(root.resolve("owner")));
+        }
+    }
+
+    private boolean matches(List<Path> paths) throws IOException {
         String digest = fingerprint(paths);
-        if (digest == null || !proof.equals(header + digest) || !lock.isValid()) return false;
-        for (var path : paths) Files.delete(path);
-        return true;
+        if (digest == null || !held()) return false;
+        var expected = (header + digest + '\n').getBytes(UTF_8);
+        var actual = ByteBuffer.allocate(expected.length);
+        return owner.size() == expected.length && owner.read(actual, 0) == expected.length
+                && java.util.Arrays.equals(actual.array(), expected) && held();
     }
 
     @Override public void close() throws IOException {

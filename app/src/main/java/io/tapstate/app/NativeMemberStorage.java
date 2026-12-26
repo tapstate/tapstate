@@ -26,6 +26,7 @@ final class NativeMemberStorage implements MemberStorage, AutoCloseable {
     private volatile HazelcastInstance member;
     private volatile boolean closed;
     private volatile long initialDeadline;
+    private WorkloadClaim pendingCacheOwner;
     private ExecutionAuthorization authorization;
     private OperatorMapBindings maps;
     private final CheckpointProgressWrites progressWrites = new CheckpointProgressWrites();
@@ -58,12 +59,16 @@ final class NativeMemberStorage implements MemberStorage, AutoCloseable {
         if (proof == null || !proof.active()) throw ThreeLayerStorePort.refused();
         prepare(config, originalNode, askedAt);
         startupLease = proof;
-        bound.cache().bindModelCache(originalNode);
+        pendingCacheOwner = originalNode;
     }
     @Override public void joined(HazelcastInstance member) { this.member = Objects.requireNonNull(member); }
     synchronized void admitted(NodeSessionLease original) {
         if (closed || lease.get() != null || startupLease != null && startupLease != original || !original.active() || member == null) throw ThreeLayerStorePort.refused();
         lease.set(original); requireNode();
+        if (pendingCacheOwner != null) {
+            bound.cache().bindModelCache(pendingCacheOwner);
+            pendingCacheOwner = null;
+        }
     }
     boolean nodeActive() {
         if (closed) return false;
