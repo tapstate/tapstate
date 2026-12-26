@@ -32,6 +32,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -230,17 +231,19 @@ class RealDummyPipelineIT {
                 String id = "fixed_inserts";
                 String source = "left_source";
                 control.apply(inputWorkspace(id, "cdc_only", source, inputFields(1, false)));
+                assertThat(documents.pipelineMembership(id, source)).as("membership before the first fixed input start").isNull();
                 int writeStart = rows(witness, "WRITE").size();
                 control.lifecycle(id, LifecycleVerb.START);
                 Path release = ObservedDummyConnector.fixedInputRelease(witness);
-                Await.until("the first three generated Dummy inserts to be acknowledged", Duration.ofSeconds(25),
-                        () -> releaseFixedInputs(documents, id, source, release)
+                Await.until("the first three generated Dummy inserts to be acknowledged", ObservedDummyConnector.FIXED_INPUT_TIMEOUT,
+                        () -> releaseFixedInputs(control, documents, id, source, release)
                                 && confirmedInputCohort(witness, writeStart),
-                        () -> "fixed input released=" + Files.exists(release) + "; " + control.logs(id));
+                        () -> "fixed input released=" + Files.exists(release) + "; fixed stream invocations="
+                                + rows(witness, "FIXED_INPUT_TAIL").size() + "; " + control.logs(id));
                 assertThat(control.errorCount(id)).contains(0L);
                 control.stop(id, false);
                 awaitState(control, id, PipelineState.STOPPED);
-                var cdc = fixedInputCohort(witness);
+                var cdc = fixedInputCohort(witness, rows(witness, "CDC"));
                 var written = inputCohortWrites(witness, cdc, writeStart);
                 var expected = fixedRows(1);
                 assertFixedRows(cdc, expected);
@@ -260,17 +263,17 @@ class RealDummyPipelineIT {
         }
     }
 
-    private static boolean releaseFixedInputs(NativeSrsDocuments documents, String pipeline, String source, Path release) {
+    private static boolean releaseFixedInputs(
+            ControlPlane control, NativeSrsDocuments documents, String pipeline, String source, Path release) {
         if (Files.exists(release)) return true;
         var member = documents.pipelineMembership(pipeline, source);
         if (member == null) return false;
         var key = member.get("_id", Document.class);
         var cursor = documents.consumerOffset(key.getString("chain"), key.getString("consumer"));
-        if (cursor == null || !member.getLong("stateGeneration").equals(cursor.getLong("stateGeneration"))) return false;
-        // A saved Source can already be mining. Let its first batch reach the log only after
-        // this consumer has durably chosen its latest start for the table.
-        var arrival = cursor.getList("ringDoneThrough", Document.class, List.of()).stream()
-                .filter(row -> "dummy_orders".equals(row.getString("table"))).findFirst();
+        if (cursor == null) return false;
+        var execution = control.executionGenerationOf(pipeline);
+        if (execution.isEmpty()) return false;
+        var arrival = fixedInputArrival(member, cursor, execution.orElseThrow());
         if (arrival.isEmpty()) return false;
         try {
             Files.createFile(release);
@@ -283,10 +286,18 @@ class RealDummyPipelineIT {
         }
     }
 
-    private static List<String[]> fixedInputCohort(Path witness) {
-        // Each channel marker precedes its CDC rows. Read those rows first so a reopened
-        // channel cannot contribute events without its marker in the selection.
-        var events = rows(witness, "CDC");
+    static Optional<Document> fixedInputArrival(Document member, Document cursor, long execution) {
+        var fence = member.get("commandFence", Document.class);
+        if (fence == null || !Objects.equals(fence.getLong("executionGeneration"), execution)
+                || !member.getLong("stateGeneration").equals(cursor.getLong("stateGeneration"))
+                || !member.getLong("revision").equals(cursor.getLong("membershipRevision"))) return Optional.empty();
+        // The current consumer must have durably chosen its latest start before the first batch enters the log.
+        return cursor.getList("ringDoneThrough", Document.class, List.of()).stream()
+                .filter(row -> "dummy_orders".equals(row.getString("table"))).findFirst();
+    }
+
+    private static List<String[]> fixedInputCohort(Path witness, List<String[]> events) {
+        // A channel marker is recorded before its CDC rows. The caller reads CDC before these markers.
         var fixedChannels = rows(witness, "FIXED_INPUT_TAIL").stream()
                 .map(row -> row[1]).collect(Collectors.toSet());
         // An empty invocation can be replaced. Once the first fixed event is observed,
@@ -297,15 +308,23 @@ class RealDummyPipelineIT {
     }
 
     static boolean confirmedInputCohort(Path witness, int writeStart) {
-        var first = fixedInputCohort(witness);
-        if (first.size() < 3) return false;
-        // A callback is recorded after every WRITE row for its call. Read ACKs first so a
-        // concurrent callback cannot be compared with a snapshot that missed part of its batch.
+        // Each callback is recorded after its WRITE rows, and each source row before it can reach the sink.
         var acknowledgements = rows(witness, "ACK");
         var writes = rows(witness, "WRITE").stream().skip(writeStart).toList();
-        return first.stream().allMatch(event -> writes.stream().anyMatch(write ->
-                "I".equals(write[3]) && write[5].equals(event[5]) && write[6].equals(event[6])
-                        && confirmsInsertBatch(write[7], writes, acknowledgements)));
+        var events = rows(witness, "CDC");
+        var first = fixedInputCohort(witness, events);
+        if (first.size() < 3) return false;
+        // The PDK sink receives a new event without the observer's source channel. Require a unique
+        // source match for the fields that survive that boundary before attributing a write and ACK.
+        return first.stream().allMatch(event ->
+                events.stream().filter(candidate -> sameInputEvent(event, candidate)).limit(2).count() == 1
+                        && writes.stream().anyMatch(write -> "I".equals(write[3]) && sameInputEvent(event, write)
+                                && confirmsInsertBatch(write[7], writes, acknowledgements)));
+    }
+
+    private static boolean sameInputEvent(String[] source, String[] observed) {
+        return source[2].equals(observed[2]) && source[3].equals(observed[3])
+                && source[5].equals(observed[5]) && source[6].equals(observed[6]);
     }
 
     private static boolean confirmsInsertBatch(String call, List<String[]> writes, List<String[]> acknowledgements) {
@@ -352,9 +371,7 @@ class RealDummyPipelineIT {
     }
 
     private static List<Map<String, Object>> inputFields(int first, boolean random) {
-        var fields = new ArrayList<Map<String, Object>>();
-        fields.add(Map.of("name", "id", "type", "serial(" + first + ",1)", "pri", true));
-        fields.add(Map.of("name", "payload", "type", "string(8)", "def", "fixed123"));
+        var fields = new ArrayList<>(ObservedDummyConnector.fixedInputFields(first));
         if (random) fields.add(Map.of("name", "sample", "type", "uuid"));
         return fields;
     }

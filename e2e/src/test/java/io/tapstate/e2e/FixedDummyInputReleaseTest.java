@@ -1,13 +1,17 @@
 package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapstate.e2e.dummywitness.ObservedDummyConnector;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -17,41 +21,74 @@ class FixedDummyInputReleaseTest {
     @Test
     void acceptsAReleaseThatPrecedesTheWait() throws Exception {
         Path release = Files.createFile(directory.resolve("release"));
-        assertThat(ObservedDummyConnector.awaitFixedInputRelease(release)).isTrue();
+        ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT);
     }
 
     @Test
     void wakesWhenTheReleaseFileIsCreated() throws Exception {
         Path release = directory.resolve("release");
-        var result = new FutureTask<>(() -> ObservedDummyConnector.awaitFixedInputRelease(release));
+        var result = new FutureTask<Void>(() -> {
+            ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT);
+            return null;
+        });
         Thread waiter = Thread.ofPlatform().daemon().start(result);
         try {
             awaitWatcher(waiter);
             Files.createFile(release);
-            assertThat(result.get(10, TimeUnit.SECONDS)).isTrue();
+            result.get(5, TimeUnit.SECONDS);
         } finally {
             waiter.interrupt();
         }
     }
 
     @Test
-    void preservesInterruptionWhenTheStreamStopsBeforeRelease() throws Exception {
+    void failsWithinABoundWhenTheConsumerNeverReleases() {
         Path release = directory.resolve("release");
-        var result = new FutureTask<>(() -> !ObservedDummyConnector.awaitFixedInputRelease(release)
-                && Thread.currentThread().isInterrupted());
+        assertThatThrownBy(() -> ObservedDummyConnector.awaitFixedInputRelease(release, Duration.ofMillis(100)))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("was not released within PT0.1S");
+    }
+
+    @Test
+    void cancelsTheCallbackAndPreservesInterruptionBeforeRelease() throws Exception {
+        Path release = directory.resolve("release");
+        var result = new FutureTask<>(() -> {
+            try {
+                ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT);
+                return false;
+            } catch (CancellationException stopped) {
+                return stopped.getCause() instanceof InterruptedException && Thread.currentThread().isInterrupted();
+            }
+        });
         Thread waiter = Thread.ofPlatform().daemon().start(result);
         try {
             awaitWatcher(waiter);
             waiter.interrupt();
-            assertThat(result.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(result.get(5, TimeUnit.SECONDS)).isTrue();
             assertThat(release).doesNotExist();
         } finally {
             waiter.interrupt();
         }
     }
 
+    @Test
+    void onlyTheCurrentExecutionAndMembershipCanReleaseTheInput() {
+        var member = new Document("commandFence", new Document("executionGeneration", 7L))
+                .append("stateGeneration", 3L).append("revision", 9L);
+        var floor = new Document("table", "dummy_orders").append("sequence", -1L);
+        var cursor = new Document("stateGeneration", 3L).append("membershipRevision", 9L)
+                .append("ringDoneThrough", List.of(floor));
+        assertThat(RealDummyPipelineIT.fixedInputArrival(member, cursor, 8L)).isEmpty();
+        assertThat(RealDummyPipelineIT.fixedInputArrival(member,
+                new Document(cursor).append("membershipRevision", 8L), 7L)).isEmpty();
+        assertThat(RealDummyPipelineIT.fixedInputArrival(member,
+                new Document(cursor).append("stateGeneration", 2L), 7L)).isEmpty();
+        assertThat(RealDummyPipelineIT.fixedInputArrival(member,
+                new Document(cursor).append("ringDoneThrough", List.of()), 7L)).isEmpty();
+        assertThat(RealDummyPipelineIT.fixedInputArrival(member, cursor, 7L)).contains(floor);
+    }
+
     private static void awaitWatcher(Thread waiter) {
-        Await.until("the Dummy release watcher to wait", Duration.ofSeconds(5),
-                () -> waiter.getState() == Thread.State.WAITING, () -> waiter.getState().toString());
+        Await.until("the Dummy release watcher to wait", Duration.ofSeconds(15),
+                () -> waiter.getState() == Thread.State.TIMED_WAITING, () -> waiter.getState().toString());
     }
 }

@@ -67,4 +67,24 @@ class FixedDummyInputAcknowledgementTest {
 
         assertThat(RealDummyPipelineIT.confirmedInputCohort(witness, 0)).isEqualTo(confirmed);
     }
+
+    @ParameterizedTest
+    @CsvSource({"other, 100, false", "other, 400, true"})
+    void rejectsAnAckThatCannotBeAttributedToTheFirstChannel(String laterChannel, long laterTime, boolean confirmed)
+            throws IOException {
+        Path witness = directory.resolve("witness.tsv");
+        Files.writeString(witness, """
+                FIXED_INPUT_TAIL	fixed
+                CDC		dummy_orders	I	null	{id=1, payload=fixed123}	100	fixed	101
+                CDC		dummy_orders	I	null	{id=2, payload=fixed123}	200	fixed	201
+                CDC		dummy_orders	I	null	{id=3, payload=fixed123}	300	fixed	301
+                CDC		dummy_orders	I	null	{id=1, payload=fixed123}	%d	%s	302
+                WRITE	dummy_orders	dummy_orders	I	null	{id=1, payload=fixed123}	100	batch	303
+                WRITE	dummy_orders	dummy_orders	I	null	{id=2, payload=fixed123}	200	batch	303
+                WRITE	dummy_orders	dummy_orders	I	null	{id=3, payload=fixed123}	300	batch	303
+                ACK	3	0	0	304	batch
+                """.formatted(laterTime, laterChannel));
+
+        assertThat(RealDummyPipelineIT.confirmedInputCohort(witness, 0)).isEqualTo(confirmed);
+    }
 }
