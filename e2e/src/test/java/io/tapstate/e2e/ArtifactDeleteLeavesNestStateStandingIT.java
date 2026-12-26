@@ -161,9 +161,15 @@ class ArtifactDeleteLeavesNestStateStandingIT {
             } else continue;
             for (var child : children) {
                 var fields = child.fields();
-                if (fields != null && "waiting-sku".equals(fields.get("sku"))
-                        && fields.get("id") instanceof Number id && id.intValue() == 2
+                if (fields != null && fields.get("id") instanceof Number id && id.intValue() == 2
                         && fields.get("order_id") instanceof Number parent && parent.intValue() == 2) {
+                    assertThat(fields).doesNotContainKey("sku");
+                    var replica = SystemCollections.SRS_REPLICA_CONTROL.on(cache)
+                            .find(new Document("_id.sourceId", "children").append("_id.table", "order_items"))
+                            .into(new ArrayList<>());
+                    assertThat(replica).hasSize(1);
+                    assertThat(cache.getCollection(replica.getFirst().getString("collection"))
+                            .countDocuments(new Document("id", 2).append("order_id", 2).append("sku", "waiting-sku"))).isOne();
                     assertThat(held).isNotEmpty();
                     found.add(new Pending(row.get("_id", Document.class), child, held));
                 }

@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -54,6 +56,9 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
     private final NestBinding.NestStores stores = HeapNestStores.onHeap();
     private final HeapNestStore<RootAssembly> documents = new HeapNestStore<>();
     private final TestOutbox out = new TestOutbox(512);
+    private final AtomicLong clock = new AtomicLong(1_000_000);
+    private final Map<String, ChainPosition> expected = new LinkedHashMap<>();
+    private final List<Object> emitted = new ArrayList<>();
 
     @Test
     void aTreeWiderThanOneBatchIsParkedAsSeveralEntries() throws Exception {
@@ -78,9 +83,10 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
         feed(losing, DEPARTURES, renamed("C1", "C2"));
         feed(gaining, OWN_ROWS, renamed("C1", "C2"));
 
-        assertThat(policiesOf("C2"))
-                .describedAs("a piece left behind is rows gone with nothing anywhere reporting it")
-                .hasSize(5);
+        assertThat(policiesOf("C2")).as("unchanged foreign keys still name C1").isEmpty();
+        assertThat(emitted).filteredOn(Envelope.class::isInstance).map(Envelope.class::cast)
+                .filteredOn(event -> event.after() != null && "C2".equals(event.after().get("customer_id")))
+                .singleElement().satisfies(event -> assertThat(event.positions()).containsAllEntriesOf(expected));
         assertThat(stores.forParking(TOPOLOGY.assembler()).count())
                 .describedAs("and every piece is let go of, not just the one naming the rest")
                 .isZero();
@@ -137,9 +143,11 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
         feed(losing, DEPARTURES, secondMove);
 
         feed(gaining, OWN_ROWS, secondMove);
-        assertThat(policiesOf("C2"))
-                .describedAs("both lots travelled; the second hand-over did not overwrite the first")
-                .hasSize(5);
+        assertThat(policiesOf("C2")).as("the new root does not inherit either lot's C1 foreign keys").isEmpty();
+        assertThat(emitted).filteredOn(Envelope.class::isInstance).map(Envelope.class::cast)
+                .filteredOn(event -> event.after() != null && "C2".equals(event.after().get("customer_id")))
+                .singleElement().satisfies(event -> assertThat(event.positions()).containsAllEntriesOf(expected));
+        assertThat(stores.forParking(TOPOLOGY.assembler()).count()).isZero();
     }
 
     // ---- harness ------------------------------------------------------------------------
@@ -150,8 +158,8 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
 
     private AssemblerProcessor assembler(NestSettings settings) throws Exception {
         AssemblerProcessor processor = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(),
-                documents, "doc", null, null, ReplayFloor.NONE, settings, NestClock.SYSTEM,
-                NestSendPolicy.within(0), stores.forParking(TOPOLOGY.assembler()));
+                documents, "doc", null, null, ReplayFloor.NONE, settings, clock::get,
+                NestSendPolicy.within(1_000), stores.forParking(TOPOLOGY.assembler()));
         processor.init(out, new TestProcessorContext());
         return processor;
     }
@@ -160,7 +168,7 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
         TestInbox inbox = new TestInbox();
         inbox.queue().add(event);
         processor.process(ordinal, inbox);
-        out.drainQueueAndReset(0, new ArrayList<>(), false);
+        out.drainQueueAndReset(0, emitted, false);
     }
 
     private void customer(AssemblerProcessor processor, String customerId) {
@@ -169,7 +177,8 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
 
     private void customer(AssemblerProcessor processor, String customerId, long sequence) {
         feed(processor, OWN_ROWS, Envelope.insert(sequence, "customer",
-                row("customer_id", customerId, "name", "n"), null).withOrder(at(sequence)));
+                row("customer_id", customerId, "name", "n"), null)
+                .withPosition(new ChainPosition(at(sequence), "customer-" + sequence)));
     }
 
     private void policies(AssemblerProcessor processor, String customerId, int count) {
@@ -184,9 +193,13 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
     }
 
     private void policy(AssemblerProcessor processor, String customerId, int index, long sequence) {
+        var origin = "capture-" + index;
+        var position = new ChainPosition(at(sequence), "source-" + index);
+        // Independent original input coordinates make dropping an earlier piece observable.
+        expected.put(origin, position);
         feed(processor, POLICIES, Envelope.insert(sequence, "policy",
                 row("policy_id", "P" + index, "customer_id", customerId, "policy_no", "PN-" + index), null)
-                .withOrder(at(sequence)));
+                .withPositions(Map.of("policy", new ChainPosition(at(sequence), "policy-" + sequence), origin, position)));
     }
 
     private static Envelope renamed(String was, String is) {
@@ -196,7 +209,8 @@ class AHandOverIsWrittenInBatchesTheDeploymentSizesTest {
     private static Envelope renamed(String was, String is, long sequence) {
         return Envelope.update(sequence, "customer",
                 row("customer_id", was, "name", "n"),
-                row("customer_id", is, "name", "n"), null).withOrder(at(sequence));
+                row("customer_id", is, "name", "n"), null)
+                .withPosition(new ChainPosition(at(sequence), "customer-" + sequence));
     }
 
     @SuppressWarnings("unchecked")

@@ -86,6 +86,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         var controls = bound.cache().srsReplicaControls(input.run().cacheScope(), current);
         for (;;) {
             current.run();
+            requireHealthy(input.id(), logged.run().miningChainId());
             var control = controls.load(input.id()).orElse(null);
             if (control != null && control.pendingWrite() == null
                     && control.canRead(control.generation(), input.keyVersion(), floor)) {
@@ -97,7 +98,6 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
                         control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES);
             }
-            requireHealthy(input.id(), logged.run().miningChainId());
             if (configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
                     .map(SrsReplicaSettingsStore.Settings::keyVersion).orElse(-1L) != input.keyVersion()
                     || control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();
@@ -226,7 +226,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                         if (!controls.replace(original, owned)) throw ThreeLayerStorePort.refused();
                     }
                     return openOwned(controls, owned, nativeTable.factory(owned, input, output,
-                            (event, sequence) -> requireSource.run(), NativeSrsReplicaCoordinator::evidence, active, 128));
+                            (event, sequence) -> requireSource.run(), active, 128));
                 });
             } catch (RuntimeException unavailable) {
                 LOG.debug("Replica for Source {} table {} is unavailable", source.id(), id.table(), unavailable);
@@ -327,14 +327,23 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 && homes.values().stream().noneMatch(home -> jobs.get(home) == previous)) previous.job().cancel();
     }
 
-    private static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence) {
+    static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence,
+            Set<String> declaredColumns) {
         if (event.rowDelta() != null && event.rowDelta().completeImages()) {
             return SrsReplicaRows.Evidence.complete(generation, sequence);
         }
-        // An insert has a complete new row. The generic CDC envelope alone proves neither an
-        // event-specific update image nor that a chosen business key is immutable.
-        return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN,
-                event.op() == Op.INSERT ? SrsReplicaRows.Image.COMPLETE : SrsReplicaRows.Image.UNKNOWN,
+        var after = SrsReplicaRows.Image.UNKNOWN;
+        if (event.op() == Op.INSERT) {
+            after = SrsReplicaRows.Image.COMPLETE;
+        } else if (event.op() == Op.UPDATE && event.rowDelta() == null && event.after() != null
+                && !declaredColumns.isEmpty() && declaredColumns.containsAll(event.after().keySet())
+                && event.after().keySet().stream().noneMatch(name -> name.isBlank() || name.contains(".")
+                        || name.contains("$") || name.indexOf(0) >= 0)) {
+            // Only physical columns in the event's fixed model are assignments. This says nothing
+            // about image completeness or the old values required by other consumers.
+            after = SrsReplicaRows.Image.ASSIGNMENTS;
+        }
+        return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN, after,
                 SrsReplicaRows.KeyChange.UNKNOWN, null);
     }
 
@@ -346,7 +355,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
-        var rows = new SrsReplicaRows(name, key.fields(), "_id", replicaSourceIdField(table));
+        var rows = new SrsReplicaRows(name, key.fields(), "_id", replicaSourceIdField(table), table.primaryKey());
         var fields = new ArrayList<TargetField>();
         if (!key.fields().equals(List.of("_id"))) fields.add(new TargetField("_id", null, true));
         for (var field : table.fields()) {

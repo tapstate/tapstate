@@ -7,7 +7,7 @@ import java.util.Objects;
 
 /** Explicit compiled coordinates shared by manifest assembly and the stores that consume it. */
 public final class OperatorMapCoordinates {
-    public enum NestMap { STATE, PARKING, LOOKUP, REFERENCES }
+    public enum NestMap { STATE, PARKING, LOOKUP, REFERENCES, MEMBERS, LINKS }
     /** The two stores of an aggregate step: where each input row is, and what each group holds. */
     public enum AggregateStore { MEMBERS, GROUPS }
     private OperatorMapCoordinates() {}
@@ -32,6 +32,8 @@ public final class OperatorMapCoordinates {
     public static String nestNamespace(NestMap kind,String alias) {
         Objects.requireNonNull(kind,"kind");
         return switch(kind) {
+            case MEMBERS -> "members";
+            case LINKS -> "links";
             case STATE -> "state";
             case PARKING -> "parking";
             case LOOKUP -> "lookup:"+Objects.requireNonNull(alias,"alias");

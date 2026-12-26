@@ -4,9 +4,7 @@ import static io.tapstate.runtime.engine.nest.NestTreeFixtures.embed;
 import static io.tapstate.runtime.engine.nest.NestTreeFixtures.nest;
 import static io.tapstate.runtime.engine.nest.NestTreeFixtures.tables;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.catchThrowable;
 
-import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.TransformBody;
@@ -14,17 +12,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /**
- * Which way an embed points is read off the keys, not written by the author.
- *
- * <p>The two directions are written identically - a pair of column names either way - so the pair alone
- * cannot say which. What can say is which side names its own table's key: a column that identifies a row
- * names one row, and a column that does not names however many share it. So the side that is its own
- * table's key is the side being pointed at.
- *
- * <p>Nothing here declares a direction, which is the point. Every tree below is one an author would have
- * written before any of this existed, and the ones that used to assemble documents grouped on a column
- * many rows share are now refused instead - with every count where it should be, that was the failure
- * nobody could see.
+ * Key coverage permits a routing shortcut. An ordinary equality relation also works without one.
  */
 class ANestReadsWhichWayAJoinPointsFromTheKeysTest {
 
@@ -104,18 +92,17 @@ class ANestReadsWhichWayAJoinPointsFromTheKeysTest {
     }
 
     @Test
-    void aRowPointedAtMayNotCarryEmbedsOfItsOwn() {
-        // Left to compile, this puts the customer's own rows and the rows of the level beneath it into one
-        // namespace under one name - two unrelated kinds of state in the same place - while every document
-        // still goes out looking whole. So the assertion is that it is refused, not that it assembles.
-        Throwable refused = catchThrowable(() -> compile(nest("order", List.of("order_id"),
-                embed("customer", "customer_id", "customer_id", EmbedAs.OBJECT, "customer", null,
-                        embed("profile", "customer_id", "customer_id", EmbedAs.OBJECT, "profile", null)))));
-
-        assertThat(refused)
-                .describedAs("a level the document points at cannot hold children of its own")
-                .isInstanceOf(TapstateException.class);
-        assertThat(refused.getMessage()).contains("customer").contains("profile");
+    void aSharedRowWithChildrenIsAResolverAndNeverAlsoASingleRowLookup() {
+        var topology = compile(nest("order", List.of("order_id"),
+                embed("customer", "customer_id", "buyer", EmbedAs.OBJECT, "customer", null,
+                        embed("profile", "customer_id", "customer_id", EmbedAs.OBJECT, "profile", null))));
+        assertThat(topology.lookups()).isEmpty();
+        assertThat(topology.vertexAt(List.of("customer")).partitionKey()).containsExactly("customer_id");
+        assertThat(topology.snapshotBranches()).extracting(NestTopology.Branch::parentFields)
+                .containsExactly(List.of("buyer"), List.of("customer_id"));
+        assertThat(topology.snapshotBranches().getFirst().relation().requiresMembership()).isTrue();
+        assertThat(topology.canReplaceChildScans()).isFalse();
+        assertThat(topology.snapshotBranches().getLast().parentPath()).containsExactly("customer");
     }
 
     @Test
@@ -140,21 +127,23 @@ class ANestReadsWhichWayAJoinPointsFromTheKeysTest {
     }
 
     @Test
-    void aJoinWithAKeyOnNeitherSideIsRefusedBecauseNothingSaysWhichWayItPoints() {
-        // documents.customer_id is not what identifies a document, and orders.customer_id is not what
-        // identifies an order. Read either way this groups rows on a column many of them share. Today it
-        // compiles, runs, and assembles wrong documents while every count stays where it should be.
-        Throwable thrown = catchThrowable(() -> compile(nest("order", List.of("order_id"),
-                embed("document", "customer_id", "customer_id", EmbedAs.ARRAY, "docs",
-                        List.of("document_id")))));
-
-        assertThat(thrown).isInstanceOf(TapstateException.class);
-        TapstateException refused = (TapstateException) thrown;
-        assertThat(refused.code()).isEqualTo(NestError.EMBED_TARGET_NOT_PARENT_KEY);
-        assertThat(refused.args())
-                .containsEntry("embedPath", "docs")
-                .containsEntry("fields", "customer_id")
-                .containsEntry("parentKey", "order_id");
+    void aNonUniqueJoinKeepsEveryConditionInStableChildOrder() {
+        var tree = nest("order", List.of("order_id"),
+                NestTreeFixtures.compositeEmbed("document", "docs", null,
+                        "z", "same", "a", "different", "b", "same"));
+        var topology = compile(tree);
+        assertThat(topology.lookups()).isEmpty();
+        assertThat(topology.snapshotBranches()).singleElement().satisfies(branch -> {
+            assertThat(branch.edge().keyFields()).containsExactly("a", "b", "z");
+            assertThat(branch.parentFields()).containsExactly("different", "same", "same");
+            assertThat(branch.edge().elementKey()).containsExactly("document_id");
+            var keys = List.of(java.util.Map.<String, Object>of("a", "a", "b", 1, "z", 1));
+            assertThat(branch.matches(keys, keys.getFirst())).isTrue();
+            assertThat(branch.matches(keys, java.util.Map.of("a", "a", "b", 1, "z", 2))).isFalse();
+            assertThat(branch.matches(keys, java.util.Map.of("a", "a", "b", 1, "z", "001"))).isFalse();
+            var incomplete = java.util.Map.<String, Object>of("a", "a", "b", 1);
+            assertThat(branch.matches(List.of(incomplete), incomplete)).isFalse();
+        });
     }
 
     @Test

@@ -21,7 +21,6 @@ import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.model.EmbedAs;
-import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.TransformBody;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -54,16 +53,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
             embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"),
                     embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims", List.of("claim_id"))));
 
-    /** The same tree with an append root: every version of the document is a record of its own. */
-    private static final TransformBody.Nest APPEND_TREE = nest(new NestRoot("customer",
-            List.of("customer_id"), "append", null,
-            List.of(embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies",
-                    List.of("policy_no"),
-                    embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims",
-                            List.of("claim_id"))))));
-
     private static final NestTopology TOPOLOGY = NestTopology.compile("p", "doc", TREE, tables());
-    private static final NestTopology APPEND = NestTopology.compile("p", "doc", APPEND_TREE, tables());
 
     private static final int ROOT_ROWS = 0;
     private static final int FROM_POLICIES = 1;
@@ -814,15 +804,12 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
-    void everyChangeToAnAppendRootGoesOutOnItsOwn() throws Exception {
-        AssemblerProcessor processor = started(APPEND, NestSendPolicy.everyChange());
+    void anImmediateProcessorDoesNotFoldAnInputDrain() throws Exception {
+        AssemblerProcessor processor = started(TOPOLOGY, NestSendPolicy.everyChange());
 
         List<Envelope> out = feed(processor, ROOT_ROWS, customer(1, "C1", "Ada"), customer(2, "C1", "Adah"));
 
         assertThat(out)
-                .describedAs("under append every send is a new record, so folding two versions into one is "
-                        + "not a saved write but a lost row - and one drain carrying both is exactly where "
-                        + "that happens without a window being involved at all")
                 .hasSize(2);
     }
 
@@ -866,9 +853,6 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         AssemblerProcessor processor = throttled(0);
 
         assertThat(feed(processor, ROOT_ROWS, customer(1, "C1", "Ada"), customer(2, "C1", "Adah")))
-                .describedAs("the control for the test above: with no window at all an upsert root still "
-                        + "folds a drain into one document, so that test is pinning the append rule rather "
-                        + "than the window")
                 .hasSize(1);
     }
 }

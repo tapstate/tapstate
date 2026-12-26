@@ -195,11 +195,11 @@ class McpOnlineControlIT {
                 + (capture ? "mode: cdc\ntables: [customers]\n" : "");
     }
 
-    private static Map<String, Object> batch(String yaml, boolean resolveStored) {
+    static Map<String, Object> batch(String yaml, boolean resolveStored) {
         return Map.of("drafts", List.of(Map.of("content", yaml)), "resolveStored", resolveStored);
     }
 
-    private static Map<?, ?> artifactTool(Writer input, BufferedReader output, int id, String name,
+    static Map<?, ?> artifactTool(Writer input, BufferedReader output, int id, String name,
                                          Map<String, Object> arguments) throws Exception {
         send(input, JsonWriter.write(Map.of("jsonrpc", "2.0", "id", id, "method", "tools/call",
                 "params", Map.of("name", name, "arguments", arguments))));
@@ -642,7 +642,7 @@ class McpOnlineControlIT {
     }
 
     /** The same process, pointed at whatever is at {@code serverUrl} - a fake peer or the product. */
-    private static Process startMcp(URI serverUrl, String token, Path stderr) throws IOException {
+    static Process startMcp(URI serverUrl, String token, Path stderr) throws IOException {
         ProcessBuilder builder = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-jar", mcpBootJar().toString(),
@@ -681,14 +681,14 @@ class McpOnlineControlIT {
         return jar;
     }
 
-    private static void send(Writer input, String message) throws IOException {
+    static void send(Writer input, String message) throws IOException {
         input.write(message.strip().replace("\n", ""));
         input.write('\n');
         input.flush();
     }
 
     /** Closes before the reader so an unanswered read cannot block process termination. */
-    private record McpProcessCleanup(Process process) implements AutoCloseable {
+    record McpProcessCleanup(Process process) implements AutoCloseable {
         @Override
         public void close() throws InterruptedException {
             process.destroyForcibly();
@@ -698,7 +698,7 @@ class McpOnlineControlIT {
         }
     }
 
-    private static Map<?, ?> receive(BufferedReader output) throws Exception {
+    static Map<?, ?> receive(BufferedReader output) throws Exception {
         return receive(output, Duration.ofSeconds(10));
     }
 

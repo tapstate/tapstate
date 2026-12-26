@@ -305,6 +305,259 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 128})
+    void aMembershipRootRenameSettlesBothMessagesInTheSameInbox(int capacity) throws Exception {
+        startMember();
+        var scenario = new MembershipMove();
+        var output = new TestOutbox(capacity);
+        var processor = scenario.assembler(store, output);
+        scenario.seed(processor, output);
+        scenario.rename();
+        var dispatcher = scenario.dispatcher();
+        try {
+            var routed = scenario.dispatch(dispatcher);
+            var inbox = new TestInbox(routed);
+            processor.process(ROOT_ROWS, inbox);
+            assertThat(inbox.isEmpty()).isTrue();
+            scenario.assertMoved(store, processor, output);
+            scenario.assertDispatcherReleased(dispatcher);
+        } finally {
+            dispatcher.close();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aMembershipRootRenameKeepsOnlyTheNewRootsMembersWhicheverOwnerRunsFirst(boolean arrivalFirst)
+            throws Exception {
+        startMember();
+        var scenario = new MembershipMove();
+        var arrivingStore = new HeapNestStore<RootAssembly>();
+        var arrivingOutput = new TestOutbox(128);
+        var leaving = scenario.assembler(store, outbox);
+        var arriving = scenario.assembler(arrivingStore, arrivingOutput);
+        scenario.seed(leaving);
+        scenario.rename();
+        var dispatcher = scenario.dispatcher();
+        try {
+            var routed = scenario.dispatch(dispatcher);
+            if (arrivalFirst) {
+                arriving.process(ROOT_ROWS, new TestInbox(List.of(routed.get(1))));
+                assertThat(arrivingOutput.queue(0)).isEmpty();
+            }
+            leaving.process(ROOT_ROWS, new TestInbox(List.of(routed.getFirst())));
+            if (!arrivalFirst) arriving.process(ROOT_ROWS, new TestInbox(List.of(routed.get(1))));
+            arriving.tryProcess();
+            scenario.assertMoved(arrivingStore, arriving, arrivingOutput);
+            scenario.assertDispatcherReleased(dispatcher);
+        } finally {
+            dispatcher.close();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"edit", "chain", "reuse", "return", "delete"})
+    void replayedRootMovesWithdrawTheirOriginalKeysWithoutOverwritingNewerRegistration(String later)
+            throws Exception {
+        startMember();
+        var scenario = new MembershipMove(true);
+        var members = new ReplayState<NestMember>();
+        var links = new ReplayState<java.util.Set<Object>>();
+        var documents = new ReplayState<RootAssembly>();
+        java.util.function.Supplier<NestMembership> open = () -> new NestMembership(TOPOLOGY, members, links,
+                NestSettings.defaults(), lookup -> new HeapNestStore<>()).withRelations(scenario.relations);
+        var registration = open.get();
+        for (var row : List.of(scenario.first, scenario.second)) registration.apply(POLICIES,
+                Envelope.insert(2, POLICIES, row, null).withOrder(at(2))).forEachRemaining(ignored -> {});
+        registration.apply(CUSTOMERS, customer(1, "C1")).forEachRemaining(ignored -> {});
+        scenario.seed(scenario.assembler(documents, outbox));
+        var targetRows = new LinkedHashMap<String, Map<String, Object>>();
+        targetRows.put("C1", row("customer_id", "C1", "name", "n", "policies", List.of(scenario.first)));
+        var move = renamed("C1", "C2");
+        Envelope follow;
+        scenario.rename();
+        if (later.equals("edit")) {
+            follow = Envelope.update(201, CUSTOMERS, move.after(), row("customer_id", "C2", "name", "latest"), null)
+                    .withOrder(at(201));
+            scenario.rows.get(CUSTOMERS).put("C2", follow.after());
+        } else if (later.equals("reuse")) {
+            follow = Envelope.insert(201, CUSTOMERS, row("customer_id", "C1", "name", "replacement"), null)
+                    .withOrder(at(201));
+            scenario.rows.get(CUSTOMERS).put("C1", follow.after());
+        } else if (later.equals("delete")) {
+            follow = Envelope.delete(201, CUSTOMERS, move.after(), null).withOrder(at(201));
+            scenario.rows.get(CUSTOMERS).clear();
+        } else {
+            var destination = later.equals("return") ? "C1" : "C3";
+            follow = renamed("C2", destination).withOrder(at(201));
+            scenario.rows.get(CUSTOMERS).clear();
+            scenario.rows.get(CUSTOMERS).put(destination, follow.after());
+        }
+        scenario.replicaCuts.put(CUSTOMERS, at(201));
+        // Both registrations survived, while neither root handover reached its assembler.
+        registration.apply(CUSTOMERS, move).forEachRemaining(ignored -> {});
+        registration.apply(CUSTOMERS, follow).forEachRemaining(ignored -> {});
+        var registeredRows = members.snapshot();
+        var registeredLinks = links.snapshot();
+        var resumed = open.get();
+        var assemblyOutput = new TestOutbox(128);
+        var assembler = scenario.assembler(documents, assemblyOutput);
+        var dispatcher = scenario.dispatcher();
+        try {
+            for (var event : List.of(move, follow)) {
+                var changes = resumed.apply(CUSTOMERS, event);
+                while (changes.hasNext()) dispatcher.process(ROOT_ROWS, new TestInbox(List.of(
+                        com.hazelcast.jet.datamodel.Tuple2.tuple2(event, changes.next()))));
+                var dispatchedRows = new ArrayList<Object>();
+                scenario.dispatched.drainQueueAndReset(0, dispatchedRows, false);
+                assembler.process(ROOT_ROWS, new TestInbox(dispatchedRows));
+                scenario.now.addAndGet(100);
+                assembler.tryProcess();
+                var sent = new ArrayList<Object>();
+                assemblyOutput.drainQueueAndReset(0, sent, false);
+                for (var item : sent) {
+                    if (!(item instanceof Envelope output)) continue;
+                    if (output.before() != null) targetRows.remove(output.before().get("customer_id"));
+                    if (output.after() != null) targetRows.put((String) output.after().get("customer_id"), output.after());
+                }
+            }
+            assertThat(targetRows.keySet()).containsExactlyInAnyOrderElementsOf(scenario.rows.get(CUSTOMERS).keySet());
+            scenario.rows.get(CUSTOMERS).forEach((key, source) -> assertThat(targetRows.get(key))
+                    .containsEntry("customer_id", key).containsEntry("name", source.get("name"))
+                    .containsEntry("policies", scenario.rows.get(POLICIES).values().stream()
+                            .filter(policy -> key.equals(policy.get("customer_id"))).toList()));
+            assertThat(members.snapshot()).containsExactlyEntriesOf(registeredRows);
+            assertThat(links.snapshot()).containsExactlyEntriesOf(registeredLinks);
+        } finally {
+            dispatcher.close();
+        }
+    }
+
+    private static final class ReplayState<S> implements NestStore<S> {
+        private final Map<String, byte[]> encoded = new LinkedHashMap<>();
+        public void save(Object key, S value) { encoded.put(NestStateKeys.nameOf(key), NestStateEncoding.encode(value)); }
+        @SuppressWarnings("unchecked") public S load(Object key) {
+            var value = encoded.get(NestStateKeys.nameOf(key));
+            return value == null ? null : (S) NestStateEncoding.decode("fixture", value);
+        }
+        public void remove(Object key) { encoded.remove(NestStateKeys.nameOf(key)); }
+        public long count() { return encoded.size(); }
+        Map<String, String> snapshot() {
+            var copy = new LinkedHashMap<String, String>();
+            encoded.forEach((key, value) -> copy.put(key, java.util.Base64.getEncoder().encodeToString(value)));
+            return copy;
+        }
+    }
+
+    private final class MembershipMove {
+        private final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000);
+        private final Map<String, Map<String, Map<String, Object>>> rows = new LinkedHashMap<>();
+        private final NestRelations relations;
+        private final Map<String, SourceOrder> replicaCuts = new LinkedHashMap<>(
+                Map.of(CUSTOMERS, at(1), POLICIES, at(2)));
+        private final TestOutbox dispatched = new TestOutbox(16);
+        private final NestBinding.OutputTarget target;
+        private final Map<String, Object> first = row("policy_id", "P1", "customer_id", "C1", "policy_no", "PN-P1",
+                "policy_note", "old-private-note");
+        private final Map<String, Object> second = row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2",
+                "policy_note", "new-private-note");
+
+        MembershipMove() { this(false); }
+
+        MembershipMove(boolean identityTarget) {
+            target = new NestBinding.OutputTarget("names", "customers", "origin",
+                    List.of(identityTarget ? "customer_id" : "name"), identityTarget ? List.of() : List.of("customer_id"));
+            rows.put(CUSTOMERS, new LinkedHashMap<>(Map.of("C1", row("customer_id", "C1", "name", "n"))));
+            rows.put(POLICIES, new LinkedHashMap<>(Map.of("P1", first, "P2", second)));
+            var readers = new LinkedHashMap<String, NestBinding.RowSource>();
+            rows.forEach((alias, data) -> readers.put(alias, new NestBinding.RowSource() {
+                public List<String> key() { return List.of(alias.equals(CUSTOMERS) ? "customer_id" : "policy_id"); }
+                public Object scope() { return alias; }
+                public void await(Envelope event) {
+                    assertThat(NestKeys.orderOf(event).compareTo(replicaCuts.get(alias))).isLessThanOrEqualTo(0);
+                }
+                public boolean advancedBeyond(SourceOrder order) { return replicaCuts.get(alias).compareTo(order) > 0; }
+                public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                    var found = new LinkedHashMap<Object, Map<String, Object>>();
+                    selected.forEach((key, selection) -> found.put(key, data.get(selection.get(key().getFirst()))));
+                    return found;
+                }
+            }));
+            relations = new NestRelations(TOPOLOGY, readers);
+        }
+
+        AssemblerProcessor assembler(NestStore<RootAssembly> documents, TestOutbox output) throws Exception {
+            var processor = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), documents,
+                    "doc", AXES, CHAINS, ReplayFloor.NONE, NestSettings.defaults(), now::get,
+                    NestSendPolicy.within(50), stores.forParking(TOPOLOGY.assembler()))
+                    .withRelations(relations).withOutputTargets(List.of(target)).withRootHandoverTransport(member);
+            processor.init(output, new TestProcessorContext());
+            return processor;
+        }
+
+        void seed(AssemblerProcessor processor) { seed(processor, outbox); }
+
+        void seed(AssemblerProcessor processor, TestOutbox output) {
+            processor.process(ROOT_ROWS, new TestInbox(List.of(project(customer(1, "C1"), "C1", first))));
+            assertThat(output.queue(0)).hasSize(1);
+            output.queue(0).clear();
+        }
+
+        void rename() {
+            now.addAndGet(100);
+            replicaCuts.put(CUSTOMERS, at(MOVED_AT));
+            rows.get(CUSTOMERS).clear();
+            rows.get(CUSTOMERS).put("C2", row("customer_id", "C2", "name", "n"));
+        }
+
+        RootMoveDispatcher dispatcher() throws Exception {
+            var dispatcher = new RootMoveDispatcher(TOPOLOGY.assembler(), NestSettings.defaults(), now::get, null, null);
+            dispatcher.withRootHandoverTransport(member);
+            dispatcher.init(dispatched, new TestProcessorContext());
+            return dispatcher;
+        }
+
+        List<Object> dispatch(RootMoveDispatcher dispatcher) {
+            dispatcher.process(ROOT_ROWS, new TestInbox(List.of(project(renamed("C1", "C2"), "C2", second))));
+            var routed = new ArrayList<Object>();
+            dispatched.drainQueueAndReset(0, routed, false);
+            assertThat(routed).hasSize(2);
+            return routed;
+        }
+
+        Object project(Envelope event, String key, Map<String, Object> policy) {
+            var child = new NestElement(new ElementRef(List.of("policies"), null,
+                    List.of(policy.get("policy_no")), null), policy, at(2), Map.of());
+            return com.hazelcast.jet.datamodel.Tuple2.tuple2(event, new NestMembership.Update(
+                    List.of(key), true, List.of(child), new LinkedHashMap<>(), true));
+        }
+
+        void assertMoved(NestStore<RootAssembly> documents, AssemblerProcessor processor, TestOutbox output) {
+            now.addAndGet(100);
+            var emitted = new ArrayList<Object>();
+            for (int turn = 0; turn < 3; turn++) {
+                output.drainQueueAndReset(0, emitted, false);
+                processor.tryProcess();
+            }
+            output.drainQueueAndReset(0, emitted, false);
+            var landed = emitted.stream().filter(Envelope.class::isInstance).map(Envelope.class::cast)
+                    .filter(event -> event.after() != null && "C2".equals(event.after().get("customer_id"))).toList();
+            assertThat(landed).singleElement().satisfies(event -> {
+                assertThat(event.before()).containsEntry("customer_id", "C1");
+                assertThat((List<?>) event.after().get("policies")).singleElement().satisfies(policy ->
+                        assertThat(((Map<?, ?>) policy).get("policy_id")).isEqualTo("P2"));
+            });
+            assertThat(new String(NestStateEncoding.encode(documents.load(List.of("C2"))),
+                    java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("policy_note", "private-note");
+        }
+
+        void assertDispatcherReleased(RootMoveDispatcher dispatcher) {
+            dispatcher.process(ROOT_ROWS, new TestInbox(List.of(customer(201, "C2"))));
+            assertThat(dispatched.queue(0)).containsExactly(customer(201, "C2"));
+        }
+    }
+
     private void startMember() {
         var config = new com.hazelcast.config.Config().setClusterName(java.util.UUID.randomUUID().toString());
         var join = config.getNetworkConfig().getJoin();
@@ -353,6 +606,36 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
     }
 
     @Test
+    void aSweepAfterTheMoveKeepsLiveChildrenForTheOriginalKey() throws Exception {
+        startMember();
+        var roots = stores.forAssembler(TOPOLOGY.assembler());
+        var floor = new java.util.concurrent.atomic.AtomicReference<SourceOrder>();
+        var oldOwner = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), roots,
+                "doc", AXES, CHAINS, chain -> java.util.Optional.ofNullable(floor.get()),
+                NestSettings.defaults(), NestClock.SYSTEM, NestSendPolicy.within(0), stores.forParking(TOPOLOGY.assembler()));
+        oldOwner.withRootHandoverTransport(member);
+        oldOwner.init(outbox, new TestProcessorContext());
+        givenACustomerHoldingAPolicy("C1", oldOwner);
+        var routed = new TestOutbox(8);
+        var dispatch = dispatcher(routed);
+        try {
+            dispatch.process(0, new TestInbox(List.of(renamed("C1", "C2"))));
+            var halves = new ArrayList<Object>();
+            routed.drainQueueAndReset(0, halves, false);
+            feed(oldOwner, ROOT_ROWS, halves.getFirst());
+            feed(assembler(roots), ROOT_ROWS, halves.getLast());
+            assertThat(dispatch.complete()).isTrue();
+            floor.set(at(MOVED_AT + 1));
+            oldOwner.tryProcess();
+            feed(oldOwner, ROOT_ROWS, customer(MOVED_AT + 2, "C1"));
+            assertThat(roots.load(List.of("C1")).render(TOPOLOGY.slots()).orElseThrow().toString())
+                    .contains("PN-P1");
+        } finally {
+            dispatch.close();
+        }
+    }
+
+    @Test
     void aRootHandoverTransfersTheOriginalOutputOnceBeforeTheOldKeyCanBeReused() throws Exception {
         startMember();
         var roots = stores.forAssembler(TOPOLOGY.assembler());
@@ -361,6 +644,8 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         var oldOwner = assembler(roots).withOutputTargets(List.of(target));
         var newOwner = assembler(roots).withOutputTargets(List.of(target));
         givenACustomerHoldingAPolicy("C1", oldOwner);
+        feed(newOwner, FROM_POLICIES, Envelope.insert(3, POLICIES,
+                row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2"), null).withOrder(at(3)));
         var move = Envelope.update(MOVED_AT, "customer", row("customer_id", "C1", "name", "n"),
                 row("customer_id", "C2", "name", "next"), null).withOrder(at(MOVED_AT));
         var out = new TestOutbox(8);
@@ -381,11 +666,13 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
             assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.UPDATE);
             assertThat(row.before()).containsEntry("customer_id", "C1").containsEntry("name", "n");
             assertThat(row.after()).containsEntry("customer_id", "C2").containsEntry("name", "next");
-            assertThat(row.after().toString()).contains("PN-P1");
+            assertThat(row.after().toString()).contains("PN-P2").doesNotContain("PN-P1");
             assertThat(dispatch.complete()).isTrue();
             assertThat(roots.load(List.of("C1")).outputHistory().outputs().get(target).visible()).isFalse();
             oldOwner.process(ROOT_ROWS, new TestInbox(List.of(customer(MOVED_AT + 1, "C1"))));
-            assertThat(((Envelope) drained().getFirst()).op()).isEqualTo(io.tapstate.core.event.Op.INSERT);
+            var reused = (Envelope) drained().getFirst();
+            assertThat(reused.op()).isEqualTo(io.tapstate.core.event.Op.INSERT);
+            assertThat(reused.after().toString()).contains("PN-P1").doesNotContain("PN-P2");
         } finally {
             dispatch.close();
         }
@@ -441,6 +728,8 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         var oldOwner = assembler(roots);
         var newOwner = assembler(roots);
         givenACustomerHoldingAPolicy("C1", oldOwner);
+        feed(newOwner, FROM_POLICIES, Envelope.insert(3, POLICIES,
+                row("policy_id", "P2", "customer_id", "C2", "policy_no", "PN-P2"), null).withOrder(at(3)));
         var move = renamed("C1", "C2");
         var updated = Envelope.update(201, "customer", row("customer_id", "C2", "name", "n"),
                 row("customer_id", "C2", "name", "updated"), null).withOrder(at(201));
@@ -483,9 +772,9 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
         feed(assembler(roots), ROOT_ROWS, halves.get(1));
         assertThat(reopened.complete()).isTrue();
         assertThat(roots.load(List.of("C1")).render(TOPOLOGY.slots()).orElseThrow().toString())
-                .doesNotContain("PN-P1");
+                .contains("PN-P1").doesNotContain("PN-P2");
         assertThat(roots.load(List.of("C2")).render(TOPOLOGY.slots()).orElseThrow().toString())
-                .contains("updated", "PN-P1");
+                .contains("updated", "PN-P2").doesNotContain("PN-P1");
         reopened.close();
     }
 

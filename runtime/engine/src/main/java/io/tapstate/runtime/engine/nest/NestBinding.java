@@ -52,6 +52,8 @@ public record NestBinding(
         ReplicaLookups NONE = (member, lookup) -> null;
         ReplicaLookup bind(HazelcastInstance member, NestLookup lookup);
 
+        default Map<String, RowSource> bindRows(HazelcastInstance member, NestVertex root) { return Map.of(); }
+
         default ReplicaSnapshotRows bindSnapshot(HazelcastInstance member, NestVertex root) {
             return null;
         }
@@ -69,6 +71,11 @@ public record NestBinding(
 
         default Set<Integer> coveredOrdinals() { return Set.of(); }
 
+        default List<SnapshotChild> descendants(List<String> path, Envelope parent) {
+            if (!path.isEmpty()) throw new IllegalStateException("missing subtree reader");
+            return read(List.of(parent)).orElseThrow();
+        }
+
         default List<NestTopology.Branch> branches() { return List.of(); }
 
         default List<String> rowKey(int ordinal) { return List.of(); }
@@ -82,6 +89,18 @@ public record NestBinding(
         default void awaitCascade(int ordinal, Map<String, io.tapstate.core.event.ChainPosition> positions) {}
 
         default SnapshotWrites writes() { return null; }
+    }
+
+    /** One physical table as seen through a Nest input alias. */
+    public interface RowSource {
+        List<String> key();
+        Object scope();
+        default boolean advancedBeyond(io.tapstate.core.event.SourceOrder order) { return false; }
+        default void check() {}
+        void await(Envelope event);
+        Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys);
+        default Map<String, Object> physical(Map<String, Object> selection) { return selection; }
+        default Map<String, Object> project(Map<String, Object> row) { return row; }
     }
 
     public interface SnapshotWrites {
@@ -290,6 +309,14 @@ public record NestBinding(
             return this;
         }
 
+        default NestStore<NestMember> forMembers(NestVertex root) {
+            throw new IllegalStateException("missing Nest row store");
+        }
+
+        default NestStore<Set<Object>> forLinks(NestVertex root) {
+            throw new IllegalStateException("missing Nest membership store");
+        }
+
         /** The store for one resolver's mappings and the children waiting in it. */
         NestStore<ResolverState> forResolver(NestVertex vertex);
 
@@ -427,6 +454,14 @@ public record NestBinding(
         public NestStores bind(HazelcastInstance member, Supplier<NestStateGauge> gauges) {
             return new MapNestStores(Objects.requireNonNull(member, "member"),
                     Objects.requireNonNull(gauges, "gauges"),original,stepId);
+        }
+
+        @Override public NestStore<NestMember> forMembers(NestVertex root) {
+            return metered(mapNamed(root.name(), name(List.of(), NestMap.MEMBERS, null, root.mapName() + ".members")));
+        }
+
+        @Override public NestStore<Set<Object>> forLinks(NestVertex root) {
+            return metered(mapNamed(root.name(), name(List.of(), NestMap.LINKS, null, root.mapName() + ".links")));
         }
 
         @Override

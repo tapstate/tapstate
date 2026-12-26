@@ -605,7 +605,7 @@ class BoundedPipelinePreviewExecutorTest {
                         new io.tapstate.spi.store.SourceTable("items", List.of(
                                 new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64),
                                 new io.tapstate.spi.store.SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING)),
-                                List.of("id"), List.of())))));
+                                List.of(), List.of())))));
         io.tapstate.core.model.Embed childEmbed = new io.tapstate.core.model.Embed(
                 "i", Map.of("case_no", "case_no"), io.tapstate.core.model.EmbedAs.ARRAY,
                 "items", null, null, null, null, null);
@@ -638,14 +638,11 @@ class BoundedPipelinePreviewExecutorTest {
             PipelinePreviewEvent failed = stream.next();
             assertThat(failed).isNotNull();
             assertThat(failed.kind()).isEqualTo("run.failed");
-            Map<String, Object> expectedParams = Map.of(
-                    "embedPath", "items",
-                    "fields", "case_no",
-                    "parentKey", "hospital_code, case_no");
+            Map<String, Object> expectedParams = Map.of("embedPath", "items", "table", "items");
             var expected = io.tapstate.messages.MessageCatalog.bundled()
-                    .render(io.tapstate.runtime.engine.nest.NestError.EMBED_TARGET_NOT_PARENT_KEY, expectedParams);
+                    .render(io.tapstate.runtime.engine.nest.NestError.ARRAY_KEY_UNRESOLVABLE, expectedParams);
             assertThat(failed.payload())
-                    .containsEntry("code", "TS0490002")
+                    .containsEntry("code", "TS0490007")
                     .containsEntry("reason", expected.message())
                     .containsEntry("solution", expected.solution())
                     .containsEntry("params", expectedParams);

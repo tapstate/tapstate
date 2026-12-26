@@ -23,6 +23,9 @@ import java.util.Objects;
  * <p>{@code matchPredicates} are extra equality predicates split out of {@code on:} beyond the routing
  * or lookup key, evaluated dynamically at render and rollup time against each child and parent row.
  *
+ * <p>{@code subtreeReference} names the parent fields pointing to a shared subtree. These rows
+ * arrive as elements, but an absent referenced object still invalidates a dependent aggregate.
+ *
  * <p>The shape is a property of the declared tree, not of the data, which is why it is handed to a
  * render rather than remembered per document: an array embed that has never received a row still
  * renders an empty array, and only the declaration says so.
@@ -37,7 +40,17 @@ public record EmbedSlot(
         List<EmbedSlot> children,
         List<RollupSpec> rollups,
         List<Reference> alternatives,
-        List<NestJoinSplit.MatchPredicate> matchPredicates) implements Serializable {
+        List<NestJoinSplit.MatchPredicate> matchPredicates,
+        String relationDescription,
+        List<String> subtreeReference) implements Serializable {
+
+    public EmbedSlot(String stateField, String path, String diagnosticPath, EmbedAs as,
+            List<String> referenceFields, String lookupMap, List<EmbedSlot> children,
+            List<RollupSpec> rollups, List<Reference> alternatives,
+            List<NestJoinSplit.MatchPredicate> matchPredicates) {
+        this(stateField, path, diagnosticPath, as, referenceFields, lookupMap, children,
+                rollups, alternatives, matchPredicates, diagnosticPath, List.of());
+    }
 
     /** One further place a referenced slot's row may be read from: the fields naming it, and its namespace. */
     public record Reference(List<String> referenceFields, String lookupMap) implements Serializable {
@@ -86,6 +99,7 @@ public record EmbedSlot(
         }
         referenceFields = referenceFields == null ? null : List.copyOf(referenceFields);
         children = List.copyOf(children);
+        subtreeReference = List.copyOf(subtreeReference);
         rollups = rollups == null ? List.of() : List.copyOf(rollups);
         alternatives = alternatives == null ? List.of() : List.copyOf(alternatives);
         matchPredicates = matchPredicates == null ? List.of() : List.copyOf(matchPredicates);

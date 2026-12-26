@@ -796,7 +796,7 @@ class NewCmdTest {
                         CUST_ID: customer_id
                       as: array
                       path: policies
-                      arrayKey: [POLICY_ID]
+                      key: [POLICY_ID]
                 """);
         assertThatCode(() -> WorkspaceLoader.load(dir)).doesNotThrowAnyException();
     }

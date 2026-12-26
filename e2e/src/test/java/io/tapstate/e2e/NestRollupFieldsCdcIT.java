@@ -319,6 +319,17 @@ class NestRollupFieldsCdcIT {
                             && control.failure(pipeline).isPresent(), () -> String.valueOf(control.failure(pipeline)));
             var failure = control.failure(pipeline).orElseThrow();
             assertThat(failure.code()).isEqualTo("TS0490034");
+            try (var client = MongoClients.create(storage.cacheUri())) {
+                var cache = client.getDatabase(storage.cacheDatabase());
+                var controls = io.tapstate.adapters.mongostore.SystemCollections.SRS_REPLICA_CONTROL.on(cache);
+                var replica = controls.find(new Document("_id.sourceId", "wallet-mysql")
+                        .append("_id.table", "bets")).first();
+                assertThat(replica).containsEntry("phase", "READY").containsEntry("acknowledgedThrough", 0L);
+                var bets = cache.getCollection(replica.getString("collection"));
+                assertThat(bets.find(new Document("id", 61000001)).first())
+                        .containsEntry("placed_at", "0000-00-00 00:00:00");
+                assertThat(bets.find(new Document("id", 1)).first().get("placed_at")).isInstanceOf(java.util.Date.class);
+            }
             assertThat(failure.params()).containsExactlyInAnyOrderEntriesOf(Map.of(
                     "field", "last_game", "root", "[103]", "declared", "datetime", "actual", "String"));
         }

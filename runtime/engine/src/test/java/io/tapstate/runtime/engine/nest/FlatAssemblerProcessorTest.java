@@ -114,6 +114,8 @@ class FlatAssemblerProcessorTest {
                 .isInstanceOfSatisfying(TapstateException.class, error -> {
                     assertThat(error.code()).isEqualTo(NestError.FLAT_CARDINALITY_VIOLATION);
                     assertThat(error.args()).containsEntry("rows", 2);
+                    assertThat(error.args().toString()).contains("customer.customer_id", "event.owner_id", "$flat[event]")
+                            .doesNotContain("C1", "E1", "E2");
                 });
     }
 

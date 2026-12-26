@@ -268,7 +268,8 @@ class SchemaGeneratorTest {
 
         // embed keeps camelCase keys (the canonical writer's exception to snake_case).
         Json.Obj embed = (Json.Obj) ((Json.Obj) defs.get("Embed")).get("properties");
-        assertThat(embed.get("arrayKey")).isNotNull();
+        assertThat(((Json.Obj) embed.get("arrayKey")).get("deprecated")).isEqualTo(new Json.Bool(true));
+        assertThat(((Json.Obj) embed.get("key")).get("deprecated")).isNull();
         assertThat(embed.get("array_key")).isNull();
         assertThat(embed.get("ignoreUpdates")).isNotNull();
         assertThat(embed.get("trackKeyChanges")).isNotNull();

@@ -4,15 +4,21 @@
   "files": {
     "pipeline-semantics.txt": {
       "source": "skills/dsl-authoring/references/pipeline-semantics.md",
-      "sha256": "f442df8e1892d34ece31b1f7f020a648b276b140bfc014abda8cb23b6c473be1"
+      "sha256": "a0eb4d26a3a7ec0f78366c1288623ebdf03f2f2cb432c804a6b86763777f3cd9",
+      "upstreamSha256": "f442df8e1892d34ece31b1f7f020a648b276b140bfc014abda8cb23b6c473be1",
+      "adaptation": "Nest relation matching, final-state delivery and upgrade guidance"
     },
     "runtime-support.txt": {
       "source": "skills/dsl-authoring/references/runtime-support.md",
-      "sha256": "27bebdd8a5e04ebb121bda138263f7cbfca876460a17037e4ad8158aa55260db"
+      "sha256": "716bdcfad5a522db5072a387aec29b1af5e38ebef964bd67ba6a38e7d4b9a264",
+      "upstreamSha256": "27bebdd8a5e04ebb121bda138263f7cbfca876460a17037e4ad8158aa55260db",
+      "adaptation": "Nest relation matching, final-state delivery and upgrade guidance"
     },
     "tapstate-v1.schema.json": {
       "source": "skills/dsl-authoring/references/tapstate-v1.schema.json",
-      "sha256": "50d44d57c4bc7b462b8abb7e6f13e06b005fded7013b85d957db972236011321"
+      "sha256": "2b3f4ca647f4f1f7d7bc94fbe0e4d3c5ff5c5773b7a1a1332b7978fb29f5bbbf",
+      "upstreamSha256": "50d44d57c4bc7b462b8abb7e6f13e06b005fded7013b85d957db972236011321",
+      "adaptation": "Nest relation matching, legacy arrayKey deprecation and retired append root"
     },
     "LICENSE.txt": {
       "source": "LICENSE",

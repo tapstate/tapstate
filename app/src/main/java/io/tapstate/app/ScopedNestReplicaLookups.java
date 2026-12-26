@@ -30,10 +30,12 @@ import java.util.function.Supplier;
 
 /** Reads each selected lookup row from the table and replica key bound to the original consumer. */
 record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots,
-        ScopedNestLoad delivery, Map<String, List<NestTopology.Branch>> trees, Map<String, Integer> widths)
+        ScopedNestLoad delivery, Map<String, List<NestTopology.Branch>> trees, Map<String, Integer> widths,
+        Map<String, Map<String, Projection>> bindings, Map<String, Projection> lookupProjections)
         implements NestBinding.ReplicaLookups {
     static final String STORES = "tapstate.nest-replica-lookup-stores";
-    private static final int KEYS_PER_QUERY = 16;
+    private static final int KEYS_PER_QUERY = 256;
+    private static final int QUERIES_PER_HEALTH_CHECK = Math.max(1, 256 / KEYS_PER_QUERY);
     private static final long WAIT_MILLIS = 100;
     static final long TREE_BYTES = 32L * 1024 * 1024;
     private static final long SELECTED_BYTES_PER_QUERY = 8L * 1024 * 1024;
@@ -67,17 +69,104 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         }
     }
 
+    record Projection(Input input, String stream, List<String> key, List<NestBinding.OutputStage> stages, boolean finite)
+            implements Serializable {
+        Projection {
+            key = List.copyOf(key);
+            stages = List.copyOf(stages);
+        }
+    }
+
+    ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots,
+            ScopedNestLoad delivery, Map<String, List<NestTopology.Branch>> trees, Map<String, Integer> widths) {
+        this(inputs, snapshots, delivery, trees, widths, Map.of(), Map.of());
+    }
+
     ScopedNestReplicaLookups(Map<String, Input> inputs) {
         this(inputs, Map.of(), null, Map.of(), Map.of());
     }
 
     ScopedNestReplicaLookups {
         inputs = Map.copyOf(inputs);
+        bindings = Map.copyOf(bindings);
+        lookupProjections = Map.copyOf(lookupProjections);
         trees = Map.copyOf(trees);
         widths = Map.copyOf(widths);
         var prepared = new LinkedHashMap<String, List<SnapshotInput>>();
-        snapshots.forEach((step, bindings) -> prepared.put(step, List.copyOf(bindings)));
+        snapshots.forEach((step, children) -> prepared.put(step, List.copyOf(children)));
         snapshots = Map.copyOf(prepared);
+    }
+
+    @Override
+    public Map<String, NestBinding.RowSource> bindRows(HazelcastInstance member, NestVertex root) {
+        var result = new LinkedHashMap<String, NestBinding.RowSource>();
+        var readers = new LinkedHashMap<Input, Read>();
+        bindings.getOrDefault(root.name(), Map.of()).forEach((alias, projection) -> {
+            var input = projection.input();
+            long generation = snapshots.getOrDefault(root.name(), List.of()).stream()
+                    .filter(child -> child.replica().equals(input)).mapToLong(SnapshotInput::generation)
+                    .findFirst().orElse(0L);
+            var reader = readers.computeIfAbsent(input, key -> open(member, key, null, generation));
+            result.put(alias, new Projected(reader, projection));
+        });
+        return result;
+    }
+
+    private static final class Projected implements NestBinding.RowSource, NestBinding.ReplicaLookup {
+        private final Read reader;
+        private final Projection projection;
+        private final List<? extends io.tapstate.spi.transform.TransformPort> stages;
+
+        Projected(Read reader, Projection projection) {
+            this.reader = reader;
+            this.projection = projection;
+            stages = projection.stages().stream().map(stage -> stage.factory().get()).toList();
+        }
+
+        @Override public List<String> key() { return projection.key(); }
+        @Override public Object scope() { return reader; }
+        @Override public void check() { reader.readScope(); }
+
+        @Override public boolean advancedBeyond(SourceOrder order) {
+            // A finite load has no tail that can supply a later withdrawal.
+            if (projection.finite()) throw reader.unavailable(null);
+            return reader.advancedBeyond(order);
+        }
+        @Override public Map<String, Object> selection(Map<String, Object> row) {
+            return reader.relation.selection(row, key());
+        }
+
+        @Override public Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selections) {
+            var keys = new LinkedHashMap<Object, Map<String, Object>>();
+            selections.forEach((key, selection) -> keys.put(key, selection.isEmpty() ? Map.of() : physical(selection)));
+            var result = readPhysical(keys);
+            result.replaceAll((key, row) -> {
+                var image = row.isEmpty() ? row : project(row);
+                return !image.isEmpty() && reader.matches(key, image) ? image : Map.of();
+            });
+            return result;
+        }
+        @Override public void await(Envelope event) { reader.await(event); }
+        @Override public Map<String, Object> physical(Map<String, Object> selection) {
+            var result = new LinkedHashMap<String, Object>();
+            for (int i = 0; i < key().size(); i++)
+                result.put(projection.input().rowKey().get(i), selection.get(key().get(i)));
+            return result;
+        }
+        @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+            return reader.readPhysical(keys);
+        }
+        @Override public Map<String, Object> project(Map<String, Object> row) {
+            if (stages.isEmpty()) return row;
+            var event = Envelope.read(0, projection.stream(), row, null);
+            for (var stage : stages) {
+                var output = stage.transform(event);
+                if (output.isEmpty()) return Map.of();
+                if (output.size() != 1) throw reader.unavailable(null);
+                event = output.getFirst();
+            }
+            return event.after();
+        }
     }
 
     @Override
@@ -86,7 +175,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         if (input == null) return null;
         var pinned = snapshots.values().stream().flatMap(List::stream)
                 .filter(child -> child.replica().equals(input)).findFirst();
-        return open(member, input, lookup, pinned.map(SnapshotInput::generation).orElse(0L));
+        var reader = open(member, input, lookup, pinned.map(SnapshotInput::generation).orElse(0L));
+        var path = lookupProjections.get(lookup.mapName());
+        return path == null || path.stages().isEmpty() ? reader : new Projected(reader, path);
     }
 
     @Override
@@ -113,10 +204,19 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
     private record SnapshotReads(List<SnapshotRead> reads, NestBinding.SnapshotWrites writes) implements NestBinding.ReplicaSnapshotRows {
         @Override
         public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+            return readAt(List.of(), roots);
+        }
+
+        @Override
+        public List<NestBinding.SnapshotChild> descendants(List<String> path, Envelope parent) {
+            return readAt(path, List.of(parent)).orElseThrow();
+        }
+
+        private Optional<List<NestBinding.SnapshotChild>> readAt(List<String> path, List<Envelope> roots) {
             var children = new ArrayList<NestBinding.SnapshotChild>();
             long budget = reads.stream().mapToLong(read -> read.child().maxBsonBytes()).min().orElseThrow();
             var levels = new LinkedHashMap<List<String>, List<Envelope>>();
-            levels.put(List.of(), roots);
+            levels.put(path, roots);
             for (var read : reads) {
                 if (Thread.currentThread().isInterrupted()) throw read.reader().unavailable(null);
                 var parents = levels.getOrDefault(read.branch().parentPath(), List.of());
@@ -178,7 +278,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         long read(List<Envelope> parents, List<Envelope> matches, long budget, boolean singleRoot) {
             var fields = branch.edge().keyFields();
             var predicates = parents.stream().map(this::predicate)
-                    .filter(p -> branch.lookup() == null || !branch.lookup().alternative() || !p.containsValue(null))
+                    .filter(p -> !p.containsValue(null))
                     .distinct().toList();
             var first = parents.getFirst();
             var position = new ChainPosition(SourceOrder.snapshotRow(child.epoch()), null);
@@ -238,12 +338,12 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         private synchronized void awaitPosition(ChainPosition position) {
             if (position == null) throw unavailable(null);
-            ready(Math.max(input.floor(), position.order().seq()));
+            require(Math.max(input.floor(), position.order().seq()));
         }
 
         @Override
         public synchronized Object readScope() {
-            ready(input.floor());
+            require(input.floor());
             return List.of(input, generation);
         }
 
@@ -269,6 +369,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             Map<Object, Map<String, Object>> resolved = new LinkedHashMap<>();
             Map<Object, Map<String, Object>> batch = new LinkedHashMap<>();
             ready(input.floor());
+            int pages = 0;
             long batchBytes = 0;
             for (var entry : selected.entrySet()) {
                 var key = entry.getKey();
@@ -278,20 +379,21 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 long rowBytes = PayloadBytes.ofRow(row);
                 if (!batch.isEmpty() && (batch.size() == KEYS_PER_QUERY
                         || rowBytes > SELECTED_BYTES_PER_QUERY - batchBytes)) {
-                    readBatch(batch, resolved);
+                    readBatch(batch, resolved, pages++);
                     batch.clear();
                     batchBytes = 0;
                 }
                 batch.put(key, row);
                 batchBytes += rowBytes;
             }
-            if (!batch.isEmpty()) readBatch(batch, resolved);
+            if (!batch.isEmpty()) readBatch(batch, resolved, pages++);
+            if (pages > 1) stores.requireHealthy().accept(id, input.run().miningChainId());
             return resolved;
         }
 
         @Override
         public Map<String, Object> selection(Map<String, Object> row) {
-            return prepared && relation != null ? relation.selection(row, input.rowKey()) : row;
+            return relation != null ? relation.selection(row, input.rowKey()) : row;
         }
 
         @Override
@@ -315,7 +417,9 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                         Map.of("id", input.table()), null);
                 for (var row : batch.rows()) {
                     for (var key : group) {
-                        if (relation.matchesRelation(key, row)) result.put(key, selection(row));
+                        if (!relation.matchesRelation(key, row)) continue;
+                        relation.checkSelection(result.get(key), row, input.rowKey(), input.table());
+                        result.put(key, selection(row));
                     }
                 }
             }
@@ -323,9 +427,10 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         }
 
         private void readBatch(Map<Object, Map<String, Object>> batch,
-                Map<Object, Map<String, Object>> resolved) {
+                Map<Object, Map<String, Object>> resolved, int page) {
             try {
-                resolved.putAll(readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch)));
+                resolved.putAll(readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch),
+                        page % QUERIES_PER_HEALTH_CHECK == 0));
             } catch (SrsReplicaRows.Failure invalid) {
                 throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
                         Map.of("source", id.sourceId(), "table", id.table()), invalid);
@@ -336,13 +441,15 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 List<String> association, int maxRows, long maxBsonBytes) {
             ready(input.floor());
             return readReplica(() -> lookup.matchingWithin(id, generation, input.keyVersion(), input.floor(),
-                    association, predicates, maxRows, maxBsonBytes));
+                    association, predicates, maxRows, maxBsonBytes), true);
         }
 
-        private <T> T readReplica(Supplier<Optional<T>> read) {
+        private <T> T readReplica(Supplier<Optional<T>> read, boolean checkHealth) {
             long unreadableRevision = -1;
             for (;;) {
                 active.run();
+                if (checkHealth) stores.requireHealthy().accept(id, input.run().miningChainId());
+                checkHealth = true;
                 var found = read.get();
                 if (found.isPresent()) return found.orElseThrow();
                 var control = stores.controls().load(id).orElseThrow(() -> unavailable(null));
@@ -361,9 +468,20 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
             return control.generation() == generation && control.keyVersion() == input.keyVersion();
         }
 
+        private synchronized boolean advancedBeyond(SourceOrder order) {
+            require(input.floor());
+            return applied > Math.max(input.floor(), order.seq());
+        }
+
         private void ready(long required) {
             active.run();
-            while (applied < required) {
+            if (applied < required) require(required);
+        }
+
+        private void require(long required) {
+            for (;;) {
+                active.run();
+                stores.requireHealthy().accept(id, input.run().miningChainId());
                 var control = stores.controls().load(id).orElse(null);
                 if (control != null && (generation != 0 ? !sameGeneration(control)
                         : control.keyVersion() != input.keyVersion())) throw unavailable(null);

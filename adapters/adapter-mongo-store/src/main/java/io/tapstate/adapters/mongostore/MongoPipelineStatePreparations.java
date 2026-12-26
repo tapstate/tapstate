@@ -315,7 +315,7 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
     }
 
     static void requireSharedSources(PipelineResource pipeline, Function<String, SourceResource> sources, Set<String> allowDirect) {
-        if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY) return;
+        if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY && !pipeline.replicaSnapshotOnly()) return;
         for (var node : pipeline.sources()) {
             if (!(node instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs()) || allowDirect.contains(node.binding())) continue;
             var source = sources.apply(node.id());

@@ -135,32 +135,51 @@ multi-item list `from` defines the fan-in.
 
 ### Nest
 
-`nest` materializes related streams into documents. Its alias-map `from` names
-the available streams. `root.from` selects the parent alias; `root.key` defines
-the identity used to assemble parent state. Select the destination identity on
-the sync element after all transforms. Each `embed`:
+`nest` produces one final document per root. Use an alias map in `from` and
+select the root alias in `root.from`. Set `root.key` to identify a document.
+Each embed selects a child alias with `from` and identifies each child row by `key`
+using field names after upstream transforms. If omitted, use a traceable primary
+key or a single usable unique index. A declared key needs no uniqueness scan.
+Keep independent IDs visible so distinct rows can be distinguished from replay.
+A proven stream key collision stops with `TS0490042`. Correct `key`.
 
-- selects a child alias with `from`;
-- maps child fields to parent fields through `on`;
-- chooses `array`, `object`, or `flat` with `as`;
-- writes array/object at `path`; flat must omit both `path` and `arrayKey` and merges one row into the parent;
-- identifies each child row by `key` using the preprocessed child field names;
-- uses the effective child key to locate array elements when `arrayKey` is
-  absent. Leave it absent on new arrays. Preserve and recheck an existing
-  explicit `arrayKey` independently, even when editing `key`;
-- may set `ignoreUpdates` and `trackKeyChanges`;
-- may recursively contain more `embed` entries.
+Each `on` maps child fields to direct parent fields. Every equality must hold.
+Missing or null values do not match. Normalize types upstream. Neither side
+needs to cover a key. Siblings can match different fields, and a shared child
+can itself have children. Each live match contributes once per parent and path.
+For ordered `orOn` lookups, keep a leaf with no rollups and no alternative
+covering the parent key. The first matching alternative wins.
 
-Flat supports one-to-one children and many-to-one shared referenced rows. Several flat siblings may
-merge into one parent when their output fields are disjoint. A second live row under one parent is a
-one-to-many relationship and stops with `TS0490014`; use `array` for that shape.
-Fields may not overlap the parent, another flat child, or an object/array path. Discovered models catch
-known conflicts before start and actual rows catch dynamic or model-less conflicts at runtime with
-`TS0490005`. Rename or drop fields in an upstream map, retaining any join/key fields until
-after Nest has used them.
+| `as` | Shape after matching |
+|---|---|
+| `array` | All rows at `path`, or an empty array. Optional `rollup` fields on the parent. |
+| `rollup` | Required `rollup` fields on the parent, no `path` or detail array. |
+| `object` | One object at `path`, absent on no match. Multiple rows stop with `TS0490044`. |
+| `flat` | Merge one row, omit `path`. Remove old fields on no match. Multiple rows stop with `TS0490014`. |
 
-`primary_key`, `order: main_first|sub_first`, capacity settings, and key-tracking switches provide
-additional stateful materialization controls.
+For multiple matches, narrow `on` or choose `array` with a path. Prevent overlaps
+between parent fields, paths, flat fields and rollups. Rename fields before
+Nest and adjust keys and comparisons. Dynamic flat collisions stop with `TS0490005`.
+
+Use the effective child key for new arrays and rollups. `arrayKey` is deprecated.
+Preserve explicit legacy `arrayKey` separately, even if `key` is absent or differs.
+It identifies elements within one parent and path. Correct this local field
+list for `TS0490043`. Never promote it automatically to stream identity.
+
+CDC requires shared reading and a separate source replica key. Verify full
+before images for moves. Publishing inline arrays and rollups defaults omitted
+`trackKeyChanges` to true. Explicit false and previously published omissions
+persist on restart. Set true explicitly for root, object or flat moves.
+Avoid `ignoreUpdates: true` when updates must propagate.
+
+Omit `root.mode`. Old Nest `root.mode: append` remains editable but is rejected
+with `TS0490045`. Remove it and republish only if final-state delivery is suitable.
+Choose the destination key separately. Target `write_mode: append` remains
+independent and cannot restore intermediate versions. For `TS0480074`, explain
+the required rebuild. Verify reload feasibility and target handling, then have
+the operator run `stop <pipeline-id>` without `--keep-state`, explicitly confirm
+clearing pipeline state, wait for reset and run `start <pipeline-id>`.
+Do not clear state automatically.
 
 ### Join
 

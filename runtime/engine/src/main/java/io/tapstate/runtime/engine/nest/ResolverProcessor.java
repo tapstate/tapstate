@@ -636,6 +636,13 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         return true;
     }
 
+    private NestRelations relations;
+
+    ResolverProcessor withRelations(NestRelations relations) {
+        this.relations = relations;
+        return this;
+    }
+
     private void handle(NestInbound edge, Object item, Map<Object, ResolverState> touched) {
         if (item instanceof NestReleaseRecovery.Wake wake) {
             if (edge != null) throw new IllegalStateException("recovery wake arrived on a data edge");
@@ -670,6 +677,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             return;
         }
         Envelope event = (Envelope) item;
+        if (relations != null) relations.await(edge.alias(), event);
         NestKeys.requireBeforeImageWhereKeysAreTracked(edge, event, vertex.trackedColumns(edge));
         Map<String, Object> row = NestKeys.rowOf(event);
         if (edge.pathId().equals(vertex.pathId())) {
@@ -717,7 +725,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             return arriving;
         }
         return new NestElement(arriving.ref(), arriving.fields(), arriving.order(), arriving.positions(),
-                arriving.movedFrom(), true);
+                arriving.movedFrom(), true, arriving.selection());
     }
 
     /**
@@ -1018,17 +1026,17 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
      * Nothing of this level is in a document until its parent turns up, and whatever puts it there draws the
      * document then - reading the edited row as it now stands, because it was filed before this word was ever
      * sent. Holding the word instead would mean queueing a wake-up for a document that does not exist, on a
-     * key that may never resolve. A first filing still sends its position on: the filed row is durable, and
+     * key that may never resolve. The logical tail still sends its position on: the filed row is durable, and
      * nothing else will carry its chain to the sink when there is no parent to address the wake to.
      */
     private void passOn(NestTouch word, Map<Object, ResolverState> touched) {
         ResolverState state = stateFor(word.key(), touched);
         if (state.parentKey() != null) {
             emit(word.routedBy(state.parentKey()));
-        } else if (word.firstFiling()) {
+        } else if (word.last()) {
             // This row is durable in its lookup, and a referrer that has not reached its parent yet will
             // read it when it eventually does. No document needs redrawing here, but the row's own chain
-            // still needs a position at the sink or its frontier stops at this first filing for good.
+            // still needs a position at the sink or its frontier stops at this edit for good.
             emit(new SettledPositions(word.positions()));
         }
     }
@@ -1066,8 +1074,8 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
                 NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName()), identity);
         ElementRef from = was == null ? null : new ElementRef(edge.pathId(), parentIdentityWas,
                 NestKeys.valuesOf(was, edge.elementKey(), vertex.mapName()), identity);
-        return new NestElement(ref, NestKeys.isDeletion(event) ? null : row,
-                NestKeys.orderOf(event), event.positions(), from);
+        return new NestElement(ref, NestKeys.isDeletion(event) ? null : relations == null ? row : relations.select(edge.pathId(), row),
+                NestKeys.orderOf(event), event.positions(), from, false, relations != null && !NestKeys.isDeletion(event));
     }
 
     private ResolverState stateFor(Object key, Map<Object, ResolverState> touched) {

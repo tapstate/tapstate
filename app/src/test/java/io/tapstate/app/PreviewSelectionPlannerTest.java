@@ -645,7 +645,11 @@ class PreviewSelectionPlannerTest {
             assertThat(requests).filteredOn(r -> r.table().name().equals("cpi_case"))
                     .singleElement().satisfies(r -> assertThat(r.nodeConfig()).containsEntry("batchReadThreadSize", 4));
             assertThat(requests).filteredOn(r -> r.table().name().equals("cpi_patient_hospital_data"))
-                    .singleElement().satisfies(r -> assertThat(r.nodeConfig()).containsEntry("batchReadThreadSize", 8));
+                    .singleElement().satisfies(r -> {
+                        assertThat(r.nodeConfig()).containsEntry("batchReadThreadSize", 8);
+                        var tuples = (io.tapstate.spi.capture.BoundedSnapshotQueryRequest.ExactTuples) r.selection();
+                        assertThat(tuples.tuples()).containsExactly(Map.of("patient_key", "P1"));
+                    });
             assertThat(requests).filteredOn(r -> r.table().name().equals("cpi_patient"))
                     .singleElement().satisfies(r -> assertThat(r.nodeConfig()).isEmpty());
         });

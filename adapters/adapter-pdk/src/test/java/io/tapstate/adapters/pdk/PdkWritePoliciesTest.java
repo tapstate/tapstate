@@ -52,6 +52,39 @@ class PdkWritePoliciesTest {
         }
     }
 
+    @Test void replicaUpdatesDoNotCreateMissingRowsOrReplaceOmittedColumns(@TempDir Path directory) throws Exception {
+        var connector = connector(directory, SPEC);
+        var patch = new LinkedHashMap<String, Object>();
+        patch.put("id", 2);
+        patch.put("note", null);
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, out) -> {
+            var caps = context.getConnectorCapabilities();
+            assertThat(caps.getCapabilityAlternative("dml_update_policy")).isEqualTo("ignore_on_nonexists");
+            assertThat(caps.getCapabilityAlternative("dml_insert_policy")).isEqualTo("update_on_exists");
+            var update = (TapUpdateRecordEvent) events.getFirst();
+            assertThat(update.getBefore()).containsOnlyKeys("id");
+            assertThat(update.getAfter()).isEqualTo(patch);
+            assertThat(update.getIsReplaceEvent()).isFalse();
+            assertThat(update.getRemovedFields()).containsExactly("old");
+            out.accept(new WriteListResult<TapRecordEvent>().modifiedCount(0));
+        }, config(WriteMode.UPSERT), Map.of("input", TARGET), null).withReplicaWriteEvidence()) {
+            var event = Envelope.update(1L, "input", Map.of("id", 2), patch, null).withRemoved(Set.of("old"));
+            var result = writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(result.acknowledgedRows()).isOne();
+            assertThat(result.written()).isZero();
+        }
+    }
+
+    @Test void aReplicaMayNotFallBackToAnInsertingUpdatePolicy() {
+        for (var spec : List.of("{}", SPEC.replace("ignore_on_nonexists", "other"))) {
+            assertThatThrownBy(() -> PdkWritePolicies.replica("demo", spec))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                        assertThat(failure.args().get("detail").toString()).contains("ignore_on_nonexists");
+                    });
+        }
+    }
+
     @ParameterizedTest @ValueSource(strings={"dml_insert_policy","dml_update_policy"})
     void declaredPoliciesWithoutAnUpsertAlternativeRefuseBeforeAnyWrite(String policy,@TempDir Path directory) {
         var connector=connector(directory,"{\"configOptions\":{\"capabilities\":[{\"id\":\""+policy+"\",\"alternatives\":[\"ignore\"]}]}}");

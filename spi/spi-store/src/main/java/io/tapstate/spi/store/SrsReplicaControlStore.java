@@ -24,6 +24,12 @@ public interface SrsReplicaControlStore {
         return List.of();
     }
 
+    /** Commit the exact pending receipt only if all updated rows still expected to exist are present.
+     * A successful connector callback without a matched count cannot prove this on its own. */
+    default boolean confirmUpdates(SrsReplicaControl pending, List<Object> physicalKeys) {
+        return false;
+    }
+
     /** Checks the target namespace of the exact original mapping before a recovered writer can reuse its ACK. */
     default boolean targetExists(SrsReplicaControl expected) {
         throw new UnsupportedOperationException("replica namespace verification is unavailable");

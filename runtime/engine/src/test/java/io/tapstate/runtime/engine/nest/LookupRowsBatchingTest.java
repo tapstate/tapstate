@@ -214,8 +214,12 @@ class LookupRowsBatchingTest {
         assertThat(inbox.isEmpty()).isTrue();
         assertThat(rows.count()).isEqualTo(16);
         assertThat(refs.count()).isZero();
-        assertThat(refs.readBatches).as("one refs query per customer is the reported bottleneck").hasSize(1);
-        assertThat(refs.readBatches.getFirst()).hasSize(16 * NestLookup.BUCKETS);
+        // Count the same bucket across a batch of customers. Never prefetch all their payloads.
+        assertThat(refs.readBatches).hasSize(NestLookup.BUCKETS).allSatisfy(batch -> {
+            assertThat(batch).hasSize(16);
+            assertThat(batch.stream().map(NestLookup.At.class::cast).map(NestLookup.At::referenced))
+                    .doesNotHaveDuplicates();
+        });
         assertThat(rows.writeBatches).as("row writes must also reach the batch seam").hasSize(1);
         assertThat(rows.writeBatches.getFirst()).hasSize(16);
         assertThat(outbox.queue(0)).allMatch(SettledPositions.class::isInstance);
@@ -273,7 +277,9 @@ class LookupRowsBatchingTest {
 
         assertThat(inbox.isEmpty()).isTrue();
         assertThat(rows.writeBatches).hasSize(1);
-        assertThat(refs.readBatches).hasSize(2);
+        var third = NestLookup.bucketKey(List.of(3), NestLookup.bucketOf(List.of(3L)));
+        assertThat(refs.readBatches.stream().filter(keys -> keys.contains(third))).hasSize(3);
+        assertThat(refs.readBatches.getLast()).contains(NestLookup.bucketKey(List.of(3), NestLookup.BUCKETS - 1));
         assertThat(outbox.queue(0)).singleElement().satisfies(item -> {
             assertThat(item).isInstanceOf(NestTouch.class);
             NestTouch touch = (NestTouch) item;
@@ -295,7 +301,8 @@ class LookupRowsBatchingTest {
         assertThat(inbox.isEmpty()).isTrue();
         assertThat(rows.count()).isEqualTo(40);
         assertThat(rows.writeBatches).hasSize(3).allSatisfy(batch -> assertThat(batch).hasSizeLessThanOrEqualTo(16));
-        assertThat(refs.readBatches).hasSize(3).allSatisfy(batch -> assertThat(batch).hasSizeLessThanOrEqualTo(1024));
+        assertThat(refs.readBatches).hasSize(2 * NestLookup.BUCKETS + NestLookup.BUCKETS / 2)
+                .allSatisfy(batch -> assertThat(batch).hasSizeLessThanOrEqualTo(16));
     }
 
     @Test

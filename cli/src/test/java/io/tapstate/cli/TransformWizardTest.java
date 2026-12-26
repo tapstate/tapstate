@@ -143,10 +143,10 @@ class TransformWizardTest {
                 "customer", "customer_id",            // root: from, key
                 "embed",                              // add a child embed
                 "policy", "CUST_ID", "customer_id", "", // policy: from, on(child,parent), end on
-                "array", "policies", "POLICY_ID",     // as, path, arrayKey
+                "array", "policies", "POLICY_ID",     // as, path, key
                 "embed",                              // nested embed under policy
                 "claim", "POLICY_ID", "POLICY_ID", "", // claim: from, on, end on
-                "array", "claims", "CLAIM_ID",        // as, path, arrayKey
+                "array", "claims", "CLAIM_ID",        // as, path, key
                 "(done)",                             // claim has no children
                 "(done)");                            // root has no more children
         assertThat(yaml(new TransformWizard(p).run())).isEqualTo(
@@ -164,26 +164,26 @@ class TransformWizardTest {
                         CUST_ID: customer_id
                       as: array
                       path: policies
-                      arrayKey: [POLICY_ID]
+                      key: [POLICY_ID]
                       embed:
                         - from: claim
                           on:
                             POLICY_ID: POLICY_ID
                           as: array
                           path: claims
-                          arrayKey: [CLAIM_ID]
+                          key: [CLAIM_ID]
                 """);
     }
 
     @Test
     void buildsANestWithAnObjectEmbedAndNoArrayKey() {
-        // an object (1:1) embed has no arrayKey question; a blank root key is omitted
+        // an object (1:1) embed has no key question; a blank root key is omitted
         ScriptedPrompter p = new ScriptedPrompter(
                 "addr_shape", "nest",
                 "customer", "",                       // root: from, no key
                 "embed",
                 "address", "CUST_ID", "id", "", // address: from, on, end on
-                "object", "address",                  // as object, path (no arrayKey asked)
+                "object", "address",                  // as object, path (no key asked)
                 "(done)",                             // address has no children
                 "(done)");                            // root has no more children
         assertThat(yaml(new TransformWizard(p).run())).isEqualTo(
@@ -254,7 +254,7 @@ class TransformWizardTest {
                         POLICY_ID: p_id
                       as: array
                       path: policies
-                      arrayKey: [POLICY_ID]
+                      key: [POLICY_ID]
                 """);
     }
 
@@ -282,7 +282,7 @@ class TransformWizardTest {
                         CUST_ID: customer_id
                       as: array
                       path: policies
-                      arrayKey: [POLICY_ID]
+                      key: [POLICY_ID]
                     - from: address
                       on:
                         CUST_ID: customer_id

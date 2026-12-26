@@ -1,6 +1,8 @@
 package io.tapstate.runtime.engine.nest;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.EmbedAs;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -209,17 +211,84 @@ class RootAssemblyTest {
     }
 
     @Test
-    void anObjectEmbedHoldingSeveralRowsShowsTheLatestOrdered() {
+    void anObjectRejectsSeveralLiveRowsRegardlessOfArrivalOrder() {
         RootAssembly assembly = new RootAssembly();
         assembly.applyRoot(row("id", 7), at(1));
-        // Arrival order disagrees with the order the events carry, in both directions: the winner is
-        // neither the first nor the last to arrive, so neither can pass for "the latest".
         assembly.applyElement(item("i1"), row("sku", "earliest"), at(2), noPositions());
         assembly.applyElement(item("i3"), row("sku", "latest"), at(9), noPositions());
         assembly.applyElement(item("i2"), row("sku", "middle"), at(5), noPositions());
 
+        assertThatThrownBy(() -> assembly.render(ITEMS_OBJECT))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(NestError.OBJECT_CARDINALITY_VIOLATION);
+                    assertThat(failure.args()).containsEntry("rows", 3);
+                });
+        assembly.deleteElement(item("i1"), at(10), noPositions());
+        assembly.deleteElement(item("i3"), at(11), noPositions());
         assertThat(assembly.render(ITEMS_OBJECT).orElseThrow())
-                .containsEntry(ITEMS, row("sku", "latest"));
+                .containsEntry(ITEMS, row("sku", "middle"));
+    }
+
+    @Test
+    void replicaReadAheadCannotChangeTheObservedCardinalityOrMoveARowIntoAnOldSlot() {
+        var edge = new NestInbound(1, "lines", List.of(ITEMS), List.of("owner"), List.of("line"));
+        var slots = List.of(new EmbedSlot(ITEMS, ITEMS, ITEMS, EmbedAs.OBJECT, null, null,
+                List.of(), List.of(), List.of(),
+                List.of(new io.tapstate.core.dsl.NestJoinSplit.MatchPredicate("region", "region"))));
+        var assembly = new RootAssembly();
+        assembly.applyRoot(row("id", 7, "region", "W"), at(40));
+        var one = row("physical", 1, "id", 11, "owner", 7, "line", 1, "region", "W");
+        var two = row("physical", 2, "id", 12, "owner", 7, "line", 2, "region", "W");
+        assembly.applyElement(item(1), one, at(40), noPositions());
+        assembly.applyElement(item(2), two, at(41), noPositions());
+        assembly.compactChildren(edge, List.of("physical"), List.of("id", "region"));
+        var current = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+        current.put(List.of(2), two);
+        var replica = new NestBinding.ReplicaSnapshotRows() {
+            public Optional<List<NestBinding.SnapshotChild>> read(List<io.tapstate.core.event.Envelope> roots) {
+                throw new AssertionError("Unexpected scan");
+            }
+            public List<String> rowKey(int ordinal) { return List.of("physical"); }
+            public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+                return current;
+            }
+        };
+        var cold = (RootAssembly) NestStateEncoding.decode("root", NestStateEncoding.encode(assembly));
+        RootAssembly.resolveChildren(List.of(cold), edge, replica, null, false);
+        assertThatThrownBy(() -> cold.render(slots)).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.args()).containsEntry("rows", 2));
+        cold.deleteElement(item(1), at(42), noPositions());
+        assertThat(cold.render(slots).orElseThrow()).containsEntry(ITEMS, two);
+        for (var field : List.of("physical", "id", "owner", "line", "region")) {
+            var changed = new java.util.LinkedHashMap<>(two);
+            changed.put(field, 99);
+            current.put(List.of(2), changed);
+            cold.compactChildren(edge, List.of("physical"), List.of("id", "region"));
+            RootAssembly.resolveChildren(List.of(cold), edge, replica, null, false);
+            assertThat(cold.render(ITEMS_ARRAY).orElseThrow()).as(field).containsEntry(ITEMS, List.of());
+        }
+    }
+
+    @Test
+    void aPredicateAddedOnlyOnTheReplicaCannotJoinAnEarlierSlot() {
+        var edge = new NestInbound(1, "lines", List.of(ITEMS), List.of("owner"), List.of("id"));
+        var slot = new EmbedSlot(ITEMS, ITEMS, ITEMS, EmbedAs.ARRAY, null, null, List.of(),
+                List.of(), List.of(), List.of(new io.tapstate.core.dsl.NestJoinSplit.MatchPredicate("region", "region")));
+        var assembly = new RootAssembly();
+        assembly.applyRoot(row("id", 7, "region", "W"), at(40));
+        assembly.applyElement(item(1), row("id", 1, "owner", 7), at(40), noPositions());
+        assembly.compactChildren(edge, List.of("id"), List.of("region"));
+        var replica = new NestBinding.ReplicaSnapshotRows() {
+            public Optional<List<NestBinding.SnapshotChild>> read(List<io.tapstate.core.event.Envelope> roots) {
+                throw new AssertionError("Unexpected scan");
+            }
+            public List<String> rowKey(int ordinal) { return List.of("id"); }
+            public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+                return Map.of(List.of(1), row("id", 1, "owner", 7, "region", "W"));
+            }
+        };
+        RootAssembly.resolveChildren(List.of(assembly), edge, replica, null, false);
+        assertThat(assembly.render(List.of(slot)).orElseThrow()).containsEntry(ITEMS, List.of());
     }
 
     @Test

@@ -230,6 +230,15 @@ class ApiExceptionHandlerTest {
         }
     }
 
+    @Test void nestUpgradeExplainsHowToClearStateAndRebuildTheCache() {
+        var response = handler.handle(new TapstateException(IoError.NEST_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(response.getBody().code()).isEqualTo("TS0480074");
+        assertThat(response.getBody().message()).contains("flow", "Nest cache", "older");
+        assertThat(response.getBody().solution()).containsSubsequence("stop flow", "without", "--keep-state",
+                "confirm clearing the pipeline state", "start flow", "rebuild");
+    }
+
     @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {
         var response = handler.handle(new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
@@ -558,6 +567,7 @@ class ApiExceptionHandlerTest {
                 io.tapstate.core.common.NestErrorDefinitions.KEY_AMBIGUOUS,
                 io.tapstate.core.common.NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
                 io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
+                io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_REMOVED,
                 io.tapstate.core.common.NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
                 io.tapstate.core.common.NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
                 io.tapstate.core.common.NestErrorDefinitions.ROLLUP_FIELD_CONFLICT)) {

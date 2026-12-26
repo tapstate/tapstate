@@ -89,7 +89,7 @@ class ADocumentThatGainsWhatWasParkedGoesOutSayingSoTest {
 
     /** The same, for a whole document parked while its root row changed key. */
     @Test
-    void aWholeDocumentCollectedLaterIsShownToWhoeverIsDownstream() throws Exception {
+    void aLateRootHandoverPublishesTheNewKeysMatches() throws Exception {
         NestTopology topology = NestTopology.compile("p", "doc", ROOT_TREE, tables());
         AssemblerProcessor gaining = assembler(topology);
         AssemblerProcessor losing = assembler(topology);
@@ -97,6 +97,7 @@ class ADocumentThatGainsWhatWasParkedGoesOutSayingSoTest {
         feed(gaining, 1, Envelope.insert(2, "policy",
                 row("policy_id", "P1", "customer_id", "C1", "policy_no", "PN-P1"), null).withOrder(at(2)));
 
+        feed(gaining, 1, policy(3, "P2", "C2"));
         Envelope renamed = Envelope.update(9, "customer",
                 row("customer_id", "C1", "name", "n"),
                 row("customer_id", "C2", "name", "n"), null).withOrder(at(9));
@@ -107,9 +108,8 @@ class ADocumentThatGainsWhatWasParkedGoesOutSayingSoTest {
         gaining.tryProcess();
 
         assertThat(policiesIn(lastSentFor("C2")))
-                .describedAs("the document went out empty and the tree landed afterwards; without a second "
-                        + "send the sink keeps the empty one for good")
-                .hasSize(1);
+                .extracting(policy -> policy.get("policy_id"))
+                .containsExactly("P2");
     }
 
     // ---- harness ------------------------------------------------------------------------

@@ -6,8 +6,7 @@ target: https://tapstate.dev/docs/nest/flat-embeds
 
 # Flat embeds
 
-A flat embed contributes one related row's fields directly to its parent document. It is the third
-Nest child shape beside `object` and `array`:
+A flat embed contributes one related row's fields directly to its parent document. Here the invoice fields appear alongside the order fields.
 
 ```yaml
 - from: invoice
@@ -16,12 +15,12 @@ Nest child shape beside `object` and `array`:
   key: [invoice_row_id]
 ```
 
-`flat` has no container field, so it must omit both `path` and `arrayKey`. Its alias supplies a stable
+`flat` has no container field, so it must omit `path`. Its alias supplies a stable
 internal state identity; use distinct aliases when several flat embeds read the same upstream stream.
 
 ## Cardinality
 
-Flat supports both relationship directions that still produce one row per parent document:
+The complete `on` must select at most one live row per parent. Neither side needs to cover a key. Common patterns include
 
 - **one to one** - a child row carries the parent's key, such as one invoice belonging to one order;
 - **many to one** - many parent documents point at one shared row, such as many orders referring to one
@@ -29,7 +28,7 @@ Flat supports both relationship directions that still produce one row per parent
 
 A one-to-many relationship is not flat. Tapstate does not try to infer this from a model, because a
 source model can be missing or stale and uniqueness is ultimately a property of the rows that arrive.
-When a second live row matches the same parent, the run stops with
+If two live rows match at evaluation, the run stops with
 `TS0490014`; it never chooses an arbitrary row. Use `as: array` for one-to-many.
 
 ## Field collisions

@@ -412,14 +412,14 @@ class ThreeLayerCacheReconstructionIT {
                 id: input
                 connector: mongodb
                 config: { isUri: true, uri: "%s" }
-                mode: snapshot
+                mode: cdc
                 tables: [ orders, order_items, customers ]
                 """.formatted(sourceUri));
         result.put("nest_rebuild.tap.yml", """
                 version: tapstate/v1
                 kind: pipeline
                 id: nest_rebuild
-                source: [ { id: input, srs: false } ]
+                source: [ { id: input, srs: true } ]
                 settings: { read_mode: snapshot_only }
                 transforms:
                   - id: order_doc

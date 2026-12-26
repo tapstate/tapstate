@@ -63,9 +63,7 @@ import org.junit.jupiter.api.Test;
  * that configured a window runs without it, and nothing anywhere says so.
  *
  * <p>Two sends is what a folded run costs: the first change goes out on its own leading edge, and what the
- * rest of them add up to goes out when the inputs run out. Six is what no window costs. The append run
- * takes the same long window and still costs six, which is what makes it a test of the root's mode rather
- * than of the number beside it.
+ * rest of them add up to goes out when the inputs run out. Six is what no window costs.
  */
 class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
 
@@ -111,7 +109,7 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
                 .filter(key -> lane.applyAsInt(key) != lane.applyAsInt("C1")).findFirst().orElseThrow();
         runPrepared(next, 50);
         assertThat(WRITTEN.getLast().after()).containsEntry("order_id", next)
-                .containsEntry("items", List.of(Prepared.child()));
+                .containsEntry("items", List.of(Prepared.replacement(next)));
         assertThat(WRITTEN).anySatisfy(row -> {
             assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.DELETE);
             assertThat(row.before()).containsEntry("order_id", "C1");
@@ -178,6 +176,7 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
 
     private record Prepared(NestTopology topology) implements NestBinding.ReplicaLookups {
         static Map<String, Object> child() { return Map.of("order_id", "C1", "item_id", 7, "amount", 37); }
+        static Map<String, Object> replacement(String next) { return Map.of("order_id", next, "item_id", 8, "amount", 91); }
         @Override public int snapshotWidth(String owner) { return 2; }
         @Override public NestBinding.ReplicaLookup bind(HazelcastInstance member,
                 io.tapstate.runtime.engine.nest.NestLookup lookup) { throw new AssertionError(); }
@@ -190,11 +189,16 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
                     if (roots.getFirst().op() == io.tapstate.core.event.Op.INSERT) {
                         LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(600));
                     }
+                    String current = (String) roots.getFirst().after().get("order_id");
+                    var selected = "C1".equals(current) ? child() : replacement(current);
                     return java.util.Optional.of(List.of(new NestBinding.SnapshotChild(1,
-                            Envelope.read(0, "items", child(), null).withOrder(SourceOrder.snapshotRow(1)))));
+                            Envelope.read(0, "items", selected, null).withOrder(SourceOrder.snapshotRow(1)))));
                 }
                 @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
-                    return Map.of(List.of(7), child());
+                    var result = new LinkedHashMap<Object, Map<String, Object>>();
+                    keys.forEach((id, fields) -> result.put(id, fields.get("item_id").equals(7)
+                            ? child() : replacement((String) fields.get("order_id"))));
+                    return result;
                 }
             };
         }
@@ -299,16 +303,28 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
                 .containsEntry("name", "name-" + (CHANGES - 1));
     }
 
-    @Test
-    void anAppendRootIsNotFoldedHoweverLongTheWindowIs() {
-        member.getJet().newJob(job(NestSettings.defaults()
-                        .withSendWindow(documentNamespace(true), LONGER_THAN_THE_RUN), true))
-                .join();
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"0,6", "10000,2"})
+    void sharedMembershipUsesTheSameSendWindow(long window, int expected) {
+        var items = new Embed("item", Map.of("order_id", "account"), EmbedAs.ARRAY, "items",
+                List.of("item_id"), null, null, null);
+        var nest = new TransformBody.Nest(null, null,
+                new NestRoot("order", List.of("order_id"), null, null, List.of(items)));
+        var topology = NestTopology.compile("p", "order_doc", nest, tables()::get);
+        assertThat(topology.requiresMembership()).isTrue();
+        var settings = NestSettings.defaults().withSendWindow(topology.assembler().mapName(), window);
+        member.getJet().newJob(job(settings, nest)).join();
+        assertThat(WRITTEN).hasSize(expected);
+        assertThat(WRITTEN.getFirst().after()).containsEntry("name", "name-0");
+        assertThat(WRITTEN.getLast().after()).containsEntry("name", "name-" + (CHANGES - 1));
+    }
 
-        assertThat(WRITTEN)
-                .describedAs("same window as the run above and the opposite answer: under append every send "
-                        + "is a new record, so a merged version is a row the reader never sees")
-                .hasSize(CHANGES);
+    @Test
+    void anAppendRootCannotStartEvenWithAnExplicitWindow() {
+        var settings = NestSettings.defaults().withSendWindow(documentNamespace(false), LONGER_THAN_THE_RUN);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> job(settings, true))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class).hasMessageContaining("TS0490045");
+        assertThat(WRITTEN).isEmpty();
     }
 
     // ---- the pipeline under test ------------------------------------------------------
@@ -339,10 +355,15 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
 
     /** Six changes to one order, each its own drain, with no items ever arriving. */
     private static DAG job(NestSettings settings, boolean append) {
+        return job(settings, body(append));
+    }
+
+    private static DAG job(NestSettings settings, TransformBody.Nest nest) {
         List<Map<String, Object>> orders = new ArrayList<>();
         for (int i = 0; i < CHANGES; i++) {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("order_id", 1);
+            row.put("account", 7);
             row.put("name", "name-" + i);
             orders.add(row);
         }
@@ -350,7 +371,7 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
         Map<String, FromRef> aliases = new LinkedHashMap<>();
         aliases.put("order", FromRef.literal("orders"));
         aliases.put("item", FromRef.literal("order_items"));
-        Step step = Step.inline("order_doc", FromClause.aliases(aliases), body(append), null);
+        Step step = Step.inline("order_doc", FromClause.aliases(aliases), nest, null);
 
         PipelineResource pipeline = new PipelineResource("p", null,
                 List.of(SourceRef.bare("orders"), SourceRef.bare("order_items")),

@@ -85,6 +85,89 @@ class NestAdvancesTheDurableFrontierTest {
     /** Every position the sink wrote down, as {@code chain:epoch:seq}. Static: the job runs on the member. */
     private static final List<String> ACKED = Collections.synchronizedList(new ArrayList<>());
 
+    private static final class FanOut implements SinkWriter, SinkAck {
+        private final List<Envelope> rows = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final List<ChainPosition> confirmed = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final CompletableFuture<WriteResult> blocked = new CompletableFuture<>();
+        private volatile boolean sendChild;
+        @Override public CompletionStage<WriteResult> write(List<Envelope> records) {
+            rows.addAll(records);
+            if (rows.size() == 6) return blocked;
+            return CompletableFuture.completedFuture(new WriteResult(records.size()));
+        }
+        @Override public void advance(String chain, ChainPosition position) {
+            if (chain.equals(CLAIMS)) confirmed.add(position);
+        }
+        @Override public void close() {}
+    }
+
+    private static final Map<String, FanOut> RUNS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    @Test void aSingleChildBoundDrainsFiveRootsAcrossJetWithoutASecondInput() {
+        var id = java.util.UUID.randomUUID().toString();
+        var trace = new FanOut();
+        RUNS.put(id, trace);
+        try {
+            var claims = new Embed("cl", Map.of("group_id", "group_id"), EmbedAs.ARRAY, "claims",
+                    List.of("claim_id"), null, null, true, null);
+            var body = new TransformBody.Nest(null, null,
+                    new NestRoot("c", List.of("customer_id"), null, null, List.of(claims)));
+            var tables = Map.of("c", new NestTable(CUSTOMERS, List.of("customer_id")),
+                    "cl", new NestTable(CLAIMS, List.of("claim_id")));
+            var dag = new DAG();
+            var roots = new ArrayList<Row>();
+            for (int i = 1; i <= 5; i++) roots.add(new Row(row("customer_id", i, "group_id", 7), new SourceOrder(1, i)));
+            var byAlias = Map.of("c", dag.newVertex(CUSTOMERS, source(CUSTOMERS, roots)),
+                    "cl", dag.newVertex(CLAIMS, ProcessorMetaSupplier.forceTotalParallelismOne(
+                            ProcessorSupplier.of(() -> new OneChild(id)))));
+            var chain = Map.of("c", CUSTOMERS, "cl", CLAIMS);
+            var topology = NestTopology.compile("p", "doc", body, tables::get);
+            assertThat(topology.requiresMembership()).isTrue();
+            var assembled = NestDag.attach(dag, topology, "doc", "c", "doc", alias -> List.of(byAlias.get(alias)),
+                    new NestBinding(tables::get, HeapNestStores.onHeap(), (from, released) -> {}), vertex -> 0,
+                    new NestFrontier(AXES, alias -> List.of(List.of(chain.get(alias)))), new NodeWidth("doc", 2, 1, null));
+            var sink = dag.newVertex("sink", SinkProcessor.metaSupplier("sink", () -> RUNS.get(id),
+                    resolved -> RUNS.get(id), () -> new SettledFloor(AXES, 32), null, 1, 0));
+            dag.edge(Edge.from(assembled).to(sink).distributed());
+            job = JetJobs.submit(member, dag, "nest-fan-out-" + id);
+            JobWatch.until(job, Duration.ofSeconds(30), () -> trace.rows.size() == 5, () -> trace.rows.toString());
+            trace.sendChild = true;
+            JobWatch.until(job, Duration.ofSeconds(30), () -> trace.rows.size() == 6, () -> trace.rows.toString());
+            assertThat(trace.confirmed).isEmpty();
+            trace.blocked.complete(new WriteResult(1));
+            JobWatch.until(job, Duration.ofSeconds(30), () -> !trace.confirmed.isEmpty(), () -> trace.rows.toString());
+            var changed = trace.rows.subList(5, trace.rows.size());
+            assertThat(changed).extracting(doc -> doc.after().get("customer_id")).containsExactlyInAnyOrder(1, 2, 3, 4, 5);
+            assertThat(changed).allSatisfy(doc -> assertThat(doc.after()).containsEntry("claims",
+                    List.of(row("claim_id", 11, "group_id", 7))));
+            var position = new ChainPosition(new SourceOrder(1, 101), "original-token");
+            assertThat(changed).filteredOn(doc -> !doc.positions().isEmpty()).singleElement()
+                    .satisfies(doc -> assertThat(doc.positions()).isEqualTo(Map.of(CLAIMS, position)));
+            assertThat(trace.confirmed).containsExactly(position);
+        } finally {
+            trace.blocked.complete(new WriteResult(1));
+            if (job != null) job.cancel();
+            RUNS.remove(id);
+        }
+    }
+
+    private static final class OneChild extends AbstractProcessor {
+        private final String id;
+        private boolean sent;
+        private boolean bounded;
+        OneChild(String id) { this.id = id; }
+        @Override public boolean isCooperative() { return false; }
+        @Override public boolean complete() {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            if (bounded || !RUNS.get(id).sendChild) return false;
+            var order = new SourceOrder(1, 101);
+            if (!sent) sent = tryEmit(Envelope.insert(1, CLAIMS, row("claim_id", 11, "group_id", 7), null)
+                    .withPosition(new ChainPosition(order, "original-token")));
+            if (sent) bounded = tryEmit(new Watermark(FrontierOrders.pack(CLAIMS, order), AXES.axisOf(CLAIMS)));
+            return false;
+        }
+    }
+
     private HazelcastInstance member;
     private Job job;
 

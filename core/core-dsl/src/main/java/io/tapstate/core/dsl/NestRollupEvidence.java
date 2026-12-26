@@ -31,17 +31,7 @@ final class NestRollupEvidence {
         if (embed.rollupFields().isEmpty()) return Map.of();
         var existing = results.get(embed);
         if (existing != null) return existing;
-        var element = new RollupScope.Element(columns(embed.from()));
-        if (embed.embed() != null) {
-            for (var child : embed.embed()) {
-                var direction = direction(embed, child);
-                // Until the parent key is resolved the path could be a missing reference.
-                var types = direction == Direction.UNKNOWN && child.path() != null ? Map.<String, ValueType>of() : columns(child.from());
-                element.addChild(child, types, direction != Direction.GATHERED);
-                fields(child).forEach((name, field) -> element.addResult(name, ValueType.of(field.type())));
-            }
-        }
-        var scope = element.build();
+        var scope = scopeOf(embed);
         var output = new LinkedHashMap<String, NodeModelEvidence.Field>();
         embed.rollupFields().forEach((name, declaration) -> {
             try {
@@ -56,6 +46,20 @@ final class NestRollupEvidence {
         });
         results.put(embed, output);
         return output;
+    }
+
+    private RollupScope scopeOf(Embed embed) {
+        var element = new RollupScope.Element(columns(embed.from()));
+        if (embed.embed() != null) {
+            for (var child : embed.embed()) {
+                var direction = direction(embed, child);
+                var scope = direction == Direction.UNKNOWN && child.path() != null
+                        ? RollupScope.ofColumns(Map.of(), false) : scopeOf(child);
+                element.addChild(child, scope, direction != Direction.GATHERED);
+                fields(child).forEach((name, field) -> element.addResult(name, ValueType.of(field.type())));
+            }
+        }
+        return element.build();
     }
 
     private Map<String, ValueType> columns(String alias) {
@@ -76,9 +80,8 @@ final class NestRollupEvidence {
         var parentKey = resolveKey(parent);
         if (parentKey.isEmpty()) return Direction.UNKNOWN;
         var childKey = resolveKey(child);
-        return NestJoinSplit.split(child.on(), parentKey.get(), childKey.orElse(null))
-                .map(split -> split.isReference() ? Direction.REFERENCE : Direction.GATHERED)
-                .orElse(Direction.REFERENCE);
+        return NestJoinSplit.ordinary(child.on(), parentKey.get(), childKey.orElse(null)).isReference()
+                ? Direction.REFERENCE : Direction.GATHERED;
     }
 
     private Optional<List<String>> resolveKey(Embed embed) {

@@ -220,9 +220,10 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         feed(1, Envelope.insert(3, LEAVES, policy("c1", "p1"), null).withOrder(order(3)));
         feed(1, Envelope.insert(4, LEAVES, policy("c1", "p2"), null).withOrder(order(4)));
         feed(1, Envelope.insert(5, LEAVES, policy("c1", "stays"), null).withOrder(order(5)));
+        feed(receiving, 1, Envelope.insert(5, LEAVES, policy("c2", "local"), null).withOrder(order(5)));
         var firstMove = move(6, "p1");
         var secondMove = move(7, "p2");
-        // Both departures from c1 are still queued when the root hands over its tree.
+        // Both departures from c1 are still queued when the root changes key.
         feed(receiving, 1, firstMove);
         feed(receiving, 1, secondMove);
         var onward = move(8, "p1", "c2", "c3");
@@ -238,7 +239,7 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
             assertThat(feed(receiving, 0, handover)).isEmpty();
         }
         feed(ROOT_DEPARTURES, handover);
-        assertThat(parking.count()).isEqualTo(3);
+        assertThat(parking.count()).as("only the root handover is parked").isOne();
         List<Envelope> received;
         if (rootArrivalFirst) {
             receiving.tryProcess();
@@ -252,7 +253,7 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         assertThat(latestOwner.after()).containsEntry("customer_id", "c3")
                 .containsEntry("policies", List.of(policy("c3", "p1"), policy("c3", "p2")));
         assertThat(received).singleElement().satisfies(document -> assertThat(document.after())
-                .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
+                .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c2", "local"))));
     }
 
     @ParameterizedTest
@@ -264,6 +265,7 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         feed(1, Envelope.insert(2, LEAVES, policy("c2", "p1"), null).withOrder(order(2)));
         feed(leaving, 1, Envelope.insert(3, LEAVES, policy("c1", "p1"), null).withOrder(order(3)));
         feed(leaving, 1, Envelope.insert(4, LEAVES, policy("c1", "stays"), null).withOrder(order(4)));
+        feed(1, Envelope.insert(5, LEAVES, policy("c2", "local"), null).withOrder(order(5)));
         feed(DEPARTURES, move(8, "p1", "c2", "c3"));
         assertThat(store.load(destination).leafDepartureCount()).isOne();
 
@@ -283,11 +285,11 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
             assertThat(feed(0, handover)).isEmpty();
         }
         feed(leaving, ROOT_DEPARTURES, handover);
-        assertThat(parking.count()).isEqualTo(2);
+        assertThat(parking.count()).as("only the root handover is parked").isOne();
         processor.tryProcess();
 
         assertThat(drainDocuments()).singleElement().satisfies(document -> assertThat(document.after())
-                .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
+                .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c2", "local"))));
         assertThat(parking.count()).isZero();
         sweep();
         assertThat(store.load(destination).leafDepartureCount()).isOne();

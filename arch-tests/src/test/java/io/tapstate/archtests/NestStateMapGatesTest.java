@@ -209,8 +209,8 @@ class NestStateMapGatesTest {
         assertThat(productionClasses.stream().flatMap(type -> type.getAccessesFromSelf().stream())
                 .filter(access -> access.getName().equals("addAll")
                         && access.getTargetOwner().getName().equals(NEST + "NestStore"))
-                .map(access -> access.getOriginOwner().getName()).toList())
-                .isNotEmpty().containsOnly(NEST + "LookupProcessor");
+                .map(access -> access.getOriginOwner().getName() + "." + access.getOrigin().getName()).toList())
+                .isNotEmpty().containsOnly(NEST + "NestReferencePages.flush");
     }
 
     @Test

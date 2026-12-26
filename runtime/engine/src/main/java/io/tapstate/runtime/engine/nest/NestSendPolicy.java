@@ -11,11 +11,6 @@ import java.io.Serializable;
  * goes out is a state rather than a change - a reader that upserts on the key lands in the same place
  * whether it saw one version or ten.
  *
- * <p><b>Which is exactly why an append root may not fold.</b> There every send is a new record, so merging
- * two versions is not a saved write but a row the reader never sees. Both halves have to go: the window,
- * and the merging of a whole drain into one document. The second is the easier one to forget, because it
- * happens with no window configured at all.
- *
  * @param windowMillis how long after a document goes out before it may go out again, or zero for no
  *        window at all - every change that has one goes out as the drain applying it settles
  * @param foldingAllowed whether versions produced inside one window, or inside one drain, may be merged
@@ -41,7 +36,7 @@ public record NestSendPolicy(long windowMillis, boolean foldingAllowed) implemen
         return new NestSendPolicy(windowMillis, true);
     }
 
-    /** Every change its own document, merged with nothing: what an append reader has to be given. */
+    /** Send each document immediately, even within a single drain. */
     public static NestSendPolicy everyChange() {
         return new NestSendPolicy(0L, false);
     }

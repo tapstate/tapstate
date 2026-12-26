@@ -27,10 +27,14 @@ final class NestStateEncoding {
 
     static byte[] encode(Object state) {
         return switch (state) {
+            case NestMember member -> encoded("member", doc("chain", text(member.chain()), "order", order(member.order()),
+                    "owner", value(member.owner()), "relation", value(member.relation())));
             case RootAssembly root -> encoded("root", root.coldState());
             case ResolverState resolver -> encoded("resolver", resolver.coldState());
             case ParkedSubtree parked -> encoded("parked", parked(parked));
             case Map<?, ?> row -> encoded("lookup", value(row));
+            case NestReferencePages.Split head -> encoded("referenceHead",
+                    doc("members", array(head, NestStateEncoding::value)));
             case Set<?> references -> encoded("references", array(references, NestStateEncoding::value));
             default -> throw unsupported(state);
         };
@@ -43,10 +47,17 @@ final class NestStateEncoding {
             if (version != VERSION) throw unreadable(namespace, "operator-state-payload-version-" + version);
             Object payload = state.get("payload");
             return switch (state.text("kind")) {
+                case "member" -> {
+                    var record = fields(payload);
+                    yield new NestMember(record.text("chain"), requiredOrder(record.get("order")),
+                            tuple(record.get("owner")), row(record.get("relation")));
+                }
                 case "root" -> RootAssembly.fromColdState(fields(payload));
                 case "resolver" -> ResolverState.fromColdState(fields(payload));
                 case "parked" -> parked(fields(payload));
                 case "lookup" -> Objects.requireNonNull(row(payload));
+                case "referenceHead" -> new NestReferencePages.Split(set(readArray(
+                        fields(payload).get("members"), NestStateEncoding::readValue)));
                 case "references" -> set(readArray(payload, NestStateEncoding::readValue));
                 default -> throw new IllegalArgumentException();
             };
@@ -185,14 +196,14 @@ final class NestStateEncoding {
     static Object element(NestElement element) {
         return doc("ref", ref(element.ref()), "row", value(element.fields()), "order", order(element.order()),
                 "positions", positions(element.positions()), "movedFrom", ref(element.movedFrom()),
-                "departed", element.departed());
+                "departed", element.departed(), "selection", element.selection());
     }
 
     static NestElement readElement(Object encoded) {
         var fields = fields(encoded);
         return new NestElement(readRef(fields.get("ref")), row(fields.get("row")),
                 requiredOrder(fields.get("order")), readPositions(fields.get("positions")),
-                readRef(fields.get("movedFrom")), fields.bool("departed"));
+                readRef(fields.get("movedFrom")), fields.bool("departed"), fields.document().containsKey("selection") && fields.bool("selection"));
     }
 
     private static Object ref(ElementRef ref) {

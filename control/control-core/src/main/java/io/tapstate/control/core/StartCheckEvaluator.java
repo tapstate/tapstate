@@ -125,6 +125,9 @@ public final class StartCheckEvaluator {
         try {
             plan = planner.plan(definition, prior, intent, original);
         } catch (TapstateException coded) {
+            // A non-replayable input invalidates every target plan. No user answer can make it safe.
+            if (coded.code().code().equals(io.tapstate.core.common.NestErrorDefinitions.INPUT_NOT_REPLAYABLE.code()))
+                throw coded;
             planUnavailable = coded;
         }
         ExecutorService probes = Executors.newVirtualThreadPerTaskExecutor();

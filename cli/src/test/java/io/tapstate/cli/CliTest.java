@@ -374,6 +374,25 @@ class CliTest {
     }
 
     @Test
+    void validateExplainsTheRetiredNestModeWithoutRewritingTheFile(@TempDir Path ws) throws Exception {
+        var file = ws.resolve("legacy.tap.yml");
+        var definition = """
+                version: tapstate/v1
+                kind: transform
+                id: legacy
+                type: nest
+                root: { from: orders, key: [id], mode: append }
+                """;
+        Files.writeString(file, definition);
+        var result = run("validate", "-o", "json", ws.toString());
+        assertThat(result.code()).isEqualTo(1);
+        assertThat(result.out()).contains("TS0490045", "invalid", "root.mode", "orders", "solution");
+        assertThat(Files.readString(file)).isEqualTo(definition);
+        Files.writeString(file, definition.replace(", mode: append", ""));
+        assertThat(run("validate", ws.toString()).code()).isZero();
+    }
+
+    @Test
     void validateRejectsAnInvalidWorkspaceWithCodeAndLocation() {
         Run r = run("validate", resource("ws-invalid").toString());
         assertThat(r.code()).isEqualTo(1);

@@ -39,7 +39,8 @@ class DefaultKeyMoveRecoveryIT {
         }
 
         boolean shared() {
-            return this == SHARED_CONFIRMED || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED;
+            return this == SHARED_CONFIRMED || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED
+                    || this == NEST_HANDOVER_UNACKED;
         }
 
         boolean confirmed() {
@@ -167,7 +168,9 @@ class DefaultKeyMoveRecoveryIT {
             var consumer = membership.getString("consumer");
             var windows = client.getDatabase(storage.configurationDatabase()).getCollection("pipeline_key_move_windows");
             var interval = new Document("_id", PIPELINE);
-            var expected = new Document(original).append("ROW_ID", 51L).append("VAL", 21L);
+            // Item 7 still names 41. The root update alone cannot cascade its foreign key.
+            var expected = new Document(original).append("ROW_ID", 51L).append("VAL", 21L)
+                    .append("items", List.of());
             var profile = target.getCollection("system.profile");
             var targetOperations = new Document("ns", database + "." + TABLE)
                     .append("op", new Document("$in", List.of("insert", "update", "remove")));
@@ -529,10 +532,11 @@ class DefaultKeyMoveRecoveryIT {
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
         RealConnectorGate.require("mysql", connector);
+        if (handover) RealConnectorGate.require("mongodb");
         var mysql = SharedMySql.settings(database);
         boolean profileTarget = externalUri == null;
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
-                var faultServer = NetworkedMongo.startWithTestCommands();
+                var faultServer = handover ? NetworkedMongo.startForHostWithTestCommands() : NetworkedMongo.startWithTestCommands();
                 var storage = (confirmed ? PreparedNativeStore.createOn(faultServer) : PreparedNativeStore.create())
                         .retainingConnectorDirectory();
                 var targetClient = MongoClients.create(profileTarget ? faultServer.uriForThisHost(database) : externalUri);
@@ -567,6 +571,7 @@ class DefaultKeyMoveRecoveryIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                 control.registerConnector(connector, ConnectorJars.bytesFor(connector));
+                if (handover) control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 var definitions = workspace(mysql, targetUri, PIPELINE, "recovery-mongo", connector, crash);
                 if (explicit) {
                     control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"),
@@ -641,8 +646,12 @@ class DefaultKeyMoveRecoveryIT {
                             : rows.find(new Document("_id", originalId)).first();
                     assertThat(moved).containsEntry("ID", 2L);
                     if (explicit) assertThat(moved).containsEntry("ROW_ID", handover ? 303L : 101L);
-                    if (crash.nested()) assertThat(moved.getList("items", Document.class)).singleElement()
-                            .satisfies(item -> assertThat(item).containsEntry("ITEM_ID", 7L));
+                    if (handover) {
+                        assertThat(moved.getList("items", Document.class)).isEmpty();
+                    } else if (crash.nested()) {
+                        assertThat(moved.getList("items", Document.class)).singleElement()
+                                .satisfies(item -> assertThat(item).containsEntry("ITEM_ID", 7L));
+                    }
                     pending = windows.find(new Document("_id", PIPELINE)).first();
                     assertThat(pending).as("the original CONFIG interval must still exist").isNotNull();
                     originalBoot = originalBoot(storage, cacheClient.getDatabase(storage.cacheDatabase()));
@@ -676,7 +685,7 @@ class DefaultKeyMoveRecoveryIT {
 
             // A separate legitimate writer reuses A while Tapstate is down. Its source row agrees with it.
             if (handover) {
-                // The old root address is free again. The original child belongs to the moved order.
+                // The child joins the moved order only after its foreign key changes.
                 assertThat(sql.executeUpdate("UPDATE MOVE_ITEMS SET PARENT_ID=303 WHERE ITEM_ID=7")).isOne();
             }
             long replacementRoot = handover ? 101L : 202L;

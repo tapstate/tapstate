@@ -454,6 +454,49 @@ class PdkSinkPortTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void onlyTheInternalReplicaPreservesAZeroDatetimeAsText(boolean replica, @TempDir Path dir) throws Throwable {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connection = PdkConnector.open("demo", ref, Map.of());
+        var stored = new AtomicReference<Map<String, Object>>();
+        var target = new TargetTable("bets", List.of(new TargetField("id", "int", true),
+                new TargetField("placed", "datetime", false), new TargetField("valid", "datetime", false),
+                new TargetField("day", "date", false), new TargetField("partial", "datetime", false)));
+        try (var writer = new PdkSinkWriter(connection, (context, events, table, result) -> {
+            stored.set(((TapInsertRecordEvent) events.getFirst()).getAfter());
+            result.accept(new WriteListResult<>(1L, 0L, 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, target)) {
+            var conversions = new AtomicInteger();
+            connection.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateTimeValue.class, value -> {
+                conversions.incrementAndGet();
+                return value.getValue().isContainsIllegal() ? "user-codec" : value.getValue().toInstant().toString();
+            });
+            connection.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateValue.class,
+                    value -> "date-codec");
+            if (replica) writer.withReplicaWriteEvidence();
+            var instant = java.time.Instant.parse("2026-12-09T12:34:56Z");
+            var zero = new io.tapdata.entity.schema.value.DateTime("0-0-0-0-0-0",
+                    io.tapdata.entity.schema.value.DateTime.DATETIME_TYPE);
+            var day = new io.tapdata.entity.schema.value.DateTime("0-0-0",
+                    io.tapdata.entity.schema.value.DateTime.DATE_TYPE);
+            var partial = new io.tapdata.entity.schema.value.DateTime("2020-0-1-0-0-0",
+                    io.tapdata.entity.schema.value.DateTime.DATETIME_TYPE);
+            var event = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("bets")
+                    .after(Map.of("id", 1, "placed", new io.tapdata.entity.schema.value.TapDateTimeValue(zero),
+                            "day", new io.tapdata.entity.schema.value.TapDateValue(day),
+                            "partial", new io.tapdata.entity.schema.value.TapDateTimeValue(partial),
+                            "valid", new io.tapdata.entity.schema.value.TapDateTimeValue(
+                                    new io.tapdata.entity.schema.value.DateTime(instant)))),
+                    new TapCodecsRegistry(), PdkRowSchema.EMPTY);
+            await(writer, List.of(event));
+            assertThat(stored.get()).containsEntry("placed", replica ? "0000-00-00 00:00:00" : "user-codec")
+                    .containsEntry("day", replica ? "0000-00-00" : "date-codec")
+                    .containsEntry("partial", "user-codec").containsEntry("valid", instant.toString());
+            assertThat(conversions).hasValue(replica ? 2 : 3);
+        }
+    }
+
     private static Object carriedTimestamp(java.time.Instant stamp) {
         return TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
                 .after(Map.of("stamp", new io.tapdata.entity.schema.value.TapDateTimeValue(

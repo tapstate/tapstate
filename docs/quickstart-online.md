@@ -486,7 +486,7 @@ transforms:
       from: order
       key: [ id ]
       embed:
-        - { from: shipment, on: { order_id: id }, as: array, path: shipments, arrayKey: [ id ] }
+        - { from: shipment, on: { order_id: id }, as: array, path: shipments, key: [ id ] }
 view:
   id: order_state
   from: assemble
@@ -507,7 +507,7 @@ Reading the `nest` step:
 | `root.from` / `root.key` | which side is the document, and the column that identifies it |
 | `embed[].on` | `{ <child column>: <parent column> }` — how a shipment finds its order |
 | `embed[].as` / `path` | placed as an array, at the field `shipments` on the order |
-| `embed[].arrayKey` | what identifies an element already in that array, so a changed shipment moves the element it belongs to instead of appending a second copy |
+| `embed[].key` | which fields identify one shipment across the input, independently of [how it matches an order](nest/relations.md) |
 
 > **A PostgreSQL table you embed needs `REPLICA IDENTITY FULL`.** By default PostgreSQL publishes only
 > the primary key when a row is updated or deleted, and a key alone does not say which parent the row was

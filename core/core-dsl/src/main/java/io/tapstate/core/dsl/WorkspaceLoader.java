@@ -2,6 +2,9 @@ package io.tapstate.core.dsl;
 
 import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.TransformResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.PipelineResource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -50,7 +53,17 @@ public final class WorkspaceLoader {
                 throw e.withSource(name);   // a parse error is located at exactly this file
             }
         }
-        return Workspace.of(resources, catalog);
+        var workspace = Workspace.of(resources, catalog);
+        for (var resource : resources) {
+            if (resource instanceof TransformResource transform)
+                NestTopologyRules.requireSupportedMode(transform.body());
+            if (resource instanceof PipelineResource pipeline && pipeline.transforms() != null) {
+                for (var step : pipeline.transforms()) {
+                    if (step instanceof Step.Inline inline) NestTopologyRules.requireSupportedMode(inline.body());
+                }
+            }
+        }
+        return workspace;
     }
 
     private static List<Path> artifacts(Path dir) {

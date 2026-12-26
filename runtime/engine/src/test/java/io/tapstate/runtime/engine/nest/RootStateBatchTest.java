@@ -40,6 +40,276 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"count", "bytes", "epoch", "mixed"})
+    void aReplicaBatchChecksItsLastPositionBeforeAnyRootCanLeave(String boundary) throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var checked = new ArrayList<Long>();
+            var out = new TestOutbox(64);
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc")
+                    .withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+                        @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                        @Override public List<String> rowKey(int ordinal) { return List.of("policy_id"); }
+                        @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                            throw new AssertionError("no discovery for a known parent");
+                        }
+                        @Override public void await(int ordinal, Envelope event) {
+                            checked.add(event.position().order().seq());
+                            if (event.position().order().seq() == 19) throw new IllegalStateException("failed replica");
+                        }
+                    });
+            processor.init(out, new TestProcessorContext());
+            var changes = new TestInbox();
+            for (int seq = 1; seq <= 19; seq++) {
+                String key = "A" + seq;
+                feed(processor, 0, Envelope.insert(seq, "customer", row("customer_id", key), null)
+                        .withOrder(NestFixtures.at(1)));
+                var policy = row("customer_id", key, "policy_id", key, "policy_no", 1, "cost", seq);
+                if (boundary.equals("bytes") && seq >= 17) {
+                    policy = new java.util.LinkedHashMap<>(policy);
+                    policy.put("wide", "x".repeat(2304 * 1024));
+                }
+                var order = new SourceOrder(boundary.equals("epoch") && seq > 17 ? 2 : 1, seq);
+                var change = boundary.equals("mixed") && (seq >= 9 && seq <= 16 || seq == 19)
+                        ? Envelope.update(seq, "policy", policy, policy, null)
+                        : Envelope.insert(seq, "policy", policy, null);
+                changes.add(change.withOrder(order));
+            }
+            out.queue(0).clear();
+            cold.writes.clear();
+            assertThatThrownBy(() -> processor.process(1, changes)).hasMessageContaining("failed replica");
+            if (boundary.equals("count") || boundary.equals("mixed")) {
+                assertThat(checked).containsExactly(19L);
+                assertThat(changes.size()).isEqualTo(19);
+                assertThat(out.queue(0)).isEmpty();
+            } else {
+                assertThat(checked).containsExactly(17L, 18L, 19L);
+                assertThat(changes.size()).isOne();
+                assertThat(out.queue(0)).hasSize(16);
+            }
+            for (int seq = 17; seq <= 19; seq++)
+                assertThat(store.load(List.of("A" + seq)).elements()).isZero();
+        });
+    }
+
+    @Test void aNoOpDepartureCannotExtendTheAlreadyCheckedPrefix() throws Exception {
+        var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),
+                NestTreeFixtures.tracking(embed("policy", "customer_id", "customer_id",
+                        EmbedAs.ARRAY, "policies", List.of("policy_id")))), tables());
+        var checked = new ArrayList<Long>();
+        var source = new NestBinding.RowSource() {
+            public List<String> key() { return List.of("policy_id"); }
+            public Object scope() { return this; }
+            public void await(Envelope event) { checked.add(event.position().order().seq()); }
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> keys) {
+                throw new AssertionError("no row moved");
+            }
+        };
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(), "doc")
+                .withRelations(new NestRelations(topology, Map.of("customer", source, "policy", source)))
+                .withReplicaSnapshotRows(roots -> { throw new AssertionError("not a snapshot"); });
+        var out = new TestOutbox(16);
+        processor.init(out, new TestProcessorContext());
+        var edge = topology.assembler().inbound().stream().filter(NestInbound::carriesDepartures).findFirst().orElseThrow();
+        var inbox = new TestInbox();
+        for (int n = 1; n <= 17; n++) {
+            var value = row("policy_id", n, "customer_id", 101);
+            inbox.add(Envelope.update(n, "policy", value, value, null).withOrder(NestFixtures.at(n)));
+        }
+        processor.process(edge.ordinal(), inbox);
+        assertThat(checked).containsExactly(17L);
+        assertThat(inbox.isEmpty()).isTrue();
+        assertThat(out.queue(0)).isEmpty();
+    }
+
+    @Test void oneLineUpdateReadsOnlyTheMissingRootAndSiblingAfterRestart() throws Exception {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var calls = new ArrayList<String>();
+        var orders = new java.util.LinkedHashMap<Integer, Map<String, Object>>();
+        var items = new java.util.LinkedHashMap<Integer, Map<String, Object>>();
+        var readers = new java.util.LinkedHashMap<String, NestBinding.RowSource>();
+        Map.of("orders", orders, "items", items).forEach((alias, rows) -> readers.put(alias, new NestBinding.RowSource() {
+            @Override public Object scope() { return alias; }
+            @Override public List<String> key() { return List.of("id"); }
+            @Override public void await(Envelope event) { assertThat(event.src()).isEqualTo(alias); }
+            @Override public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                calls.add(alias + selected.keySet());
+                var result = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                selected.forEach((id, key) -> result.put(id, rows.get(key.get("id"))));
+                return result;
+            }
+        }));
+        var relations = new NestRelations(tree, readers);
+        withBackedStore(tree, (topology, store, cold, counts) -> {
+            var assembly = new RootAssembly();
+            var order = SourceOrder.snapshotRow(1);
+            orders.put(101, row("id", 101, "note", "root-private"));
+            assembly.applyRoot(orders.get(101), order);
+            for (int id : List.of(41, 42)) {
+                items.put(id, row("order_id", 101, "id", id, "description", "line-private-" + id));
+                assembly.applyElement(new ElementRef(List.of("items"), null, List.of(id), null), items.get(id), order, Map.of());
+            }
+            assembly.compact(relations);
+            byte[] shortState = NestStateEncoding.encode(assembly);
+            assertThat(new String(shortState, java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("private", "description", "note");
+            store.save(List.of(101), (RootAssembly) NestStateEncoding.decode("test", shortState));
+            for (int seq = 1; seq <= 2; seq++) {
+                calls.clear();
+                var note = seq == 1 ? "root-private" : "root-private" + "x".repeat(1_310_720);
+                orders.put(101, row("id", 101, "note", note));
+                var processor = new AssemblerProcessor(tree.assembler(), tree.slots(), store, "doc").withRelations(relations);
+                var output = new TestOutbox(4);
+                processor.init(output, new TestProcessorContext());
+                var before = items.put(42, row("order_id", 101, "id", 42, "description", "new-" + seq));
+                var edit = Envelope.update(seq, "items", before, items.get(42), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, seq), "log-" + seq));
+                processor.process(1, new TestInbox(List.of(edit)));
+                var sent = new ArrayList<Object>();
+                output.drainQueueAndReset(0, sent, false);
+                assertThat(calls).containsExactly("orders[[101]]", "items[[41]]");
+                assertThat(sent).singleElement().satisfies(item -> assertThat(((Envelope) item).after())
+                        .containsEntry("note", note).containsEntry("items", List.of(items.get(41), items.get(42))));
+                for (var saved : List.of(store.load(List.of(101)), cold.lastCommittedRoot(List.of(101)))) {
+                    var bytes = NestStateEncoding.encode(saved);
+                    assertThat(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+                            .doesNotContain("private", "description", "note", "new-");
+                    assertThat(bytes.length).isLessThan(shortState.length + 512);
+                }
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,16,3", "true,16,3", "true,1,33"})
+    void wideRootsAreIndependentOfTheNumberOfUpdatesInTheInbox(boolean combined, int roots, int mebibytes)
+            throws Exception {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var source = new java.util.LinkedHashMap<Integer, Map<String, Object>>();
+        var rootStore = new HeapNestStore<RootAssembly>();
+        var reads = new ArrayList<Integer>();
+        var readers = Map.<String, NestBinding.RowSource>of("orders", new NestBinding.RowSource() {
+            public Object scope() { return "orders"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                reads.add(selected.size());
+                var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                selected.forEach((key, fields) -> found.put(key, source.get(fields.get("id"))));
+                return found;
+            }
+        }, "items", new NestBinding.RowSource() {
+            public Object scope() { return "items"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                throw new AssertionError("the child update already carries its full row");
+            }
+        });
+        var relations = new NestRelations(tree, readers);
+        var wide = "x".repeat(mebibytes * 1024 * 1024);
+        for (int id = 1; id <= roots; id++) {
+            var fields = row("id", id, "note", wide);
+            source.put(id, fields);
+            var root = new RootAssembly();
+            root.applyRoot(fields, new SourceOrder(1, 0));
+            root.applyElement(new ElementRef(List.of("items"), null, List.of(id), null),
+                    row("id", id, "order_id", id, "amount", 0), new SourceOrder(1, 0), Map.of());
+            root.compact(relations);
+            rootStore.save(List.of(id), root);
+        }
+        var out = new TestOutbox(64);
+        var processor = new AssemblerProcessor(tree.assembler(), tree.slots(), rootStore, "doc")
+                .withRelations(relations);
+        processor.init(out, new TestProcessorContext());
+        var inbox = new TestInbox();
+        for (int id = 1; id <= roots; id++) {
+            inbox.add(Envelope.update(id, "items", row("id", id, "order_id", id, "amount", 0),
+                    row("id", id, "order_id", id, "amount", 1), null).withOrder(new SourceOrder(1, id)));
+            if (!combined) processor.process(1, inbox);
+        }
+        if (mebibytes > 32) {
+            assertThatThrownBy(() -> processor.process(1, inbox))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_TOO_LARGE));
+            assertThat(out.queue(0)).isEmpty();
+            return;
+        }
+        if (combined) processor.process(1, inbox);
+        assertThat(inbox).isEmpty();
+        if (combined) assertThat(reads).containsExactly(16, 8, 8);
+        else assertThat(reads).hasSize(16).allSatisfy(size -> assertThat(size).isOne());
+        assertThat(out.queue(0)).extracting(item -> ((Envelope) item).after().get("id"))
+                .containsExactlyElementsOf(java.util.stream.IntStream.rangeClosed(1, roots).boxed().toList());
+        assertThat(out.queue(0)).hasSize(roots).allSatisfy(item -> {
+            var document = ((Envelope) item).after();
+            assertThat(document).containsEntry("note", wide);
+            assertThat((List<?>) document.get("items")).singleElement().satisfies(child ->
+                    assertThat(((Map<?, ?>) child).get("amount")).isEqualTo(1));
+        });
+        for (int id = 1; id <= roots; id++) assertThat(new String(NestStateEncoding.encode(rootStore.load(List.of(id))),
+                java.nio.charset.StandardCharsets.UTF_8)).doesNotContain("note", "amount", "xxxx");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void physicalHydrationPagesDeduplicateAndStopAtTheByteBudget(boolean wide) {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var calls = new ArrayList<Integer>();
+        var payload = "x".repeat(wide ? 3 * 1024 * 1024 : 3);
+        var reader = new NestBinding.RowSource() {
+            public Object scope() { return "orders"; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                calls.add(selected.size());
+                var found = new java.util.LinkedHashMap<Object, Map<String, Object>>();
+                selected.forEach((key, fields) -> found.put(key, row("id", fields.get("id"), "note", payload)));
+                return found;
+            }
+        };
+        var batch = new NestRelations(tree, Map.of("orders", reader, "items", reader)).new Batch();
+        var delivered = new ArrayList<Map<String, Object>>();
+        for (int id = 1; id <= 33; id++) for (int copy = 0; copy < 2; copy++)
+            batch.add(List.of(), row("id", id), new SourceOrder(1, id), delivered::add);
+        assertThat(batch.resolveWithinBudget()).isEqualTo(!wide);
+        if (wide) {
+            assertThat(calls).containsExactly(16);
+            assertThat(delivered).isEmpty();
+        } else {
+            assertThat(calls).containsExactly(16, 16, 1);
+            assertThat(delivered).hasSize(66).allSatisfy(row -> assertThat(row).containsEntry("note", payload));
+        }
+    }
+
+    @Test void anOversizedHydrationBatchHasNoPartialDeliveryAcrossAliases() {
+        var tree = NestTopology.compile("p", "doc", nest("orders", List.of("id"),
+                embed("items", "order_id", "id", EmbedAs.ARRAY, "items", List.of("id"))),
+                alias -> new NestTable(alias, List.of("id")));
+        var reads = new ArrayList<String>();
+        var readers = new java.util.LinkedHashMap<String, NestBinding.RowSource>();
+        for (var alias : List.of("orders", "items")) readers.put(alias, new NestBinding.RowSource() {
+            public Object scope() { return alias; }
+            public List<String> key() { return List.of("id"); }
+            public void await(Envelope event) {}
+            public Map<Object, Map<String, Object>> readPhysical(Map<Object, Map<String, Object>> selected) {
+                reads.add(alias);
+                return Map.of(List.of(1), row("id", 1, "order_id", 1, "note", "x".repeat(20 * 1024 * 1024)));
+            }
+        });
+        var batch = new NestRelations(tree, readers).new Batch();
+        var delivered = new ArrayList<Map<String, Object>>();
+        batch.add(List.of(), row("id", 1), new SourceOrder(1, 1), delivered::add);
+        batch.add(List.of("items"), row("id", 1, "order_id", 1), new SourceOrder(1, 1), delivered::add);
+        assertThat(batch.resolveWithinBudget()).isFalse();
+        assertThat(reads).containsExactly("orders", "items");
+        assertThat(delivered).isEmpty();
+    }
 
     @Test void aCompactGrandchildReplaysItsCommittedHistoryUnderAnUncompactedParent() {
         var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),

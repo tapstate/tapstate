@@ -59,6 +59,8 @@ interface PipelineCaptureCoordinator {
     default PipelineCaptureBindings captureBindings() {
         throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED,java.util.Map.of(),null);
     }
+    default boolean finiteLoad() { return !captureBindings().snapshots().isEmpty(); }
+
     /** Current native alias metadata only; callers separately authenticate the validation run. */
     default ValidationCaptureRoute validationRoute(String alias,String table) {
         throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED,java.util.Map.of(),null);
@@ -188,6 +190,7 @@ interface PipelineCaptureCoordinator {
      * published once its read is through, and not while it runs. Until then the table is simply absent, which
      * the read face publishes as unavailable rather than as a table at zero rows.
      */
+
     default SnapshotReading snapshotProgress(String pipelineId) {
         return SnapshotReading.NONE;
     }

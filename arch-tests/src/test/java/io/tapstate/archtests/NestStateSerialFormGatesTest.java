@@ -1,6 +1,7 @@
 package io.tapstate.archtests;
 
 import io.tapstate.runtime.engine.nest.NestBinding;
+import io.tapstate.runtime.engine.nest.NestMember;
 import io.tapstate.runtime.engine.nest.NestStore;
 import io.tapstate.runtime.engine.nest.ParkedSubtree;
 import io.tapstate.runtime.engine.nest.ResolverState;
@@ -67,7 +68,7 @@ class NestStateSerialFormGatesTest {
     // their roots here so replacing either with a state class cannot leave that class outside the gate.
     private static final List<Class<?>> WHAT_IS_STORED =
             List.of(RootAssembly.class, ResolverState.class, ParkedSubtree.class, ParkedSubtree.At.class,
-                    Map.class, Set.class);
+                    NestMember.class, Map.class, Set.class);
 
     /** Ours to pin; anything outside it is a JDK type or user data that carries its own identity. */
     private static final String OURS = "io.tapstate.";
