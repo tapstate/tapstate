@@ -1773,15 +1773,27 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublish
                         || !held.cursor().value().perTableSeq().containsKey(table)) return null;
                 var pin = singleSnapshotModel(session, held);
                 var models = new MongoSrsModelStore(client, database, scope, requireActive, requireStructure);
-                var references = models.verifyReadBatch(session, held.root(), run.miningChainId(), table, ring, batch, pin);
-                var bodies = copies == null ? List.<SrsModel>of()
-                        : references.values().stream().map(MongoSrsModelStore.ModelReference::model).toList();
-                if (!readLease.enabled()) return new BatchReadProof(Map.of(), 0, bodies);
+                // Keep the original snapshot across the batch. Only the trailing pair needs to
+                // leave the transaction for cache admission after every event has passed its proof.
                 var ranges = new HashMap<ReadModel, ReadRange>();
-                for (var event : batch) {
-                    var model = readModel(table, ring, event);
-                    ranges.put(model, new ReadRange(references.get(model.key(run)).range(), null));
+                List<SrsModel> bodies = List.of();
+                int start = 0;
+                while (start < batch.size()) {
+                    int end = readWindowEnd(batch, start, table, ring);
+                    var window = batch.subList(start, end);
+                    var references = models.verifyReadBatch(session, held.root(), run.miningChainId(), table, ring,
+                            window, start == 0 ? pin : null);
+                    if (readLease.enabled()) {
+                        for (var event : window) {
+                            var model = readModel(table, ring, event);
+                            ranges.put(model, new ReadRange(references.get(model.key(run)).range(), null));
+                        }
+                    }
+                    if (copies != null && end == batch.size())
+                        bodies = references.values().stream().map(MongoSrsModelStore.ModelReference::model).toList();
+                    start = end;
                 }
+                if (!readLease.enabled()) return new BatchReadProof(Map.of(), 0, bodies);
                 long remaining = MongoSrsLease.remainingMillis(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database),
                         session, run.originalClaim());
                 return new BatchReadProof(Map.copyOf(ranges), remaining, bodies);
@@ -1807,6 +1819,14 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore, SrsPublish
             readLease.drop();
             throw failure;
         }
+    }
+
+    private static int readWindowEnd(List<ReadEvent> batch, int start, String table, String ring) {
+        var models = new java.util.HashSet<ReadModel>();
+        for (int i = start; i < batch.size(); i++) {
+            if (models.add(readModel(table, ring, batch.get(i))) && models.size() > 2) return i;
+        }
+        return batch.size();
     }
 
     private static ReadModel readModel(String table, String ring, ReadEvent event) {

@@ -3594,6 +3594,44 @@ class MongoSrsConsumerStoreIT {
     }
     private static String ring(String table) { return "srs." + CHAIN + "." + table; }
 
+    @Test void historicalBatchRetainsOnlyTheTrailingModelsAndRejectsALateMismatch() {
+        withBusiness(f -> {
+            var refs = publishSnapshotModels(f, Set.of("orders"));
+            var member = f.consumers().attach(A, 0, Set.of("orders"), f.fenceA()).orElseThrow();
+            assertThat(f.consumers().startReadingAfter(A, member.revision(), 0, "orders", -1, f.fenceA())).isTrue();
+            assertThat(f.consumers().pinSnapshot(A, member.revision(), 1, new SrsSnapshotPin(1, "seam", refs), f.fenceA())).isTrue();
+            assertThat(f.consumers().beginWriterRun(A, member.revision(), "run", Map.of("orders", List.of("sink")), f.fenceA())).isTrue();
+            var scope = new io.tapstate.spi.store.PipelineIntentScope(
+                    SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration());
+            var run = io.tapstate.spi.store.SrsConsumerRun.of(scope, member);
+            var ring = ring("orders");
+            var events = new java.util.ArrayList<io.tapstate.spi.store.SrsConsumerStore.ReadEvent>();
+            var publisher = models(f);
+            for (int i = 1; i <= 5; i++) {
+                var next = new SrsModel(new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 1, i), ring,
+                        new SourceTable("orders", List.of(new SourceField("id", "v" + i)), List.of(), List.of()), i);
+                publisher.publish(next, f.captureFence());
+                events.add(new io.tapstate.spi.store.SrsConsumerStore.ReadEvent(i, 1, i, f.captureFence()));
+            }
+            var store = runtimeConsumer(f.client(), f.database());
+            var first = new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 1, 1);
+            var last = new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 1, 5);
+            var before = cursor(f, A);
+            try (var copies = publisher.openPublishedModels()) {
+                var bad = new java.util.ArrayList<>(events);
+                bad.set(4, new io.tapstate.spi.store.SrsConsumerStore.ReadEvent(4, 1, 5, f.captureFence()));
+                assertThatThrownBy(() -> store.verifyReadEvents(run, "orders", ring, bad, copies))
+                        .satisfies(error -> code(error, IoError.SRS_EVENT_MODEL_UNAVAILABLE));
+                assertThat(copies.find(first)).isEmpty();
+                assertThat(copies.find(last)).isEmpty();
+                assertThat(store.verifyReadEvents(run, "orders", ring, events, copies)).isTrue();
+                assertThat(copies.find(first)).isEmpty();
+                assertThat(copies.find(last)).isPresent();
+                assertThat(cursor(f, A)).isEqualTo(before);
+            }
+        });
+    }
+
     @Test void incrementalBatchKeepsSchemaBoundariesAndOriginalProgressFences() {
         assertIncrementalBatchProof(true);
     }
