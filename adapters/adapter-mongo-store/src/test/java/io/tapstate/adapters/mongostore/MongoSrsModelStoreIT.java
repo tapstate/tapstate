@@ -141,7 +141,7 @@ class MongoSrsModelStoreIT {
         });
     }
 
-    @Test void selectedSourcePublicationCountsAllNewBodiesAgainstTheRetainedBudget() {
+    @Test void selectedSourcePublicationPublishesAllNewBodiesWithoutScanningHistory() {
         withBusiness(f -> {
             var observations = new java.util.LinkedHashMap<SrsModelKey, io.tapstate.spi.store.SrsModelStore.InitialObservation>();
             for (String name : List.of("orders", "customers")) {
@@ -149,7 +149,6 @@ class MongoSrsModelStoreIT {
                 observations.put(new SrsModelKey(CHAIN, name, SCOPE.cacheIncarnation(), 7, 0),
                         new io.tapstate.spi.store.SrsModelStore.InitialObservation("srs.chain-a." + name, actual));
             }
-            var before = snapshotFacts(f.database());
             var budgetScans = new AtomicInteger();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent event) {
@@ -161,11 +160,11 @@ class MongoSrsModelStoreIT {
             try (var observed = MongoClients.create(MongoClientSettings.builder()
                     .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(listener).build())) {
                 var store = new MongoSrsModelStore(observed, observed.getDatabase(f.database().getName()), SCOPE);
-                assertThatThrownBy(() -> store.publishObservedInitials(observations, f.fence(), SourceModelComparison.DECLARED_STRUCTURE))
-                        .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(IoError.SRS_MODEL_CAPACITY));
-                assertThat(budgetScans).hasValue(1);
+                var saved = store.publishObservedInitials(observations, f.fence(), SourceModelComparison.DECLARED_STRUCTURE);
+                assertThat(budgetScans).hasValue(0);
+                assertThat(saved).containsOnlyKeys(observations.keySet());
+                saved.forEach((key, model) -> assertThat(f.models().load(key)).contains(model));
             }
-            assertThat(snapshotFacts(f.database())).isEqualTo(before);
         });
     }
 
@@ -395,34 +394,128 @@ class MongoSrsModelStoreIT {
         return java.util.Set.copyOf(all.subList(0, 6));
     }
 
+    @Test void smallTableCanJoinAChainAcrossTheFormerByteBoundary() {
+        assertSmallTablePublication(1);
+    }
+
+    @Test void smallTableCanJoinAChainExactlyAtTheFormerByteBoundary() {
+        assertSmallTablePublication(0);
+    }
+
+    private void assertSmallTablePublication(int extra) {
+        var crm = new SourceTable("crm", List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+        var crmKey = new SrsModelKey(CHAIN, "crm", SCOPE.cacheIncarnation(), 7, 0);
+        var crmRing = "srs.chain-a.crm";
+        var overhead = new AtomicInteger();
+        withBusiness(f -> {
+            f.models().publishInitial(crmKey, crmRing, crm, f.fence());
+            f.models().publishInitial(key(0), RING, paddedOrders(1), f.fence());
+            overhead.set(retainedBytes(f) - 1);
+        });
+        withBusiness(f -> {
+            int target = 1_048_576 + extra;
+            var orders = f.models().publishInitial(key(0), RING, paddedOrders(target - overhead.get()), f.fence());
+            assertThat(f.models().reclaim(CHAIN, f.fence())).isZero();
+            assertThat(retainedBytes(f)).isLessThan(1_048_576);
+            var small = f.models().publishInitial(crmKey, crmRing, crm, f.fence());
+            assertThat(retainedBytes(f)).isEqualTo(target);
+            assertThat(f.models().load(orders.key())).contains(orders);
+            assertThat(f.models().load(crmKey)).contains(small);
+        });
+    }
+
+    private static SourceTable paddedOrders(int size) {
+        return new SourceTable("orders", List.of(new SourceField("id", "x".repeat(size))), List.of("id"), List.of());
+    }
+
+    private static int retainedBytes(Fixture f) {
+        int bytes = 0;
+        for (var row : models(f.database()).find())
+            bytes += row.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        return bytes;
+    }
+
+    @Test void warmBodiesServeSnapshotsAndEventsOnlyWithTheirOriginalProofs() {
+        withBusiness(f -> {
+            var first = f.models().publishInitial(key(0), RING, paddedOrders(100_000), f.fence());
+            try (var copies = f.models().openPublishedModels();
+                    var witness = new MongoCommandWitness(MONGO.getReplicaSetUrl(), f.database().getName(), "find", "srs_models")) {
+                copies.remember(first);
+                var warm = copies.find(first.key()).orElseThrow();
+                var reader = new MongoSrsModelStore(witness.client, witness.database, SCOPE);
+                for (int i = 0; i < 2; i++) {
+                    assertThat(reader.publishedForNewSnapshot(CHAIN, Map.of("orders", RING))
+                            .orElseThrow().get("orders")).isSameAs(warm);
+                    assertThat(reader.requireEvent(first.key(), RING, 0, f.fence())).isSameAs(warm);
+                }
+                assertThat(witness.confirmedCommands()).isEqualTo(4);
+                SystemCollections.SRS_MODELS.on(f.database()).updateOne(new Document(),
+                        new Document("$set", new Document("schema.name", "corrupt")));
+                assertThatThrownBy(() -> reader.require(first.key())).satisfies(MongoSrsModelStoreIT::unreadable);
+            }
+        });
+    }
+
     @Test void closedModelBodiesWaitForRetainedEventsAndTheOriginalCheckpoint() {
         withBusiness(f -> {
             var first=f.models().publishInitial(key(0),RING,table("id",null),f.fence());var log=modelLog(f);
-            var chains=new MongoSrsChainStore(f.client(),f.database(),SCOPE);chains.requestTables(CHAIN,java.util.Set.of("orders"),f.fence());
-            chains.publishServingTables(CHAIN,7,java.util.Set.of("orders"),f.fence());log.store(RING,0,event(0,7,f.fence()));
-            var checkpoint=new io.tapstate.spi.store.SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(7,0),"first"),
-                    Map.of("orders",new io.tapstate.spi.store.SrsTableCheckpoint(first.key(),0)));
-            chains.checkpoint(CHAIN,0,checkpoint,f.fence()).orElseThrow();chains.openEpoch(CHAIN,7,f.fence()).orElseThrow();
-            chains.publishServingTables(CHAIN,8,java.util.Set.of("orders"),f.fence());
-            var next=f.models().publishInitial(new SrsModelKey(CHAIN,"orders",SCOPE.cacheIncarnation(),8,0),RING,table("id",null),f.fence());
-            assertThat(f.models().reclaim(CHAIN,f.fence())).isZero();log.trim(RING,0,f.fence());
-            assertThat(f.models().reclaim(CHAIN,f.fence())).isZero();assertThat(f.models().load(first.key())).contains(first);
-            var successor=new io.tapstate.spi.store.SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(io.tapstate.core.event.SourceOrder.snapshotRow(8),"next"),
-                    Map.of("orders",new io.tapstate.spi.store.SrsTableCheckpoint(next.key(),0)));
-            chains.checkpoint(CHAIN,1,successor,f.fence()).orElseThrow();assertThat(f.models().reclaim(CHAIN,f.fence())).isOne();
-            assertThat(f.models().reclaim(CHAIN,f.fence())).isZero();assertThat(f.models().load(next.key())).contains(next);
-            assertThat(SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).countDocuments()).isEqualTo(2);
-            assertThatThrownBy(() -> f.models().load(first.key())).satisfies(MongoSrsModelStoreIT::unavailable);
+            try (var copies = f.models().openPublishedModels()) {
+                copies.remember(first);
+                var chains=new MongoSrsChainStore(f.client(),f.database(),SCOPE);chains.requestTables(CHAIN,java.util.Set.of("orders"),f.fence());
+                chains.publishServingTables(CHAIN,7,java.util.Set.of("orders"),f.fence());log.store(RING,0,event(0,7,f.fence()));
+                var checkpoint=new io.tapstate.spi.store.SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(7,0),"first"),
+                        Map.of("orders",new io.tapstate.spi.store.SrsTableCheckpoint(first.key(),0)));
+                chains.checkpoint(CHAIN,0,checkpoint,f.fence()).orElseThrow();chains.openEpoch(CHAIN,7,f.fence()).orElseThrow();
+                chains.publishServingTables(CHAIN,8,java.util.Set.of("orders"),f.fence());
+                var next=f.models().publishInitial(new SrsModelKey(CHAIN,"orders",SCOPE.cacheIncarnation(),8,0),RING,table("id",null),f.fence());
+                assertThat(f.models().reclaim(CHAIN,f.fence())).isZero();log.trim(RING,0,f.fence());
+                assertThat(f.models().reclaim(CHAIN,f.fence())).isZero();assertThat(f.models().load(first.key())).contains(first);
+                var successor=new io.tapstate.spi.store.SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(io.tapstate.core.event.SourceOrder.snapshotRow(8),"next"),
+                        Map.of("orders",new io.tapstate.spi.store.SrsTableCheckpoint(next.key(),0)));
+                chains.checkpoint(CHAIN,1,successor,f.fence()).orElseThrow();assertThat(f.models().reclaim(CHAIN,f.fence())).isOne();
+                assertThat(f.models().reclaim(CHAIN,f.fence())).isZero();assertThat(f.models().load(next.key())).contains(next);
+                assertThat(SystemCollections.SRS_MODEL_CONTEXTS.on(f.database()).countDocuments()).isEqualTo(2);
+                assertThatThrownBy(() -> f.models().load(first.key())).satisfies(MongoSrsModelStoreIT::unavailable);
+                assertThat(copies.find(first.key())).contains(first);
+                assertThatThrownBy(() -> f.models().requireEvent(first.key(), RING, 0, f.fence()))
+                        .satisfies(MongoSrsModelStoreIT::eventUnavailable);
+            }
         });
     }
-    @Test void modelCapacityRefusalRollsBackTheProposedBodyAndOrderingControl() {
+    @Test void wideCheckpointsFallBackToPointProofsWithoutRejectingAnyBody() {
         withBusiness(f -> {
-            var oversized=new SourceTable("orders",List.of(new SourceField("id","x".repeat(1_048_576))),List.of("id"),List.of());
-            var before=snapshotFacts(f.database());
-            assertThatThrownBy(() -> f.models().publishInitial(key(0),RING,oversized,f.fence()))
-                    .isInstanceOfSatisfying(TapstateException.class,error -> assertThat(error.code()).isEqualTo(IoError.SRS_MODEL_CAPACITY));
-            assertThat(snapshotFacts(f.database())).isEqualTo(before);
-            assertThat(f.models().publishInitial(key(0),RING,table("id",null),f.fence()).key()).isEqualTo(key(0));
+            var keys = new java.util.HashSet<SrsModelKey>();
+            var rings = new java.util.HashMap<String, String>();
+            for (int i = 0; i < 9; i++) {
+                String table = "wide" + i;
+                var key = new SrsModelKey(CHAIN, table, SCOPE.cacheIncarnation(), 7, 0);
+                var ring = "srs.chain-a." + table;
+                f.models().publishInitial(key, ring, new SourceTable(table,
+                        List.of(new SourceField("id", "x".repeat(280_000))), List.of("id"), List.of()), f.fence());
+                keys.add(key);
+                rings.put(table, ring);
+            }
+            assertThat(f.models().snapshotSelection(CHAIN, rings, SrsModel::key).orElseThrow().values())
+                    .containsExactlyInAnyOrderElementsOf(keys);
+            try (var session = f.client().startSession()) {
+                session.startTransaction();
+                var root = SystemCollections.SRS_CHAINS.on(f.database()).find(session, new Document("_id", CHAIN)).first();
+                var facts = new MongoSrsReadFacts(session, f.database(), SCOPE, root, false);
+                assertThat(f.models().currentReferences(session, root, keys, false, facts)).isEmpty();
+                for (var key : keys)
+                    assertThat(f.models().requireReference(session, key, facts).model().key()).isEqualTo(key);
+                session.commitTransaction();
+            }
+        });
+    }
+
+    @Test void aSingleModelAboveOneMiBCanBeReadAfterReopening() {
+        withBusiness(f -> {
+            var oversized = paddedOrders(1_048_576);
+            var saved = f.models().publishInitial(key(0), RING, oversized, f.fence());
+            var reopened = new MongoSrsModelStore(f.client(), f.database(), SCOPE);
+            assertThat(reopened.require(key(0))).isEqualTo(saved);
+            assertThat(saved.table()).isEqualTo(oversized);
         });
     }
 

@@ -523,17 +523,38 @@ class MongoSinkPreparationStoreIT {
             var before = f.snapshot();
             var selected = new SinkPreparationStore.Input(last.input().key(), last.input().modelHash(),
                     last.input().policy(), true, List.of("id"), "c".repeat(64));
-            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(first, selected)),
-                    IoError.SINK_MODEL_CAPACITY);
+            assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(first, selected))
+                    .receipts()).hasSize(2);
             assertThat(f.snapshot()).isEqualTo(before);
             assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(first, last.input()))
                     .receipts()).hasSize(2);
         });
     }
 
-    @Test void rowOverheadAndCompleteScopeBudgetsRefuseAtomically() {
+    @Test void wideModelsRemainReadableWithTheirOriginalReceipts() {
         withFixture(f -> {
-            var before=f.snapshot();var tooLarge=prepared(f,"orders","x".repeat(524240));
+            var wide = prepared(f, "orders", "x".repeat(2_320_000));
+            var store = f.store();
+            assertThat(wide.canonical().length).isGreaterThan(4_600_000);
+            store.prepareModels(List.of(wide));
+            var reader = (io.tapstate.spi.store.internal.PreparedTargetReader) store;
+            assertCode(() -> reader.readPreparedTarget(wide.input()), IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+            var attempt = store.begin(wide.input());
+            store.complete(attempt, new SinkPreparationStore.Result(true));
+            assertThat(store.load(wide.input()).phase()).isEqualTo(SinkPreparationStore.Phase.READY);
+            assertThat(store.resolveModels(List.of(wide), null)).containsExactly(wide);
+            assertThat(reader.readReceipts(List.of(wide.input())).modeled()).containsExactly(wide.input());
+            assertThat(reader.readPreparedTarget(wide.input()).orElseThrow()).isEqualTo(wide.canonical());
+            assertThat(MongoConnectionDiagnostic.bsonSize(f.rows().find().first())).isGreaterThan(4_600_000);
+            f.rows().updateOne(new Document("_id", MongoSinkPreparationStore.id(wide.input().key())),
+                    new Document("$set", new Document("targetModel.canonical", new org.bson.types.Binary(new byte[]{1}))));
+            assertCode(() -> reader.readPreparedTarget(wide.input()), IoError.DOCUMENT_UNREADABLE);
+        });
+    }
+
+    @Test void completeScopeBudgetStillRefusesAtomically() {
+        withFixture(f -> {
+            var before=f.snapshot();var tooLarge=prepared(f,"orders","x".repeat(4194304));
             assertCode(() -> f.store().prepareModels(List.of(tooLarge)),IoError.SINK_MODEL_CAPACITY);assertThat(f.snapshot()).isEqualTo(before);
             var many=new ArrayList<SinkPreparationStore.Prepared>();for(int i=0;i<10;i++)many.add(prepared(f,"t"+i,"x".repeat(450000)));
             assertCode(() -> f.store().prepareModels(many),IoError.SINK_MODEL_CAPACITY);assertThat(f.snapshot()).isEqualTo(before);
@@ -551,12 +572,11 @@ class MongoSinkPreparationStoreIT {
         });
         withFixture(f -> {
             var boundary=prepared(f,"orders","x".repeat(width.get()));var store=f.store();store.prepareTargets(List.of(boundary.input()));
-            var attempt=store.begin(boundary.input());var before=f.snapshot();
+            var attempt=store.begin(boundary.input());
             var issued=f.rows().find().first().append("formatVersion",2).append("targetModel",new Document("formatVersion",1)
                     .append("canonical",new org.bson.types.Binary(boundary.canonical())));
             assertThat(new org.bson.RawBsonDocument(issued,new org.bson.codecs.DocumentCodec()).getByteBuffer().remaining()).isLessThanOrEqualTo((int)SinkPreparationStore.MAX_MODEL_ROW_BYTES);
-            assertCode(() -> store.prepareModels(List.of(boundary)),IoError.SINK_MODEL_CAPACITY);
-            assertThat(f.snapshot()).isEqualTo(before);
+            store.prepareModels(List.of(boundary));
             assertThat(store.complete(attempt,new SinkPreparationStore.Result(true)).phase()).isEqualTo(SinkPreparationStore.Phase.READY);
         });
         withFixture(f -> {

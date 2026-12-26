@@ -24,7 +24,10 @@ import java.util.function.Predicate;
 /** One exclusive prepared handle. Never share its transaction context with another sink lane. */
 public final class PdkJoinWriter implements AutoCloseable {
     private final PdkConnector connector;
-    private final TapTable table;
+    private final java.util.function.Supplier<TapTable> descriptor;
+    private final String tableId;
+    // One descriptor stays pinned for the whole exclusive lookup, transaction and verification.
+    private TapTable active;
     private final List<String> fields;
     private final List<String> keys;
     private final Runnable close;
@@ -32,11 +35,12 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     PdkJoinWriter(PdkConnector connector, TapTable table, List<String> fields, List<String> keys, Runnable close) {
         this.connector = connector;
-        this.table = table;
+        this.tableId = table.getId();
         this.fields = List.copyOf(fields);
         this.keys = List.copyOf(keys);
         this.close = close;
         table.setLogicPrimaries(keys.isEmpty() ? fields : keys);
+        descriptor = connector.runtimeModels.table(connector, table, ConnectorError.WRITE_FAILED, value -> value);
         var hooks = connector.functions();
         if (hooks.getTransactionBeginFunction() == null || hooks.getTransactionCommitFunction() == null
                 || hooks.getTransactionRollbackFunction() == null || hooks.getWriteRecordFunction() == null
@@ -53,7 +57,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         if (!firstUse) return;
         connector.requireActive();
         var filter = TapAdvanceFilter.create().match(DataMap.create()).limit(1).batchSize(1);
-        connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, table, result -> {
+        connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, descriptor.get(), result -> {
             if (result.getError() != null) throw refused("cannot confirm empty Join target");
             if (!result.getResults().isEmpty())
                 throw refused("existing Join rows, migrate the table or select an empty compatible target");
@@ -87,6 +91,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         try {
             connector.underLoader(() -> {
                 fence.run();
+                active = descriptor.get();
                 var current = read(projection, peers, false);
                 if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
@@ -105,7 +110,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                     // Some connectors remove one occurrence, others remove the entire group.
                     // Repeating the same deletion before any insert covers both behaviors.
                     for (long i = 0; i < current.total; i++) {
-                        write(TapDeleteRecordEvent.create().table(table.getId()).before(targetRow(projection)));
+                        write(TapDeleteRecordEvent.create().table(tableId).before(targetRow(projection)));
                     }
                     for (var peer = peers.next(null); peer != null; peer = peers.next(peer.identity()))
                         insert(peer.image(), peer.count());
@@ -125,6 +130,8 @@ public final class PdkJoinWriter implements AutoCloseable {
         } catch (Throwable failure) {
             stopped = true;
             throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
+        } finally {
+            active = null;
         }
     }
 
@@ -145,7 +152,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         var group = new Group();
         var filter = TapAdvanceFilter.create().match(match).batchSize(64);
         connector.requireActive();
-        connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, table, result -> {
+        connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, active, result -> {
             if (result.getError() != null) throw refused("incomplete target lookup");
             for (var raw : result.getResults()) {
                 if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
@@ -282,7 +289,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         var values = withBinaryCarriers(row);
         values.replaceAll((field, value) -> value instanceof Instant instant
                 ? new TapDateTimeValue(new DateTime(instant)) : value);
-        var encoded = TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
+        var encoded = TapEventCodec.mutable(values, connector.conversions(), active.getNameFieldMap());
         // Check the actual destination codec before even looking up the affected group.
         row.forEach((field, value) -> checkTimestamps(field, value, encoded.get(field)));
         return encoded;
@@ -337,7 +344,7 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     private void insert(Map<String, Object> row, long count) throws Throwable {
         for (long i = 0; i < count; i++) {
-            write(TapInsertRecordEvent.create().table(table.getId()).after(targetRow(row)));
+            write(TapInsertRecordEvent.create().table(tableId).after(targetRow(row)));
         }
     }
 
@@ -345,7 +352,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         connector.requireActive();
         boolean[] acknowledged = {false};
         connector.functions().getWriteRecordFunction().writeRecord(connector.context(),
-                new ArrayList<>(List.of(event)), table, result -> {
+                new ArrayList<>(List.of(event)), active, result -> {
                     if (result.getErrorMap() != null && !result.getErrorMap().isEmpty()) throw refused("target write failed");
                     acknowledged[0] = true;
                 });
@@ -354,7 +361,7 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     private TapstateException refused(String detail) {
         return new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                Map.of("connector", connector.connectorId(), "table", table.getId(), "detail", detail), null);
+                Map.of("connector", connector.connectorId(), "table", tableId, "detail", detail), null);
     }
 
     @Override public synchronized void close() {

@@ -6,6 +6,7 @@ import java.util.*;
 
 /** Original target preparation receipts, separate from operator state and necessary connector notes. */
 public interface SinkPreparationStore {
+    /** Historical threshold retained for binary and source compatibility. */
     long MAX_MODEL_ROW_BYTES=1048576;
     long MAX_SCOPE_MODEL_BYTES=8388608;
     default boolean hasPreparedModels(){return false;}

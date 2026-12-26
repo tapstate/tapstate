@@ -395,7 +395,7 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
-    @Test void aSecondTableBudgetFailureRollsBackTheFirstActualModelInsertAndBothHeads() {
+    @Test void aSecondTableDocumentSizeFailureRollsBackTheFirstActualModelInsertAndBothHeads() {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f); var inserted = new AtomicInteger();
             var requests = java.util.concurrent.ConcurrentHashMap.<Integer>newKeySet();
@@ -416,9 +416,9 @@ class MongoCachePipelineRebuildsIT {
                 var store = new MongoSrsConsumerStore(observed, observed.getDatabase(f.cache.getName()), f.business);
                 var frozen = store.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
                 var huge = new SourceTable("quiet", List.of(new SourceField("id", "integer"),
-                        new SourceField("field_" + "x".repeat(1024 * 1024), "string")), List.of("id"), List.of());
+                        new SourceField("field_" + "x".repeat(16 * 1024 * 1024), "string")), List.of("id"), List.of());
                 var before = f.snapshot();
-                assertCode(() -> frozen.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", huge), AT), IoError.SRS_MODEL_CAPACITY);
+                assertCode(() -> frozen.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", huge), AT), IoError.DOCUMENT_TOO_LARGE);
                 assertThat(frozen.publicationExcluded()).isTrue();
                 assertThat(inserted).hasValue(1); assertThat(f.snapshot()).isEqualTo(before);
             }

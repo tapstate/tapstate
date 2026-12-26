@@ -394,6 +394,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         return completedInput;
     }
     @Override public void close() {
+        if (modelVerifier instanceof SrsEventModelVerifier.ManagedBatch managed) managed.close();
         timer.stopSource();
         var observer = initialObserver; initialObserver = null;
         if (observer != null) try { observer.ended(observedJob, observedExecution, src, observedIndex, completedInput); }

@@ -14,6 +14,7 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
     private final SrsConsumerRun run;
     private final SrsConsumerStore consumers;
     private final SrsModelStore models;
+    private final SrsPublishedModels copies;
     private final SrsConsumerProgress original;
     private final Map<String,String> tableRings;
     private final List<String> owed;
@@ -42,6 +43,7 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
             throw new IllegalArgumentException("a prepared snapshot requires selected tables and their original rings");
         requireUsable(); var stores = Objects.requireNonNull(views,"views").srs(run.cacheScope(),this::requireUsable);
         this.consumers = stores.consumers().guardedBy(this::requireUsable); this.models = stores.models().guardedBy(this::requireUsable);
+        this.copies = models instanceof SrsPublishedModels.Provider provider ? provider.openPublishedModels() : null;
         if (retained != null && freshFull != null) throw unavailable();
         this.original = retained != null ? retained : (freshFull == null
                 ? consumers.snapshotResumeProgress(run.context()) : consumers.progress(run.context())).orElseThrow(this::unavailable);
@@ -158,26 +160,39 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
         var missing = new TreeMap<String, String>();
         for (String table : owed)
             if (!references.containsKey(table)) missing.put(table, tableRings.get(table));
-        Map<String, SrsModel> candidates =
-                missing.isEmpty()
-                        ? Map.of()
-                        : Map.copyOf(
-                                models.publishedForNewSnapshot(run.miningChainId(), missing)
-                                        .orElseThrow(this::unavailable));
+        Map<String, SrsModelKey> selected = Map.of();
+        if (missing.size() > 8 && models instanceof SrsPublishedModels.Selection reader) {
+            selected = reader.snapshotSelection(run.miningChainId(), missing, model -> {
+                String table = model.key().table();
+                validateModel(table, model, capturedTables.get(table), comparison);
+                if (copies != null) copies.remember(model);
+                return model.key();
+            }).orElseThrow(this::unavailable);
+        }
+        var candidates = missing.isEmpty() || !selected.isEmpty() ? Map.<String, SrsModel>of()
+                : models.publishedForNewSnapshot(run.miningChainId(), missing).orElseThrow(this::unavailable);
         for (String table : owed) {
             requireOpen();
+            if (selected.containsKey(table)) {
+                var projected = selected.get(table);
+                if (projected == null || !table.equals(projected.table())) throw unavailable();
+                references.put(table, projected);
+                continue;
+            }
             var key = references.get(table);
             var model = key == null ? candidates.get(table) : models.require(key);
-            SourceTable actual = capturedTables.get(table);
-            if (model == null
-                    || !model.key().table().equals(table)
-                    || !model.key().miningChainId().equals(run.miningChainId())
-                    || !model.key().cacheIncarnation().equals(run.scope().cacheIncarnation())
-                    || !model.ringName().equals(tableRings.get(table))
-                    || !comparison.acceptsObservation(model.table(), structural(actual)))
-                throw unavailable();
+            validateModel(table, model, capturedTables.get(table), comparison);
+            if (copies != null) copies.remember(model);
             references.put(table, model.key());
         }
+    }
+
+    private void validateModel(String table, SrsModel model, SourceTable actual, SourceModelComparison comparison) {
+        if (model == null || !model.key().table().equals(table)
+                || !model.key().miningChainId().equals(run.miningChainId())
+                || !model.key().cacheIncarnation().equals(run.scope().cacheIncarnation())
+                || !model.ringName().equals(tableRings.get(table))
+                || !comparison.acceptsObservation(model.table(), structural(actual))) throw unavailable();
     }
 
     private void accept(SrsSnapshotPin pin) {
@@ -194,7 +209,10 @@ public final class SrsSnapshotPreparation implements AutoCloseable {
         requireUsable();
         if (!phase.compareAndSet(Phase.CREATED,Phase.OPEN)) throw unavailable();
     }
-    @Override public void close() { phase.set(Phase.CLOSED); }
+    @Override public void close() {
+        phase.set(Phase.CLOSED);
+        if (copies != null) copies.close();
+    }
     private void requireUsable() { requireActive.run(); if (phase.get() == Phase.CLOSED) throw unavailable(); }
     private void requireOpen() { requireUsable(); if (phase.get() != Phase.OPEN) throw unavailable(); }
     private static SourceTable structural(SourceTable table) {

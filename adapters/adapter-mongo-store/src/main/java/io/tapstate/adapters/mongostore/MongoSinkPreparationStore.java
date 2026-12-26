@@ -15,7 +15,7 @@ import org.bson.types.Binary;
 import io.tapstate.core.common.PreparedTargetModel;
 
 /** The original CACHE client owns both target preparation facts and their Pipeline claim competition. */
-final class MongoSinkPreparationStore implements SinkPreparationStore {
+final class MongoSinkPreparationStore implements SinkPreparationStore, io.tapstate.spi.store.internal.PreparedTargetReader {
     private static final String MATCH_LAYOUT = "matchLayout";
     private static final String TARGETS = "targets";
     private static final String REPLACE = "requiresFullReplacement";
@@ -307,9 +307,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         requireClaimBudget(claim, withLayout(control, manifest, layout));
     }
 
+    private static final int MAX_BSON_BYTES = 16 * 1024 * 1024;
+
     private void requireClaimBudget(Document claim, Document replacement) {
         int bytes = MongoConnectionDiagnostic.bsonSize(new Document(claim).append(SINK_PREPARATIONS, replacement));
-        int limit = 16 * 1024 * 1024;
+        int limit = MAX_BSON_BYTES;
         if (bytes > limit) throw capacity("all-targets", bytes, limit);
     }
 
@@ -506,13 +508,14 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         for (var model : List.copyOf(originalModels)) {
             validateModel(model);
             String key = id(model.input().key()).toJson();
+            byte[] canonical = model.canonical();
             if (!model.input().equals(sorted.get(key))
-                    || bodies.put(key, model.canonical()) != null)
+                    || bodies.put(key, canonical) != null)
                 throw new IllegalArgumentException(
                         "prepared body does not match the complete roster");
-            total += model.canonical().length;
+            total += canonical.length;
+            requireScopeBudget(total);
         }
-        requireScopeBudget(total);
         return bodies;
     }
 
@@ -605,8 +608,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     private void validateModel(Prepared model) {
         requireScope(model.input());
         var bytes = model.canonical();
-        if (bytes.length > MAX_MODEL_ROW_BYTES)
-            throw capacity(model.input().key().target(), bytes.length, MAX_MODEL_ROW_BYTES);
+        requireScopeBudget(bytes.length);
         try {
             var decoded = PreparedTargetModel.decode(bytes);
             if (!decoded.name().equals(model.input().key().target())
@@ -619,7 +621,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     private void requireRowBudget(Document row, String target) {
         int bytes = new RawBsonDocument(row, new DocumentCodec()).getByteBuffer().remaining();
-        if (bytes > MAX_MODEL_ROW_BYTES) throw capacity(target, bytes, MAX_MODEL_ROW_BYTES);
+        if (bytes > MAX_BSON_BYTES) throw capacity(target, bytes, MAX_BSON_BYTES);
     }
 
     private void requireScopeBudget(long bytes) {
@@ -653,10 +655,22 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     @Override
+    public Optional<byte[]> readPreparedTarget(Input original) {
+        requireScope(original);
+        return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
+            var receipt = receiptRow(session, original, null);
+            if (receipt.snapshot().phase() != Phase.READY) throw rebuild(access.scope);
+            // readReceipt already verified the canonical bytes, digest, identity and exact row shape.
+            var body = receipt.document().get("targetModel", Document.class);
+            return body == null ? Optional.empty() : Optional.of(body.get(CANONICAL, Binary.class).getData().clone());
+        });
+    }
+
+    @Override
     public Snapshot load(Input original) {
         requireScope(original);
         var snapshot = snapshotReceipt(original);
-        if (snapshot != null) return snapshot;
+        if (snapshot != null) return snapshot.snapshot();
         return access.metadataTransaction(
                 SystemCollections.CACHE_SINK_PREPARATIONS,
                 false,
@@ -665,12 +679,18 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     @Override
     public List<Snapshot> loadMany(List<Input> originals) {
+        return readReceipts(originals).receipts();
+    }
+
+    @Override
+    public Batch readReceipts(List<Input> originals) {
         var inputs = List.copyOf(originals);
         inputs.forEach(this::requireScope);
-        if (inputs.isEmpty()) return List.of();
+        if (inputs.isEmpty()) return new Batch(List.of(), Set.of());
         if (inputs.size() == 1) {
             var snapshot = snapshotReceipt(inputs.getFirst());
-            if (snapshot != null) return List.of(snapshot);
+            if (snapshot != null) return new Batch(List.of(snapshot.snapshot()),
+                    snapshot.document().containsKey("targetModel") ? Set.of(inputs.getFirst()) : Set.of());
         }
         return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
             var control = marker(claim(session));
@@ -682,6 +702,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                 var previous = requested.put(expected.key(), expected);
                 if (previous != null && !previous.equals(expected)) throw rebuild(access.scope);
             }
+            var modeled = new HashSet<Input>();
             var found = new HashMap<Key, Snapshot>();
             var query = new Document("_id", new Document("$in", requested.keySet().stream().map(MongoSinkPreparationStore::id).toList()));
             try (var cursor = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database).find(session, query).batchSize(32).iterator()) {
@@ -690,12 +711,15 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     var held = decode(raw);
                     if (!held.input().equals(requested.get(held.input().key()))
                             || !held.operationId().equals(control.getString(PREPARATION_ID))) throw rebuild(access.scope);
-                    if (storedModel(raw).isPresent()) requireRowBudget(raw, held.input().key().target());
+                    if (raw.containsKey("targetModel")) {
+                        requireRowBudget(raw, held.input().key().target());
+                        modeled.add(held.input());
+                    }
                     if (found.put(held.input().key(), held) != null) throw rebuild(access.scope);
                 }
             }
             if (found.size() != requested.size()) throw rebuild(access.scope);
-            return inputs.stream().map(input -> found.get(input.key())).toList();
+            return new Batch(inputs.stream().map(input -> found.get(input.key())).toList(), modeled);
         });
     }
 
@@ -756,12 +780,12 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (table.replaceOne(session, raw, replacement).getMatchedCount() != 1) throw fenced();
     }
 
-    private Snapshot snapshotReceipt(Input expected) {
+    private ReceiptRow snapshotReceipt(Input expected) {
         var receipt = access.sinkReceipt(id(expected.key()));
         if (receipt == null) return null;
         var control = marker(requireClaimScope(receipt.authority().claim()));
         requireManifestInput(expected, control);
-        return readReceipt(expected, control, receipt.row());
+        return new ReceiptRow(receipt.row(), readReceipt(expected, control, receipt.row()));
     }
 
     private void requireManifestInput(Input expected, Document control) {
@@ -788,7 +812,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (!held.input().equals(expected)
                 || !held.operationId().equals(control.getString(PREPARATION_ID)))
             throw rebuild(access.scope);
-        if (storedModel(raw).isPresent()) requireRowBudget(raw, held.input().key().target());
+        if (raw.containsKey("targetModel")) requireRowBudget(raw, held.input().key().target());
         return held;
     }
 

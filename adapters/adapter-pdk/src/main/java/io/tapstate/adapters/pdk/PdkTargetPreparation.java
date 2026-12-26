@@ -48,7 +48,7 @@ final class PdkTargetPreparation {
     private final Runnable requireActive;
     private final Set<String> prepared = new HashSet<>();
     private final Set<String> missingCreateIndexWarned = new HashSet<>();
-    private final Set<TargetTable> verifiedReady = new HashSet<>();
+    private final Set<TargetTable> verifiedReady = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     private final PdkSinkPreparations receipts;
 
     private SourceOperationObserver observer=SourceOperationObserver.NONE;
