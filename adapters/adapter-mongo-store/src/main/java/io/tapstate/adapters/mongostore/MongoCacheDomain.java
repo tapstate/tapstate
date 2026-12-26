@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -1258,17 +1259,35 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.PipelinePreparationInputs expected, io.tapstate.core.model.ReadMode expectedMode,
             boolean requireUnchangedSources, Runnable requireActive) {
-        pipelineAccess(scope, null, requireActive).transaction(session -> {
+        resolveAndVerifyRetainedSelection(scope, (ignored, schemas) -> expected, expectedMode, requireUnchangedSources, Map.of(), requireActive);
+    }
+
+    @FunctionalInterface
+    public interface RetainedSelection {
+        PipelinePreparationInputs resolve(PipelinePreparationInputs retained,
+                java.util.function.Function<String, Optional<io.tapstate.spi.store.DiscoveredSourceModel>> schemas);
+    }
+
+    /** Resolve effective routes and schema from one retained CACHE snapshot. */
+    public PipelinePreparationInputs resolveAndVerifyRetainedSelection(PipelineIntentScope scope,
+            RetainedSelection resolve, io.tapstate.core.model.ReadMode expectedMode,
+            boolean requireUnchangedSources, Map<String, String> unbound, Runnable requireActive) {
+        return pipelineAccess(scope, null, requireActive).transaction(session -> {
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
+            var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+            var schemas = new MongoCacheSchemaStore(metadataAccess(business, SystemCollections.CACHE_SOURCE_SCHEMAS, requireActive), true);
+            var expected = resolve.resolve(retained, id -> schemas.getInTransaction(session, id));
             MongoCachePipelinePreparations.verifyTableSelection(
                     scope, expected, retained, expectedMode, requireUnchangedSources);
+            if (!unbound.isEmpty())
+                MongoPipelineSourcePreparations.verifyAttachedCaptures(session, database, scope, business, unbound);
             // The configuration transaction commits RUNNING only after this retained CACHE check.
             // Avoid another read on unchanged snapshot-only starts, which cannot change an order.
             if (MongoCachePipelinePreparations.changesCaptureOrder(expected, retained, expectedMode)) {
                 MongoCachePipelinePreparations.verifyCaptureOrder(scope, expected, retained, expectedMode,
                         MongoSnapshotStateStore.order(session, database, scope));
             }
-            return null;
+            return expected;
         });
     }
 
