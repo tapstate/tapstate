@@ -133,6 +133,16 @@ class RealDummyPipelineIT {
     @ParameterizedTest
     @ValueSource(strings = {"snapshot_only", "cdc_only", "snapshot_and_cdc"})
     void observesContentAndRealConsumptionSeparately(String mode) throws Exception {
+        observesContentAndStop(mode, true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cdc_only", "snapshot_and_cdc"})
+    void pipelineOwnedReaderReturnsAfterKeepingStop(String mode) throws Exception {
+        observesContentAndStop(mode, false);
+    }
+
+    private void observesContentAndStop(String mode, boolean sourceOwned) throws Exception {
         Path seeds = Files.createDirectory(work.resolve("seed"));
         Path witness = work.resolve("witness.tsv");
         Files.write(seeds.resolve("dummy-connector.jar"),
@@ -140,8 +150,9 @@ class RealDummyPipelineIT {
         boolean snapshotOnly = mode.equals("snapshot_only");
         int snapshotRows = snapshotOnly ? 32 : 3;
         String id = "dummy_" + mode;
-        writeWorkspace(id, mode, snapshotRows, snapshotOnly ? "[1]" : "[1, 2, 3]");
-        try (var storage = PreparedNativeStore.create(); var server = start(storage, seeds)) {
+        writeWorkspace(id, mode, snapshotRows, snapshotOnly ? "[1]" : "[1, 2, 3]", sourceOwned);
+        try (var storage = PreparedNativeStore.create(); var server = start(storage, seeds);
+                var audit = StoreDocuments.at(storage.configurationUri())) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             try {
@@ -171,18 +182,27 @@ class RealDummyPipelineIT {
                     }
                     Await.until("another Dummy delete acknowledgement", Duration.ofSeconds(10),
                             () -> acked(witness)[2] >= 3, () -> control.metrics(id));
+                    int priorStops = audit.auditOf("pipeline.stop", id).size();
                     Files.writeString(witness, "STOP_REQUEST\t" + System.currentTimeMillis() + "\n",
                             java.nio.file.StandardOpenOption.APPEND);
                     cli(server, storage, "metrics " + id + "\nposition " + id + "\nstop " + id + " --keep-state\nexit\n");
                     awaitState(control, id, PipelineState.STOPPED);
-                    Await.until("the real Dummy stream function to return", Duration.ofSeconds(10),
-                            () -> rows(witness, "TAIL_END").size() == 1, () -> control.logs(id));
-                    long[] stable = acked(witness);
                     long stoppedAt = System.nanoTime();
-                    Await.until("target acknowledgements to stay unchanged after stop", Duration.ofSeconds(10), () -> {
-                        assertThat(acked(witness)).containsExactly(stable);
-                        return System.nanoTime() - stoppedAt >= Duration.ofMillis(3200).toNanos();
-                    }, () -> control.logs(id));
+                    long[] stable = acked(witness);
+                    int writesAtStop = rows(witness, "WRITE").size();
+                    if (sourceOwned) {
+                        stopSourceOwnedLog(control, audit, witness, stable, writesAtStop);
+                    } else {
+                        long deadline = stoppedAt + Duration.ofSeconds(10).toNanos();
+                        long stopAuditedAt = auditTime(audit, "pipeline.stop", id, priorStops);
+                        var budget = Duration.ofNanos(deadline - System.nanoTime());
+                        assertThat(budget).isPositive();
+                        Await.until("the pipeline-owned Dummy reader to return", budget, () -> {
+                            assertStoppedTarget(witness, stable, writesAtStop);
+                            return readerReturnedAfter(witness, stopAuditedAt) && System.nanoTime() <= deadline;
+                        }, () -> "return markers: " + rows(witness, "TAIL_END").size() + ", " + control.logs(id));
+                    }
+                    awaitStableTarget(control, id, witness, stable, writesAtStop);
                     System.out.println(first);
                     assertCdc(witness, mode.equals("cdc_only") ? 0 : snapshotRows);
                 }
@@ -191,6 +211,86 @@ class RealDummyPipelineIT {
                 System.out.println("OP server log: " + server.output());
             }
         }
+    }
+
+    private static void assertStoppedTarget(Path witness, long[] stable, int writesAtStop) {
+        assertThat(acked(witness)).containsExactly(stable);
+        assertThat(rows(witness, "WRITE")).hasSize(writesAtStop);
+    }
+
+    private static void stopSourceOwnedLog(
+            ControlPlane control, StoreDocuments audit, Path witness, long[] stable, int writesAtStop) {
+        assertThat(control.srsDetails("src_dummy", ""))
+                .containsEntry("logsEnabled", true).containsEntry("logState", "RUNNING");
+        int capturedAtStop = rows(witness, "CDC").size();
+        long observingSince = System.nanoTime();
+        Await.until("the Source-owned reader to advance with the target stopped", Duration.ofSeconds(10), () -> {
+            assertStoppedTarget(witness, stable, writesAtStop);
+            assertThat(rows(witness, "TAIL_END")).isEmpty();
+            return rows(witness, "CDC").size() > capturedAtStop
+                    && System.nanoTime() - observingSince >= Duration.ofMillis(3200).toNanos();
+        }, () -> control.srsDetails("src_dummy", "").toString());
+
+        int priorUpdates = audit.auditOf("source.update", "src_dummy").size();
+        disableDummySourceLog(control);
+        long disableAuditedAt = auditTime(audit, "source.update", "src_dummy", priorUpdates);
+        assertThat(control.srsDetails("src_dummy", "")).containsEntry("logsEnabled", false);
+        // Match the Source shutdown integration budget. It includes asynchronous demand reconciliation.
+        // The adapter owns its separate, shorter wait for physical reader close.
+        Await.until("the disabled Source and its real reader to stop", Duration.ofSeconds(75), () -> {
+            assertStoppedTarget(witness, stable, writesAtStop);
+            var log = control.srsDetails("src_dummy", "");
+            boolean returned = readerReturnedAfter(witness, disableAuditedAt);
+            if ("STOPPED".equals(log.get("logState"))) {
+                assertThat(returned).as("the stopped Source's reader returned").isTrue();
+                return true;
+            }
+            return false;
+        }, () -> control.srsDetails("src_dummy", "") + ", return markers: " + rows(witness, "TAIL_END").size());
+    }
+
+    private static long auditTime(StoreDocuments audit, String operation, String resource, int priorCount) {
+        var records = audit.auditOf(operation, resource);
+        assertThat(records).as("%s audit records for %s", operation, resource).hasSize(priorCount + 1);
+        return records.getLast().getLong("ts");
+    }
+
+    static boolean readerReturnedAfter(Path witness, long requestAuditedAt) {
+        var returns = rows(witness, "TAIL_END");
+        if (returns.isEmpty()) return false;
+        assertThat(returns).hasSize(1);
+        String[] returned = returns.getFirst();
+        assertThat(rows(witness, "TAIL_START")).singleElement().satisfies(started ->
+                assertThat(returned[2]).as("the same Dummy reader returned").isEqualTo(started[2]));
+        // Both epoch timestamps are written by the server JVM. The audit precedes the requested change.
+        assertThat(Long.parseLong(returned[1])).as("reader return time after the audited request")
+                .isGreaterThan(requestAuditedAt);
+        return true;
+    }
+
+    private static void awaitStableTarget(ControlPlane control, String id, Path witness, long[] stable, int writesAtStop) {
+        long returnedAt = System.nanoTime();
+        Await.until("target acknowledgements to stay unchanged after stop", Duration.ofSeconds(10), () -> {
+            assertStoppedTarget(witness, stable, writesAtStop);
+            assertThat(rows(witness, "TAIL_END")).hasSize(1);
+            return System.nanoTime() - returnedAt >= Duration.ofMillis(3200).toNanos();
+        }, () -> control.logs(id));
+    }
+
+    private static void disableDummySourceLog(ControlPlane control) {
+        String path = "/api/sources/src_dummy";
+        var current = control.sourceRequest("GET", path, null, null, 200);
+        var saved = (Map<?, ?>) JsonReader.parse(current.body());
+        System.out.printf("SOURCE_DISABLE_REQUEST %d%n", System.currentTimeMillis());
+        control.sourceRequest("PUT", path, Map.of(
+                "id", saved.get("id"),
+                "connector", saved.get("connector"),
+                "mode", saved.get("mode"),
+                "tables", saved.get("tables"),
+                "config", saved.get("config"),
+                "srs", Map.of("enabled", false)),
+                current.headers().firstValue("ETag").orElseThrow(), 200);
+        System.out.printf("SOURCE_DISABLE_SAVED %d%n", System.currentTimeMillis());
     }
 
     @Test
@@ -849,8 +949,13 @@ class RealDummyPipelineIT {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(artifact)));
     }
 
-    private void writeWorkspace(String id, String mode, int snapshotRows, String operations) throws Exception {
-        Files.writeString(work.resolve("src_dummy.tap.yml"), source("src_dummy", snapshotRows, true, operations));
+    private void writeWorkspace(String id, String mode, int snapshotRows, String operations, boolean sourceOwned)
+            throws Exception {
+        String input = source("src_dummy", snapshotRows, true, operations);
+        if (!sourceOwned) {
+            input = input.replace("tables: [dummy_orders]\n", "tables: [dummy_orders]\nsrs: {enabled: false}\n");
+        }
+        Files.writeString(work.resolve("src_dummy.tap.yml"), input);
         Files.writeString(work.resolve("tgt_dummy.tap.yml"), source("tgt_dummy", 1, false, "[1]"));
         Files.writeString(work.resolve("pipeline.tap.yml"), pipeline(id, mode));
     }
