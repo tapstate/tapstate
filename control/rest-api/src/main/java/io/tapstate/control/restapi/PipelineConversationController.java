@@ -170,16 +170,17 @@ final class PipelineConversationController {
             @RequestHeader(name="Last-Event-ID", required=false) String after) {
         var a = requests.retainedAccess(id, request);
         var history = new ConversationHistory(a);
-        var first = history.snapshot(conversation, turn, attempt, null, after);
+        var first = history.delivery(conversation, turn, attempt, after);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().noTransform())
                 .contentType(MediaType.TEXT_EVENT_STREAM).body(output -> {
             long end = System.nanoTime() + 20_000_000_000L;
             String position = after;
-            var frames = first;
+            var batch = first;
             int delay = 100;
             try {
                 while (true) {
-                    a.guard().run();
+                    batch.requireActive().run();
+                    var frames = batch.frames();
                     for (var part : frames.parts()) {
                         position = history.eventId(turn, attempt, ((Number)part.get("partSeq")).longValue());
                         output.write(("id: " + position + "\ndata: " + a.encode(part) + "\n\n").getBytes(StandardCharsets.UTF_8));
@@ -193,7 +194,7 @@ final class PipelineConversationController {
                         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
                         delay = frames.parts().isEmpty() ? Math.min(delay * 2, 1500) : 100;
                     }
-                    frames = history.snapshot(conversation, turn, attempt, null, position);
+                    batch = history.delivery(conversation, turn, attempt, position);
                 }
             } catch (TapstateException failure) {
                 // A committed event stream cannot be converted to an authentication error body.

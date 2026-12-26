@@ -680,7 +680,7 @@ class ConversationContractTest {
 
     @Test void credentialsSplitAtAnyFlushNeverCrossThePersistenceBoundary() {
         for (String value : List.of("password=private", "sk-0123456789abcdef", "https://user:private@host",
-                "https://user:private:other@host",
+                "https://user:private:other@host", "redis://:private@host/0",
                 "Bearer private", "-----BEGIN PRIVATE KEY-----", "refresh_token=private", "client_secret=private",
                 "\"refreshToken\": \"private\"", "client-secret = private", "cookie=private", "db_password=private")) {
             for (int i = 1; i < value.length(); i++) {
@@ -690,7 +690,8 @@ class ConversationContractTest {
                     String visible = boundary.accept(value.substring(0, split), false);
                     assertThat(visible).doesNotContain("user:", "private", "sk-");
                     boundary.accept(value.substring(split), true);
-                }).isInstanceOf(TapstateException.class);
+                }).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED));
             }
         }
         var safe = new ConversationWorker.TextBoundary();

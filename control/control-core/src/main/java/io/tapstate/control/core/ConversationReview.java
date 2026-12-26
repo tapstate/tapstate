@@ -35,7 +35,7 @@ public final class ConversationReview {
         Proposal p = head.path().proposal();
         if (p == null || !p.id().equals(proposal) || !visible.test(p.dependencies())) throw missing();
         String status = a.status(db, header.id(), head);
-        if (forSave ? !"pending".equals(status) || head.path().clarification() != null
+        if (forSave ? !"review".equals(nextAction(head, status))
                 : !"pending".equals(status) && !"stale".equals(status)) throw changed();
         return head;
     }

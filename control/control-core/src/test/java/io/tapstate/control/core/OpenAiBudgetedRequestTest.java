@@ -113,6 +113,58 @@ class OpenAiBudgetedRequestTest {
         } finally { server.stop(0); }
     }
 
+    @Test void interruptingABudgetedVirtualCallUnblocksItsStreamingBodyBeforeTheDeadline() throws Exception {
+        var firstDelta = new java.util.concurrent.CountDownLatch(1);
+        var partialBody = new java.util.concurrent.CountDownLatch(1);
+        var releaseBody = new java.util.concurrent.CountDownLatch(1);
+        var exited = new java.util.concurrent.CountDownLatch(1);
+        var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        var requests = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            exchange.sendResponseHeaders(200, 0);
+            try (var output = exchange.getResponseBody()) {
+                output.write(("data: {\"choices\":[{\"delta\":{\"content\":\"Ready \"}}]}\n\n"
+                        + "data: {\"choices\":[{\"delta\":{\"content\":\"unfinished")
+                        .getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                partialBody.countDown();
+                try { releaseBody.await(10, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            }
+        });
+        server.start();
+        var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        var client = new OpenAiCompatibleClient(ignored -> endpoint, Duration.ofSeconds(20), null, 0,
+                "medium", 12288, ignored -> new AssistantRequestBudget.Capacity(100000, 8192, 2048, 524288));
+        var invocation = Thread.ofVirtual().unstarted(() -> {
+            try {
+                client.proposeBudgeted(new AiProviderSettings("openai-compatible", endpoint.toString(), "fixture", "sk-test"),
+                        List.of(), "question", Map.of("proposalEnabled", false), text -> firstDelta.countDown());
+            } catch (Throwable caught) { failure.set(caught); }
+            finally { exited.countDown(); }
+        });
+        try {
+            invocation.start();
+            assertThat(firstDelta.await(5, java.util.concurrent.TimeUnit.SECONDS)).as("the actual provider body was consumed").isTrue();
+            assertThat(partialBody.await(5, java.util.concurrent.TimeUnit.SECONDS)).as("the provider holds an incomplete SSE line open").isTrue();
+            assertThat(exited.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)).isFalse();
+            invocation.interrupt();
+            assertThat(exited.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                    .as("interruption must end the invocation without waiting for its 20-second response deadline").isTrue();
+            assertThat(failure.get()).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED));
+            assertThat(requests).hasValue(1);
+        } finally {
+            releaseBody.countDown();
+            server.stop(0);
+            invocation.interrupt();
+            invocation.join(Duration.ofSeconds(3));
+        }
+    }
+
     @Test void customEndpointsCannotClaimAnOfficialCapacityAndUnknownModelsNeverDispatch() {
         var client = new OpenAiCompatibleClient();
         for (var settings : List.of(new AiProviderSettings("openai-compatible", "https://untrusted.example/v1",

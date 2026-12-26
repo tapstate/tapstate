@@ -34,6 +34,7 @@ public final class ConversationHistory {
     record Previous(String tip, String branch, long before) {}
     record Offset(long seq, long through, String state) {}
     public record Frames(List<Map<String,Object>> parts, long throughSeq, String resumeAfter, String state, String nextCursor) {}
+    public record Batch(Frames frames, Runnable requireActive) {}
 
     public Object create(Create input) {
         String key = key(input.createKey());
@@ -288,6 +289,15 @@ public final class ConversationHistory {
     }
 
     public Frames snapshot(String id, String turn, String attempt, String cursor, String after) {
+        return snapshotBatch(id, turn, attempt, cursor, after).frames();
+    }
+
+    /** Validates the request now and retains the batch's dependencies for authorization at delivery. */
+    public Batch delivery(String id, String turn, String attempt, String after) {
+        return snapshotBatch(id, turn, attempt, null, after);
+    }
+
+    private Batch snapshotBatch(String id, String turn, String attempt, String cursor, String after) {
         visibleSources = access.visibility();
         return access.read(db -> {
             access.header(db, id);
@@ -295,8 +305,16 @@ public final class ConversationHistory {
                     ? access.question(db.turn(id, turn).orElseThrow(ConversationState::missing)).selected() : attempt;
             var run = access.run(db, id, turn, selected);
             if (!visible(run.dependencies())) throw missing();
-            return frames(db, id, turn, selected, run, cursor, after, null);
+            var dependencies = run.dependencies();
+            return new Batch(frames(db, id, turn, selected, run, cursor, after, null),
+                    () -> requireDeliveryAccess(id, dependencies));
         });
+    }
+
+    private void requireDeliveryAccess(String id, Set<String> dependencies) {
+        access.read(db -> { access.header(db, id); return null; });
+        if (!access.visible(dependencies)) throw missing();
+        access.guard().run();
     }
 
     public String eventId(String turn, String attempt, long seq) { return turn + "." + attempt + "." + seq; }

@@ -44,6 +44,7 @@ class BuilderConversationIT {
             device.sourceRequest("GET", path.replace(BuilderIntegrationFixture.PIPELINE, "builder_existing"), null, null, 404);
             int beforeInvalid = fixture.provider().calls();
             for (String mixed : List.of("refresh_token=private-sample", "client_secret: private-sample",
+                    "redis://:private-sample@host/0",
                     "Use {\"name\":\"private-sample\"}", "[{\"id\":42}]", "Use numbers [10086, 20000]",
                     "{\"customer\":{\"https://user:private-sample\\u0040host\":1}}")) {
                 var unsafe = submit(first, mixed);
@@ -566,8 +567,9 @@ class BuilderConversationIT {
         provider.answerNext("a ".repeat(700) + "pass", "word=private-output-canary");
         var unsafe = post(device, path + "/turns", submit(get(device, path), "Check the output."), 202);
         var hidden = author.sourceRequest("GET", attempt(path, unsafe) + "/events", null, null, 200);
-        assertThat(hidden.body()).contains("failed").doesNotContain("private-output-canary");
-        assertThat(get(device, attempt(path, unsafe)).toString()).doesNotContain("private-output-canary");
+        String providerFailure = io.tapstate.control.core.ControlError.AI_PROVIDER_FAILED.code();
+        assertThat(hidden.body()).contains("failed", providerFailure).doesNotContain("private-output-canary");
+        assertThat(get(device, attempt(path, unsafe)).toString()).contains(providerFailure).doesNotContain("private-output-canary");
         assertThat(get(author, path + "/messages").toString()).doesNotContain("private-output-canary");
         assertThat(provider.calls()).isEqualTo(baseline + 7);
         for (var label : List.of("refresh_token", "client_secret")) {
@@ -575,17 +577,19 @@ class BuilderConversationIT {
             var blocked = post(device, path + "/turns", submit(get(device, path), "Inspect the reply."), 202);
             String endpoint = attempt(path, blocked);
             assertThat(author.sourceRequest("GET", endpoint + "/events", null, null, 200).body())
-                    .contains("failed").doesNotContain("private-label-canary");
-            assertThat(get(device, endpoint).toString()).doesNotContain("private-label-canary");
+                    .contains("failed", providerFailure).doesNotContain("private-label-canary");
+            assertThat(get(device, endpoint).toString()).contains(providerFailure).doesNotContain("private-label-canary");
             assertThat(get(author, path + "/messages").toString()).doesNotContain("private-label-canary");
         }
-        provider.answerNext("safe ".repeat(240) + "https://user:private-uri-canary", "@host");
-        var leaking = post(device, path + "/turns", submit(get(device, path), "Inspect the link."), 202);
-        String target = attempt(path, leaking);
-        assertThat(author.sourceRequest("GET", target + "/events", null, null, 200).body())
-                .contains("failed").doesNotContain("private-uri-canary");
-        assertThat(get(device, target).toString()).doesNotContain("private-uri-canary");
-        assertThat(get(author, path + "/messages").toString()).doesNotContain("private-uri-canary");
+        for (String prefix : List.of("https://user:", "redis://:")) {
+            provider.answerNext("safe ".repeat(240) + prefix + "private-uri-canary", "@host");
+            var leaking = post(device, path + "/turns", submit(get(device, path), "Inspect the link."), 202);
+            String target = attempt(path, leaking);
+            assertThat(author.sourceRequest("GET", target + "/events", null, null, 200).body())
+                    .contains("failed", providerFailure).doesNotContain("private-uri-canary");
+            assertThat(get(device, target).toString()).contains(providerFailure).doesNotContain("private-uri-canary");
+            assertThat(get(author, path + "/messages").toString()).doesNotContain("private-uri-canary");
+        }
     }
 
     private static Map<String,Object> answer(BuilderIntegrationFixture fixture, String path, String text) {

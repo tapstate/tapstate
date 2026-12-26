@@ -38,7 +38,7 @@ public final class ConversationWorker {
             if (delta.length() > ConversationTurns.ALLOWANCE - visible.length())
                 throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
             visible.append(delta);
-            if (sensitive(visible.toString())) throw invalid();
+            if (sensitive(visible.toString())) throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
             // A split URI can expose the password before the terminating @ arrives.
             // Publish only complete tokens until the provider closes this text.
             int limit = visible.length();
@@ -51,6 +51,7 @@ public final class ConversationWorker {
         }
     }
     private long lastFlush;
+    private volatile long lastOwnershipCheck;
     private Map<String,Object> outcomeEvent;
 
     private record Inputs(Question question, long sequence, Basis basis, List<Map<String,Object>> requirements,
@@ -158,7 +159,7 @@ public final class ConversationWorker {
         sources = Set.copyOf(dependencies);
         selections = input.scope();
         Object reason = input.clarification().get("reason");
-        if ("select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
+        if (input.clarification().isEmpty() || "select-tables".equals(reason) || "ambiguous-table".equals(reason)) {
             answer = input.question().references();
         }
         if (!a.visible(sources)) throw missing();
@@ -185,7 +186,8 @@ public final class ConversationWorker {
             return;
         }
         requireActive();
-        generator.generate(draft, groups, input.question().text(), context, a.locale(), a.guard(), this::emit);
+        lastOwnershipCheck = System.nanoTime();
+        generator.generate(draft, groups, input.question().text(), context, a.locale(), this::checkGeneration, this::emit);
     }
 
     private void appendStage(Write db, Attempt attempt, Run run, String state) {
@@ -302,6 +304,16 @@ public final class ConversationWorker {
         }
     }
 
+    // Published chunks already check the lease and permissions transactionally. Only silent
+    // periods need a separate read, including a provider sending fragments of a single word.
+    private void checkGeneration() {
+        a.guard().run();
+        if (System.nanoTime() - lastOwnershipCheck < java.util.concurrent.TimeUnit.SECONDS.toNanos(1)) return;
+        a.read(db -> owned(db, a.head(a.header(db, id))));
+        if (!a.visible(sources)) throw missing();
+        lastOwnershipCheck = System.nanoTime();
+    }
+
     private void requireActive() {
         a.guard().run();
         if (!a.visible(sources)) throw missing();
@@ -354,5 +366,6 @@ public final class ConversationWorker {
             if (finish) ConversationTurns.terminate(a, db, h, head, "completed", null);
             return null;
         });
+        lastOwnershipCheck = System.nanoTime();
     }
 }

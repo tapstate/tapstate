@@ -913,9 +913,17 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void authorizationNeverWaitsForTheCatalogWhileHoldingTheSharedKey(boolean reviewed) {
+    @Test
+    void authorizationNeverWaitsForTheCatalogWhileHoldingTheSharedKey() {
+        verifyAuthorizationBeforeKeyFence(false);
+    }
+
+    @Test
+    void reviewedSaveAuthorizesBeforeTakingTheSharedKey() {
+        verifyAuthorizationBeforeKeyFence(true);
+    }
+
+    private void verifyAuthorizationBeforeKeyFence(boolean reviewed) {
         withConfiguration((domain, database) -> {
             var first = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
             assertThat(domain.drafts().create(first)).isEqualTo(PipelineDraftMutation.CREATED);
@@ -1101,6 +1109,126 @@ class MongoConfigurationDraftStoreIT {
             assertThat(SystemCollections.AI_ACTIONS.on(database).countDocuments()).isOne();
             assertThat(SystemCollections.AI_USAGE_LIMITS.on(database).find().into(new java.util.ArrayList<>()))
                     .hasSize(2).allSatisfy(row -> assertThat(row.getLong("bytes")).isEqualTo(settled));
+        });
+    }
+
+    @Test
+    void idleConversationMaintenanceUsesOneReadOnlyTransaction() {
+        withConfiguration((domain, database) -> {
+            var commands = new CopyOnWriteArrayList<String>();
+            var witness = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommandName()); }
+            };
+            try (var observed = MongoClients.create(MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(witness).build())) {
+                var target = observed.getDatabase(database.getName());
+                var ciphers = SourceConfigCipherProvider.fixed(cipher(database));
+                var drafts = new MongoConfigurationDraftStore(observed, target, ciphers,
+                        new MongoConfigurationArtifactStore(observed, target, ciphers));
+                var admin = new MongoFirstAdminStore(observed, target, new MongoStorageBindingStore(observed, target, ciphers));
+                var store = new MongoAiConversationStore(observed, target, ciphers, "cluster-a", admin, drafts);
+                commands.clear();
+                assertThat(store.maintain(System.currentTimeMillis(), expired -> { throw new AssertionError(); })).isFalse();
+                assertThat(commands).containsExactly("find", "find", "find", "find", "commitTransaction");
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"version,missing", "version,wrong", "activity,missing", "activity,wrong", "deleted,missing", "deleted,wrong"})
+    void malformedConversationHeaderMetadataIsCoded(String field, String damage) {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("local", "owner", "orders");
+            store.create(actor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("chat", "key", 1, 1, "private-title"));
+                return null;
+            });
+            var documents = SystemCollections.AI_CONVERSATIONS.on(database);
+            var update = damage.equals("missing") ? new Document("$unset", new Document(field, ""))
+                    : new Document("$set", new Document(field, "private-corrupt-value"));
+            documents.updateOne(new Document("_id", "chat"), update);
+            assertThatThrownBy(() -> store.read(actor, tx -> tx.created("key")))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(error.args()).containsEntry("id", "chat").containsEntry("field", field);
+                        assertThat(error.getMessage()).doesNotContain("private-title", "private-corrupt-value");
+                    });
+            assertThatThrownBy(() -> store.read(actor, tx -> tx.deletionTarget("chat")))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.args()).containsEntry("field", field));
+            if (!field.equals("deleted")) {
+                assertThatThrownBy(() -> store.read(actor, tx -> tx.header("chat")))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.args()).containsEntry("field", field));
+            }
+        });
+    }
+
+    @Test
+    void unreadableExpirationDoesNotStarveOtherMaintenanceAndIsRetried() {
+        withConfiguration((domain, database) -> {
+            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            domain.drafts().create(draft("retired", 1, PipelineDraft.Mode.WIZARD, null, null, null));
+            var store = domain.drafts().conversations().orElseThrow();
+            var actor = new AiConversationStore.Scope("local", "owner", "orders");
+            store.create(actor, () -> {}, tx -> {
+                for (String name : List.of("poison", "healthy", "deleted")) {
+                    tx.create(new AiConversationStore.Header(name, name, 1, 1, name));
+                    if (!name.equals("deleted")) {
+                        tx.reserve(name, 1, 8192);
+                        tx.save(name, new AiConversationStore.Attempt("turn", "1", name.equals("poison") ? 10 : 20, "running"));
+                        if (name.equals("poison")) {
+                            for (int n = 0; n < 65; n++)
+                                tx.save(name, new AiConversationStore.Attempt("completed-" + n, "1", 0, "done"));
+                        }
+                    } else {
+                        tx.append(name, new AiConversationStore.Turn("deleted-turn", 1, "deleted-key", "private-question"));
+                    }
+                }
+                tx.delete(tx.header("deleted").orElseThrow());
+                return null;
+            });
+            var retiredActor = new AiConversationStore.Scope("local", "owner", "retired");
+            store.create(retiredActor, () -> {}, tx -> {
+                tx.create(new AiConversationStore.Header("retired-chat", "retired-key", 1, 1, "retired"));
+                return null;
+            });
+            domain.drafts().delete("retired", 1);
+            var attempts = SystemCollections.AI_ATTEMPTS.on(database);
+            var poisonKey = new Document("conversation", "poison");
+            var original = attempts.find(poisonKey).first();
+            attempts.updateOne(poisonKey, new Document("$set", new Document("data", "unreadable-envelope")));
+            var damaged = attempts.find(poisonKey).first();
+            long now = System.currentTimeMillis();
+            var recoveries = new java.util.ArrayList<String>();
+            java.util.function.Function<AiConversationStore.Expired, AiConversationStore.Interruption> interrupt = expired -> {
+                var h = expired.header();
+                recoveries.add(h.id());
+                return new AiConversationStore.Interruption(
+                        new AiConversationStore.Header(h.id(), h.createKey(), h.version() + 1, now, "done"),
+                        new AiConversationStore.Attempt("turn", "1", 0, "interrupted"),
+                        new AiConversationStore.Part("turn", "1", 1, "finish"), 4096);
+            };
+            assertThatThrownBy(() -> store.maintain(now, interrupt)).isInstanceOf(TapstateException.class);
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "retired-chat")).first())
+                    .containsEntry("deleted", true);
+            assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isZero();
+            int failures = 1;
+            for (int n = 0; n < 8; n++) {
+                try { store.maintain(now, interrupt); }
+                catch (TapstateException error) { failures++; }
+            }
+            assertThat(recoveries).containsExactly("healthy");
+            assertThat(failures).isGreaterThanOrEqualTo(2);
+            assertThat(attempts.find(poisonKey).first()).isEqualTo(damaged);
+            assertThat(SystemCollections.AI_CONVERSATIONS.on(database).find(new Document("_id", "deleted")).first())
+                    .containsEntry("cleaned", true);
+            attempts.replaceOne(poisonKey, original);
+            for (int n = 0; n < 8 && !recoveries.contains("poison"); n++) store.maintain(now, interrupt);
+            assertThat(recoveries).containsExactly("healthy", "poison");
+            assertThat(attempts.find(poisonKey).first()).containsEntry("leaseUntil", 0L);
         });
     }
 

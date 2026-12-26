@@ -302,9 +302,8 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         events.accept(progress("design", "started"));
         events.accept(Map.of("type", "text-start", "id", textId));
         Optional<Map<String, Object>> candidate;
-        try (var text = new GuardedAssistantText(guard,
-                delta -> events.accept(Map.of("type", "text-delta", "id", textId, "delta", delta)),
-                ignored -> { })) {
+        try (var text = GuardedAssistantText.conversation(guard,
+                delta -> events.accept(Map.of("type", "text-delta", "id", textId, "delta", delta)))) {
             try {
                 AiProviderClient.Output visible = text::accept;
                 candidate = route.client().proposeBudgeted(route.settings(), authorizedHistoryGroups, latestInput, context, visible);

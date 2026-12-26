@@ -38,12 +38,12 @@ public final class ConversationState {
         }
         public static Path empty() { return new Path("main", null, 0, List.of(), null, null, 0, List.of()); }
 
-        // A text reply can acknowledge a selection without yet producing a proposal.
-        // Keep its source question for authorization and the remaining unselected alternatives.
+        // An explicit table choice belongs to the completed branch, even for a text-only reply.
+        // A prompted choice also retains the clarification for authorization and remaining alternatives.
         public String pendingClarification() { return answer.isEmpty() ? clarification : null; }
 
         Path answered(List<Reference> selected) {
-            if (clarification == null || selected.isEmpty()) throw changed();
+            if (selected.isEmpty()) throw changed();
             return new Path(branch, tip, depth, requirements, proposal, clarification, historyFloor, selected);
         }
         public Path advance(String id, String branchId, String replyTo) {
@@ -144,8 +144,8 @@ public final class ConversationState {
         while (authorities.find()) {
             // Scan each authority once, even when the password contains additional colons.
             String authority = authorities.group(1);
-            int separator = authority.indexOf(':', 1);
-            if (separator > 0 && authority.lastIndexOf('@') > separator + 1) return true;
+            int separator = authority.indexOf(':');
+            if (separator >= 0 && authority.lastIndexOf('@') > separator + 1) return true;
         }
         var labels = CREDENTIAL_LABEL.matcher(value);
         while (labels.find()) if (credentialName(labels.group(1))) return true;

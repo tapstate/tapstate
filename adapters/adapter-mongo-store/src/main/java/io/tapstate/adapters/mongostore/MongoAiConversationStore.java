@@ -17,6 +17,7 @@ import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftSummary;
 import org.bson.Document;
+import org.bson.types.ObjectId;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -57,6 +58,10 @@ final class MongoAiConversationStore implements AiConversationStore {
     private final String cluster;
     private final MongoFirstAdminStore admin;
     private final MongoConfigurationDraftStore drafts;
+    private RecoveryCursor recovery;
+
+    /** Failure recovery visits a fixed, finite ID range in bounded metadata pages. */
+    private record RecoveryCursor(ObjectId after, ObjectId through) {}
 
     MongoAiConversationStore(MongoClient client, MongoDatabase db, SourceConfigCipherProvider keys,
                              String cluster, MongoFirstAdminStore admin, MongoConfigurationDraftStore drafts) {
@@ -159,46 +164,138 @@ final class MongoAiConversationStore implements AiConversationStore {
         if (AI_CONVERSATIONS.on(db).updateOne(session, match, update).getMatchedCount() != 1) throw invalid();
     }
 
-    @Override public boolean maintain(long now, Function<Expired, Interruption> interrupt) {
+    @Override public synchronized boolean maintain(long now, Function<Expired, Interruption> interrupt) {
         return StoreIo.call(() -> {
+            var scan = new ExpirationScan(recovery);
             try (var session = client.startSession()) {
-                return session.withTransaction(() -> {
-                    var bindings = AI_PIPELINE_BINDINGS.on(db);
-                    var heads = AI_CONVERSATIONS.on(db);
-                    var attempts = AI_ATTEMPTS.on(db);
-                    var expired = attempts.find(session, new Document(LEASE, new Document("$gt", 0L)
-                            .append("$lte", now))).sort(new Document(LEASE, 1)).first();
-                    Document retirement = bindings.find(session, new Document("retired", true)).first();
-                    var deleted = heads.find(session, new Document(DELETED, true).append("cleaned", false))
-                            .sort(new Document(ACTIVITY, 1)).first();
-                    var aged = new Document(DELETED, true).append("cleaned", true)
-                            .append(ACTIVITY, new Document("$lt", now - 90_000_000L));
-                    Document obsolete = heads.find(session, aged).first();
-                    if (expired == null && retirement == null && deleted == null && obsolete == null) return false;
-                    var key = keys.current();
-                    var schema = SCHEMA_MIGRATIONS.on(db).find(session, id("config")).first();
-                    var fence = new SourceConfigWriteScope(session);
-                    if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())
-                            || !keys.verifyKeyInTransaction(fence, key.activeKeyId())) throw invalid();
-                    ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client);
-                    if (!keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
-                    if (retirement != null) {
-                        var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
-                                .append(DELETED, false)).first();
-                        if (live == null) bindings.deleteOne(session, retirement);
-                        else markDeleted(session, id(live.getString(ID)).append(DELETED, false), now);
-                    }
-                    if (obsolete != null) heads.deleteOne(session, id(obsolete.getString(ID)).append("cleaned", true));
-                    if (deleted != null) maintenance(session, key, deleted).purge(deleted);
-                    if (expired != null) {
-                        var row = heads.find(session, id(expired.getString(CONVERSATION))
-                                .append(SCOPE, expired.getString(SCOPE)).append(DELETED, false)).first();
-                        if (row != null) maintenance(session, key, row).expire(row, expired, interrupt);
-                    }
-                    return true;
-                }, OPTIONS);
+                boolean changed = session.withTransaction(() -> scan.run(session, now, interrupt), OPTIONS);
+                recovery = scan.nextPage();
+                return changed || scan.visited != null;
+            } catch (TapstateException error) {
+                if (scan.expiring) {
+                    // Expiry rolled back the transaction. Preserve the original diagnostic and
+                    // let unrelated deletion and retirement proceed in a separate transaction.
+                    try { clean(now); }
+                    catch (TapstateException cleanupError) { error.addSuppressed(cleanupError); }
+                    recovery = recovery == null ? startRecovery() : scan.nextPage();
+                }
+                throw error;
             }
         });
+    }
+
+    private RecoveryCursor startRecovery() {
+        var last = AI_ATTEMPTS.on(db).find().sort(new Document(ID, -1)).projection(new Document(ID, 1)).first();
+        return last == null ? null : new RecoveryCursor(null, last.getObjectId(ID));
+    }
+
+    /** A corrupt earliest lease must not starve later accounts. The normal path uses the
+     * lease index. Recovery walks a fixed ID range, fetching payloads only for expired rows. */
+    private final class ExpirationScan {
+        private final RecoveryCursor cursor;
+        private ObjectId visited;
+        private boolean expiring;
+
+        ExpirationScan(RecoveryCursor cursor) { this.cursor = cursor; }
+
+        RecoveryCursor nextPage() {
+            return cursor == null || visited == null || visited.equals(cursor.through())
+                    ? null : new RecoveryCursor(visited, cursor.through());
+        }
+
+        boolean run(ClientSession session, long now, Function<Expired, Interruption> interrupt) {
+            // Driver retries restart the same page. A failed candidate is skipped until the next sweep.
+            visited = null;
+            expiring = false;
+            Document selected = select(session, now);
+            var key = selected == null ? null : maintenanceKey(session);
+            boolean cleaned = clean(session, now, key);
+            if (selected == null) return cleaned;
+            expiring = true;
+            var row = AI_CONVERSATIONS.on(db).find(session, id(text(selected, CONVERSATION))
+                    .append(SCOPE, text(selected, SCOPE)).append(DELETED, false)).first();
+            if (row != null) maintenance(session, key, row).expire(row, selected, interrupt);
+            return true;
+        }
+
+        private Document select(ClientSession session, long now) {
+            var attempts = AI_ATTEMPTS.on(db);
+            if (cursor == null) {
+                return attempts.find(session, new Document(LEASE, new Document("$gt", 0L).append("$lte", now)))
+                        .sort(new Document(LEASE, 1)).first();
+            }
+            var range = new Document("$lte", cursor.through());
+            if (cursor.after() != null) range.append("$gt", cursor.after());
+            var page = attempts.find(session, new Document(ID, range)).sort(new Document(ID, 1))
+                    .projection(new Document(ID, 1).append(LEASE, 1)).limit(64);
+            for (var row : page) {
+                visited = row.getObjectId(ID);
+                if (row.get(LEASE) instanceof Long lease && lease > 0 && lease <= now) {
+                    return attempts.find(session, new Document(ID, visited)).first();
+                }
+            }
+            return null;
+        }
+    }
+
+    private SourceConfigCipher maintenanceKey(ClientSession session) {
+        var key = keys.current();
+        var schema = SCHEMA_MIGRATIONS.on(db).find(session, id("config")).first();
+        var fence = new SourceConfigWriteScope(session);
+        if (!MongoAiConversationSchema.ready(schema, cluster, key.activeKeyId())
+                || !keys.verifyKeyInTransaction(fence, key.activeKeyId())) throw invalid();
+        ConfigurationVersion.requireWritable(session, CONFIGURATION_VERSION.on(db), client);
+        if (!keys.fenceWrite(fence, key.activeKeyId())) throw invalid();
+        return key;
+    }
+
+    private boolean clean(long now) {
+        try (var session = client.startSession()) {
+            return session.withTransaction(() -> clean(session, now, null), OPTIONS);
+        }
+    }
+
+    private boolean clean(ClientSession session, long now, SourceConfigCipher fencedKey) {
+        var bindings = AI_PIPELINE_BINDINGS.on(db);
+        var heads = AI_CONVERSATIONS.on(db);
+        Document retirement = bindings.find(session, new Document("retired", true)).first();
+        var deleted = heads.find(session, new Document(DELETED, true).append("cleaned", false))
+                .sort(new Document(ACTIVITY, 1)).first();
+        var aged = new Document(DELETED, true).append("cleaned", true)
+                .append(ACTIVITY, new Document("$lt", now - 90_000_000L));
+        Document obsolete = heads.find(session, aged).first();
+        if (retirement == null && deleted == null && obsolete == null) return false;
+        var key = fencedKey == null ? maintenanceKey(session) : fencedKey;
+        if (retirement != null) {
+            var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
+                    .append(DELETED, false)).first();
+            if (live == null) bindings.deleteOne(session, retirement);
+            else markDeleted(session, id(live.getString(ID)).append(DELETED, false), now);
+        }
+        if (obsolete != null) heads.deleteOne(session, id(obsolete.getString(ID)).append("cleaned", true));
+        if (deleted != null) maintenance(session, key, deleted).purge(deleted);
+        return true;
+    }
+
+    private static TapstateException unreadable(Document row, String field) {
+        Object value = row.get(ID);
+        String name = value instanceof String id && id.length() <= 128 ? id : "builder-conversation";
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", name, "field", field), null);
+    }
+
+    private static String text(Document row, String field) {
+        if (!(row.get(field) instanceof String value) || value.isBlank()) throw unreadable(row, field);
+        return value;
+    }
+
+    private static long number(Document row, String field) {
+        if (!(row.get(field) instanceof Long value) || value < 0) throw unreadable(row, field);
+        return value;
+    }
+
+    private static boolean deleted(Document row) {
+        if (!(row.get(DELETED) instanceof Boolean value)) throw unreadable(row, DELETED);
+        return value;
     }
 
     /** Opaque lookup and quota keys. Maintenance recovers them without access to principal names. */
@@ -210,8 +307,7 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
 
         static Owner persisted(Document row) {
-            return new Owner(row.getString("workspace"), row.getString("account"),
-                    row.getString(SCOPE), row.getString(EPOCH));
+            return new Owner(text(row, "workspace"), text(row, "account"), text(row, SCOPE), text(row, EPOCH));
         }
     }
 
@@ -310,8 +406,10 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
 
         private Header head(Document d) {
-            return new Header(d.getString(ID), d.getString(CREATE_KEY), d.getLong(VERSION),
-                    d.getLong(ACTIVITY), readPayload(d, "header/" + d.getString(ID)));
+            String name = text(d, ID);
+            deleted(d);
+            return new Header(name, text(d, CREATE_KEY), number(d, VERSION),
+                    number(d, ACTIVITY), readPayload(d, "header/" + name));
         }
         private Document headRow(Header h) {
             return payload(filter().append(EPOCH, owner.epoch()).append("account", owner.account()).append("workspace", owner.workspace())
@@ -334,8 +432,9 @@ final class MongoAiConversationStore implements AiConversationStore {
             return one(AI_CONVERSATIONS, filter().append(ID, id).append(DELETED, false)).map(this::head);
         }
         private Header includingTombstone(Document d) {
-            if (!(d.get(DELETED) instanceof Boolean deleted)) throw invalid();
-            return deleted.booleanValue() ? new Header(d.getString(ID), d.getString(CREATE_KEY), 0, 0, null) : head(d);
+            if (!deleted(d)) return head(d);
+            number(d, ACTIVITY);
+            return new Header(text(d, ID), text(d, CREATE_KEY), 0, 0, null);
         }
         @Override public Optional<Header> deletionTarget(String id) {
             return one(AI_CONVERSATIONS, filter().append(ID, id)).map(this::includingTombstone);

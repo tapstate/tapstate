@@ -14,6 +14,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 
@@ -130,6 +131,98 @@ class PipelineConversationHttpTest {
         return path + "/proposals/" + proposal.get("id");
     }
 
+    private static final class DeliveryScope {
+        final ArtifactQueryService artifacts = mock(ArtifactQueryService.class);
+        List<io.tapstate.core.model.TableRef> tables = List.of(
+                io.tapstate.core.model.TableRef.literal("orders"), io.tapstate.core.model.TableRef.literal("customers"));
+        final SourceProjectionService projection = new SourceProjectionService(mock(ApplyService.class), artifacts,
+                mock(ArtifactMutationService.class), mock(SourceRepresentation.class));
+
+        DeliveryScope() {
+            when(artifacts.resourceInventory("source")).thenAnswer(call -> {
+                var source = new io.tapstate.core.model.SourceResource("src", null, "mysql", Map.of(), null, tables, null, null);
+                return new ArtifactQueryService.ResourceInventory(List.of(new StoredResource(source, "scope")),
+                        Optional.empty(), Optional.empty(), Set.of());
+            });
+        }
+
+        void removeOrders() { tables = List.of(io.tapstate.core.model.TableRef.literal("customers")); }
+    }
+
+    private String retainedReply(int count) throws Exception {
+        var head = create(client());
+        String id = (String) head.get("id");
+        var dependencies = ConversationDependencies.capture(Set.of("src"), Map.of("src", Set.of("orders")));
+        var state = ConversationState.Head.empty(null, "digest").progress(1, ConversationState.Path.empty(),
+                new ConversationState.Generation("t", "1", "completed"), dependencies, 0);
+        fixture.db.update(new Header(id, "create", 2, 1, json.writeValueAsString(state)), 1);
+        fixture.db.save(id, new Attempt("t", "1", 0, json.writeValueAsString(new ConversationState.Run(
+                new ConversationState.Basis("tag", "requirements"), "completed", count, dependencies, "answer", null, count * 40))));
+        for (int sequence = 1; sequence <= count; sequence++) {
+            Map<String, Object> part = sequence == count ? Map.of("type", "finish", "state", "completed")
+                    : sequence == count - 1 ? Map.of("type", "data-proposal", "data", Map.of("restricted", "restricted-proposal"))
+                    : Map.of("type", "text-delta", "delta", "authorized-reply-" + sequence);
+            fixture.db.append(id, new Part("t", "1", sequence, json.writeValueAsString(part)));
+        }
+        return id;
+    }
+
+    @Test void aQueuedEventBatchCannotDiscloseATableRemovedAfterItsInitialSnapshot() throws Exception {
+        String id = retainedReply(3);
+        var scope = new DeliveryScope();
+        when(sources.conversationVisibility()).thenAnswer(call -> scope.projection.conversationVisibility());
+        var response = new org.springframework.mock.web.MockHttpServletResponse();
+        var body = controller.events("orders", new org.springframework.mock.web.MockHttpServletRequest(), response,
+                id, "t", "1", null).getBody();
+        scope.removeOrders();
+        var output = new java.io.ByteArrayOutputStream();
+        assertThatThrownBy(() -> body.writeTo(output)).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_CONVERSATION_NOT_FOUND));
+        assertThat(output.toString(java.nio.charset.StandardCharsets.UTF_8)).isEmpty();
+    }
+
+    @Test void eachEventBatchRechecksScopeAfterReadingItsParts() throws Exception {
+        String id = retainedReply(66);
+        var scope = new DeliveryScope();
+        when(sources.conversationVisibility()).thenAnswer(call -> scope.projection.conversationVisibility());
+        var pages = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call -> {
+            long after = call.getArgument(3);
+            var rows = java.util.stream.LongStream.rangeClosed(after + 1, Math.min(66, after + 64))
+                    .mapToObj(sequence -> new Part("t", "1", sequence, json.writeValueAsString(sequence == 65
+                            ? Map.of("type", "data-proposal", "data", Map.of("restricted", "restricted-proposal"))
+                            : Map.of("type", "text-delta", "delta", "authorized-reply-" + sequence)))).toList();
+            if (pages.incrementAndGet() == 2) scope.removeOrders();
+            return rows;
+        }).when(fixture.db).parts(eq(id), eq("t"), eq("1"), anyLong(), anyLong(), eq(64));
+        var body = controller.events("orders", new org.springframework.mock.web.MockHttpServletRequest(),
+                new org.springframework.mock.web.MockHttpServletResponse(), id, "t", "1", null).getBody();
+        var output = new java.io.ByteArrayOutputStream();
+        assertThatThrownBy(() -> body.writeTo(output)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        assertThat(output.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("authorized-reply-64")
+                .doesNotContain("restricted-proposal", "authorized-reply-66");
+        assertThat(pages).hasValue(2);
+        verify(scope.artifacts, atMost(4)).resourceInventory("source");
+    }
+
+    @Test void aValidEventResumeKeepsItsBatchAndInvalidIdsAreRefusedSynchronously() throws Exception {
+        String id = retainedReply(3);
+        var scope = new DeliveryScope();
+        when(sources.conversationVisibility()).thenAnswer(call -> scope.projection.conversationVisibility());
+        var request = new org.springframework.mock.web.MockHttpServletRequest();
+        assertThat(request(client(), get(ROOT + "/" + id + "/turns/t/attempts/1/events")
+                .header("Last-Event-ID", "other.1.1"), 400))
+                .containsEntry("code", ControlError.MALFORMED_REQUEST.code());
+        clearInvocations(fixture.db);
+        var body = controller.events("orders", request, new org.springframework.mock.web.MockHttpServletResponse(),
+                id, "t", "1", "t.1.1").getBody();
+        var output = new java.io.ByteArrayOutputStream();
+        body.writeTo(output);
+        assertThat(output.toString(java.nio.charset.StandardCharsets.UTF_8)).contains("id: t.1.2", "restricted-proposal", "id: t.1.3")
+                .doesNotContain("id: t.1.1");
+        verify(fixture.db, times(1)).parts(eq(id), eq("t"), eq("1"), anyLong(), anyLong(), eq(64));
+    }
+
     @Test void aReviewedModelBindsTheExactDraftAndRepeatingThePutOnlyReadsItsReceipt() throws Exception {
         var first = client();
         assertThat(request(first, get("/pipelines/orders/ai/capabilities"), 200))
@@ -235,6 +328,60 @@ class PipelineConversationHttpTest {
         verify(fixture.db, never()).replaceDraft(any());
     }
 
+    @Test void initialTableReferenceSurvivesReopeningOnlyOnItsOwnBranch() throws Exception {
+        blankWizard("src", "alternate", "other", "last");
+        enableModel();
+        var inventory = new ArrayList<String>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            Map<String, Object> context = call.getArgument(3);
+            inventory.add(json.writeValueAsString(context.get("sources")));
+            if (inventory.size() == 1) {
+                call.getArgument(4, AiProviderClient.Output.class).accept("Orders are keyed by id.");
+                return Optional.empty();
+            }
+            return Optional.of(candidate());
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var ask = submission(head, "explicit");
+        ask.put("text", "Explain this table");
+        ask.put("references", List.of(Map.of("sourceId", "src", "table", "orders")));
+        var turn = request(first, body(post(path + "/turns"), ask), 202);
+        assertThat(stream(first, path + "/turns/" + turn.get("turnId"), null)).contains("Orders are keyed by ", "id.", "completed");
+        var reopened = client();
+        assertThat(send(reopened, path, submission(request(reopened, get(path), 200), "design")))
+                .contains("data-proposal").doesNotContain("select-tables");
+        assertThat(inventory.getLast()).contains("src", "orders").doesNotContain("alternate");
+        var edit = submission(request(reopened, get(path), 200), "edit-first");
+        edit.put("editedTurnId", turn.get("turnId"));
+        assertThat(send(reopened, path, edit)).contains("select-tables").doesNotContain("data-proposal");
+        assertThat(inventory).hasSize(2);
+        verify(fixture.db, never()).replaceDraft(any());
+    }
+
+    @Test void unsafeProviderOutputLeavesOnlyTheProviderDiagnosticInStreamAndReplay() throws Exception {
+        enableModel();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            var out = call.getArgument(4, AiProviderClient.Output.class);
+            out.accept("safe ".repeat(240) + "redis://:private-output");
+            out.accept("@host/0");
+            return Optional.empty();
+        });
+        var first = client();
+        var head = create(first);
+        String path = ROOT + "/" + head.get("id");
+        var submitted = request(first, body(post(path + "/turns"), submission(head, "unsafe")), 202);
+        String turn = path + "/turns/" + submitted.get("turnId");
+        String stream = stream(first, turn, null);
+        String replay = request(client(), get(turn + "/attempts/1"), 200).toString();
+        for (String reply : List.of(stream, replay)) {
+            assertThat(reply).contains("failed", ControlError.AI_PROVIDER_FAILED.code())
+                    .doesNotContain("private-output", ControlError.MALFORMED_REQUEST.code());
+        }
+        assertThat(request(first, get(path + "/messages"), 200).toString()).doesNotContain("private-output");
+    }
+
     @Test void largeInventoryAsksBeforeDispatchAndInvalidCandidatesKeepTheOriginalGoal() throws Exception {
         blankWizard("src", "alternate", "other", "last");
         enableModel();
@@ -336,11 +483,66 @@ class PipelineConversationHttpTest {
         request(first, get(path + "/actions/unknown"), 404);
     }
 
+    @Test void stoppingAndDeletingSilentRepliesFreesCapacityForAnotherConversation() throws Exception {
+        enableModel();
+        var entered = new java.util.concurrent.CountDownLatch(4);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var providers = new java.util.concurrent.CopyOnWriteArrayList<Thread>();
+        when(model.proposeBudgeted(any(), anyList(), anyString(), anyMap(), any())).thenAnswer(call -> {
+            if ("Design one record per order".equals(call.getArgument(2))) return Optional.of(candidate());
+            providers.add(Thread.currentThread());
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
+            }
+            return Optional.empty();
+        });
+        var author = client();
+        var other = client();
+        var paths = new ArrayList<String>();
+        var attempts = new ArrayList<Map<String, Object>>();
+        try {
+            for (int i = 0; i < 4; i++) {
+                var head = create(author);
+                String path = ROOT + "/" + head.get("id");
+                var request = submission(head, "waiting-" + i);
+                request.put("text", "Describe the schema");
+                paths.add(path);
+                attempts.add(request(author, body(post(path + "/turns"), request), 202));
+            }
+            assertThat(entered.await(8, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            for (int i = 0; i < paths.size(); i++) {
+                var path = paths.get(i);
+                var version = request(other, get(path), 200).get("version");
+                if (i % 2 == 0) {
+                    var action = Map.of("actionKey", "stop-" + i, "expectedVersion", version, "expectedAttempt", "1");
+                    String turn = path + "/turns/" + attempts.get(i).get("turnId");
+                    assertThat(request(other, body(post(turn + ":stop"), action), 200)).containsEntry("state", "cancelled");
+                } else {
+                    request(other, delete(path).header("If-Match", "\"" + version + "\""), 204);
+                }
+            }
+            for (Thread producer : providers) {
+                assertThat(producer.join(java.time.Duration.ofSeconds(5))).as("cancelled provider exited").isTrue();
+            }
+            var fresh = create(other);
+            assertThat(send(other, ROOT + "/" + fresh.get("id"), submission(fresh, "after-stops")))
+                    .contains("data-proposal").doesNotContain(ControlError.AI_OVERLOADED.code());
+            verify(fixture.db, never()).replaceDraft(any());
+        } finally {
+            release.countDown();
+            for (Thread producer : providers) producer.join(java.time.Duration.ofSeconds(5));
+        }
+    }
+
     @Test void unsafeOrUnrecognizedSubmissionsLeaveTheConversationUntouched() throws Exception {
         var first = client();
         var initial = create(first);
         String path = ROOT + "/" + initial.get("id");
-        for (var text : List.of("password=private-value", "Use {broken-json", "")) {
+        for (var text : List.of("password=private-value", "redis://:private-value@host/0", "Use {broken-json", "")) {
             var input = submission(initial, "refused");
             input.put("text", text);
             assertThat(request(first, body(post(path + "/turns"), input), 400)).containsEntry("code", ControlError.MALFORMED_REQUEST.code());
