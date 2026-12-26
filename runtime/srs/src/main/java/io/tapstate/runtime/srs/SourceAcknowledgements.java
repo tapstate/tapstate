@@ -198,6 +198,7 @@ public final class SourceAcknowledgements implements AutoCloseable {
         private ChainPosition handed;
         private volatile boolean closed;
         private boolean ended;
+        private boolean paused;
         private long lastWarnedNanos;
         private boolean warned;
 
@@ -210,9 +211,13 @@ public final class SourceAcknowledgements implements AutoCloseable {
             this.registry = Objects.requireNonNull(registry, "registry");
         }
 
+        // Serialize with handOver so any acknowledgement already in flight precedes the new seam.
+        synchronized void pause() { paused = true; }
+        synchronized void resume() { paused = false; }
+
         /** Reads the durable position once, and hands it over when it is one the tail was not handed. */
         private synchronized void handOver() {
-            if (closed) {
+            if (closed || paused) {
                 return;
             }
             Optional<ChainPosition> durable = durablePosition.get();
