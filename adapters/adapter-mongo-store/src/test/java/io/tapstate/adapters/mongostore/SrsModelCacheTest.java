@@ -23,10 +23,90 @@ class SrsModelCacheTest {
                 List.of("id"), List.of()), version);
     }
 
-    @Test void oneHeapSlotAcrossTasksReloadsExactVersionsFromDiskAndColdStartIsEmpty(@TempDir Path root) {
+    private static SrsModelCache open(Path root, String node) {
+        var cache = new SrsModelCache(1);
+        cache.openDisk(root.toString(), "cluster", node, 16);
+        return cache;
+    }
+
+    @org.junit.jupiter.api.Timeout(60)
+    @Test void lockedAndUnrecognizedSlotsRemainUntouchedAcrossProcessRestarts(@TempDir Path root) throws Exception {
+        Path legacy = Files.createDirectory(root.resolve("tapstate-srs-models-legacy"));
+        Path sentinel = Files.writeString(legacy.resolve("keep"), "original");
+        var holder = child(root, "first");
+        try {
+            assertThat(holder.inputReader().readLine()).isEqualTo("ready");
+            Path slot = slot(root, legacy);
+            var proof = Files.readString(slot.resolve("owner"));
+            try (var contender = open(root, "first"); var other = open(root, "second")) {
+                assertThat(resident(contender)).isOne();
+                assertThat(resident(other)).isEqualTo(3);
+                assertThat(Files.readString(slot.resolve("owner"))).isEqualTo(proof);
+            }
+            holder.getOutputStream().close();
+            assertThat(holder.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(holder.exitValue()).isEqualTo(35);
+            try (var restart = open(root, "first")) {
+                assertThat(resident(restart)).isEqualTo(3);
+            }
+            assertThat(slot.resolve("data")).doesNotExist();
+            Path link = Files.createSymbolicLink(slot.resolve("data"), legacy);
+            try (var unsafeLink = open(root, "first")) {
+                assertThat(resident(unsafeLink)).isOne();
+                assertThat(link).isSymbolicLink();
+            }
+            Files.delete(link);
+            Path marker = Files.writeString(slot.resolve("owner"), "unrecognized");
+            try (var unknown = open(root, "first"); var unsafe = open(root, "../bad")) {
+                assertThat(resident(unknown)).isOne();
+                assertThat(resident(unsafe)).isOne();
+            }
+            assertThat(marker).hasContent("unrecognized");
+            assertThat(sentinel).hasContent("original");
+        } finally {
+            if (holder.isAlive()) holder.destroyForcibly().waitFor();
+        }
+    }
+
+    private static Path slot(Path root, Path legacy) throws Exception {
+        try (var children = Files.list(root)) {
+            return children.filter(path -> !path.equals(legacy)).findFirst().orElseThrow();
+        }
+    }
+
+    private static void assertOnlyMarker(Path root) throws java.io.IOException {
+        try (var paths = Files.walk(root)) {
+            assertThat(paths.filter(Files::isRegularFile).map(path -> path.getFileName().toString())).containsExactly("owner");
+        }
+    }
+
+    private static long resident(SrsModelCache cache) {
+        var tokens = java.util.stream.IntStream.range(0, 3)
+                .mapToObj(i -> cache.committed(SCOPE, model("orders", 1, i))).toList();
+        return tokens.stream().filter(token -> cache.get(SCOPE, token) != null).count();
+    }
+
+    private static Process child(Path root, String node) throws Exception {
+        return new ProcessBuilder(System.getProperty("java.home") + "/bin/java", "-Xmx128m",
+                "-cp", System.getProperty("java.class.path"), Holder.class.getName(), root.toString(), node)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+    }
+
+    public static class Holder {
+        public static void main(String[] args) throws Exception {
+            var cache = open(Path.of(args[0]), args[1]);
+            assertThat(resident(cache)).isEqualTo(3);
+            System.out.println("ready");
+            System.in.read();
+            assertThat(resident(cache)).isEqualTo(3);
+            Runtime.getRuntime().halt(35);
+        }
+    }
+
+    @Test void oneHeapSlotAcrossTasksReloadsExactVersionsFromDiskAndColdStartIsEmpty(@TempDir Path root) throws Exception {
         var originals = List.of(model("a", 1, 0), model("a", 1, 1), model("a", 2, 0), model("b", 1, 0));
         List<String> tokens;
-        try (var cache = new SrsModelCache(root, 1, 16)) {
+        try (var cache = open(root, "node")) {
             tokens = originals.stream().map(model -> cache.committed(SCOPE, model)).toList();
             assertThat(tokens).doesNotContainNull().doesNotHaveDuplicates();
             int reloaded = 0;
@@ -45,14 +125,14 @@ class SrsModelCacheTest {
             assertThat(SrsModelCache.restore(SCOPE, token, bytes)).isNull();
             assertThat(SrsModelCache.restore(new CacheBusinessScope("cluster", 2, "cache"), tokens.getLast(), bytes)).isNull();
         }
-        assertThat(root).isEmptyDirectory();
-        try (var cache = new SrsModelCache(root, 1, 16)) {
+        assertOnlyMarker(root);
+        try (var cache = open(root, "node")) {
             for (var token : tokens) assertThat(cache.get(SCOPE, token)).isNull();
         }
     }
 
     @Test void diskFailureLeavesBoundedHeapAndOversizedEntriesBypassBothTiers(@TempDir Path root) throws Exception {
-        try (var cache = new SrsModelCache(Files.createFile(root.resolve("file")), 1, 16)) {
+        try (var cache = open(Files.createFile(root.resolve("file")), "node")) {
             var first = model("a", 1, 0);
             var token = cache.committed(SCOPE, first);
             assertThat(cache.get(SCOPE, token)).isSameAs(first);
@@ -64,9 +144,9 @@ class SrsModelCacheTest {
         }
     }
 
-    @Test void stoppingTheCacheTwiceLeavesOnlyMisses(@TempDir Path root) {
+    @Test void stoppingTheCacheTwiceLeavesOnlyMisses(@TempDir Path root) throws Exception {
         var body = model("a", 1, 0);
-        var cache = new SrsModelCache(root, 1, 16);
+        var cache = open(root, "node");
         var token = cache.committed(SCOPE, body);
         try (cache) {
             assertThat(cache.get(SCOPE, token)).isEqualTo(body);
@@ -74,6 +154,6 @@ class SrsModelCacheTest {
         cache.close();
         assertThat(cache.get(SCOPE, token)).isNull();
         assertThat(cache.committed(SCOPE, body)).isNull();
-        assertThat(root).isEmptyDirectory();
+        assertOnlyMarker(root);
     }
 }

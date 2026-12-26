@@ -58,6 +58,7 @@ final class NativeMemberStorage implements MemberStorage, AutoCloseable {
         if (proof == null || !proof.active()) throw ThreeLayerStorePort.refused();
         prepare(config, originalNode, askedAt);
         startupLease = proof;
+        bound.cache().bindModelCache(originalNode);
     }
     @Override public void joined(HazelcastInstance member) { this.member = Objects.requireNonNull(member); }
     synchronized void admitted(NodeSessionLease original) {

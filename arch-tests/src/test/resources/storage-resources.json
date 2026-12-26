@@ -5244,24 +5244,27 @@
     {
       "id": "temporary.srs-model-cache",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "TEMPORARY_FILES",
       "layer": "TEMPORARY",
       "database": "LOCAL",
       "physicalNames": [
-        "${java.io.tmpdir}/tapstate-srs-models-*"
+        "${java.io.tmpdir}/tapstate-srs-node-v1-<identity-digest>"
       ],
-      "responsibility": "Disposable process-local acceleration for immutable model versions. MongoDB remains authoritative for existence, content, retention and access. No recovery reads local files after restart.",
+      "responsibility": "Disposable process-local acceleration for immutable model versions. MongoDB remains authoritative for existence, content, retention and access. Only a reserved cluster and node identity may use a private local directory. Rebuild cold under an exclusive owner lock after validating the recorded file identities. Preserve unrecognized files and older random directories.",
       "writers": [
-        "io.tapstate.adapters.mongostore.SrsModelCache"
+        "io.tapstate.adapters.mongostore.SrsModelCache",
+        "io.tapstate.adapters.mongostore.SrsCacheDirectory"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.SrsModelCache"
+        "io.tapstate.adapters.mongostore.SrsModelCache",
+        "io.tapstate.adapters.mongostore.SrsCacheDirectory"
       ],
       "recovery": "temporary-files",
       "consistency": "file-cache",
-      "growth": "One shared node pool, at most 256 heap entries with a 64 KiB encoded admission bound per entry and 128 MiB disk data plus bounded tier metadata. Eviction or unavailable storage falls back to MongoDB.",
+      "growth": "One shared node pool, at most 256 heap entries with a 64 KiB encoded admission bound per entry and 128 MiB disk data plus bounded tier metadata and one ownership record per node identity. Eviction or unavailable storage falls back to MongoDB.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SrsModelCacheTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsModelStoreIT.java"
       ]
     },

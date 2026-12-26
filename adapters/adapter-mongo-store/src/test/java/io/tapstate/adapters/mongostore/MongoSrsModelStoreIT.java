@@ -1881,6 +1881,7 @@ class MongoSrsModelStoreIT {
             var store = new MongoSrsModelStore(client, database, SCOPE);
             var expected = model(0, table("id", null));
             System.setProperty("java.io.tmpdir", args[1]);
+            SrsModelCache.bind("cluster", "node");
             Runnable publish = () -> {
                 try (client) {
                     assertThat(store.publish(expected, fence)).isEqualTo(expected);

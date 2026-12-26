@@ -26,8 +26,15 @@ final class SrsModelCache implements AutoCloseable {
     private final Cache<String, SrsModel> heap;
     private PersistentCacheManager files;
     private Cache<String, byte[]> disk;
-    private Path directory;
+    private SrsCacheDirectory directory;
     private volatile boolean closed;
+
+    private record Identity(String cluster, String node) {}
+    private static volatile Identity admitted;
+
+    static synchronized void bind(String cluster, String node) {
+        if (admitted == null) admitted = new Identity(cluster, node);
+    }
 
     private static final class Node {
         static final SrsModelCache INSTANCE = start();
@@ -36,7 +43,10 @@ final class SrsModelCache implements AutoCloseable {
             try {
                 // Register before allocating resources. A hook racing initialization waits for this class.
                 Runtime.getRuntime().addShutdownHook(new Thread(() -> INSTANCE.close(), "srs-model-cache-close"));
-                return new SrsModelCache(Path.of(System.getProperty("java.io.tmpdir")), 256, 128);
+                var cache = new SrsModelCache(256);
+                var identity = admitted;
+                if (identity != null) cache.openDisk(System.getProperty("java.io.tmpdir"), identity.cluster(), identity.node(), 128);
+                return cache;
             } catch (RuntimeException unavailable) {
                 // The first publication may already have committed when shutdown starts.
                 return new SrsModelCache();
@@ -54,18 +64,24 @@ final class SrsModelCache implements AutoCloseable {
         return Node.INSTANCE;
     }
 
-    SrsModelCache(Path parent, int entries, int diskMiB) {
+    SrsModelCache(int entries) {
         manager = CacheManagerBuilder.newCacheManagerBuilder()
                 .withCache("models", CacheConfigurationBuilder.newCacheConfigurationBuilder(
                         String.class, SrsModel.class, ResourcePoolsBuilder.heap(entries)))
                 .build(true);
         heap = manager.getCache("models", String.class, SrsModel.class);
+    }
+
+    void openDisk(String parent, String cluster, String node, int diskMiB) {
         try {
-            directory = Files.createTempDirectory(parent, "tapstate-srs-models-");
+            directory = SrsCacheDirectory.acquire(Path.of(parent), cluster, node);
+            if (directory == null) return;
+            Files.createDirectory(directory.data());
             files = CacheManagerBuilder.newCacheManagerBuilder()
-                    .with(CacheManagerBuilder.persistence(directory.toFile())).build(true);
+                    .with(CacheManagerBuilder.persistence(directory.data().toFile())).build(true);
             disk = files.createCache("bodies", CacheConfigurationBuilder.newCacheConfigurationBuilder(
                     String.class, byte[].class, ResourcePoolsBuilder.newResourcePoolsBuilder().disk(diskMiB, MemoryUnit.MB, false)));
+            if (!directory.record()) closeDisk();
         } catch (IOException | RuntimeException unavailable) {
             closeDisk();
         }
@@ -152,13 +168,20 @@ final class SrsModelCache implements AutoCloseable {
             if (files != null) {
                 files.close();
                 files.destroy();
-            }
-            if (directory != null) {
-                Files.deleteIfExists(directory.resolve(".clean"));
-                Files.deleteIfExists(directory);
+                Files.deleteIfExists(directory.data().resolve(".clean"));
+                Files.deleteIfExists(directory.data());
+                directory.record();
             }
         } catch (IOException | org.ehcache.CachePersistenceException | RuntimeException ignored) {
-            // Only this process's private, empty directory may be removed.
+            // Leave incomplete teardown for the next ownership check.
+        } finally {
+            if (directory != null) {
+                try { directory.close(); } catch (IOException ignored) {
+                    // Process exit releases any remaining lock.
+                }
+            }
+            directory = null;
+            files = null;
         }
     }
 }
