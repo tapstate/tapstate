@@ -209,6 +209,18 @@ class PipelineConversationHttpTest {
         return id;
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"private-payload", "null", "{\"acceptedVersion\":2}"})
+    void unreadableQuestionUsesStorageDiagnosticWhenReopeningMessages(String data) throws Exception {
+        String id = scopedHistory();
+        fixture.db.append(id, new Turn("t", 1, "question", data));
+
+        var failure = request(client(), get(historyEndpoint(id, "messages")), 500);
+        assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+        assertThat(json.writeValueAsString(failure)).doesNotContain("private-payload", "restricted-proposal",
+                "authorized-reply", "Restricted order question");
+    }
+
     private String historyEndpoint(String id, String operation) {
         return ROOT + switch (operation) {
             case "list" -> "";

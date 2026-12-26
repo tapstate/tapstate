@@ -1,10 +1,12 @@
 package io.tapstate.control.core;
 
 import io.tapstate.control.core.ConversationState.Head;
+import io.tapstate.control.core.ConversationState.Question;
 import io.tapstate.control.core.ConversationState.Run;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.AiConversationStore.Attempt;
 import io.tapstate.spi.store.AiConversationStore.Header;
+import io.tapstate.spi.store.AiConversationStore.Turn;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import java.util.Map;
@@ -22,6 +24,12 @@ public interface ConversationCodec {
     default Head readHead(Header header) {
         return stored(header.id(), header.data(), Head.class, head -> head.path() != null
                 && head.generation() != null && head.generation().state() != null);
+    }
+
+    default Question readQuestion(Turn turn) {
+        return stored(turn.id(), turn.data(), Question.class, question -> question.text() != null
+                && question.digest() != null && question.selected() != null
+                && question.path() != null && question.references() != null);
     }
 
     default Run readRun(Attempt attempt) {

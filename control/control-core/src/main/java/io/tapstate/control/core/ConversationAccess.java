@@ -162,7 +162,7 @@ public final class ConversationAccess {
     }
     Header header(Read db, String id) { return db.header(id).orElseThrow(ConversationAccess::absent); }
     Head head(Header h) { return json.readHead(h); }
-    Question question(Turn turn) { return json.readValue(turn.data(), Question.class); }
+    Question question(Turn turn) { return json.readQuestion(turn); }
     Run run(Attempt attempt) { return json.readRun(attempt); }
     Run run(Read db, String id, String turn, String attempt) {
         return run(db.attempt(id, turn, attempt).orElseThrow(ConversationAccess::absent));
