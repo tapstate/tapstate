@@ -130,6 +130,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
         String legacy = PipelineSourceConfig.directCoordinate(reference, source);
         if (!CanonicalHash.of(source).equals(sourceHash) || !original.canonicalChainId().startsWith("mcv-")
                 && !chain.equals(original.canonicalChainId()) && !legacy.equals(original.canonicalChainId())
+                && !PipelineSourceConfig.authoredChain(reference, source).equals(original.canonicalChainId())
                 || !SourceCaptureIdentity.sharedCapture(original.canonicalChainId()).equals(original.captureId())
                 || !SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(reference, source)).equals(original.sourceIdentityHash())) throw fenced();
         var table = SystemCollections.CAPTURE_PREPARATIONS.on(database);

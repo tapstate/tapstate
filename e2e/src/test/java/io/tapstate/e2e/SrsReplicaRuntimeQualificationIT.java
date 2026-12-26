@@ -639,15 +639,15 @@ class SrsReplicaRuntimeQualificationIT {
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
             var definitions = workspace(input, databaseName, output, databaseName + "_out");
             definitions.computeIfPresent(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace("srs: true }",
-                    "srs: true, nodeConfig: {preImage: false, enableFillingModifiedData: false} }"));
+                    "srs: true, nodeConfig: {preImage: false} }"));
             control.apply(definitions);
             control.discoverSchema(SOURCE, "mongodb", Map.of("uri", input, "database", databaseName, "preImage", false));
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             String defaultCapture = (String) control.srsDetails(SOURCE, "").get("capture");
             var cacheDatabase = cache.getDatabase(storage.cacheDatabase());
             var chains = SystemCollections.SRS_CHAINS.on(cacheDatabase);
-            var chain = Await.answered("the capture with explicit delta-only settings", WAIT,
-                    () -> java.util.Optional.ofNullable(chains.find(new Document("captureId", new Document("$ne", defaultCapture))).first()));
+            var chain = Await.answered("the Source capture with delta-only settings", WAIT,
+                    () -> java.util.Optional.ofNullable(chains.find(new Document("captureId", defaultCapture)).first()));
             var targets = target.getDatabase(databaseName + "_out").getCollection(ORDERS);
             Await.until("the Copy on the explicit binding to finish its snapshot", WAIT,
                     () -> targets.countDocuments() == 4, () -> control.failure(PIPELINE).toString());

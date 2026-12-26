@@ -64,10 +64,16 @@ record SourceCaptureResolution(
     }
 
     /** Native scoped capture preparations give new shared readers their own coordinate. */
-    SourceCaptureResolution forNativeScope(PipelineResource pipeline) {
+    SourceCaptureResolution forNativeScope(PipelineResource pipeline, SourceResource source) {
         if (pipeline.sourceReference(sourceId) instanceof SourceRef.Spec spec && !spec.srs()
                 || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
             return this;
+        var reference = pipeline.sourceReference(sourceId);
+        var shared = PipelineSourceConfig.sharedReference(reference, source);
+        return (shared == reference ? this : withTables(source, tables, shared)).nativeShared();
+    }
+
+    private SourceCaptureResolution nativeShared() {
         String isolated = SourceCaptureIdentity.pipelineShared(
                 config.connectorId(), config.settings(), srsKey, config.nodeConfig());
         return new SourceCaptureResolution(sourceId, config, tables, srsKey, new MiningChainId(isolated));
@@ -89,7 +95,7 @@ record SourceCaptureResolution(
             PipelineResource pipeline, SourceRef ref, SourceResource source, SourceModel discovered,
             boolean requireAttachment) {
         return forPipeline(pipeline,ref,source,discovered).flatMap(resolution -> store instanceof ThreeLayerStorePort nativeStore
-                ?nativeStore.sharedReading(pipeline,source,resolution.forNativeScope(pipeline),requireAttachment):Optional.of(resolution));
+                ?nativeStore.sharedReading(pipeline,source,resolution.forNativeScope(pipeline, source),requireAttachment):Optional.of(resolution));
     }
 
     /** Resolves the same recovery namespace as the corresponding capture run. */

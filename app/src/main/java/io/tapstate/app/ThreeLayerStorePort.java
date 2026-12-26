@@ -316,7 +316,7 @@ final class ThreeLayerStorePort implements StorePort {
 
     Optional<SourceCaptureResolution> sharedReadingForStart(io.tapstate.core.model.PipelineResource pipeline,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical, Supplier<SrsStores> stores) {
-        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline), true, stores, false);
+        return sharedReading(pipeline, source, canonical.forNativeScope(pipeline, source), true, stores, false);
     }
 
     boolean sharedStartSource(io.tapstate.core.model.PipelineResource pipeline, io.tapstate.core.model.SourceResource source) {
@@ -340,7 +340,7 @@ final class ThreeLayerStorePort implements StorePort {
             SourceCaptureResolution canonical) {
         active();
         if (!sharedStartSource(pipeline, pipeline.sourceReference(canonical.sourceId()))) return Optional.of(canonical);
-        var isolated = canonical.forNativeScope(pipeline);
+        var isolated = canonical.forNativeScope(pipeline, source);
         return sharedDescriptor(original, source, isolated,
                 id -> configuration.startPlanningCapture(original, business(), id), this::startPlanningSrs)
                 .map(fixed -> isolated.onPhysicalChain(isolated.chainId().value(), fixed.chainId()));

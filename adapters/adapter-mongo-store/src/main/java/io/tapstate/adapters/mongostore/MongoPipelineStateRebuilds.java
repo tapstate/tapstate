@@ -389,6 +389,7 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         var scope = new CacheBusinessScope(target.clusterId(), target.bindingVersion(), target.cacheIncarnation());
         var prepared = matchingFullCapture(captures, scope, current, chain)
                 .or(() -> matchingFullCapture(captures, scope, legacy, chain))
+                .or(() -> matchingFullCapture(captures, scope, io.tapstate.core.model.PipelineSourceConfig.authoredChain(ref, source), chain))
                 .orElseThrow(MongoPipelineStateRebuilds::fenced);
         captures.inspectSharedHistory(prepared, sourceId, expectedHash, pipeline.id(), CanonicalHash.of(pipeline));
         completed.requireCurrent();

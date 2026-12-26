@@ -389,10 +389,10 @@ final class StoreBackedDagSource implements DagSource {
         boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
         return new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
                 source.connector(), PipelineSourceConfig.settings(reference, source),
-                shared ? selection.forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
+                shared ? PipelineSourceConfig.authoredChain(reference, source) : null, reference.nodeConfig(),
                 shared ? selection.config().directCoordinate() : null,
                 shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null,
-                source.id(), Set.copyOf(selection.tables()));
+                source.id(), Set.copyOf(selection.tables()), shared ? PipelineSourceConfig.chain(reference, source) : null);
     }
 
     StoreBackedDagSource withRuntimeBindings(PipelineConnectorExecutions executions, String defaultSourceId) {
@@ -2518,7 +2518,7 @@ final class StoreBackedDagSource implements DagSource {
         }
         if (selected.isEmpty()) return;
         SourceCaptureResolution resolution = selected.orElseThrow();
-        if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline);
+        if (editTerminal == null && storePort instanceof ThreeLayerStorePort) resolution = resolution.forNativeScope(pipeline, source);
         String binding = ref.binding();
         for (String table : resolution.tables()) {
             String key = resolution.tables().size() == 1 ? binding : binding + "." + table;

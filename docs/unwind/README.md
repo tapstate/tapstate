@@ -203,29 +203,39 @@ empty or key-only previous image stops with
 binlog row images. For MongoDB CDC, enable source collection pre-images.
 
 For a connector that declares a boolean `preImage` node option, an explicit
-Pipeline value takes precedence. An omitted value uses the Source's saved
-PreImage default. Other node options remain local to each Pipeline.
+Pipeline value takes precedence on an independent read. An omitted value uses
+the Source's saved PreImage default. Other node options remain local to each Pipeline.
 
-An existing shared capture keeps its recorded settings and checkpoint on an
-ordinary restart. If it was created without PreImage before upgrading, a new
-reader that requires PreImage stops with `TS0480046` before joining that capture
-or starting another CDC capture. The diagnostic identifies the Source, retained
-capture and attached readers. Enabling the option only on the new reader does
-not repair that retained capture.
+A new shared CDC reader (including an Aggregate input) uses the Source log for
+the selected tables. Repeating the saved boolean PreImage setting shares that
+log. Each reader retains its own position. If the shared configuration cannot
+honor a node setting, startup stops with `TS0480046`. Align the settings with
+the Source or use `srs: false` where independent reads are supported. An
+independent reader does not create a shared log.
 
-Have the deployment administrator coordinate this transition:
+Readers already bound to a separate log keep their chain and checkpoint across
+restarts. Only an explicit state clear makes a reader select a new subscription.
+Plan a full reload and check the target policy before clearing state.
 
-1. Stop all affected readers with their state kept and confirm the old capture
-   has stopped. Do not run replacement readers alongside it.
-2. Apply a new `srs.key` on the Source and the same explicit
-   `nodeConfig: { preImage: true }` on every affected Pipeline source reference.
-3. Clear each affected Pipeline's state with `stop <pipeline>` without
-   `--keep-state`, and wait for clearing to finish. This discards the readers'
-   checkpoints and operator state. Check the target's clear/append/fail policy
-   and arrange target cleanup or a new target before the next full read.
-4. Start the readers and verify their full read, updates and deletes. Readers
-   with these same settings share the replacement capture. The old capture's
-   retained records are not deleted by this procedure.
+Registering a new connector version leaves the running log on its original
+artifact. A new reader requesting a different version stops with
+`TS0480046`. A retained log created without PreImage also rejects new
+readers that require it. Clearing a reader alone cannot upgrade the Source log.
+
+To replace a log, have the deployment administrator coordinate a maintenance
+window. This requires a full reload. Check the destination clear, append or
+fail policy and arrange target cleanup or a new destination before proceeding.
+
+1. Stop all affected readers. Clear their state only when ready to discard
+   checkpoints and operator state. Include any readers whose startup failed.
+2. Disable sharing on every Source owning the old log and verify that the
+   log has stopped. Other owners can keep the old log running.
+3. Apply a fresh `srs.key` and re-enable sharing with the intended connector.
+   If PreImage is required, save `preImage: true` on the Source. Update
+   any conflicting Pipeline settings.
+4. Clear any remaining reader state prepared against the old configuration.
+   Start the readers and verify the full load, updates and deletes. The old
+   log's retained records are not deleted by this procedure.
 
 A full document without the optional array field is allowed when it has another
 non-key field. A document consisting only of its key cannot be distinguished from

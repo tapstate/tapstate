@@ -2222,7 +2222,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             String base = SourceCaptureResolution.forPipeline(pipeline, f.source, null).orElseThrow()
-                    .forNativeScope(pipeline).chainId().value();
+                    .forNativeScope(pipeline, f.source).chainId().value();
             var binding = versionedBinding(f, base, base);
             var missing = new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
             when(f.notes.originIfPresent(binding.notes())).thenThrow(missing);
