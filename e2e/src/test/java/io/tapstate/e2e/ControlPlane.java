@@ -16,6 +16,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -31,8 +32,12 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * The product's HTTP surface, as a caller sees it.
@@ -624,7 +629,82 @@ final class ControlPlane {
     Optional<String> pipelineControllerOf(String pipelineId) {
         HttpResponse<String> response = send(authedGet("/api/cluster/members"));
         expect(response, 200, "read who drives " + pipelineId);
-        for (Object pipeline : pipelinesOf(response.body())) {
+        return pipelineControllerIn(response.body(), pipelineId);
+    }
+
+    /** Wait for the successor's claim and a fresh observation within the same handover budget. */
+    void awaitPipelineControllerHandover(String pipelineId, String successor, Duration bound) {
+        long deadline = System.nanoTime() + bound.toNanos();
+        var lastController = new AtomicReference<>("unread");
+        var lastObservation = new AtomicReference<String>();
+        var lastRefusal = new AtomicReference<>("none");
+        Supplier<String> lastReading = () -> "controller=" + lastController.get() + ", "
+                + (lastObservation.get() == null ? "state unread" : lastObservation.get())
+                + ", last membership refusal=" + lastRefusal.get();
+        Await.until("the surviving member to take over the failed run", bound, () -> {
+            var membership = handoverRead("/api/cluster/members", deadline, lastReading);
+            if (membership.isEmpty()) return false;
+            var response = membership.orElseThrow();
+            // This handover tolerates the product's documented HTTP response during engine settlement.
+            if (response.statusCode() == 503 && ClusterError.MEMBERSHIP_UNREADABLE.code().equals(codeOf(response.body()))) {
+                lastRefusal.set("HTTP 503 " + ClusterError.MEMBERSHIP_UNREADABLE.code());
+                return false;
+            }
+            expect(response, 200, "read who drives " + pipelineId);
+            Optional<String> controller = pipelineControllerIn(response.body(), pipelineId);
+            lastController.set(controller.toString());
+            boolean successorPresent = controller.filter(successor::equals).isPresent();
+            if (!successorPresent && lastObservation.get() != null) return false;
+
+            // Take an early diagnostic sample if the old owner still holds the claim.
+            var observation = handoverRead("/api/pipelines/" + pipelineId + "/status", deadline, lastReading);
+            if (observation.isEmpty()) return false;
+            var status = observation.orElseThrow();
+            if (!successorPresent && status.statusCode() != 200) {
+                lastObservation.set("state unavailable (HTTP " + status.statusCode() + ")");
+                return false;
+            }
+            var age = interpretObservedAgeMillis(status.statusCode(), status.body(), pipelineId);
+            var state = interpretState(status.statusCode(), status.body(), pipelineId);
+            if (state.isPresent() || age.isPresent() || lastObservation.get() == null) {
+                lastObservation.set("state=" + state + ", observedAgeMillis=" + age);
+            }
+            return successorPresent && age.filter(value -> value < 1_000).isPresent()
+                    && deadline - System.nanoTime() > 0;
+        }, lastReading);
+    }
+
+    private Optional<HttpResponse<String>> handoverRead(String path, long deadline, Supplier<String> lastReading) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) return Optional.empty();
+
+        long timeout = Math.min(TIMEOUT.toNanos(), remaining);
+        var budget = Duration.ofNanos(timeout);
+        var request = authedGet(path, budget);
+        var answer = http.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        try {
+            // Bound receipt of the entire body as well as the wait for headers.
+            return Optional.of(answer.get(timeout, TimeUnit.NANOSECONDS));
+        } catch (TimeoutException stalled) {
+            answer.cancel(true);
+            throw new AssertionError("timed out reading " + path + " within " + budget + "; last read " + lastReading.get(),
+                    stalled);
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof HttpTimeoutException stalled) {
+                throw new AssertionError("timed out reading " + path + " within " + budget + "; last read " + lastReading.get(),
+                        stalled);
+            }
+            if (failed.getCause() instanceof IOException transport) throw new UncheckedIOException(transport);
+            throw new AssertionError("could not read " + path, failed.getCause());
+        } catch (InterruptedException interrupted) {
+            answer.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while reading " + path, interrupted);
+        }
+    }
+
+    private static Optional<String> pipelineControllerIn(String body, String pipelineId) {
+        for (Object pipeline : pipelinesOf(body)) {
             if (pipeline instanceof Map<?, ?> one && pipelineId.equals(one.get("pipelineId"))
                     && one.get("controllerClaim") instanceof Map<?, ?> claim
                     && claim.get("ownerNodeId") instanceof String nodeId) {
