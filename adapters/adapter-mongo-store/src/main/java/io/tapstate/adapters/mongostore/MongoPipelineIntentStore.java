@@ -42,8 +42,9 @@ import java.util.regex.Pattern;
 final class MongoPipelineIntentStore implements PipelineIntentStore {
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+    private static final String DELETED = "deleted";
     private static final Set<String> HEADER = Set.of("_id", "formatVersion", "clusterId", "bindingVersion", "cacheIncarnation",
-            "stateGeneration", "intentRevision", "deleted");
+            "stateGeneration", "intentRevision", DELETED);
     private static final String TARGET_STATE = "targetState";
     private static final String PURGE_STATE = "purgeState";
     private static final Set<String> BODY = Set.of(TARGET_STATE, "revision", PURGE_STATE, "assemblyRevision", "reassemble", "rebuiltAtStateEpoch");
@@ -188,10 +189,10 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if (!original.deleted() && original.desired().targetState() == PipelineState.RUNNING
                 && intents.getReadPreference().equals(com.mongodb.ReadPreference.primary())
                 && MongoReadBudget.supportsSnapshotReads(client)
-                && readSnapshot(session -> {
+                && Boolean.TRUE.equals(readSnapshot(session -> {
                     var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
                     return row != null && original.equals(decode(row)) && MongoStopReservation.readPermit(row) == null;
-                })) return Optional.empty();
+                }))) return Optional.empty();
         return transaction(session -> {
             var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
             if (row == null || !original.equals(decode(row))) return Optional.empty();
@@ -484,7 +485,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return Optional.of(transaction(session -> {
             var ids = new ArrayList<String>();
             var stopping = new java.util.HashSet<String>();
-            for (var row : intents.find(session, new Document("deleted", new Document("$ne", true)))
+            for (var row : intents.find(session, new Document(DELETED, new Document("$ne", true)))
                     .projection(new Document("_id", 1).append(TARGET_STATE, 1))) {
                 if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
                 ids.add(id);
@@ -495,14 +496,19 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public List<String> pipelineIds() {
-        return transaction(session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
+        return transaction(session -> intents.find(session, new Document(DELETED, new Document("$ne", true)))
                 .projection(new Document("_id", 1)).map(row -> {
                     if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
                     return id;
                 }).into(new ArrayList<>()));
     }
     @Override public List<ScanCandidate> scanCandidates() {
-        Function<ClientSession, List<ScanCandidate>> scan = session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
+        return intents.getReadPreference().equals(com.mongodb.ReadPreference.primary())
+                ? readSnapshot(this::scanCandidates) : transaction(this::scanCandidates);
+    }
+
+    private List<ScanCandidate> scanCandidates(ClientSession session) {
+        return intents.find(session, new Document(DELETED, new Document("$ne", true)))
                 .projection(new Document("_id", 1).append("intentRevision", 1).append(TARGET_STATE, 1).append(FAILURE, 1).append(ADMISSION_PHASE, 1)
                         .append("clusterId", 1).append("bindingVersion", 1).append("cacheIncarnation", 1)
                         .append("stateGeneration", 1))
@@ -522,7 +528,6 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                         return new ScanCandidate(id, start);
                     }
                 }).into(new ArrayList<>());
-        return intents.getReadPreference().equals(com.mongodb.ReadPreference.primary()) ? readSnapshot(scan) : transaction(scan);
     }
 
     @Override public boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired) {
@@ -1119,7 +1124,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return new Document("_id", scope.pipelineId()).append("intentRevision", original.intentRevision())
                 .append("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion())
                 .append("cacheIncarnation", scope.cacheIncarnation()).append("stateGeneration", scope.stateGeneration())
-                .append(TARGET_STATE, PipelineState.RUNNING.name()).append("deleted", false)
+                .append(TARGET_STATE, PipelineState.RUNNING.name()).append(DELETED, false)
                 .append("revision", pending.inputs().pipelineHash()).append(PREPARATION, MongoPipelineSourcePreparations.encode(pending.inputs()))
                 .append(FAILURE, new Document("$exists", false))
                 .append(ADMISSION_PHASE, new Document("$ne", StartAdmission.Phase.REFUSED.name()));
@@ -1331,7 +1336,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 if (desired != null && !desired.revision().equals(artifact.get("contentHash"))
                         && !retainsRun(held, desired)) return ClearingStopWrite.VERSION_CONFLICT;
             }
-            if (desired == null && current != null && Boolean.TRUE.equals(current.get("deleted"))) return ClearingStopWrite.SAVED;
+            if (desired == null && current != null && Boolean.TRUE.equals(current.get(DELETED))) return ClearingStopWrite.SAVED;
             requireHistoryResetAllowsIntentWrite(session, scope.pipelineId());
             ConfigurationVersion.advance(session, versions, client);
             if (desired != null && desired.targetState() == PipelineState.RUNNING) {
@@ -1587,11 +1592,11 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     private static Document header(PipelineIntentScope scope, long revision, boolean deleted) {
         return new Document("_id", scope.pipelineId()).append("formatVersion", 1).append("clusterId", scope.clusterId())
                 .append("bindingVersion", scope.bindingVersion()).append("cacheIncarnation", scope.cacheIncarnation())
-                .append("stateGeneration", scope.stateGeneration()).append("intentRevision", revision).append("deleted", deleted);
+                .append("stateGeneration", scope.stateGeneration()).append("intentRevision", revision).append(DELETED, deleted);
     }
     PipelineIntentSnapshot decode(Document row) {
         try {
-            if (!(row.get("deleted") instanceof Boolean deleted) || !Integer.valueOf(1).equals(row.get("formatVersion"))
+            if (!(row.get(DELETED) instanceof Boolean deleted) || !Integer.valueOf(1).equals(row.get("formatVersion"))
                     || !(row.get("intentRevision") instanceof Long revision) || !(row.get("bindingVersion") instanceof Long binding)
                     || !(row.get("stateGeneration") instanceof Long generation) || !clusterId.equals(row.get("clusterId"))) throw unreadable();
             validateFields(row, deleted);

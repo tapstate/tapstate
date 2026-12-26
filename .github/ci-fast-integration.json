@@ -251,6 +251,8 @@
   {"module": "app", "class": "io.tapstate.app.PerSourceStartFromIT"},
   {"module": "e2e", "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "planningUsesAlertCleanupIndexAndSkipsRetiredSchedules"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "admittedNodePollingReadsTheHostAndRowsWithoutAReadOnlyCommit"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "aLegacyNodeReadStillRequiresTheLivePersistentKey"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "dueIntentsIsolationUsesDeliveryDueIndexAndSkipsHistoricalV1AndV2Rows"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertCoordinatorIT", "method": "planningIfVersionChangedWakesOnAlertFenceOrAuthoringRevisionAndRejectsAuthorityDamage"},
   {"module": "e2e", "class": "io.tapstate.e2e.StoppedPipelineStatusIT"},

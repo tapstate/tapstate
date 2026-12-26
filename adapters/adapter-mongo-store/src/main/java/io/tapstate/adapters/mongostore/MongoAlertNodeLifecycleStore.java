@@ -116,7 +116,7 @@ final class MongoAlertNodeLifecycleStore implements AlertNodeLifecycleStore {
     }
     @Override public Optional<Row> read(Key key){requireScope(key);return tx(false,session->load(session,key));}
     @Override public List<Row> list() {
-        if (!db.getReadPreference().equals(com.mongodb.ReadPreference.primary())) return tx(false, session -> list(session));
+        if (!db.getReadPreference().equals(com.mongodb.ReadPreference.primary())) return tx(false, this::list);
         active.run();
         var verified = domain.currentAlertSchema();
         var budget = new MongoReadBudget(Duration.ofSeconds(10));

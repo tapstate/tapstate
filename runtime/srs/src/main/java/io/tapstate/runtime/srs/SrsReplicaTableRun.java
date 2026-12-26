@@ -46,7 +46,6 @@ public final class SrsReplicaTableRun implements AutoCloseable {
     private final UnaryOperator<Envelope> snapshotRows;
     private final ReplayBatch replayRows;
     private final int batchSize;
-    private final Runnable requireActive;
     private long nextControlCheck = System.nanoTime();
     private SrsReplicaControl control;
     private CaptureBatch snapshot;
@@ -66,17 +65,6 @@ public final class SrsReplicaTableRun implements AutoCloseable {
             Supplier<SrsTableCheckpoint> durableTarget, SrsRingbuffer ring, SrsLogStore log,
             SrsEventModelVerifier eventModels, UnaryOperator<Envelope> snapshotRows,
             ReplayBatch replayRows, int batchSize) {
-        this(store, owned, owner, sink, snapshots, clear, durableTarget, ring, log, eventModels, snapshotRows,
-                replayRows, batchSize, () -> {});
-    }
-
-    /** The local activity guard also runs between durable control checks on an empty ring. */
-    public SrsReplicaTableRun(SrsReplicaControlStore store, SrsReplicaControl owned, String owner,
-            SinkWriter sink, Supplier<CaptureBatch> snapshots, Runnable clear,
-            Supplier<SrsTableCheckpoint> durableTarget, SrsRingbuffer ring, SrsLogStore log,
-            SrsEventModelVerifier eventModels, UnaryOperator<Envelope> snapshotRows,
-            ReplayBatch replayRows, int batchSize, Runnable requireActive) {
-        this.requireActive = Objects.requireNonNull(requireActive, "requireActive");
         this.store = Objects.requireNonNull(store, "store");
         control = Objects.requireNonNull(owned, "owned");
         this.owner = Objects.requireNonNull(owner, "owner");
@@ -107,7 +95,7 @@ public final class SrsReplicaTableRun implements AutoCloseable {
 
     // Only an empty replay can defer the next remote fence check. A new event always enters pump
     // through reload, and pause, handoff and close independently verify the original writer.
-    synchronized boolean idle(long now) {
+    synchronized boolean idle(long now, Runnable requireActive) {
         if (control.phase() != SrsReplicaControl.Phase.READY || control.pendingWrite() != null
                 || now - nextControlCheck >= 0) return false;
         requireActive.run();

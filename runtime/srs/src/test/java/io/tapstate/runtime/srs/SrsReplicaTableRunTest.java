@@ -65,16 +65,20 @@ class SrsReplicaTableRunTest {
     }
 
     @Test
-    void idleReplicaChecksLocalShutdownEvenWhenTheRingIsEmpty() {
+    void idleReplicaChecksLocalShutdownEvenWhenTheRingIsEmpty() throws Exception {
         var fixture = new Fixture(initial());
         var stopped = new TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE, Map.of(), null);
-        fixture.requireActive = () -> { throw stopped; };
-        try (var run = fixture.run(-1)) {
-            run.pump().toCompletableFuture().join();
-            run.pump().toCompletableFuture().join();
-            assertThatThrownBy(() -> run.idle(System.nanoTime())).isSameAs(stopped);
+        var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
+        try {
+            var job = SrsReplicaJob.submit(member, Map.of(MODEL.table(), () -> fixture.run(-1)), () -> { throw stopped; });
+            await(() -> job.failure(MODEL.table()).isPresent());
+            assertThat(job.failure(MODEL.table())).contains(stopped);
+            assertThat(fixture.store.current.writer()).isNull();
+            assertThat(fixture.target.writeCalls).isZero();
+            job.job().cancel();
+        } finally {
+            member.shutdown();
         }
-        assertThat(fixture.store.current.writer()).isNull();
     }
 
     @org.junit.jupiter.params.ParameterizedTest
@@ -85,16 +89,16 @@ class SrsReplicaTableRunTest {
         run.pump().toCompletableFuture().join();
         run.pump().toCompletableFuture().join();
         long now = System.nanoTime();
-        assertThat(run.idle(now)).isTrue();
+        assertThat(run.idle(now, () -> {})).isTrue();
         var released = fixture.store.current.release(OWNER);
         var successor = wake.equals("generation")
                 ? released.startBuild(OWNER, 1, new SrsTableCheckpoint(MODEL, -1)) : released.resume("other", 1);
         fixture.store.current = successor;
         if (wake.equals("deadline")) {
-            assertThat(run.idle(now + TimeUnit.SECONDS.toNanos(2))).isFalse();
+            assertThat(run.idle(now + TimeUnit.SECONDS.toNanos(2), () -> {})).isFalse();
         } else if (wake.equals("writer") || wake.equals("generation")) {
             fixture.change(0, new SrsItem(null, Op.INSERT, 1, null, Map.of("id", 1), 0, null, 1));
-            assertThat(run.idle(now)).isFalse();
+            assertThat(run.idle(now, () -> {})).isFalse();
         }
         assertThatThrownBy(() -> {
             switch (wake) {
@@ -428,7 +432,6 @@ class SrsReplicaTableRunTest {
         private long hotHead;
         private long trimmedThrough = -1;
         private boolean forbidSnapshot;
-        private Runnable requireActive = () -> {};
         private java.util.function.UnaryOperator<Envelope> snapshotRows = java.util.function.UnaryOperator.identity();
 
         private Fixture(SrsReplicaControl control) { store = new Control(control); }
@@ -481,7 +484,7 @@ class SrsReplicaTableRunTest {
                     (control, events) -> events.stream().map(event -> {
                         var item = event.item();
                         return List.of(new Envelope(item.op(), item.ts(), "orders", item.before(), item.after(), null));
-                    }).toList(), 1, requireActive);
+                    }).toList(), 1);
         }
     }
 

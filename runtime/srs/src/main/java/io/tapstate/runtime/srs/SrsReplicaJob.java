@@ -39,7 +39,14 @@ public final class SrsReplicaJob {
 
     /** Only an opaque local registration key travels in Jet's graph. Factories may contain connector resources. */
     public static SrsReplicaJob submit(HazelcastInstance member, Map<String, Supplier<SrsReplicaTableRun>> tables) {
+        return submit(member, tables, () -> {});
+    }
+
+    /** Check local storage availability even between remote authority reads on empty tables. */
+    public static SrsReplicaJob submit(HazelcastInstance member, Map<String, Supplier<SrsReplicaTableRun>> tables,
+            Runnable requireActive) {
         Objects.requireNonNull(member, "member");
+        Objects.requireNonNull(requireActive, "requireActive");
         if (tables.isEmpty()) throw new IllegalArgumentException("replica job requires a table");
         String registration = PREFIX + UUID.randomUUID();
         var address = member.getCluster().getLocalMember().getAddress();
@@ -47,7 +54,7 @@ public final class SrsReplicaJob {
         var dag = new DAG();
         tables.forEach((table, factory) -> {
             if (table == null || table.isBlank()) throw new IllegalArgumentException("replica table is blank");
-            slots.put(table, new Slot(factory));
+            slots.put(table, new Slot(factory, requireActive));
             dag.newVertex("replica." + table, ProcessorMetaSupplier.forceTotalParallelismOne(
                     new LocalSupplier(registration, table), address)).localParallelism(1);
         });
@@ -109,6 +116,7 @@ public final class SrsReplicaJob {
     }
 
     private static final class Slot {
+        private final Runnable requireActive;
         private Supplier<SrsReplicaTableRun> next;
         private boolean active;
         private boolean ended;
@@ -117,7 +125,8 @@ public final class SrsReplicaJob {
         private SrsReplicaControl lastRetry;
         private Handoff handoff;
 
-        private Slot(Supplier<SrsReplicaTableRun> factory) {
+        private Slot(Supplier<SrsReplicaTableRun> factory, Runnable requireActive) {
+            this.requireActive = requireActive;
             next = factory; // A restored home DAG can retain an idle table vertex during its rebuild.
         }
 
@@ -231,17 +240,10 @@ public final class SrsReplicaJob {
                     if (factory == null) return false;
                     run = Objects.requireNonNull(factory.get(), "table run");
                 }
-                if (work != null) {
-                    if (!work.isDone()) return false;
-                    var completed = work.join();
-                    work = null;
-                    // An empty replay poll leaves the replica revision unchanged.
-                    if (completed.revision() != workRevision) timer.end(workStarted);
-                    acknowledgementRetries = 0;
-                }
+                if (!settled()) return false;
                 Handoff handoff = slot.pendingHandoff();
                 if (handoff == null) {
-                    if (run.idle(System.nanoTime())) return false;
+                    if (run.idle(System.nanoTime(), slot.requireActive)) return false;
                     workRevision = run.control().revision();
                     workStarted = timer.begin();
                     work = run.pump().toCompletableFuture();
@@ -256,19 +258,33 @@ public final class SrsReplicaJob {
                     work = null;
                     return false;
                 }
-                Throwable cause = failure;
-                while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
-                SrsReplicaControl drained = null;
-                try {
-                    var failedRun = run;
-                    closeRun();
-                    if (failedRun != null) drained = failedRun.control();
-                } catch (RuntimeException closeFailure) {
-                    if (closeFailure != cause) cause.addSuppressed(closeFailure);
-                }
-                slot.failed(cause, drained);
+                failRun(failure);
             }
             return false;
+        }
+
+        private boolean settled() {
+            if (work == null) return true;
+            if (!work.isDone()) return false;
+            var completed = work.join();
+            work = null;
+            // An empty replay poll leaves the replica revision unchanged.
+            if (completed.revision() != workRevision) timer.end(workStarted);
+            acknowledgementRetries = 0;
+            return true;
+        }
+
+        private void failRun(Throwable cause) {
+            while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+            SrsReplicaControl drained = null;
+            try {
+                var failedRun = run;
+                closeRun();
+                if (failedRun != null) drained = failedRun.control();
+            } catch (RuntimeException closeFailure) {
+                if (closeFailure != cause) cause.addSuppressed(closeFailure);
+            }
+            slot.failed(cause, drained);
         }
 
         @Override public void close() {

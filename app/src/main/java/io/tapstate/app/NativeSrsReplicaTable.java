@@ -65,8 +65,8 @@ final class NativeSrsReplicaTable {
         this.target = Objects.requireNonNull(target, "target");
     }
 
-    SrsReplicaJob submit(Map<String, Supplier<SrsReplicaTableRun>> admittedTables) {
-        return SrsReplicaJob.submit(member, admittedTables);
+    SrsReplicaJob submit(Map<String, Supplier<SrsReplicaTableRun>> admittedTables, Runnable requireActive) {
+        return SrsReplicaJob.submit(member, admittedTables, requireActive);
     }
 
     SrsReplicaControl beginBuild(SrsReplicaControl mapping, String owner, long keyVersion, ReplicaSource input) {
@@ -84,7 +84,7 @@ final class NativeSrsReplicaTable {
      * Opening a recovered writer never allocates a replacement mapping.
      */
     Supplier<SrsReplicaTableRun> factory(SrsReplicaControl owned, ReplicaSource input, ReplicaSink output,
-            SrsEventModelVerifier eventModels, ReplayEvidence evidence, Runnable requireActive, int batchSize) {
+            SrsEventModelVerifier eventModels, ReplayEvidence evidence, Runnable requireExistingTarget, int batchSize) {
         return () -> {
             var held = controls.load(owned.id()).orElseThrow(() -> unavailable(input));
             if (!held.equals(owned) || held.writer() == null || held.replayAnchor() == null
@@ -99,7 +99,7 @@ final class NativeSrsReplicaTable {
             if (held.phase() == SrsReplicaControl.Phase.BUILDING && held.generation() == 1) {
                 target.prepare(config(output, physical.model(), OnFullLoad.APPEND, true), targets);
             } else if (held.phase() != SrsReplicaControl.Phase.CLEARING) {
-                requireActive.run();
+                requireExistingTarget.run();
                 if (!controls.targetExists(held)) throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                         Map.of("id", held.id().table(), "field", "collection"), null);
             }
@@ -111,7 +111,7 @@ final class NativeSrsReplicaTable {
                     () -> source.snapshotOnly(input.capture().forStreams(List.of(input.stream()))),
                     () -> target.prepare(config(output, physical.model(), OnFullLoad.CLEAR, true), targets),
                     () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, physical.rows()::snapshot,
-                    (current, batch) -> replayBatch(current, input, physical.rows(), evidence, batch), batchSize, requireActive);
+                    (current, batch) -> replayBatch(current, input, physical.rows(), evidence, batch), batchSize);
         };
     }
 
