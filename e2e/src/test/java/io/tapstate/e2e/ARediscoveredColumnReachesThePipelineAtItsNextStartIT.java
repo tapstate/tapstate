@@ -106,6 +106,29 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
     }
 
     @Test
+    void cancellingThePreparedRestartReportsFencingBeforeAnyRowReachesTheTarget() throws Exception {
+        writeOrders("id,amount\n1,12\n");
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            server.deferSourceLogReconciliation();
+            configure(control, Map.of());
+            runOnce(control, "1,12");
+            writeOrders("id,amount,note\n1,12,hello\n");
+            discover(control);
+            removeTargetFile();
+            try (var cancellation = server.cancelNextRegisteredSnapshot()) {
+                control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
+                Await.until("the cancelled restart to report its failure",
+                        () -> control.state(PIPELINE_ID).filter(PipelineState.FAILED::equals).isPresent(),
+                        () -> control.pipelineStatus(PIPELINE_ID).toString());
+                assertThat(control.failureCode(PIPELINE_ID)).contains(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED.code());
+                assertThat(targetFile()).doesNotExist();
+            }
+        }
+    }
+
+    @Test
     void clearingStateAlsoRecreatesTheTargetWhenTheColumnsStayTheSame() {
         writeOrders("id,amount\n1,12\n");
         try (PreparedNativeStore storage = PreparedNativeStore.create();
@@ -185,6 +208,11 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
     private ControlPlane configure(PreparedNativeStore storage, ServerHandle server, Map<String, String> peers) {
         ControlPlane control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
+        configure(control, peers);
+        return control;
+    }
+
+    private void configure(ControlPlane control, Map<String, String> peers) {
         control.registerConnector(E2eConnectorJar.CONNECTOR_ID, read(connectorJar));
         var resources = new LinkedHashMap<>(peers);
         resources.put("src_file.tap.yml", source());
@@ -199,8 +227,6 @@ class ARediscoveredColumnReachesThePipelineAtItsNextStartIT {
                 .containsEntry("displayState", "NOT_STARTED")
                 .containsEntry("hasArtifact", true)
                 .doesNotContainKey("observedState");
-
-        return control;
     }
 
     private ControlPlane startAndClearTwoColumnPipeline(PreparedNativeStore storage, ServerHandle server) {

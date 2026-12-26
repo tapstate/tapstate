@@ -14,6 +14,7 @@ import io.tapstate.spi.capture.ConnectionReport;
 import io.tapstate.spi.capture.DiscoveredSchema;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.capture.SnapshotOnlyCapture;
+import io.tapstate.spi.capture.SnapshotSession;
 import io.tapstate.spi.capture.Subscription;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.SchemaVersion;
@@ -27,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -237,6 +239,35 @@ class SnapshotPhaseTest {
         assertThat(batch.closed).isTrue();
         assertThat(batch.events.hasNext()).isTrue();
         assertThatThrownBy(() -> load.read(e -> { }, table -> { })).isInstanceOf(CancellationException.class);
+    }
+
+    @Test
+    void aChainlessCloseRetryWaitsForTheOriginalBatch() {
+        var completion = new CompletableFuture<Void>();
+        var batch = new FakeBatch(List.of(row(1))) {
+            int attempts;
+            @Override public void close() {
+                if (++attempts == 1) throw new SnapshotSession.PendingClose(CaptureError.STILL_ENDING,
+                        Map.of("captureId", "fixture"), null, completion);
+                super.close();
+            }
+        };
+        try (var load = SnapshotPhase.openChainless(new SnapshotOnlyPort(batch), config(), 1L)) {
+            assertThatThrownBy(load::close).isInstanceOf(SnapshotSession.PendingClose.class);
+            try {
+                assertThatThrownBy(load::close).isInstanceOfSatisfying(SnapshotSession.PendingClose.class, pending -> {
+                    assertThat(pending.code()).isEqualTo(CaptureError.STILL_ENDING);
+                    assertThat(pending.args()).containsEntry("captureId", "snapshot-only");
+                    var waiting = pending.completion().toCompletableFuture();
+                    assertThat(waiting).isNotDone();
+                    assertThat(batch.attempts).isOne();
+                    completion.complete(null);
+                    assertThat(waiting).isCompleted();
+                });
+            } finally { completion.complete(null); }
+        }
+        assertThat(batch.closed).isTrue();
+        assertThat(batch.attempts).isEqualTo(2);
     }
 
     @Test
