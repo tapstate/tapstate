@@ -267,7 +267,8 @@ final class PipelineConnectorExecutions {
             var origin = fixed.origin(token);
             String hash = binding == null ? origin.artifactHash() : binding.sha256();
             if (binding != null) node = node.forBinding(binding);
-            else if (chain != null && !LegacySharedCapture.matchesBase(chain, node.canonicalSharedChain(), hash))
+            else if (chain != null && !chain.equals(node.legacySharedChain())
+                    && !LegacySharedCapture.matchesBase(chain, node.canonicalSharedChain(), hash))
                 node = node.subscription();
             if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())) {
                 throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
@@ -292,9 +293,10 @@ final class PipelineConnectorExecutions {
     }
 
     private CapturePreparation replacement(PipelineIntentScope scope, Node node, String physical, Runnable guard) {
-        var subscription = node.subscription();
-        for (var candidate : subscription == node ? List.of(node) : List.of(node, subscription)) {
-            var canonical = candidate.canonicalSharedChain();
+        var coordinates = new ArrayList<>(LegacySharedCapture.previousChains(
+                node.canonicalSharedChain(), node.legacySharedChain(), node.subscriptionChain()));
+        coordinates.add(node.subscriptionChain());
+        for (var canonical : coordinates) {
             var capture = SourceCaptureIdentity.sharedCapture(canonical);
             var preparation = captures.guardedBy(guard).read(business(scope), capture)
                     .filter(value -> value.replacement() && (physical == null || physical.equals(value.chainId()))
@@ -312,12 +314,13 @@ final class PipelineConnectorExecutions {
             SourceRef reference, SourceResource source, Runnable guard) {
         var node = new Node(reference.binding(), PipelineNode.Purpose.CAPTURE, source.connector(),
                 PipelineSourceConfig.settings(reference, source), PipelineSourceConfig.authoredChain(reference, source),
-                reference.nodeConfig(), null, null, source.id(), Set.of(), PipelineSourceConfig.chain(reference, source));
+                reference.nodeConfig(), PipelineSourceConfig.directCoordinate(reference, source), null, source.id(),
+                Set.of(), PipelineSourceConfig.chain(reference, source));
         var prepared = replacement(scope, node, null, guard);
         if (prepared == null) return Optional.empty();
         var canonical = prepared.canonicalChainId();
         var fixed = notes.guardedBy(guard);
-        var settings = canonical.equals(node.canonicalSharedChain()) ? node.nodeConfig() : node.subscription().nodeConfig();
+        var settings = canonical.equals(node.subscriptionChain()) ? node.subscription().nodeConfig() : node.nodeConfig();
         return fixed.originIfPresent(fixed.open(chainOwner(scope, canonical)))
                 .filter(origin -> ConnectorNoteOrigin.matches(origin, node.connectorId(), origin.artifactHash(), node.settings(), settings))
                 .flatMap(origin -> connectors.artifactVersion(node.connectorId(), origin.artifactHash())
@@ -338,12 +341,23 @@ final class PipelineConnectorExecutions {
                 && !source.sourceSharedChain().equals(source.canonicalSharedChain())) throw settingsConflict(scope, source);
         if (original.isEmpty() || original.orElseThrow().equals(required)) return null;
         var ref = connectors.resolveRetained(fixed, privateScope, required);
+        if (continuedOrigin(source, required, original.orElseThrow(), ref)) return null;
         if (ConnectorNoteOrigin.matchesLegacy(original.orElseThrow(), source.connectorId(), ref.contentHash(),
                 source.settings(), source.nodeConfig()) && ConnectorNoteOrigin.matches(required, source.connectorId(),
                 ref.contentHash(), source.settings(), source.nodeConfig())
                 && ConnectorNoteOrigin.sourcePreImageMatches(original.orElseThrow(), ref, source.settings(), source.nodeConfig()))
             return null;
         throw settingsConflict(scope, source);
+    }
+
+    private static boolean continuedOrigin(Node normalized, RequiredNoteOrigin required, RequiredNoteOrigin shared,
+            ConnectorRef artifact) {
+        if (!Map.of().equals(normalized.nodeConfig()) || !LegacySharedCapture.inheritedOrigin(
+                required, normalized.connectorId(), artifact, normalized.settings())) return false;
+        return shared.equals(ConnectorNoteOrigin.capturePipeline(normalized.connectorId(), artifact, normalized.settings(), Map.of()))
+                || ConnectorNoteOrigin.matchesLegacy(shared, normalized.connectorId(), artifact.contentHash(),
+                        normalized.settings(), Map.of())
+                && ConnectorNoteOrigin.sourcePreImageMatches(shared, artifact, normalized.settings(), Map.of());
     }
 
     Selection selection(PipelineIntentScope scope, Runnable guard) {
@@ -670,7 +684,8 @@ final class PipelineConnectorExecutions {
             }
             if (retained == null) continue;
             requireInheritedSettings(scope, node, candidate, retained.artifact(), retained.origin());
-            if (required != null && !required.equals(retained.origin())) {
+            if (required != null && !required.equals(retained.origin())
+                    && !continuedOrigin(candidate, required, retained.origin(), retained.artifact())) {
                 if (!ConnectorNoteOrigin.matches(required, node.connectorId(), retained.origin().artifactHash(),
                         node.settings(), normalized.nodeConfig())) throw settingsConflict(scope, node);
                 requireInheritedSettings(scope, node, normalized, retained.artifact(), required);

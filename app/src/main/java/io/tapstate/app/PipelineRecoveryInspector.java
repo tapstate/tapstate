@@ -117,7 +117,7 @@ final class PipelineRecoveryInspector {
             nodeConfigs.put(namespace,ref.nodeConfig());
             boolean shared=ref instanceof SourceRef.Spec spec && spec.srs()
                     && (pipeline.settings()==null || pipeline.settings().readMode()!=ReadMode.SNAPSHOT_ONLY);
-            if(shared) {
+            if(shared && !selected.isEmpty()) {
                 var bound = predecessor == null ? null : predecessor.find(ref.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
                 String hash = artifacts.get(source.connector());
                 var effective = PipelineSourceConfig.settings(ref, source);
@@ -148,7 +148,18 @@ final class PipelineRecoveryInspector {
                             "capture", io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain),
                             "pipelines", id), null);
                 }
-                if (equivalent) nodeConfigs.put(namespace, Map.of());
+                if (equivalent) {
+                    nodeConfigs.put(namespace, Map.of());
+                    // An interrupted full can already have prepared the exact authored v2 origin on the target.
+                    if (continuation && prepared.phase() == PipelinePreparation.Phase.COMPLETE) {
+                        var fixed = configuration.requiredNotes().guardedBy(active);
+                        var owner = RequiredNoteOwner.forNode(scope.bindingVersion(), new PipelineNode(id, ref.binding()),
+                                PipelineNode.Purpose.CAPTURE, scope.stateGeneration());
+                        var expected = ConnectorNoteOrigin.capturePipeline(source.connector(), connector, effective, ref.nodeConfig());
+                        if (fixed.originIfPresent(fixed.open(owner)).filter(expected::equals).isPresent())
+                            nodeConfigs.put(namespace, ref.nodeConfig());
+                    }
+                }
             }
         }
         var targets=new ArrayList<Target>();

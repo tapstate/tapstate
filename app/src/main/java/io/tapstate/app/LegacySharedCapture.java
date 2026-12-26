@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
+import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.store.RequiredNoteOrigin;
@@ -11,6 +13,8 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.SrsConsumerKey;
 import io.tapstate.spi.store.SrsConsumerMembership;
 import io.tapstate.spi.store.SrsConsumerStore;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -52,17 +56,33 @@ final class LegacySharedCapture {
         return Optional.empty();
     }
 
+    /** A confirmed private origin can predate normalization of a repeated Source setting. */
+    static boolean inheritedOrigin(RequiredNoteOrigin origin, String connector, ConnectorRef ref, Map<String, Object> settings) {
+        if (!(settings.get("preImage") instanceof Boolean value)) return false;
+        var requested = Map.<String, Object>of("preImage", value);
+        return ConnectorNoteOrigin.inheritsNodeSettings(connector, ref, settings, requested)
+                && origin.equals(ConnectorNoteOrigin.capturePipeline(connector, ref, settings, requested));
+    }
+
+    static List<String> previousChains(String authored, String direct, String subscription) {
+        return java.util.stream.Stream.of(authored, direct).filter(chain -> chain != null && !chain.equals(subscription))
+                .distinct().toList();
+    }
+
     static Optional<Retained> find(PipelineIntentScope scope, SourceCaptureResolution source,
             Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
-        if (source.priorAuthoredChain() != null) {
-            var authored = read.apply(SourceCaptureIdentity.sharedCapture(source.priorAuthoredChain()))
-                    .flatMap(preparation -> find(scope, source, preparation, consumers));
-            if (authored.isPresent()) return authored;
+        return find(() -> scope, source, read, consumers);
+    }
+
+    static Optional<Retained> find(Supplier<PipelineIntentScope> scope, SourceCaptureResolution source,
+            Function<String, Optional<CapturePreparation>> read, Supplier<SrsConsumerStore> consumers) {
+        for (var chain : previousChains(source.priorAuthoredChain(), source.config().directCoordinate(), source.chainId().value())) {
+            var retained = read.apply(SourceCaptureIdentity.sharedCapture(chain))
+                    .filter(preparation -> chain.equals(preparation.canonicalChainId()))
+                    .flatMap(preparation -> attached(scope.get(), source, preparation, consumers));
+            if (retained.isPresent()) return retained;
         }
-        String legacy = source.config().directCoordinate();
-        if (legacy == null || legacy.equals(source.chainId().value())) return Optional.empty();
-        return read.apply(SourceCaptureIdentity.sharedCapture(legacy))
-                .flatMap(preparation -> find(scope, source, preparation, consumers));
+        return Optional.empty();
     }
 
     static Optional<Retained> find(PipelineIntentScope scope, SourceCaptureResolution source,

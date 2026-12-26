@@ -197,21 +197,17 @@ final class NativeSrsManagement implements SrsManagementViews {
                 var capture = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
                 var authored = PipelineSourceConfig.authoredChain(node, source);
                 if (capture == null) {
-                    var previous = authored.equals(chain) ? Optional.<CapturePreparation>empty()
-                            : configuration.capturePreparations().read(scope(), SourceCaptureIdentity.sharedCapture(authored));
-                    var recovery = configuration.cacheRecoveries().readForCaptureStartup(pipeline.id());
-                    if (previous.isPresent() || recovery.isPresent()) {
-                        var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
-                                .orElseThrow().forNativeScope(pipeline, source);
-                        var scope = port.scope(pipeline.id());
-                        Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
-                        var held = previous.flatMap(recorded -> LegacySharedCapture.find(scope, selected, recorded, consumers))
-                                .or(() -> recovery.filter(summary -> summary.targetScope().equals(scope))
-                                        .flatMap(summary -> LegacySharedCapture.recovered(scope, selected,
-                                                id -> configuration.capturePreparations().read(scope(), id),
-                                                consumers, configuration.requiredNotes())));
-                        if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
-                    }
+                    var selected = SourceCaptureResolution.forSelectedTables(pipeline, node, source, List.of(table))
+                            .orElseThrow().forNativeScope(pipeline, source);
+                    Supplier<SrsConsumerStore> consumers = () -> srs.get().consumers();
+                    java.util.function.Function<String, Optional<CapturePreparation>> read =
+                            id -> configuration.capturePreparations().read(scope(), id);
+                    var held = LegacySharedCapture.find(() -> port.scope(pipeline.id()), selected, read, consumers)
+                            .or(() -> configuration.cacheRecoveries().readForCaptureStartup(pipeline.id())
+                                    .filter(summary -> summary.targetScope().equals(port.scope(pipeline.id())))
+                                    .flatMap(summary -> LegacySharedCapture.recovered(summary.targetScope(), selected,
+                                            read, consumers, configuration.requiredNotes())));
+                    if (held.isPresent()) chain = held.orElseThrow().preparation().canonicalChainId();
                 }
                 if (!matchesPublishedBinding(preparation, chain, source.connector(), capture)
                         && !(capture != null && matchesPublishedBinding(preparation,

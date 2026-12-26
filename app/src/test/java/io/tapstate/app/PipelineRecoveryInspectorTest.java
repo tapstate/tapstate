@@ -25,6 +25,7 @@ class PipelineRecoveryInspectorTest {
     private final InMemoryStorePort store=new InMemoryStorePort();
     private final Map<String,String> hashes=new HashMap<>(Map.of("mysql","a".repeat(64),"postgres","b".repeat(64)));
     private final Map<String,Set<String>> functions=new HashMap<>(Map.of("mysql",Set.of("batch_read_function","stream_read_function"),"postgres",Set.of("write_record_function","clear_table_function")));
+    private final ConnectorProvisioner connectors;
     private final PipelineRecoveryInspector inspector;
     private SourceModel actualModel;
     private int probes;
@@ -40,7 +41,7 @@ class PipelineRecoveryInspectorTest {
         var source=new SourceResource("src",null,"mysql",Map.of("host","source.invalid"),SourceMode.CDC,List.of(TableRef.literal("orders")),null,null);
         var target=new SourceResource("target",null,"postgres",Map.of("host","target.invalid"),null,null,null,null);
         store.artifacts().saveAll(List.of(source,target,pipeline(OnFullLoad.CLEAR,null)));model("id");
-        ConnectorProvisioner connectors=id -> new ConnectorRef(List.of(),"fixture.Connector","2.0.8",null,
+        connectors=id -> new ConnectorRef(List.of(),"fixture.Connector","2.0.8",null,
                 "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}",hashes.get(id),false);
         inspector=new PipelineRecoveryInspector(configuration,store,connectors,(id,hash) -> {
             assertThat(hash).isEqualTo(hashes.get(id));return new ConnectorCapabilities(functions.get(id));
@@ -143,6 +144,82 @@ class PipelineRecoveryInspectorTest {
             sharedReader(options);
             assertThat(inspector.inspect(AUTH, SELECT).nodeConfigs().get("pdk.state.flow.capture.src")).isEmpty();
         }
+    }
+
+    @Test void anUnusedSharedSourceDoesNotRequestASecondLogDuringRecovery() {
+        var unused = new SourceResource("unused", null, "mysql", Map.of("host", "unused.invalid"), SourceMode.CDC,
+                List.of(TableRef.literal("items")), null, null);
+        store.artifacts().save(unused);
+        store.schemas().save(new DiscoveredSourceModel("unused", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("items", List.of(new SourceField("id","BIGINT",TapstateType.INT64)), List.of("id"), List.of())))));
+        store.artifacts().save(new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source:
+                  - { id: src, srs: true }
+                  - { id: unused, srs: true, nodeConfig: { fail_cdc: true } }
+                serve:
+                  from: src.orders
+                  sync:
+                    - { source: target, on_full_load: clear }
+                """));
+        stopped();
+        var result = inspector.inspect(AUTH, SELECT);
+        assertThat(result.inputs().selectedTables()).containsEntry("unused", Set.of()).containsEntry("src", Set.of("orders"));
+        verify(configuration.capturePreparations(), never()).inspectSharedOrigin(any(), eq("unused"), any(), any(), any());
+    }
+
+    @Test void interruptedRecoveryKeepsThePreparedPrivateOriginForAnInheritedSetting() {
+        var options = Map.<String,Object>of("preImage", true);
+        var source = new SourceResource("src", null, "mysql", options, SourceMode.CDC, List.of(TableRef.literal("orders")), null, null);
+        store.artifacts().save(source);
+        sharedReader(options);
+        var initial = inspector.inspect(AUTH, SELECT);
+        String namespace = "pdk.state.flow.capture.src";
+        assertThat(initial.nodeConfigs().get(namespace)).isEmpty();
+        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        when(preparations.read("flow")).thenReturn(Optional.of(new PipelinePreparation("flow", 2,
+                PipelinePreparation.Phase.COMPLETE, SCOPE, UUID.randomUUID().toString(), node)));
+        var plan = new StorageRecoveryCommands.Plan(UUID.randomUUID().toString(), null, AUTH, initial.manifest(),
+                "b".repeat(64), 1, StorageRecoveryCommands.Phase.RUNNING);
+        var commands = mock(StorageRecoveryCommands.class);
+        when(configuration.recoveryCommands()).thenReturn(commands);
+        when(commands.find(AUTH, plan.operationId())).thenReturn(Optional.of(plan));
+        var permission = mock(CacheRecoveryStore.FullPreparation.class);
+        var summary = recoveries.read("flow").orElseThrow();
+        when(permission.recovery()).thenReturn(summary);
+        when(recoveries.guardedBy(any())).thenReturn(recoveries);
+        when(recoveries.authorizeFull(plan, "flow")).thenReturn(permission);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        when(intents.startRecovered(permission, 2, initial.inputs().pipelineHash())).thenReturn(true);
+        when(configuration.rebuilds()).thenReturn(mock(PipelineStateRebuilds.class));
+        var notes = mock(RequiredNoteStore.class);
+        when(configuration.requiredNotes()).thenReturn(notes);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        when(notes.open(any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0), 1));
+        var token = new RequiredNoteScope(new RequiredNoteOwner(1, namespace, RequiredNoteOwner.Kind.PIPELINE, "flow", 2), 1);
+        var saved = ConnectorNoteOrigin.capturePipeline("mysql", connectors.resolve("mysql"), source.config(), options);
+        when(notes.originIfPresent(token)).thenReturn(Optional.of(saved));
+        when(notes.prepareOrigin(any(), any())).thenAnswer(call -> call.getArgument(1));
+        when(preparations.guardedBy(any())).thenReturn(preparations);
+        var cache = mock(PipelineCachePreparations.class);
+        var preparer = new PipelineFirstStatePreparer(new CacheBusinessScope("cluster", 1, "new-cache"), preparations,
+                cache, () -> Optional.of(node), () -> {}, java.time.Clock.systemUTC(), java.time.Duration.ofSeconds(10));
+        var recovery = new NativePipelineRecovery(configuration, new CachePreparation("auth", AUTH), store,
+                preparer, connectors, mock(io.tapstate.runtime.engine.Engine.class),
+                mock(PipelineCaptureCoordinator.class), mock(ExecutionAuthorization.class), () -> {}, () -> true,
+                mock(PipelineStoreViews.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(recovery, "inspector", inspector);
+        recovery.start(plan, true, 2);
+        verify(cache).verifySources(SCOPE, initial.inputs());
+        verify(notes).prepareOrigin(token, saved);
+        var wrong = ConnectorNoteOrigin.capturePipeline("mysql", connectors.resolve("mysql"), options, Map.of("preImage", false));
+        when(notes.originIfPresent(token)).thenReturn(Optional.of(wrong));
+        assertThatThrownBy(() -> recovery.start(plan, true, 2)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        verify(intents).startRecovered(permission, 2, initial.inputs().pipelineHash());
     }
 
     @Test void fullRecoveryCannotCreateANewIncompatibleSharedLog() {

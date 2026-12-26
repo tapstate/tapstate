@@ -295,12 +295,12 @@ class NativeSrsManagementTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void unboundReplicaFollowsOnlyThisReadersCurrentMembership(boolean versioned) {
+    @org.junit.jupiter.params.provider.CsvSource({"authored,true", "versioned,true", "legacy,true", "legacy,false", "unkeyed,true", "unkeyed,false"})
+    void unboundReplicaFollowsOnlyThisReadersCurrentMembership(String coordinate, boolean repeated) {
         var f = new Fixture();
         var source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
-                SourceMode.CDC, List.of(TableRef.literal(TABLE)), f.source.srs(), null);
-        var ref = new SourceRef.Spec(SOURCE, true, Map.of("preImage", true), "history");
+                SourceMode.CDC, List.of(TableRef.literal(TABLE)), new Srs(coordinate.equals("unkeyed") ? null : "orders", "3d", null, null, true), null);
+        var ref = new SourceRef.Spec(SOURCE, true, repeated ? Map.of("preImage", true) : Map.of(), "history");
         var step = Step.inline("counts", FromClause.list(FromRef.literal("history.orders")),
                 new TransformBody.Aggregate(List.of("_id"), null, Map.of(), Map.of()), null);
         var pipeline = new PipelineResource("published", null, List.of(ref), List.of(step), null, null, null, null);
@@ -309,7 +309,7 @@ class NativeSrsManagementTest {
         var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
         when(f.port.scope(pipeline.id())).thenReturn(scope);
         String chain = PipelineSourceConfig.authoredChain(ref, source);
-        if (versioned) {
+        if (coordinate.equals("versioned")) {
             var recovery = mock(io.tapstate.spi.store.CacheRecoveryStore.class);
             when(f.config.cacheRecoveries()).thenReturn(recovery);
             when(recovery.readForCaptureStartup(pipeline.id())).thenReturn(Optional.of(
@@ -327,17 +327,21 @@ class NativeSrsManagementTest {
             when(notes.open(retained.owner())).thenReturn(retained);
             when(notes.originIfPresent(retained)).thenReturn(Optional.of(origin));
         }
+        boolean legacy = coordinate.equals("legacy") || coordinate.equals("unkeyed");
+        if (legacy) chain = PipelineSourceConfig.directCoordinate(ref, source);
         String capture = SourceCaptureIdentity.sharedCapture(chain);
         String base = PipelineSourceConfig.chain(ref, source);
         var shared = SourceCaptureIdentity.sharedCapture(base);
         var hash = SourceCaptureIdentity.physical(source.connector(), source.config());
-        var old = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
+        var old = legacy ? new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
+                "srs-recovery-" + "c".repeat(64), capture, hash, java.util.UUID.randomUUID().toString(), chain,
+                java.util.UUID.randomUUID().toString()) : new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
                 chain, capture, hash, java.util.UUID.randomUUID().toString());
         var current = new CapturePreparation(CACHE.businessScope(), CapturePreparation.Mode.SHARED_SRS,
                 base, shared, hash, java.util.UUID.randomUUID().toString());
         when(f.preparations.read(CACHE.businessScope(), capture)).thenReturn(Optional.of(old));
         when(f.preparations.readForSource(CACHE.businessScope(), SOURCE, shared)).thenReturn(Optional.of(current));
-        var key = new SrsConsumerKey(chain, pipeline.id(), ref.binding());
+        var key = new SrsConsumerKey(old.chainId(), pipeline.id(), ref.binding());
         var fence = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
                 pipeline.id()), new WorkloadOwner("node", "boot"), 1, 1, 1);
         var attached = new SrsConsumerMembership(new SrsConsumerContext(key, 2), 1, false, Set.of(TABLE), fence);

@@ -7,6 +7,13 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineNode;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Srs;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.CaptureStatePreparations;
@@ -499,6 +506,28 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void aContinuedFullReopensTheSameMemberWithoutChangingItsAuthoredPrivateOrigin() {
+        var f = new Fixture();
+        var node = preImageSource(Map.of("preImage", true));
+        retainPreFixCapture(f, node);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        var source = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), Map.of());
+        var previous = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), node.nodeConfig());
+        var privateNotes = new RequiredNoteScope(node.privateOwner(SCOPE), 1);
+        when(f.notes.origin(privateNotes)).thenReturn(previous);
+        when(f.notes.origin(token)).thenReturn(source);
+        when(f.connectors.resolveRetained(f.notes, token, source)).thenReturn(preImageRef());
+        f.member(CHAIN);
+        assertThat(f.executions.recoveryBinding(SCOPE, node, "source", "pipeline", ACTIVE).chainId()).isEqualTo(CHAIN);
+        var conflict = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), Map.of("preImage", false));
+        when(f.notes.origin(privateNotes)).thenReturn(conflict);
+        assertThatThrownBy(() -> f.executions.recoveryBinding(SCOPE, node, "source", "pipeline", ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @Test
     void recoveryCannotCreateASeparateChainForTheRetainedPrivateHash() {
         var f = new Fixture();
         var scope = PipelineConnectorExecutions.business(SCOPE);
@@ -981,6 +1010,41 @@ class PipelineConnectorExecutionsTest {
             assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isEqualTo(bound);
         }
         verify(f.consumers, never()).detach(any(), anyLong(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void legacyReplacementHasTheSameUsageAndStoppedIdentity(boolean keyed, boolean repeated) {
+        var f = new Fixture();
+        var settings = Map.<String,Object>of("preImage", true);
+        var resource = new SourceResource("input", null, CONNECTOR, settings, SourceMode.CDC,
+                List.of(TableRef.literal("orders")), new Srs(keyed ? "orders" : null, "3d", null, null, true), null);
+        var reference = new SourceRef.Spec("input", true, repeated ? settings : Map.of());
+        var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, resource, List.of("orders")).orElseThrow();
+        var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, resource, resolution, false);
+        var chain = PipelineSourceConfig.directCoordinate(reference, resource);
+        var capture = SourceCaptureIdentity.sharedCapture(chain);
+        var recovery = new CapturePreparation(PipelineConnectorExecutions.business(SCOPE), CapturePreparation.Mode.SHARED_SRS,
+                "srs-recovery-" + "c".repeat(64), capture, SourceCaptureIdentity.physical(CONNECTOR, settings),
+                UUID.randomUUID().toString(), chain, UUID.randomUUID().toString());
+        when(f.capture.read(recovery.scope(), capture)).thenReturn(Optional.of(recovery));
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+        var origin = ConnectorNoteOrigin.capture(CONNECTOR, OLD_HASH, settings);
+        when(f.notes.origin(token)).thenReturn(origin);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(origin));
+        when(f.connectors.resolve(CONNECTOR, OLD_HASH)).thenReturn(ref(OLD_HASH));
+        var sink = privateBinding(TARGET, NEW_HASH);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(2, List.of(sink), null)));
+        assertThat(f.executions.replacementVersion(SCOPE, reference, resource, ACTIVE)).isEmpty();
+        f.member(recovery.chainId());
+        var stopped = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
+                Map.of("input", recovery.chainId()), ACTIVE);
+        assertThat(stopped.source("input").contentHash()).isEqualTo(OLD_HASH);
+        assertThat(f.executions.replacementVersion(SCOPE, reference, resource, ACTIVE)).hasValueSatisfying(version -> {
+            assertThat(version.sha256()).isEqualTo(OLD_HASH);
+            assertThat(version.chainId()).isEqualTo(recovery.chainId());
+        });
     }
 
     @Test

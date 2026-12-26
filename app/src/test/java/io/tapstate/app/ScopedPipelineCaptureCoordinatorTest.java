@@ -2402,14 +2402,19 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void aCompletedRecoveryOpensTheOriginalAuthoredRingWithoutRunBindings(boolean versioned) {
-        openRecoveredRing(versioned, false);
+        openRecoveredRing(versioned, false, false, true);
     }
 
     @Test void fullRecoveryOpensLegacySourceNotesWithAnEquivalentPrivateOrigin() {
-        openRecoveredRing(false, true);
+        openRecoveredRing(false, true, false, true);
     }
 
-    private void openRecoveredRing(boolean versioned, boolean legacy) {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void interruptedFullJoinsTheSourceWithAnAuthoredPrivateOrigin(boolean published) {
+        openRecoveredRing(false, true, true, published);
+    }
+
+    private void openRecoveredRing(boolean versioned, boolean legacy, boolean interrupted, boolean published) {
         var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
                 mock(SrsLogStore.class), mock(SrsConsumerStore.class));
         try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores, true)) {
@@ -2421,20 +2426,30 @@ class ScopedPipelineCaptureCoordinatorTest {
             var privateNotes = new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
                     PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1);
             var artifact = f.connectors.resolve("fixture");
-            var origin = legacy ? ConnectorNoteOrigin.capture("fixture", artifact.contentHash(), f.source.config())
+            if (interrupted) {
+                artifact = new ConnectorRef(List.of(), "fixture.Connector", "2.0.8", null,
+                        "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", artifact.contentHash(), false);
+                when(f.connectors.resolve("fixture", artifact.contentHash())).thenReturn(artifact);
+            }
+            var origin = interrupted ? ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of())
+                    : legacy ? ConnectorNoteOrigin.capture("fixture", artifact.contentHash(), f.source.config())
                     : ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), ref.nodeConfig());
             var inherited = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
-            when(f.notes.origin(privateNotes)).thenReturn(legacy ? inherited : origin);
+            var required = interrupted ? ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), ref.nodeConfig())
+                    : legacy ? inherited : origin;
+            when(f.notes.origin(privateNotes)).thenReturn(required);
             when(f.notes.origin(notes)).thenReturn(origin);
-            when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
+            when(f.notes.originIfPresent(notes)).thenReturn(published ? Optional.of(origin) : Optional.empty());
             when(f.configuration.guardedBy(any())).thenReturn(f.configuration);
             when(f.configuration.inspectSharedOrigin(eq(BUSINESS), eq("input"), anyString(), anyString(), anyString()))
-                    .thenReturn(Optional.of(legacy ? origin : inherited));
+                    .thenReturn(published ? Optional.of(legacy ? origin : inherited) : Optional.empty());
             var intents = mock(PipelineIntentStore.class);
             when(intents.guardedBy(any())).thenReturn(intents);
             var local = mock(LocalConnectorArtifacts.class);
             when(local.resolveRetained(eq(f.notes), any(), eq(origin))).thenReturn(artifact);
             when(local.resolveRetained(eq(f.notes), any(), eq(inherited))).thenReturn(artifact);
+            when(local.resolveRetained(eq(f.notes), any(), eq(required))).thenReturn(artifact);
+            when(f.connectors.resolveRetained(eq(f.notes), any(), eq(required))).thenReturn(artifact);
             when(local.artifactVersion("fixture", artifact.contentHash())).thenReturn(Optional.of("1.0"));
             when(f.connectors.resolveRetained(eq(f.notes), any(), eq(origin))).thenReturn(artifact);
             var executions = new PipelineConnectorExecutions(intents, f.configuration, f.notes, f.sources,
@@ -2445,6 +2460,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var logged = held.run().captureBindings().logged().get("input");
             assertThat(logged.run().miningChainId()).isEqualTo(chain);
             assertThat(logged.run().context().stateGeneration()).isEqualTo(SCOPE.stateGeneration());
+            if (interrupted) verify(f.notes).prepareOrigin(notes, origin);
             if (!legacy) {
                 assertThat(logged.recoveryAfter()).containsExactly(entry("orders", 9L));
                 verify(f.configuration, never()).issueFirstCreate(any());
