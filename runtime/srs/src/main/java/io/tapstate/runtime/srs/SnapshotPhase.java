@@ -484,6 +484,10 @@ public final class SnapshotPhase {
             return count;
         }
 
+        synchronized boolean hasOpenBatch() {
+            return open != null;
+        }
+
         /** Abandons the load: closes the batch being read, if any, and keeps any later one from opening. */
         @Override
         public void close() {
@@ -495,10 +499,10 @@ public final class SnapshotPhase {
             }
             Throwable failure = null;
             if (session != null) failure = closing(failure,session::close);
-            if (batch != null) failure = closing(failure,batch::close);
+            if (batch != null) failure = closing(failure, () -> closeReadBatch(batch, null));
             if (failure instanceof RuntimeException runtime) throw runtime;
             if (failure instanceof Error error) throw error;
-            synchronized (this) { if (open == batch) open = null; disposed = true; }
+            synchronized (this) { disposed = true; }
         }
 
         private long readOpenBatch(Consumer<Envelope> sink) {
