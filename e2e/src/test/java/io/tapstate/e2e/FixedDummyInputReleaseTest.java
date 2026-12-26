@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import org.bson.Document;
@@ -27,13 +28,14 @@ class FixedDummyInputReleaseTest {
     @Test
     void wakesWhenTheReleaseFileIsCreated() throws Exception {
         Path release = directory.resolve("release");
+        var registered = new CountDownLatch(1);
         var result = new FutureTask<Void>(() -> {
-            ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT);
+            ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT, registered::countDown);
             return null;
         });
         Thread waiter = Thread.ofPlatform().daemon().start(result);
         try {
-            awaitWatcher(waiter);
+            assertThat(registered.await(15, TimeUnit.SECONDS)).as("release watcher registered").isTrue();
             Files.createFile(release);
             result.get(5, TimeUnit.SECONDS);
         } finally {
@@ -51,9 +53,10 @@ class FixedDummyInputReleaseTest {
     @Test
     void cancelsTheCallbackAndPreservesInterruptionBeforeRelease() throws Exception {
         Path release = directory.resolve("release");
+        var registered = new CountDownLatch(1);
         var result = new FutureTask<>(() -> {
             try {
-                ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT);
+                ObservedDummyConnector.awaitFixedInputRelease(release, ObservedDummyConnector.FIXED_INPUT_TIMEOUT, registered::countDown);
                 return false;
             } catch (CancellationException stopped) {
                 return stopped.getCause() instanceof InterruptedException && Thread.currentThread().isInterrupted();
@@ -61,7 +64,7 @@ class FixedDummyInputReleaseTest {
         });
         Thread waiter = Thread.ofPlatform().daemon().start(result);
         try {
-            awaitWatcher(waiter);
+            assertThat(registered.await(15, TimeUnit.SECONDS)).as("release watcher registered").isTrue();
             waiter.interrupt();
             assertThat(result.get(5, TimeUnit.SECONDS)).isTrue();
             assertThat(release).doesNotExist();
@@ -88,15 +91,28 @@ class FixedDummyInputReleaseTest {
     }
 
     @Test
+    void incompleteMembershipAndCursorDoNotReleaseTheInput() {
+        var member = new Document("commandFence", new Document("executionGeneration", 7L))
+                .append("stateGeneration", 3L).append("revision", 9L);
+        var cursor = new Document("stateGeneration", 3L).append("membershipRevision", 9L)
+                .append("ringDoneThrough", List.of(new Document("table", "dummy_orders").append("sequence", -1L)));
+        for (String field : List.of("stateGeneration", "revision")) {
+            var incomplete = new Document(member);
+            incomplete.remove(field);
+            assertThat(RealDummyPipelineIT.fixedInputArrival(incomplete, cursor, 7L)).isEmpty();
+        }
+        for (String field : List.of("stateGeneration", "membershipRevision")) {
+            var incomplete = new Document(cursor);
+            incomplete.remove(field);
+            assertThat(RealDummyPipelineIT.fixedInputArrival(member, incomplete, 7L)).isEmpty();
+        }
+    }
+
+    @Test
     void aReplacementExecutionCannotCompleteTheReleasedCohort() throws Exception {
         Path release = Files.writeString(directory.resolve("release"), "7");
         RealDummyPipelineIT.assertFixedInputExecution(release, 7L);
         assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputExecution(release, 8L))
                 .isInstanceOf(AssertionError.class).hasMessageContaining("pipeline execution");
-    }
-
-    private static void awaitWatcher(Thread waiter) {
-        Await.until("the Dummy release watcher to wait", Duration.ofSeconds(15),
-                () -> waiter.getState() == Thread.State.TIMED_WAITING, () -> waiter.getState().toString());
     }
 }

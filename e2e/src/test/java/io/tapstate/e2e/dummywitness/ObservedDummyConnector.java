@@ -137,12 +137,17 @@ public final class ObservedDummyConnector implements TapConnector {
     }
 
     public static void awaitFixedInputRelease(Path release, Duration bound) {
+        awaitFixedInputRelease(release, bound, () -> {});
+    }
+
+    public static void awaitFixedInputRelease(Path release, Duration bound, Runnable watcherRegistered) {
         long deadline = System.nanoTime() + bound.toNanos();
         try {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             if (Files.exists(release)) return;
             try (var watcher = release.getFileSystem().newWatchService()) {
                 release.toAbsolutePath().getParent().register(watcher, StandardWatchEventKinds.ENTRY_CREATE);
+                watcherRegistered.run();
                 while (!Files.exists(release)) {
                     long remaining = deadline - System.nanoTime();
                     if (remaining <= 0) throw new AssertionError("Fixed Dummy input was not released within " + bound);

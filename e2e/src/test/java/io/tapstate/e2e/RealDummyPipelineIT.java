@@ -282,8 +282,8 @@ class RealDummyPipelineIT {
         if (arrival.isEmpty()) return false;
         try {
             Files.writeString(release, Long.toString(execution), StandardOpenOption.CREATE_NEW);
-            System.out.printf("Fixed Dummy input consumer %s, chain %s, generation %d, arrival %s%n",
-                    key.getString("consumer"), key.getString("chain"), member.getLong("stateGeneration"),
+            System.out.printf("Fixed Dummy input consumer %s, chain %s, execution generation %d, state generation %d, arrival %s%n",
+                    key.getString("consumer"), key.getString("chain"), execution, member.getLong("stateGeneration"),
                     arrival.orElseThrow().get("sequence"));
             return true;
         } catch (IOException failure) {
@@ -298,10 +298,12 @@ class RealDummyPipelineIT {
 
     static Optional<Document> fixedInputArrival(Document member, Document cursor, long execution) {
         var fence = member.get("commandFence", Document.class);
+        var stateGeneration = member.getLong("stateGeneration");
+        var revision = member.getLong("revision");
         if (fence == null || !Objects.equals(fence.getLong("executionGeneration"), execution)
-                || !member.getLong("stateGeneration").equals(cursor.getLong("stateGeneration"))
-                || !member.getLong("revision").equals(cursor.getLong("membershipRevision"))) return Optional.empty();
-        // The current consumer must have durably chosen its latest start before the first batch enters the log.
+                || stateGeneration == null || !stateGeneration.equals(cursor.getLong("stateGeneration"))
+                || revision == null || !revision.equals(cursor.getLong("membershipRevision"))) return Optional.empty();
+        // A new consumer has no floor until its latest start is durable. Reattachment may retain that start.
         return cursor.getList("ringDoneThrough", Document.class, List.of()).stream()
                 .filter(row -> "dummy_orders".equals(row.getString("table"))).findFirst();
     }

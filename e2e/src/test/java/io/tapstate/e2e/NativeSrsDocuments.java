@@ -54,7 +54,8 @@ final class NativeSrsDocuments implements AutoCloseable {
                         .append("_id.resourceType", WorkloadClaimType.PIPELINE_ACTUATION.name())
                         .append("_id.resourceId", pipeline))
                 .projection(new Document("executionGeneration", 1)).first();
-        return claim == null ? 0L : claim.getLong("executionGeneration");
+        Long generation = claim == null ? null : claim.getLong("executionGeneration");
+        return generation == null ? 0L : generation;
     }
 
     Document directChannel(String pipeline, String source) {
