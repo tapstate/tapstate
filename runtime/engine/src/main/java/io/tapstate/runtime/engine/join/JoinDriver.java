@@ -1131,7 +1131,8 @@ public final class JoinDriver {
         Map<String, Map<String, Object>> logical = null;
         for (OutputField field : plan.outputFields()) {
             // Share one logical view across computed expressions.
-            boolean computed = field.from() instanceof Expr.Call;
+            var column = JoinProjection.directColumn(plan, field.from());
+            boolean computed = column == null && field.from() instanceof Expr.Call;
             if (computed && logical == null) {
                 logical = new HashMap<>();
                 for (var source : sources.entrySet()) {
@@ -1140,7 +1141,7 @@ public final class JoinDriver {
             }
             var value = Expressions.evaluate(field.from(), computed ? logical : sources);
             // A direct column keeps its source metadata only while coercion leaves its value intact.
-            if (field.from() instanceof Expr.Column && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
+            if (column != null && !Expressions.preservesColumnCarrier(field.type(), field.type())) {
                 var raw = ConvertedValue.unwrap(value);
                 // An unsigned source column can exceed the signed range of its INT64 declaration.
                 var projected = field.type() == io.tapstate.core.common.TapstateType.INT64

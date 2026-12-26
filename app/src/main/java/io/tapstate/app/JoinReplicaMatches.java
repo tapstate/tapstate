@@ -113,12 +113,34 @@ final class JoinReplicaMatches {
     }
 
     void requireRecoveryKeys(String pipeline, String alias, Map<String, Object> row) {
-        io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, recoveryKeys.get(alias), row);
+        var keys = recoveryKeys.get(alias);
+        io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, keys, row);
+        if (row == null || keys == null) return;
+        // RowKeyV1 has no time-with-offset representation. Do not discard the offset
+        // or wait until installing a reverse reference after a target transaction.
+        for (String key : keys) {
+            if (containsOffsetTime(row.get(key))) throw new TapstateException(IoError.DOCUMENT_INVALID,
+                    Map.of("id", pipeline, "field", "join-association-key"), null);
+        }
+    }
+
+    private static boolean containsOffsetTime(Object value) {
+        while (value instanceof ConvertedValue carrier) value = carrier.value();
+        if (value instanceof java.time.OffsetTime) return true;
+        if (value instanceof Map<?, ?> map) value = map.values();
+        if (value instanceof Object[] array) value = java.util.Arrays.asList(array);
+        if (value instanceof java.util.Collection<?> children)
+            for (var child : children) if (containsOffsetTime(child)) return true;
+        return false;
+    }
+
+    void requireFactAssociations(String pipeline, Map<String, Object> row) {
+        requireRecoveryKeys(pipeline, plan.factSource().name(), row);
     }
 
     void requireRecoveryFact(String pipeline, List<String> factKeys, Map<String, Object> row) {
         io.tapstate.runtime.engine.join.JoinStateEncoding.requireCompatibleKeys(pipeline, factKeys, row);
-        requireRecoveryKeys(pipeline, plan.factSource().name(), row);
+        requireFactAssociations(pipeline, row);
     }
 
     private void collect(JoinTree node, Map<String, Dimension> dimensions) {
@@ -164,9 +186,14 @@ final class JoinReplicaMatches {
 
     /** Alias-specific reverse references include every matchable branch, including current misses. */
     Map<String, String> references(Map<String, Object> row, boolean dimension) {
+        return references(row, dimension, null);
+    }
+
+    private Map<String, String> references(Map<String, Object> row, boolean dimension, Set<String> names) {
         var keys = new LinkedHashMap<String, String>();
         if (row == null) return keys;
         for (var alias : aliases) {
+            if (names != null && !names.contains(alias.name())) continue;
             for (var branch : alias.branches()) {
                 var values = new ArrayList<>();
                 for (var pair : branch.pairs()) {
@@ -212,7 +239,7 @@ final class JoinReplicaMatches {
         var keys = new LinkedHashSet<Reference>();
         for (var row : java.util.Arrays.asList(before, after)) {
             if (row == null) continue;
-            var lookup = references(row, true);
+            var lookup = references(row, true, names);
             for (var alias : aliases) {
                 if (!names.contains(alias.name())) continue;
                 for (var branch : alias.branches()) {
@@ -349,7 +376,8 @@ final class JoinReplicaMatches {
             Map<String, Map<String, Object>> logical = null;
             for (var field : plan.outputFields()) {
                 Object value;
-                if (field.from() instanceof Expr.Column column) {
+                var column = io.tapstate.runtime.engine.join.JoinProjection.directColumn(plan, field.from());
+                if (column != null) {
                     value = Expressions.evaluate(field.from(), sources);
                     // Physical BSON dimensions supply native integers, unlike the carried fact log.
                     if (field.type() == TapstateType.INT64 && value instanceof Integer integer

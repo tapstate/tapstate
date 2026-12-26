@@ -102,6 +102,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
+        matches.requireFactAssociations(pipeline, image);
         requireSelectedFact(image);
         store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), origin);
         return replace(instance, image);
@@ -320,6 +321,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     var page = store.countedImages(operation, after);
                     if (page.isEmpty()) return false;
                     for (var candidate : page) {
+                        if (lastMatch != null && candidate.identity().equals(lastMatch.identity())) continue;
                         if (recordIfMatching(candidate, matches, verify)) return true;
                     }
                     after = page.getLast().identity();
@@ -332,7 +334,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 var image = JoinStateEncoding.decodeRow(bytes);
                 if (!matches.test(image)) return false;
                 if (!candidate.identity().equals(countedKey(image, bytes))) throw refused();
-                store.peer(operation, candidate.identity(), bytes, verify);
+                if (!store.tryConfirmedPeer(operation, candidate, verify)) return false;
                 lastMatch = candidate;
                 return true;
             }

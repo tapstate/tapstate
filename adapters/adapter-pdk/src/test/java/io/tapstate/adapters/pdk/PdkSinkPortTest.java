@@ -134,6 +134,30 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void exactFloatWideningCanConfirmAKeyedWriteWithoutAnotherTransaction(@TempDir Path dir) throws Exception {
+        var value = 0.1f;
+        var nativeRow = Map.<String, Object>of("id", 7L, "value", value);
+        var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(nativeRow), new TapCodecsRegistry(), Map.of()).after();
+        try (var target = new JoinTransactionTarget(dir, List.of());
+                var writer = target.writer(List.of("id"))) {
+            target.readback = row -> Map.of("id", row.get("id"), "value", ((Number) row.get("value")).doubleValue());
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.rows).containsExactly(nativeRow);
+            target.calls.clear();
+            writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {});
+            assertThat(target.calls).containsExactly("lookup");
+            target.readback = row -> Map.of("id", row.get("id"), "value", Math.nextUp((double) value));
+            assertThatThrownBy(() -> writer.reconcile(projection, 1, new RetainedJoinPeers(), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                Map.entry("table", "orders"), Map.entry("detail", "unconfirmed Join result"));
+                    });
+        }
+    }
+
+    @Test
     void selectedJsonKeyRecognizesNestedNumbersAcrossWidthsOnReplay(@TempDir Path dir) throws Exception {
         var stored = Map.<String, Object>of("id", 7L, "value", Map.of("qty", List.of(new Object[] {25L}, 2L)));
         var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")

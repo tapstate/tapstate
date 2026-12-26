@@ -760,14 +760,25 @@ public final class MongoJoinResultStore {
     }
 
     public void peer(String operation, String identity, byte[] before, boolean verify) {
-        update((session, state) -> {
+        if (!recordPeer(operation, identity, before, verify, false)) throw refused();
+    }
+
+    /** Distinct contributions may encode to an identical target row. A candidate that
+     * has no occurrences left must yield to the next matching image in the same scan. */
+    public boolean tryConfirmedPeer(String operation, Peer candidate, boolean verify) {
+        return recordPeer(operation, candidate.identity(), candidate.before(), verify, true);
+    }
+
+    private boolean recordPeer(String operation, String identity, byte[] before, boolean verify, boolean confirmed) {
+        return update((session, state) -> {
             intent(session, state, operation);
             var group = new Document("run", run).append("value", identity);
             var previous = results.find(session, new Document(group).append("peerOf", operation)).first();
             var bytes = new Binary(before);
             if (previous == null) {
-                if (verify) throw refused();
-                if (markContribution(session, group, bytes, operation)) return null;
+                if (verify) return false;
+                if (markContribution(session, group, bytes, operation)) return true;
+                if (confirmed) throw refused();
                 var id = new Document("operation", operation).append("peer", identity);
                 var peer = new Document("_id", id).append("run", run).append("version", 1).append("peerOf", operation)
                         .append("value", identity).append("row", bytes).append("count", 1L);
@@ -777,6 +788,8 @@ public final class MongoJoinResultStore {
                 if (!sameCountedRow(bytes, checked(previous))) throw refused();
                 var key = new Document("_id", previous.get("_id"));
                 boolean live = previous.getBoolean("active", false);
+                if (confirmed && !live) throw refused();
+                if (live && !verify && previous.getLong("peerCount") >= previous.getLong("peerTotal")) return false;
                 String counter = live ? "peerCount" : "count";
                 if (verify && previous.getLong(counter) == 1) {
                     if (live) results.updateOne(session, key, removePeerMarker());
@@ -786,7 +799,7 @@ public final class MongoJoinResultStore {
                     }
                 } else results.updateOne(session, key, new Document("$inc", new Document(counter, verify ? -1L : 1L)));
             }
-            return null;
+            return true;
         });
     }
 

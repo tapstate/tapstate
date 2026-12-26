@@ -77,6 +77,31 @@ class AJoinKeyIsTheValueRatherThanTheCarrierItArrivedInTest {
 
     private static final Map<String, Object> ORDER = Map.of("id", 10L, "cust_id", "64f0c0de");
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sameOrderDocumentsRouteAndMatchAcrossIntegerWidths(boolean routing) {
+        var a = new LinkedHashMap<String, Object>();
+        a.put("a", new ConvertedValue(25L, null, "Int32", null, null));
+        a.put("b", 1L);
+        var b = new LinkedHashMap<String, Object>();
+        b.put("a", 25L);
+        b.put("b", 1);
+        var first = Map.of("items", List.of(a));
+        var second = Map.of("items", List.of(b));
+        var customer = event(Map.of("id", first, "name", "Ada"));
+        if (routing) {
+            var dag = graphWithOneJoin();
+            assertThat(routingKeyOf(dag, DIMENSION_EDGE, customer))
+                    .isEqualTo(routingKeyOf(dag, DIMENSION_EDGE, event(Map.of("id", second))));
+            return;
+        }
+        var driver = new JoinDriver(PLAN, List.of("id"), STREAM, new MapJoinStores());
+        var published = new ArrayList<Envelope>();
+        apply(driver, published, new SourceChange("c", customer));
+        apply(driver, published, new SourceChange("o", event(Map.of("id", 10L, "cust_id", second))));
+        assertThat(published.getLast().after()).containsEntry("customer_name", "Ada");
+    }
+
     @Test
     @DisplayName("a side that met a connector conversion joins to the side that did not")
     void aConvertedValueAndThePlainValueInsideItAreOneJoinKey() {

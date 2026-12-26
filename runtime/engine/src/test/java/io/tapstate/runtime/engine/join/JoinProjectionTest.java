@@ -24,6 +24,31 @@ class JoinProjectionTest {
     private final JoinProjection projection = new JoinProjection(plan, List.of("id"), "joined", stores);
 
     @Test
+    void directAlternativeColumnsPreserveTheSelectedValueButArithmeticDoesNot() {
+        var fields = List.of(new io.tapstate.core.sql.SourceColumn("id", TapstateType.INT64, false),
+                new io.tapstate.core.sql.SourceColumn("hub", TapstateType.INT64, true),
+                new io.tapstate.core.sql.SourceColumn("qty", TapstateType.INT64, true),
+                new io.tapstate.core.sql.SourceColumn("stamp", TapstateType.DATETIME, true));
+        var selected = io.tapstate.core.sql.SqlFrontEnd.derive(
+                "SELECT c.qty AS units, c.qty+1 AS increased, c.stamp, "
+                        + "CASE WHEN o.id=1 THEN c.qty ELSE 0 END AS chosen FROM orders o LEFT JOIN customers c "
+                        + "ON o.id=c.id OR o.hub=c.hub",
+                List.of(new io.tapstate.core.sql.SourceTable("orders", fields), new io.tapstate.core.sql.SourceTable("customers", fields)));
+        var driver = new JoinDriver(selected, List.of("id"), "joined", stores);
+        var qty = new ConvertedValue(25L, null, "Int32", null, null);
+        var stamp = new ConvertedValue(java.time.Instant.EPOCH, null, "ZonedDateTime", "Asia/Kathmandu", null);
+        var event = Envelope.insert(1, "customers", Map.of("id", 1L, "hub", 2L, "qty", qty, "stamp", stamp), null);
+        for (var source : selected.from().sources()) {
+            if (!source.equals(selected.factSource())) driver.absorb(List.of(new SourceChange(source.name(), event)));
+        }
+        for (var id : List.of(1L, 3L)) {
+            assertThat(driver.rowEvent(Map.of("id", id, "hub", 2L), 1L, false).after())
+                    .containsEntry("units", qty).containsEntry("increased", 26L).containsEntry("stamp", stamp)
+                    .containsEntry("chosen", id == 1 ? 25L : 0L);
+        }
+    }
+
+    @Test
     void directColumnsCoerceLogicalValuesAndRetainUnchangedCarriers() {
         var amount = new Expr.Column(new JoinTree.ColumnRef("o", "amount"));
         var selected = new JoinPlan(List.of(

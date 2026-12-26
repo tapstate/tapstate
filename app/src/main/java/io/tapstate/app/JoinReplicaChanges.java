@@ -97,6 +97,10 @@ final class JoinReplicaChanges {
         });
         boolean fact = aliases.remove(factAlias);
         var matches = prepared.matches();
+        for (var alias : aliases) {
+            requireRecoveryKeys(alias, change.before());
+            requireRecoveryKeys(alias, change.after());
+        }
         matches.awaitApplied(aliases, order.seq(), guard);
         if (fact) replaceFact(input, event, change);
         if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
@@ -120,6 +124,8 @@ final class JoinReplicaChanges {
 
     private void replaceFact(JoinReplicaPreparation.Input input, Event event, Envelope change) {
         var before = change.before();
+        // A move or deletion can retract the old projection before the new row is considered.
+        requireRecoveryKeys(factAlias, before);
         var row = change.after();
         // Updates without an old key refer to the mirrored row under the current key.
         if (change.op() == Op.UPDATE && (before == null || factKeys.stream()

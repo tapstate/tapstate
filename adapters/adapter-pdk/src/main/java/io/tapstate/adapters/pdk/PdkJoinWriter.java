@@ -195,17 +195,19 @@ public final class PdkJoinWriter implements AutoCloseable {
     // A narrower document predicate may not find reordered variants. A broader
     // lookup returns them as peers, whose images are verified before deletion.
     private static boolean samePredicateValue(Object left, Object right) {
-        return sameValue(left, right, false);
+        return sameValue(left, right, Comparison.PREDICATE);
     }
 
     // A reverse codec can observe both the field order and the carrier around a document.
     private static boolean sameDelivery(Object left, Object right) {
-        return sameValue(left, right, true);
+        return sameValue(left, right, Comparison.DELIVERY);
     }
 
-    private static boolean sameValue(Object left, Object right, boolean delivery) {
+    private enum Comparison { DELIVERY, PREDICATE, READBACK }
+
+    private static boolean sameValue(Object left, Object right, Comparison comparison) {
         if (left == right) return true;
-        if (delivery && left instanceof ConvertedValue a && right instanceof ConvertedValue b) {
+        if (comparison == Comparison.DELIVERY && left instanceof ConvertedValue a && right instanceof ConvertedValue b) {
             return Objects.equals(a.originType(), b.originType()) && Objects.equals(a.valueKind(), b.valueKind())
                     && Objects.equals(a.typeDescription(), b.typeDescription())
                     && Objects.equals(a.temporalDescription(), b.temporalDescription())
@@ -216,23 +218,25 @@ public final class PdkJoinWriter implements AutoCloseable {
             var other = b.entrySet().iterator();
             for (var entry : a.entrySet()) {
                 var peer = other.next();
-                if (!Objects.equals(entry.getKey(), peer.getKey()) || !sameValue(entry.getValue(), peer.getValue(), delivery))
+                if (!Objects.equals(entry.getKey(), peer.getKey()) || !sameValue(entry.getValue(), peer.getValue(), comparison))
                     return false;
             }
             return true;
         }
         if (left instanceof Object[] a && right instanceof Object[] b) {
             if (a.length != b.length) return false;
-            for (int i = 0; i < a.length; i++) if (!sameValue(a[i], b[i], delivery)) return false;
+            for (int i = 0; i < a.length; i++) if (!sameValue(a[i], b[i], comparison)) return false;
             return true;
         }
         if (left instanceof List<?> a && right instanceof List<?> b) {
             if (a.size() != b.size()) return false;
             var other = b.iterator();
-            for (var value : a) if (!sameValue(value, other.next(), delivery)) return false;
+            for (var value : a) if (!sameValue(value, other.next(), comparison)) return false;
             return true;
         }
-        if (delivery) return Objects.deepEquals(left, right);
+        if (comparison == Comparison.DELIVERY) return Objects.deepEquals(left, right);
+        if (comparison == Comparison.READBACK && left instanceof Float original && right instanceof Double stored
+                && Double.compare(original.doubleValue(), stored) == 0) return true;
         if (same(left, right)) return true;
         if (left instanceof java.time.LocalDateTime || right instanceof java.time.LocalDateTime) return false;
         return timestampValue(left) instanceof Instant instant && instant.equals(timestampValue(right));
@@ -270,7 +274,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                         // Decoding without the source schema can collapse a native identifier and
                         // its text. Compare the actual driver values before retaining a preimage.
                         boolean matches = !keys.isEmpty() || peers instanceof CountedPeers
-                                ? samePredicateValue(encoded.get(field), value) : same(encoded.get(field), value);
+                                ? sameValue(encoded.get(field), value, Comparison.READBACK) : same(encoded.get(field), value);
                         if (matches || expected instanceof ConvertedValue carrier && matchesCarrier(field, carrier, value)) {
                             stored.put(field, expected);
                             continue;
