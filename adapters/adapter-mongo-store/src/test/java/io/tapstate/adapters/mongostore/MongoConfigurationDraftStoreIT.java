@@ -840,7 +840,7 @@ class MongoConfigurationDraftStoreIT {
 
     @ParameterizedTest
     @ValueSource(strings = {"delete", "recreate", "concurrent"})
-    void firstConversationCreationStaysWithItsOriginalWizard(String duringCreation) {
+    void firstConversationCreationCannotSurviveConcurrentDraftDeletionAndRecreation(String duringCreation) {
         withConfiguration((domain, database) -> {
             var original = draft("orders", 1, PipelineDraft.Mode.WIZARD, null, null, null);
             domain.drafts().create(original);
