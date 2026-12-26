@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -66,6 +67,10 @@ class FixedDummyInputAcknowledgementTest {
                 """);
 
         assertThat(RealDummyPipelineIT.confirmedInputCohort(witness, 0)).isEqualTo(confirmed);
+        long now = System.nanoTime();
+        assertThat(RealDummyPipelineIT.confirmedInputCohortBefore(witness, 0, now - 1)).isFalse();
+        assertThat(RealDummyPipelineIT.confirmedInputCohortBefore(witness, 0, now + Duration.ofSeconds(25).toNanos()))
+                .isEqualTo(confirmed);
     }
 
     @ParameterizedTest

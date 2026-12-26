@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
@@ -234,14 +235,16 @@ class RealDummyPipelineIT {
                 assertThat(documents.pipelineMembership(id, source)).as("membership before the first fixed input start").isNull();
                 long priorExecution = documents.pipelineExecutionGeneration(id);
                 int writeStart = rows(witness, "WRITE").size();
-                control.lifecycle(id, LifecycleVerb.START);
                 Path release = ObservedDummyConnector.fixedInputRelease(witness);
+                control.lifecycle(id, LifecycleVerb.START);
+                long deadline = System.nanoTime() + ObservedDummyConnector.FIXED_INPUT_TIMEOUT.toNanos();
                 Await.until("the first three generated Dummy inserts to be acknowledged", ObservedDummyConnector.FIXED_INPUT_TIMEOUT,
                         () -> releaseFixedInputs(documents, id, source, priorExecution, release)
-                                && confirmedInputCohort(witness, writeStart),
+                                && confirmedInputCohortBefore(witness, writeStart, deadline),
                         () -> "fixed input released=" + Files.exists(release) + "; fixed stream invocations="
                                 + rows(witness, "FIXED_INPUT_TAIL").size() + "; durable execution="
                                 + documents.pipelineExecutionGeneration(id) + "; " + control.logs(id));
+                assertFixedInputExecution(release, documents.pipelineExecutionGeneration(id));
                 assertThat(control.errorCount(id)).contains(0L);
                 control.stop(id, false);
                 awaitState(control, id, PipelineState.STOPPED);
@@ -278,7 +281,7 @@ class RealDummyPipelineIT {
         var arrival = fixedInputArrival(member, cursor, execution);
         if (arrival.isEmpty()) return false;
         try {
-            Files.createFile(release);
+            Files.writeString(release, Long.toString(execution), StandardOpenOption.CREATE_NEW);
             System.out.printf("Fixed Dummy input consumer %s, chain %s, generation %d, arrival %s%n",
                     key.getString("consumer"), key.getString("chain"), member.getLong("stateGeneration"),
                     arrival.orElseThrow().get("sequence"));
@@ -286,6 +289,11 @@ class RealDummyPipelineIT {
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
+    }
+
+    static void assertFixedInputExecution(Path release, long currentExecution) throws IOException {
+        assertThat(currentExecution).as("pipeline execution after the first fixed input ACKs")
+                .isEqualTo(Long.parseLong(Files.readString(release)));
     }
 
     static Optional<Document> fixedInputArrival(Document member, Document cursor, long execution) {
@@ -307,6 +315,11 @@ class RealDummyPipelineIT {
         return events.stream().map(row -> row[7]).filter(fixedChannels::contains).findFirst()
                 .map(channel -> events.stream().filter(row -> row[7].equals(channel)).limit(3).toList())
                 .orElseGet(List::of);
+    }
+
+    static boolean confirmedInputCohortBefore(Path witness, int writeStart, long deadline) {
+        // The last poll can start or finish after the bound. A late callback cannot rescue the cohort.
+        return confirmedInputCohort(witness, writeStart) && System.nanoTime() - deadline < 0;
     }
 
     static boolean confirmedInputCohort(Path witness, int writeStart) {

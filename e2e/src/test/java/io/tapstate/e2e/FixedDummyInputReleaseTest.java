@@ -87,6 +87,14 @@ class FixedDummyInputReleaseTest {
         assertThat(RealDummyPipelineIT.fixedInputArrival(member, cursor, 7L)).contains(floor);
     }
 
+    @Test
+    void aReplacementExecutionCannotCompleteTheReleasedCohort() throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        RealDummyPipelineIT.assertFixedInputExecution(release, 7L);
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputExecution(release, 8L))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("pipeline execution");
+    }
+
     private static void awaitWatcher(Thread waiter) {
         Await.until("the Dummy release watcher to wait", Duration.ofSeconds(15),
                 () -> waiter.getState() == Thread.State.TIMED_WAITING, () -> waiter.getState().toString());
