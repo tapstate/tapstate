@@ -555,7 +555,7 @@ class MongoCacheSrsStoresIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"truncated", "oversized", "items", "bytes"})
+    @ValueSource(strings = {"truncated", "oversized", "items", "bytes", "items-high", "bytes-high"})
     void coordinatedInputKeepsItsOriginalReservation(String input) throws Exception {
         checkCoordinatedInput(input);
     }
@@ -585,10 +585,11 @@ class MongoCacheSrsStoresIT {
             long scan = leader.startScan().scan();
             var row = new byte[]{1};
             leader.beginFact("41", row);
-            if (input.equals("items") || input.equals("bytes")) {
+            if (input.startsWith("items") || input.startsWith("bytes")) {
                 var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
                 var peer = new Document("_id.destination", "copy");
-                assertThat(progress.updateOne(peer, new Document("$set", new Document(input, 0L))).getModifiedCount()).isOne();
+                var edit = new Document(input.replace("-high", ""), input.endsWith("-high") ? Long.MAX_VALUE : 0L);
+                assertThat(progress.updateOne(peer, new Document("$set", edit)).getModifiedCount()).isOne();
                 var retained = progress.find(peer).first();
                 assertThatThrownBy(() -> acquire.apply("copy")).isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
@@ -855,6 +856,67 @@ class MongoCacheSrsStoresIT {
                         Map.entry("field", "join-results"));
             });
             assertThat(next.pending()).isEqualTo(retained);
+        });
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,valid", "false,valid", "true,revision", "false,revision",
+            "true,items", "false,items", "true,bytes", "false,bytes"})
+    void aSecondWithdrawalRetainsThePriorReceipt(boolean keyed, String edit) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var acquire = joinAcquisition(f, pipeline, issuer, authority);
+            var first = acquire.get();
+            first.startScan();
+            first.beginFact("order", new byte[]{1});
+            for (var value : List.of("a", "b")) {
+                var op = first.dispatch(new MongoJoinResultStore.Change("order", value, new byte[]{1}, 1, keyed)).operation();
+                first.committed(op);
+                first.settle(op);
+            }
+            first.confirmPrivate("order", true);
+            first.beginFact("order", new byte[0]);
+            var removed = first.dispatch(first.stale().orElseThrow());
+            first.committed(removed.operation());
+            first.settle(removed.operation());
+            var pending = first.dispatch(first.stale().orElseThrow());
+            var next = acquire.get();
+            var frozen = next.checkpoint();
+            var owner = new Document("fact", "order").append("active", true);
+            var rows = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+            var previous = receipts.find(new Document("_id", removed.operation())).first();
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var position = new Document("pending", pending.operation());
+            Runnable recover = () -> {
+                if (keyed) next.keyedBeforeImage(pending.operation());
+                else next.clearPeers(pending.operation());
+            };
+            if (edit.equals("revision")) {
+                assertThat(rows.updateOne(owner, new Document("$set", new Document("revision", frozen.prefix() + 1)))
+                        .getModifiedCount()).isOne();
+            } else if (!edit.equals("valid")) {
+                var state = progress.find(position).first();
+                long onlyOpen = edit.equals("items") ? 2L : state.get("input", Document.class).getLong("size")
+                        + receipts.find(new Document("_id", pending.operation())).first().getLong("size");
+                assertThat(progress.updateOne(position, new Document("$set", new Document(edit, onlyOpen)))
+                        .getModifiedCount()).isOne();
+            }
+            var retained = progress.find(position).first();
+            if (edit.equals("valid")) recover.run();
+            else assertThatThrownBy(recover::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                        Map.entry("field", "join-results"));
+            });
+            assertThat(receipts.find(new Document("_id", removed.operation())).first()).isEqualTo(previous);
+            assertThat(progress.find(position).first()).isEqualTo(retained);
+            assertThat(rows.countDocuments(owner)).isOne();
+            assertThat(next.checkpoint()).isEqualTo(frozen);
+            assertThat(next.pending()).contains(pending);
         });
     }
 

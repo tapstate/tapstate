@@ -89,7 +89,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         var saved = store.checkpoint();
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
-            var image = input.length == 0 ? null : JoinStateEncoding.decodeRow(input);
+            var image = input.length == 0 ? null : decode(input, "join-recovery-input");
             // The head may predate the private mirror. Validate source identity and
             // foreign keys before replaying even the first target's pending operation.
             matches.requireRecoveryFact(pipeline, factKeys, image);
@@ -267,18 +267,21 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private Map<String, Object> resultRow(byte[] bytes) {
-        Map<String, Object> row;
-        try {
-            row = JoinStateEncoding.decodeRow(bytes);
-        } catch (TapstateException failure) {
-            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
-            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                    Map.of("id", pipeline, "field", "join-results"), failure);
-        }
+        var row = decode(bytes, "join-results");
         if (matches.missingOutput(row) || keys.stream().anyMatch(key -> row.get(key) == null))
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", pipeline, "field", "join-results"), null);
         return row;
+    }
+
+    private Map<String, Object> decode(byte[] bytes, String field) {
+        try {
+            return JoinStateEncoding.decodeRow(bytes);
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", pipeline, "field", field), failure);
+        }
     }
 
     private void requireIdentity(String expected, String actual) {

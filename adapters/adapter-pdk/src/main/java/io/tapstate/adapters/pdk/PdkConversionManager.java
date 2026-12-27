@@ -36,7 +36,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         // A parent codec can mutate a retained child. Visit its current contents without
         // invoking the child's codec again or replacing its original source provenance.
         if (value instanceof TapValue<?, ?> tap && originals != null && originals.wasConverted(tap)) {
-            var result = (TapValue<?, ?>) children(tap, path, filter, false, originals);
+            var result = (TapValue<?, ?>) children(tap, path, filter, false, originals, false);
             if (result != tap) originals.converted(result, originals.original(tap, tap));
             return result;
         }
@@ -47,7 +47,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         // receive converted children, including exact numbers behind a floating PDK view.
         boolean deferred = value instanceof Object[] && codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
         boolean custom = retainContainerClass(value);
-        Object traversed = deferred ? value : children(value, path, filter, custom, originals);
+        Object traversed = deferred ? value : children(value, path, filter, custom, originals, true);
         boolean registered = deferred || custom || traversed != value && retainContainerClass(traversed);
         if (registered) checkPrecision(traversed);
         Object converted = filter.filter(path, traversed, nested);
@@ -55,7 +55,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && PdkValueConversions.containerFactory(box) != null
                 && (registered || box.getValue() != traversed)) {
-            converted = children(box, path, filter, false, originals);
+            converted = children(box, path, filter, false, originals, false);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
             originals.converted(tap, value);
@@ -75,7 +75,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object children(Object value, String path, EntryFilter filter, boolean customContainer,
-            PdkSourceRow originals) {
+            PdkSourceRow originals, boolean sourceBox) {
         PdkContainerValues.Child child = (key, index, item) ->
                 to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
         if (value instanceof Object[] array) {
@@ -85,10 +85,14 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             var factory = PdkValueConversions.containerFactory(raw);
             if (factory == null) return raw;
             var converted = switch (raw.getValue()) {
-                case TapValue<?, ?> inner -> children(inner, path, filter, false, originals);
+                case TapValue<?, ?> inner -> children(inner, path, filter, false, originals, sourceBox);
                 case Object[] array -> PdkContainerValues.array(array, child);
                 case Map<?, ?> map -> PdkContainerValues.map(map, child);
                 case Collection<?> items -> PdkContainerValues.collection(items, child);
+                // A source box can wrap a registered driver scalar. A codec's own
+                // scalar output is final, even if it uses that same driver class.
+                case Object item when sourceBox && codecsRegistry.getCustomToTapValueCodec(item.getClass()) != null ->
+                        to(item, path, true, filter, originals);
                 case null, default -> raw.getValue();
             };
             return converted == raw.getValue() ? raw : copyContainer(raw, factory.get(), converted);

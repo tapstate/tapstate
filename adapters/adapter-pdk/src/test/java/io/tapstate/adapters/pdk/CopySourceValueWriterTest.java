@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CopySourceValueWriterTest {
     private final List<TapRecordEvent> writes = new ArrayList<>();
@@ -186,6 +188,78 @@ class CopySourceValueWriterTest {
     private record DriverNumber(Number value) { }
 
     private record DriverGroup(Number number) { }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void registeredRawScalarReachesTheWriterOnce(boolean snapshot, @TempDir Path directory) throws Exception {
+        var seen = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            var number = ((DriverNumber) value).value();
+            seen.add(number);
+            return TapNumberValue.ofNumber(number);
+        });
+        var callbacks = new ArrayList<Object>();
+        try (var writer = writer(directory, target -> target.registerFromTapValue(TapRawValue.class, raw -> {
+            callbacks.add(raw.getValue());
+            return raw.getValue();
+        }))) {
+            var exact = BigInteger.TEN.pow(38);
+            var scalar = new DriverNumber(exact);
+            var box = new TapRawValue(scalar);
+            var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", box));
+            var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                    : TapEventCodec.decodeChange(input, source, Map.of());
+            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(writes).hasSize(1);
+            assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("data", new BigDecimal(exact));
+            assertThat(seen).containsExactly(exact);
+            assertThat(callbacks).containsExactly(new BigDecimal(exact));
+            assertThat(box.getValue()).isSameAs(scalar);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void registeredRawScalarCannotBypassPrecisionChecks(boolean snapshot, @TempDir Path directory) throws Exception {
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        try (var writer = writer(directory)) {
+            for (Number number : List.of(invalid, new BigDecimal(invalid))) {
+                var input = TapInsertRecordEvent.create().table("orders").after(
+                        Map.of("data", new TapRawValue(new DriverNumber(number))));
+                assertThatThrownBy(() -> {
+                    var row = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                            : TapEventCodec.decodeChange(input, source, Map.of());
+                    writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                }).isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(number instanceof BigInteger
+                            ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+                    assertThat(error.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                    assertThat(error.getMessage()).doesNotContain(number.toString());
+                });
+                assertThat(writes).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void aCodecReturningItsOwnScalarTypeIsNotAppliedAgain() {
+        var seen = new ArrayList<DriverNumber>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            seen.add((DriverNumber) value);
+            return new TapRawValue(new DriverNumber(26L));
+        });
+        var original = new DriverNumber(25L);
+        var direct = new DriverBox(new TapRaw(), original);
+        var input = TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("data", new TapRawValue(direct)));
+        var event = TapEventCodec.decodeChange(input, source, Map.of());
+        var result = (TapInsertRecordEvent) TapEventCodec.encode(event, new TapCodecsRegistry());
+        assertThat(result.getAfter()).containsEntry("data", new DriverNumber(26L));
+        assertThat(seen).containsExactly(original);
+        assertThat(direct.getValue()).isSameAs(original);
+    }
 
     @Test
     void aSourceCodecCanIntroduceRegisteredChildren(@TempDir Path directory) throws Exception {
