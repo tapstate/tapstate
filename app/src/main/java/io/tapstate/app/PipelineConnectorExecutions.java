@@ -190,8 +190,8 @@ final class PipelineConnectorExecutions {
         pendingJoins.remove(scope.pipelineId(), pending);
     }
 
-    private static boolean retryAfterAbort(ConnectorRunBindings state, long intent) {
-        return state != null && state.handoff() == null && state.effectiveIntentRevision() < intent;
+    private static boolean unpublishedStart(ConnectorRunBindings state, long intent) {
+        return state == null || state.handoff() == null && state.effectiveIntentRevision() < intent;
     }
 
     private record OriginWait(PipelineIntentSnapshot intent, CapturePreparation preparation, long started) {}
@@ -380,7 +380,7 @@ final class PipelineConnectorExecutions {
         boolean unpublished = state == null || state.handoff() == null
                 && intents.guardedBy(guard).load(scope.pipelineId())
                         .filter(intent -> scope.equals(intent.scope()) && intent.desired().targetState() == PipelineState.RUNNING
-                                && retryAfterAbort(state, intent.intentRevision())).isPresent();
+                                && unpublishedStart(state, intent.intentRevision())).isPresent();
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
             if (readers.size() != 1) return;
@@ -462,13 +462,20 @@ final class PipelineConnectorExecutions {
         if (!(connectors instanceof LocalConnectorArtifacts)) return Selection.EMPTY;
         var port = intents.guardedBy(guard);
         var reading = port.executionBindings(scope).orElse(null);
-        if (reading == null) return Selection.EMPTY;
+        if (reading == null) {
+            // A legacy intent can be running before its first connector roster has been seeded.
+            return port.load(scope.pipelineId())
+                    .filter(intent -> !intent.deleted() && scope.equals(intent.scope())
+                            && intent.desired().targetState() == PipelineState.RUNNING && !recoveryPinned.test(scope))
+                    .map(intent -> new Selection(intent.intentRevision(), List.of(), List.of(), true))
+                    .orElse(Selection.EMPTY);
+        }
         var state = reading.bindings();
         var pending = state.handoff();
         if (pending != null && pending.phase() == Phase.PREPARED && pending.intentRevision() == reading.intentRevision())
             return new Selection(pending.intentRevision(), pending.candidates(), state.effective(), true);
         // A retried first start still owns its new joins even after the handoff was aborted.
-        if (retryAfterAbort(state, reading.intentRevision()) && !recoveryPinned.test(scope))
+        if (unpublishedStart(state, reading.intentRevision()) && !recoveryPinned.test(scope))
             return new Selection(reading.intentRevision(), state.effective(), state.effective(), true);
         return new Selection(state.effectiveIntentRevision(), state.effective(), List.of());
     }
@@ -546,18 +553,17 @@ final class PipelineConnectorExecutions {
         var scope = intent.scope();
         var state = bindings.load(scope).orElse(null);
         var current = state == null ? null : state.handoff();
-        long joining = current != null ? current.intentRevision() : retryAfterAbort(state, intent.intentRevision()) ? intent.intentRevision() : 0;
+        long joining = current != null ? current.intentRevision() : unpublishedStart(state, intent.intentRevision()) ? intent.intentRevision() : 0;
         pendingJoins.computeIfPresent(scope.pipelineId(), (id, joins) ->
                 joins.scope().equals(scope) && joins.intent() == joining ? joins : null);
-        if (state == null) return;
-        if (state.handoff() == null) {
-            // An abort may outlive the process that was about to record the failure.
+        if (current == null) {
+            // Both legacy reassembly and an interrupted abort can lack a handoff.
             // Keep admission local to this start, without recreating the handoff.
             if (!(connectors instanceof LocalConnectorArtifacts) || recoveryPinned.test(scope)) return;
             var fixed = notes.guardedBy(guard);
             for (var node : nodes) {
                 if (node.sourceSharedChain() == null) continue;
-                var old = state.find(node.id(), node.purpose()).orElse(null);
+                var old = state == null ? null : state.find(node.id(), node.purpose()).orElse(null);
                 if (old != null) {
                     select(scope, intent.intentRevision(), node, old, fixed, guard);
                     // A route switch must publish the shared candidate with the committed boundary.
@@ -657,7 +663,7 @@ final class PipelineConnectorExecutions {
             for (var node : nodes) {
                 if (node.canonicalSharedChain() != null) {
                     var attached = publishedCapture(intent.scope(), node, fixed, guard, false);
-                    if (attached == null || attached.binding() == null && !retryAfterAbort(state, intent.intentRevision())) return;
+                    if (attached == null || attached.binding() == null && !unpublishedStart(state, intent.intentRevision())) return;
                     // A replacement uses its canonical notes but has no representable CAPTURE binding.
                     if (attached.binding() != null) observed.add(attached.binding());
                 } else {
@@ -689,7 +695,7 @@ final class PipelineConnectorExecutions {
         if (joins == null || !joins.scope().equals(scope) || joins.intent() != intent.intentRevision()) return;
         var state = store(guard).load(scope).orElse(null);
         var pending = state == null ? null : state.handoff();
-        if (retryAfterAbort(state, joins.intent()) || pending != null && pending.phase() == Phase.PREPARED
+        if (unpublishedStart(state, joins.intent()) || pending != null && pending.phase() == Phase.PREPARED
                 && pending.intentRevision() == joins.intent())
             rollbackJoins(scope, joins.intent(), claim, guard, true);
     }
@@ -697,15 +703,14 @@ final class PipelineConnectorExecutions {
     void stopped(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {
         originWaits.remove(intent.scope().pipelineId());
         var state = store(guard).load(intent.scope()).orElse(null);
-        if (state != null && state.handoff() == null) {
+        if (state == null || state.handoff() == null) {
             var joins = pendingJoins.get(intent.scope().pipelineId());
-            if (joins != null && joins.intent() < intent.intentRevision() && retryAfterAbort(state, joins.intent())) {
+            if (joins != null && joins.intent() < intent.intentRevision() && unpublishedStart(state, joins.intent())) {
                 if (PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) forgetJoins(intent.scope(), joins.intent());
                 else rollbackJoins(intent.scope(), joins.intent(), claim, guard, true);
             }
             return;
         }
-        if (state == null || state.handoff() == null) return;
         var pending = state.handoff();
         // Reassembly can close the preceding run after the retry has already taken over its retained roster.
         if (retriesRetainedStop(intent, pending)) return;
@@ -756,7 +761,7 @@ final class PipelineConnectorExecutions {
         if (!(connectors instanceof LocalConnectorArtifacts)) return;
         var bindings = store(guard);
         var state = bindings.load(intent.scope()).orElse(null);
-        if (retryAfterAbort(state, intent.intentRevision())) rollbackJoins(intent.scope(), intent.intentRevision(), claim, guard, true);
+        if (unpublishedStart(state, intent.intentRevision())) rollbackJoins(intent.scope(), intent.intentRevision(), claim, guard, true);
         if (state == null || state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()
                 || state.handoff().phase() == Phase.PUBLISHED) return;
         settle(intent.scope(), state, claim, guard);

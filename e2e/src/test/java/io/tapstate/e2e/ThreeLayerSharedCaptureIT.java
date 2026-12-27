@@ -381,7 +381,7 @@ class ThreeLayerSharedCaptureIT {
         try(var mongo=new MongoEndpoints();var cacheClient=MongoClients.create(CACHE.getReplicaSetUrl());var configClient=MongoClients.create(CONFIG.getReplicaSetUrl())) {
             mongo.seed(source,"orders",SeedRows.generated(8));mongo.seed(second,"items",SeedRows.generated(5));
             var cache=cacheClient.getDatabase(cacheDb);var config=configClient.getDatabase(configDb);
-            var generations=config.getCollection("operator_generations");String canonical,replacement,operation;long firstPid;
+            var generations=config.getCollection("operator_generations");String canonical,replacement,operation,captureHash;long firstPid;
             // Both boots represent a process replacement on the same node, including its local artifact directory.
             Path staging = Files.createDirectory(work.resolve("shared-loss-staging"));
             try(var server=lossServer(configUri,cluster,staging)) {
@@ -499,7 +499,7 @@ class ThreeLayerSharedCaptureIT {
                 assertThat(bindings).isNotNull();
                 assertThat(bindings.getList("effective", Document.class)).extracting(row -> row.getString("purpose"))
                         .containsExactly("SYNC");
-                String captureHash = verifyReplacementUsage(control, replacement, null);
+                captureHash = verifyReplacementUsage(control, replacement, null);
                 control.stop("reader_d", false);
                 Await.until("the new reader to stop on the recovered ring", BOUND,
                         () -> control.state("reader_d").filter(PipelineState.STOPPED::equals).isPresent(),
@@ -534,6 +534,7 @@ class ThreeLayerSharedCaptureIT {
                 awaitRows(mongo,source,a,BOUND);awaitRows(mongo,source,b,BOUND);awaitRows(mongo,second,a,"items",BOUND);awaitRows(mongo,second,c,"items",BOUND);
                 awaitRows(mongo, source, d, BOUND);
                 assertThat(membership(cache, "reader_d", "input").get("_id", Document.class)).containsEntry("chain", replacement);
+                verifyReplacementUsage(control, replacement, captureHash);
                 verifyDurableRecovery(generations, cache, config, replacement, operation);
             }
         }

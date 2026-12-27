@@ -178,11 +178,15 @@ class PipelineConnectorExecutionsTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"failure", "refused", "stop", "publish"})
     void retryAfterFirstAbortOwnsOnlyItsNewReplacementJoin(String outcome) {
+        verifyUnpublishedJoin(outcome, Optional.of(state(0, List.of(), null)));
+        verifyUnpublishedJoin(outcome, Optional.empty());
+    }
+
+    private void verifyUnpublishedJoin(String outcome, Optional<ConnectorRunBindings> roster) {
         var f = new Fixture();
         var first = intent(SCOPE, 1, PipelineState.RUNNING);
-        var aborted = state(0, List.of(), null);
         when(f.intents.load(SCOPE.pipelineId())).thenReturn(Optional.of(first));
-        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(aborted));
+        when(f.bindings.load(SCOPE)).thenReturn(roster);
         var selection = f.executions.selection(SCOPE, ACTIVE);
         assertThat(selection.intentRevision()).isOne();
         assertThat(selection.prepared()).isTrue();
@@ -790,6 +794,20 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void anAbsentRosterCannotClaimAnInactiveForeignOrRecoveredStart() {
+        var f = new Fixture();
+        var other = new PipelineIntentScope("cluster", 1, "cache", "flow", 8);
+        when(f.intents.load(SCOPE.pipelineId())).thenReturn(Optional.of(STOPPED),
+                Optional.of(intent(other, 4, PipelineState.RUNNING)));
+        assertThat(f.executions.selection(SCOPE, ACTIVE)).isEqualTo(PipelineConnectorExecutions.Selection.EMPTY);
+        assertThat(f.executions.selection(SCOPE, ACTIVE)).isEqualTo(PipelineConnectorExecutions.Selection.EMPTY);
+
+        var recovered = new Fixture(Duration.ofSeconds(30), true);
+        when(recovered.intents.load(SCOPE.pipelineId())).thenReturn(Optional.of(START));
+        assertThat(recovered.executions.selection(SCOPE, ACTIVE)).isEqualTo(PipelineConnectorExecutions.Selection.EMPTY);
+    }
+
+    @Test
     void aRetriedStartAfterAbortCannotBypassTheSourceSettings() {
         var f = new Fixture();
         var reader = preImageSource(Map.of("preImage", false));
@@ -802,6 +820,10 @@ class PipelineConnectorExecutionsTest {
         f.executions.abandon(first, CLAIM, ACTIVE);
         verify(f.bindings).abort(SCOPE, 1);
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(0, List.of(), null)));
+        assertThatThrownBy(() -> f.executions.prepare(first, List.of(reader), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.empty());
         assertThatThrownBy(() -> f.executions.prepare(first, List.of(reader), CLAIM, ACTIVE))
                 .isInstanceOfSatisfying(TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
