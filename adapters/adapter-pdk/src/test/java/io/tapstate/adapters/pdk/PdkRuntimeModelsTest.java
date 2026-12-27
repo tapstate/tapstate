@@ -95,28 +95,35 @@ class PdkRuntimeModelsTest {
         assertThat(directory).doesNotExist();
     }
 
-    @Test void pendingWarmYieldsToDemandAndCannotRefillAfterStop() {
-        var queued = new java.util.ArrayDeque<Runnable>();
-        var body = new byte[] {1};
-        try (var next = new PdkRuntimeModels(); var run = new PdkRuntimeModels()) {
-            var first = run.seed(body, "first", queued::add);
-            var late = run.seed(body, "late", queued::add);
-            assertThat(queued).hasSize(2);
-            assertThat(first.get(() -> { throw new AssertionError("duplicate read"); }, ignored -> "decoded"))
-                    .isEqualTo("first");
-            run.invalidate();
-            queued.remove().run();
-            assertThat(first.get(() -> body, ignored -> "refilled")).isEqualTo("refilled");
-            var directory = run.directory();
-            var current = next.bind(body, "current", () -> body, ignored -> "lost");
-            run.close();
-            run.close();
-            queued.remove().run();
-            assertThatThrownBy(() -> late.get(() -> body, ignored -> "stale")).isInstanceOf(IllegalStateException.class);
-            assertThat(current.get()).isEqualTo("current");
-            assertThat(directory).isDirectory();
-        } finally {
-            queued.forEach(Runnable::run);
+    @Test void pendingWarmYieldsToDemandAndCannotRefillAfterStop(@TempDir Path root) throws Exception {
+        // The process-wide warm permits must not depend on earlier common-pool scheduling.
+        isolated(root, root, QueuedWarm.class);
+    }
+
+    public static final class QueuedWarm {
+        public static void main(String[] args) {
+            var queued = new java.util.ArrayDeque<Runnable>();
+            var body = new byte[] {1};
+            try (var next = new PdkRuntimeModels(); var run = new PdkRuntimeModels()) {
+                var first = run.seed(body, "first", queued::add);
+                var late = run.seed(body, "late", queued::add);
+                assertThat(queued).hasSize(2);
+                assertThat(first.get(() -> { throw new AssertionError("duplicate read"); }, ignored -> "decoded"))
+                        .isEqualTo("first");
+                run.invalidate();
+                queued.remove().run();
+                assertThat(first.get(() -> body, ignored -> "refilled")).isEqualTo("refilled");
+                var directory = run.directory();
+                var current = next.bind(body, "current", () -> body, ignored -> "lost");
+                run.close();
+                run.close();
+                queued.remove().run();
+                assertThatThrownBy(() -> late.get(() -> body, ignored -> "stale")).isInstanceOf(IllegalStateException.class);
+                assertThat(current.get()).isEqualTo("current");
+                assertThat(directory).isDirectory();
+            } finally {
+                queued.forEach(Runnable::run);
+            }
         }
     }
 
@@ -158,11 +165,15 @@ class PdkRuntimeModelsTest {
 
     @Test void unavailableTempStorageStillEvictsAndReloadsFromTheOriginal(@TempDir Path root) throws Exception {
         var blocked = Files.createFile(root.resolve("not-a-directory"));
-        var log = root.resolve("reload.log");
+        isolated(root, blocked, NoDisk.class);
+    }
+
+    private static void isolated(Path root, Path temp, Class<?> scenario) throws Exception {
+        var log = root.resolve("scenario.log");
         var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx64m", "-Djava.io.tmpdir=" + blocked, "-cp",
+                "-Xmx64m", "-Djava.io.tmpdir=" + temp, "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                NoDisk.class.getName());
+                scenario.getName());
         for (var key : List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")) builder.environment().remove(key);
         var child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
