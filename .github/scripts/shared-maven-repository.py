@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 
-from maven_repository_sources import public_origins, verified_central_paths
+from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins, verified_central_paths
 
 
 def digest(path):
@@ -150,10 +150,45 @@ def seal(root, evidence):
     print(verify(root))
 
 
+def confirmed_overlap(sources, states, receipt, revision):
+    """A receipt can corroborate platform approval, never supply it."""
+    if not receipt or receipt.is_symlink() or not re.fullmatch('[a-f0-9]{40}', revision or ''):
+        return set()
+    roles = ['maven-candidate-X64', 'maven-candidate-ARM64', 'maven-candidate-connectors']
+    if ([source.name for source in sources] != roles
+            or len({source.resolve() for source in sources}) != len(roles)
+            or any(source.is_symlink() or (source / 'source').is_symlink()
+                   or (source / 'source').read_text().strip() != revision for source in sources)):
+        return set()
+    central = next(key for key, url in public_origins().items() if url == PUBLIC_REPOSITORIES['central'])
+    matches = set()
+    received = json.loads(receipt.read_text())
+    for name, value in states[2]['files'].items():
+        # X64 builds the reactor and ARM64 builds the application subset. An absent
+        # path is neutral. Every platform carrying the file must approve its bytes.
+        carriers = [i for i in (0, 1) if name in states[i]['files']]
+        if (not carriers or received.get(name) != value
+                or any(states[i]['files'][name] != value
+                       or states[i].get('centralPaths', {}).get(name) != value for i in carriers)):
+            continue
+        path = Path(name)
+        prefix = path.name + '>'
+        for i in [*carriers, 2]:
+            source = sources[i]
+            marker = source / 'repository' / path.parent / '_remote.repositories'
+            if not marker.is_file() or {line for line in marker.read_text().splitlines()
+                                        if line.startswith(prefix)} != {prefix + central + '='}:
+                break
+        else:
+            matches.add(name)
+    return matches
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['collect', 'seal', 'verify', 'merge'])
     parser.add_argument('paths', nargs='+', type=Path)
+    parser.add_argument('--connector-receipt', type=Path)
     parser.add_argument('--central-evidence', type=Path)
     parser.add_argument('--source-sha')
     parser.add_argument('--previous', type=Path)
@@ -166,11 +201,13 @@ def main():
         *sources, target = args.paths
         approved = {}
         denied = set()
+        states = []
         for source in sources:
             verify(source)
             collect(source / 'repository', target / 'repository')
             if args.seal:
                 state = json.loads((source / 'manifest.json').read_text())
+                states.append(state)
                 # Every contributing platform must independently support the exact path.
                 for name, digest_value in state['files'].items():
                     if state.get('centralPaths', {}).get(name) == digest_value:
@@ -178,6 +215,7 @@ def main():
                     else:
                         denied.add(name)
         if args.seal:
+            denied.difference_update(confirmed_overlap(sources, states, args.connector_receipt, args.source_sha))
             seal(target, {k: v for k, v in approved.items() if k not in denied})
     elif args.command == 'seal':
         root, = args.paths

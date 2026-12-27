@@ -180,18 +180,19 @@ class StateTest(unittest.TestCase):
 
 
 class ConnectorReleaseTest(unittest.TestCase):
+    @staticmethod
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     def test_verified_generation_extends_exact_paths_only(self):
         from maven_repository_sources import public_origins, PUBLIC_REPOSITORIES
 
-        def load(name):
-            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-
-        inputs = load('connector-maven-inputs')
-        shared = load('shared-maven-repository')
-        helper = load('nightly-maven-releases')
+        inputs = self.load('connector-maven-inputs')
+        shared = self.load('shared-maven-repository')
+        helper = self.load('nightly-maven-releases')
         origin = next(k for k, url in public_origins().items() if url == PUBLIC_REPOSITORIES['central'])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -334,6 +335,107 @@ class ConnectorReleaseTest(unittest.TestCase):
                 run('seal', legacy)
                 run('merge', candidate, legacy, root / 'conflict', '--seal')
                 self.assertEqual(export(root / 'conflict'), [])
+
+    def test_fresh_platform_approval_survives_matching_connector_receipt(self):
+        import shutil
+
+        shared = self.load('shared-maven-repository')
+        helper = self.load('nightly-maven-releases')
+        item = 'org/example/new/2/new-2.jar'
+        source = 'a' * 40
+        payload = b'new release'
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class Response(BytesIO):
+            headers = {}
+
+            def geturl(self):
+                return helper.URL + item
+
+        for mode in ('clean', 'resume'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                    os.environ, {'RUNNER_TEMP': tmp, 'GITHUB_ENV': tmp + '/env',
+                                 'TAPSTATE_CENTRAL_PATHS_SHA256': ''}):
+                root = Path(tmp)
+                x64, arm, connector = candidates = [
+                    root / ('maven-candidate-' + role) for role in ('X64', 'ARM64', 'connectors')]
+                for candidate in candidates:
+                    candidate.mkdir()
+                    (candidate / 'source').write_text(source)
+                receipt = root / 'receipt'
+                receipt.write_text(json.dumps({item: digest}))
+                previous = root / 'previous' if mode == 'resume' else None
+                if previous:
+                    previous.mkdir()
+                helper.public_paths.cache_clear()
+                self.assertIsNone(helper.central_fallback(Path(item), 404))
+                with patch.object(helper, 'urlopen', return_value=Response(payload)) as get:
+                    helper.publish(receipt, connector / 'repository', previous)
+                    get.assert_called_once_with(helper.URL + item, timeout=45)
+                with patch('sys.argv', ['shared', 'seal', str(connector),
+                                       *(['--previous', str(previous)] if previous else [])]):
+                    shared.main()
+                self.assertNotIn('centralPaths', json.loads((connector / 'manifest.json').read_text()))
+                for platform in (x64, arm):
+                    shutil.copytree(connector / 'repository', platform / 'repository')
+                    shared.seal(platform, {item: digest})
+
+                def eligible(label, sources=candidates):
+                    target = root / label
+                    args = ['shared', 'merge', *map(str, sources), str(target), '--seal',
+                            '--source-sha', source, '--connector-receipt', str(receipt)]
+                    with patch('sys.argv', args):
+                        shared.main()
+                    state.export_central_paths(*state.verify(target, shared.verify(target)))
+                    key, value = (root / 'env').read_text().splitlines()[-1].split('=', 1)
+                    with patch.dict(os.environ, {key: value}):
+                        helper.public_paths.cache_clear()
+                        self.assertIsNone(helper.central_fallback(Path(item), 403))
+                        result = helper.central_fallback(Path(item), 404)
+                    (root / 'verified-central-paths').unlink()
+                    return result
+
+                self.assertEqual(eligible('matching'), helper.CENTRAL + item)
+                self.assertIsNone(eligible('duplicate', [x64, x64, connector]))
+                # Both platform candidates are required, but their build targets differ.
+                absent = []
+                for platform in (x64, arm):
+                    other = root / 'unrelated' / platform.name
+                    folder = other / 'repository/org/example/other/1'
+                    folder.mkdir(parents=True)
+                    (folder / 'other-1.jar').write_bytes(b'other')
+                    (folder / '_remote.repositories').write_text(f'other-1.jar>{helper.KEY}=\n')
+                    (other / 'source').write_text(source)
+                    shared.seal(other, {})
+                    absent.append(other)
+                    self.assertIsNone(eligible('missing-' + platform.name, [platform, connector]))
+                self.assertIsNone(eligible('connector-only', [*absent, connector]))
+                for i, platform in enumerate((x64, arm)):
+                    with self.subTest(carrier=platform.name):
+                        partial = [*absent, connector]
+                        partial[i] = platform
+                        self.assertEqual(eligible('only-' + platform.name, partial), helper.CENTRAL + item)
+                        shared.seal(platform, {})
+                        self.assertIsNone(eligible('unapproved-' + platform.name, partial))
+                        self.assertIsNone(eligible('veto-' + platform.name))
+                        shared.seal(platform, {item: digest})
+                receipt.write_text(json.dumps({item: '0' * 64}))
+                self.assertIsNone(eligible('wrong-receipt'))
+                receipt.write_text(json.dumps({item.replace('new-2.jar', 'new-2-tests.jar'): digest}))
+                self.assertIsNone(eligible('wrong-path'))
+                receipt.write_text(json.dumps({item: digest}))
+                (arm / 'source').write_text('b' * 40)
+                self.assertIsNone(eligible('different-revision'))
+                (arm / 'source').write_text(source)
+                marker = (connector / 'repository' / item).parent / '_remote.repositories'
+                with marker.open('a') as stream:
+                    print('new-2.jar>private=', file=stream)
+                shared.seal(connector, {})
+                self.assertIsNone(eligible('mixed-connector'))
+                (connector / 'repository' / item).write_bytes(b'conflict')
+                shared.seal(connector, {})
+                with self.assertRaisesRegex(ValueError, 'Conflicting Maven artifact'):
+                    eligible('conflict')
 
     def test_public_release_fallback(self):
         spec = importlib.util.spec_from_file_location(

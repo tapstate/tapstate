@@ -1739,8 +1739,12 @@ final class ControlPlane {
      * and a wait exists to sit through exactly that window.
      */
     Optional<Long> errorCount(String pipelineId) {
-        HttpResponse<String> response = send(authedGet("/api/pipelines/" + pipelineId + "/metrics"));
+        HttpResponse<String> response = metricsResponse(pipelineId);
         return interpretErrorCount(response.statusCode(), response.body(), pipelineId);
+    }
+
+    HttpResponse<String> metricsResponse(String pipelineId) {
+        return send(authedGet("/api/pipelines/" + pipelineId + "/metrics"));
     }
 
     /**
