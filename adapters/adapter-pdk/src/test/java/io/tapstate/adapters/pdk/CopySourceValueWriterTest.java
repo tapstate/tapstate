@@ -442,7 +442,8 @@ class CopySourceValueWriterTest {
         var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
         var integer = BigInteger.TEN.pow(34).add(BigInteger.ONE);
         try (var writer = writer(directory)) {
-            for (var number : List.of(integer, retainedRaw(integer),
+            for (var number : List.of(integer, retainedRaw(integer), retainedNumber(integer, "ExactNumber"),
+                    retainedNumber(integer, "RawNumber"),
                     new io.tapstate.core.event.ConvertedValue(integer, "numeric"),
                     new io.tapstate.core.event.ConvertedValue(List.of(integer), "array"),
                     new io.tapstate.core.event.ConvertedValue(Map.of("n", integer), "map"),
@@ -466,7 +467,8 @@ class CopySourceValueWriterTest {
         var ordinary = Envelope.insert(1L, "orders", Map.of("id", 1L), null);
         var invalid = new BigDecimal("12345678901234567890123456789012345.67");
         try (var writer = writer(directory)) {
-            for (Object value : List.of(invalid, new io.tapstate.core.event.ConvertedValue(List.of(invalid), "array"),
+            for (Object value : List.of(invalid, retainedNumber(invalid, "RawNumber"), retainedNumber(invalid, "ExactNumber"),
+                    new io.tapstate.core.event.ConvertedValue(List.of(invalid), "array"),
                     new io.tapstate.core.event.ConvertedValue(Map.of("n", invalid), "map"),
                     new io.tapstate.core.event.ConvertedValue(invalid, null,
                     "ExactNumber", null, null))) {
@@ -482,8 +484,51 @@ class CopySourceValueWriterTest {
         assertThat(writes).isEmpty();
     }
 
-    private static Object retainedRaw(BigInteger value) {
+    private static Object retainedNumber(Number value, String kind) {
+        return retainedRaw(new io.tapstate.core.event.ConvertedValue(value, null, kind, null, null));
+    }
+
+    private static Object retainedRaw(Object value) {
         return new io.tapstate.core.event.ConvertedValue(value, null, "TapRawValue", null, null);
+    }
+
+    @Test
+    void nestedBoxesReachTheRawCodecAsExactValues(@TempDir Path directory) throws Exception {
+        var wide = BigInteger.TEN.pow(38);
+        var zone = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var values = List.of(wide, (short) 7, zone, zone.toOffsetDateTime(), zone.toLocalDateTime(),
+                Map.of("items", List.of(7, wide)));
+        var boxes = new ArrayList<Object>();
+        boxes.add(TapNumberValue.ofNumber(wide));
+        boxes.add(TapNumberValue.ofNumber(9007199254740993L));
+        values.forEach(value -> boxes.add(new TapRawValue(value)));
+        var observed = new ArrayList<Object>();
+        try (var writer = writer(directory, codecs -> codecs.registerFromTapValue(TapRawValue.class, raw -> {
+            assertThat(raw.getOriginType()).isEqualTo("outer");
+            assertThat(raw.getTapType().getCannotWrite()).isTrue();
+            observed.add(raw.getValue());
+            return raw.getValue();
+        }))) {
+            for (Object inner : boxes) {
+                var raw = new TapRawValue(inner);
+                var type = new io.tapdata.entity.schema.type.TapRaw();
+                type.setCannotWrite(true);
+                raw.setTapType(type);
+                raw.setOriginType("outer");
+                var source = TapInsertRecordEvent.create().table("orders").after(Map.of("n", raw));
+                var row = TapEventCodec.decodeChange(source, new TapCodecsRegistry(), Map.of());
+                writer.write(List.of(row)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            }
+        }
+        var expected = List.<Object>of(new BigDecimal(wide), 9007199254740993L, new BigDecimal(wide), (short) 7, zone,
+                zone.toOffsetDateTime(), zone.toLocalDateTime(), Map.of("items", List.of(7, new BigDecimal(wide))));
+        // A registered outer codec sees a PDK array until the child conversion runs.
+        assertThat(observed).hasSize(expected.size());
+        assertThat(observed.subList(0, 7)).containsExactlyElementsOf(expected.subList(0, 7));
+        assertThat(((Map<?, ?>) observed.getLast()).get("items")).isInstanceOfSatisfying(TapArrayValue.class,
+                array -> assertThat(array.getValue()).isEqualTo(List.of(7, new BigDecimal(wide))));
+        assertThat(writes).extracting(event -> ((TapInsertRecordEvent) event).getAfter().get("n"))
+                .containsExactlyElementsOf(expected);
     }
 
     @Test

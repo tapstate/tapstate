@@ -53,8 +53,12 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.keys = List.copyOf(keys);
         this.selectedFactInputs = keys.isEmpty() ? List.of() : matches.selectedFactInputs(keys);
         if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(resultRow(bytes), bytes));
-        else store.checkKeyedReplacements((prior, next) ->
-                writer.requireSameKey(resultRow(prior), resultRow(next)));
+        else store.checkKeyedReplacements((prior, next) -> {
+            var previous = resultRow(prior);
+            var proposed = resultRow(next);
+            requireIdentity(selectedIdentity(proposed), selectedIdentity(previous));
+            writer.requireSameKey(previous, proposed);
+        });
         this.writer = writer;
         this.cleanup = cleanup;
     }
@@ -274,6 +278,12 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return row;
     }
 
+    private void requireIdentity(String expected, String actual) {
+        if (!expected.equals(actual))
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", pipeline, "field", "join-results"), null);
+    }
+
     private void apply(Effect effect, boolean replaying) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
         var row = resultRow(effect.row());
@@ -282,11 +292,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         var identity = effect.keyed() ? selectedIdentity(row) : countedKey(row, effect.row());
         Map<String, Object> previous = effect.keyed()
                 ? store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null) : null;
-        if (!effect.identity().equals(identity)
-                || previous != null && !effect.identity().equals(selectedIdentity(previous))) {
-            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
-                    Map.of("id", pipeline, "field", "join-results"), null);
-        }
+        requireIdentity(effect.identity(), identity);
+        if (previous != null) requireIdentity(effect.identity(), selectedIdentity(previous));
         if (replaying && previous != null) writer.requireSameKey(previous, row);
         // Only a resumed operation can have surviving comparison markers.
         if (replaying && !effect.keyed()) store.clearPeers(effect.operation());

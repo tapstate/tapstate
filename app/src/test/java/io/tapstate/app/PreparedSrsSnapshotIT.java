@@ -61,6 +61,39 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class PreparedSrsSnapshotIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Test void nestedRawBoxesSurviveTheStoredSourceLog() throws Exception {
+        withFixture(f -> {
+            var ring = SrsRingbuffer.ringName(f.chain(), "t1");
+            var model = new SrsModelKey(f.chain(), "t1", f.run.cacheScope().cacheIncarnation(), 1, 0);
+            var shape = new SourceTable("t1", List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            f.stores.models().publish(new SrsModel(model, ring, shape, 0), f.capture);
+            var wide = java.math.BigInteger.TEN.pow(38);
+            var zone = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-05:00[America/New_York]");
+            var values = List.of((short) 7, zone, zone.toOffsetDateTime(), zone.toLocalDateTime(), Map.of("n", 25));
+            var boxes = new ArrayList<io.tapdata.entity.schema.value.TapRawValue>();
+            boxes.add(new io.tapdata.entity.schema.value.TapRawValue(
+                    io.tapdata.entity.schema.value.TapNumberValue.ofNumber(wide)));
+            values.forEach(value -> boxes.add(new io.tapdata.entity.schema.value.TapRawValue(
+                    new io.tapdata.entity.schema.value.TapRawValue(value))));
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                    .after(Map.of("id", 1L, "boxes", boxes));
+            var converted = io.tapstate.adapters.pdk.TapEventCodec.decodeSnapshotRow(event,
+                    new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of());
+            var log = f.stores.log();
+            log.storeAll(ring, 0, List.of(new SrsLogRecord("boxes", Op.INSERT, 1L,
+                    null, converted.after(), 0, f.capture, 1)));
+            var restored = log.load(ring, 0).orElseThrow().after();
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, raw -> raw.getValue());
+            var result = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    Envelope.insert(1L, "t1", restored, null), target);
+            var expected = new ArrayList<Object>();
+            expected.add(new java.math.BigDecimal(wide));
+            expected.addAll(values);
+            assertThat(result.getAfter()).containsEntry("boxes", expected);
+        });
+    }
+
     @Test void rawClockDescriptorAndLogicalKeysSurviveTheStoredSourceLog() throws Exception {
         withFixture(f -> {
             var ring = SrsRingbuffer.ringName(f.chain(), "t1");
@@ -160,6 +193,12 @@ class PreparedSrsSnapshotIT {
     @ValueSource(booleans = {false, true})
     void legacyContainersInCurrentJoinProgressStillValidateNumericLeaves(boolean decimal) throws Exception {
         replicaJoin(decimal ? JoinScenario.ARRAY_DECIMAL : JoinScenario.ARRAY_INTEGER);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"BOX_INTEGER", "BOX_DECIMAL"})
+    void boxedNumbersAreCheckedBeforePendingDelivery(JoinScenario scenario) throws Exception {
+        replicaJoin(scenario);
     }
 
     @Test void physicalDimensionIntegersKeepTheirFullRange() throws Exception {
@@ -329,7 +368,8 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL", "BAD_OWNER",
-            "DELETED_COUNT", "SHARED_COUNT", "EXCESS_COUNT", "WITHDRAW_OWNER", "REPLACED_COUNT"})
+            "DELETED_COUNT", "SHARED_COUNT", "EXCESS_COUNT", "WITHDRAW_OWNER", "REPLACED_COUNT",
+            "MISSING_ACTIVE", "KEYED_REPLACED_COUNT", "LIVE_PRIOR"})
     void aDamagedRetractionNeverTouchesTheNeighbor(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -378,12 +418,13 @@ class PreparedSrsSnapshotIT {
         NO_RECEIPT, INVALID_RECEIPT, INVALID_COUNT, INVALID_BINARY,
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
         MISSING_KEY, NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT,
-        EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, OLD_DIMENSION, SAMPLED_DIMENSION,
+        EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, MISSING_ACTIVE, KEYED_REPLACED_COUNT, LIVE_PRIOR,
+        OLD_DIMENSION, SAMPLED_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
         COLLISION, CAPACITY, PENDING_INTEGER, PENDING_DECIMAL, MAP_ORDER, TARGET_REFUSAL, TARGET_LOOKUP,
-        ARRAY_INTEGER, ARRAY_DECIMAL;
+        ARRAY_INTEGER, ARRAY_DECIMAL, BOX_INTEGER, BOX_DECIMAL;
 
         List<Number> numericPair() {
             var decimal = new java.math.BigDecimal("7.00");
@@ -418,9 +459,10 @@ class PreparedSrsSnapshotIT {
                     || this == BAD_IMAGE || this == BAD_COUNT || this == ZERO_COUNT;
         }
         boolean lookupFails() { return this == TARGET_LOOKUP || this == EMPTY; }
-        boolean pendingNumber() { return this == PENDING_INTEGER || this == PENDING_DECIMAL || legacyContainer(); }
+        boolean pendingNumber() { return this == PENDING_INTEGER || this == PENDING_DECIMAL || legacyContainer() || boxedNumber(); }
+        boolean boxedNumber() { return this == BOX_INTEGER || this == BOX_DECIMAL; }
         boolean legacyContainer() { return this == ARRAY_INTEGER || this == ARRAY_DECIMAL; }
-        boolean integer() { return this == PENDING_INTEGER || this == ARRAY_INTEGER; }
+        boolean integer() { return this == PENDING_INTEGER || this == ARRAY_INTEGER || this == BOX_INTEGER; }
     }
 
     private void replicaJoin(JoinScenario scenario) throws Exception {
@@ -449,9 +491,11 @@ class PreparedSrsSnapshotIT {
         boolean keyedNumbers = !numericPair.isEmpty() && scenario.name().startsWith("KEY_");
         boolean countedNumbers = !numericPair.isEmpty() && !keyedNumbers;
         boolean badOwner = scenario == JoinScenario.BAD_OWNER || scenario == JoinScenario.WITHDRAW_OWNER;
-        boolean badCounted = badOwner || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL
+        boolean missingActive = scenario == JoinScenario.MISSING_ACTIVE;
+        boolean badCounted = badOwner || missingActive || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL
                 || scenario == JoinScenario.DELETED_COUNT || scenario == JoinScenario.REPLACED_COUNT;
-        boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN;
+        boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN
+                || scenario == JoinScenario.KEYED_REPLACED_COUNT || scenario == JoinScenario.LIVE_PRIOR;
         boolean mixedArrays = scenario == JoinScenario.MIXED_ARRAYS;
         boolean clockKey = scenario == JoinScenario.ZONE_NATIVE || scenario == JoinScenario.OFFSET_NATIVE;
         boolean interrupted = scenario == JoinScenario.RECEIPT || scenario == JoinScenario.MISSING_RECEIPT
@@ -829,8 +873,9 @@ class PreparedSrsSnapshotIT {
                     assertThat(load.fact("42", Map.of("code", 7L, "amount", second))).isTrue();
                     assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
                     calls.clear();
-                    boolean resume = !badOwner && scenario != JoinScenario.BAD_WITHDRAWAL;
-                    var replacement = scenario == JoinScenario.REPLACED_COUNT
+                    boolean resume = !badOwner && !missingActive && scenario != JoinScenario.BAD_WITHDRAWAL
+                            && scenario != JoinScenario.LIVE_PRIOR;
+                    var replacement = scenario == JoinScenario.REPLACED_COUNT || scenario == JoinScenario.KEYED_REPLACED_COUNT
                             ? Map.<String, Object>of("code", 7L, "amount", 9L) : null;
                     if (resume) {
                         results.beginFact("41", replacement == null ? new byte[0]
@@ -840,7 +885,7 @@ class PreparedSrsSnapshotIT {
                             var resultId = java.util.HexFormat.of().formatHex(
                                     java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
                             var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
-                                    "41", resultId + ":" + resultId, bytes, 1, false);
+                                    "41", badWithdrawal ? resultId : resultId + ":" + resultId, bytes, 1, badWithdrawal);
                             results.stage(change);
                             var effect = results.dispatch(change);
                             targetRows.add(Map.of("code", 9L));
@@ -858,18 +903,23 @@ class PreparedSrsSnapshotIT {
                     var damage = switch (scenario) {
                         case BAD_OWNER, WITHDRAW_OWNER -> new Document("fact", "42");
                         case DELETED_COUNT, REPLACED_COUNT -> new Document("count", 2L).append("desired", 2L);
+                        case KEYED_REPLACED_COUNT -> new Document("count", 1L).append("desired", 1L);
+                        case MISSING_ACTIVE -> new Document("active", 1);
                         case BAD_TOTAL -> new Document("desired", 0L);
                         default -> new Document("row", new org.bson.types.Binary(
                                 io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", wrong))));
                     };
-                    assertThat(collection.updateOne(selector, new Document("$set", damage)).getModifiedCount()).isOne();
+                    var update = new Document(missingActive ? "$unset" : "$set", damage);
+                    assertThat(collection.updateOne(selector, update).getModifiedCount()).isOne();
+                    if (missingActive) selector = new Document("_id.fact", "41").append("_id.value", new Document("$exists", true));
                     if (badOwner) selector = new Document("_id.fact", "41").append("active", true);
                     var retained = collection.find(selector).first();
                     var prefix = results.checkpoint().prefix();
                     var beforeRows = List.copyOf(targetRows);
                     var error = catchThrowable(() -> {
                         if (resume) load.resume("41", replacement);
-                        else if (scenario == JoinScenario.BAD_OWNER) load.fact("41", Map.of("code", 7L, "amount", 7L));
+                        else if (scenario == JoinScenario.BAD_OWNER || scenario == JoinScenario.LIVE_PRIOR)
+                            load.fact("41", Map.of("code", 7L, "amount", 7L));
                         else load.fact("41", null);
                     });
                     assertThat(calls).as("rows %s", targetRows).isEmpty();
@@ -1526,9 +1576,12 @@ class PreparedSrsSnapshotIT {
                 if (scenario.pendingNumber()) {
                     var invalid = java.math.BigInteger.TEN.pow(34).add(java.math.BigInteger.ONE);
                     Number value = scenario.integer() ? invalid : new java.math.BigDecimal(invalid);
+                    Object payload = scenario.boxedNumber()
+                            ? new io.tapstate.core.event.ConvertedValue(value, null,
+                                    scenario.integer() ? "ExactNumber" : "RawNumber", null, null) : value;
                     output.put("amount", scenario.legacyContainer()
                             ? new io.tapstate.core.event.ConvertedValue(List.of(Map.of("n", value)), "array")
-                            : new io.tapstate.core.event.ConvertedValue(value, null, "TapRawValue", null, null));
+                            : new io.tapstate.core.event.ConvertedValue(payload, null, "TapRawValue", null, null));
                 }
                 var result = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(output);
                 var selected = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 7L));
@@ -1577,7 +1630,7 @@ class PreparedSrsSnapshotIT {
                     var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
                             "41", collision || stagedTotal ? resultKey + ":" + resultKey : resultKey, result, 1,
                             selectedInput || scenario.damagedIntent() && !stagedTotal || refusal || scenario.pendingNumber());
-                    if (acknowledged || stagedTotal || collision) results.stage(change);
+                    results.stage(change);
                     var effect = results.dispatch(change);
                     if (acknowledged) {
                         targetRows.add(Map.of("code", 7L));
@@ -1709,7 +1762,7 @@ class PreparedSrsSnapshotIT {
                     } else if (acknowledged) {
                         assertThat(targetRows).containsExactly(Map.of("code", 7L));
                         assertThat(calls).isEmpty();
-                    } else if (selectedInput || scenario.damaged() || scenario.damagedIntent()) {
+                    } else if (selectedInput || scenario.damaged() || scenario.damagedIntent() || scenario.pendingNumber()) {
                         assertThat(targetRows).isEmpty();
                         assertThat(calls).isEmpty();
                     }

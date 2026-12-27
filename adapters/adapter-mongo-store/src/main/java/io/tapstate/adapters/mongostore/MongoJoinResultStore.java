@@ -732,7 +732,7 @@ public final class MongoJoinResultStore {
             if (!head.getBoolean("keyed")) throw refused();
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             Document previous = null;
-            if (progress.containsKey("candidateItems")) {
+            if (requiresStage(progress, head)) {
                 // Settlement removes the staged row. Even a receipt only acknowledges that exact image.
                 var staged = stagedId(head.getString("fact"), head.getString("value"));
                 var ids = new Document("$in", java.util.List.of(id, staged));
@@ -759,6 +759,12 @@ public final class MongoJoinResultStore {
 
     private static Document removePeerMarker() {
         return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
+    }
+
+    // On a recovered fact every positive effect remains staged until atomic settlement.
+    // Once the last candidate settles only withdrawals can remain.
+    private static boolean requiresStage(Document state, Document head) {
+        return state.containsKey("candidateItems") || state.containsKey("input") && head.getLong("count") > 0;
     }
 
     private void checkStagedImage(Document head, Document candidate) {
@@ -799,9 +805,7 @@ public final class MongoJoinResultStore {
             more = update((session, state) -> {
                 var head = intent(session, state, operation);
                 if (validate) {
-                    // A positive contribution on a recovered fact must still be staged.
-                    // Once the last candidate settles only withdrawals can remain.
-                    if (state.containsKey("candidateItems") || state.containsKey("input") && head.getLong("count") > 0) {
+                    if (requiresStage(state, head)) {
                         var id = stagedId(head.getString("fact"), head.getString("value"));
                         checkStagedImage(head, results.find(session, new Document("_id", id)).first());
                     }
@@ -1030,8 +1034,12 @@ public final class MongoJoinResultStore {
         var owner = new Document("run", run).append("fact", state.get("fact"));
         var range = new Document("$gte", new Document(owner).append("value", new MinKey()))
                 .append("$lte", new Document(owner).append("value", new MaxKey()));
-        var filter = new Document("$or", java.util.List.of(owner, new Document("_id", range)))
-                .append("active", true).append("attempt", new Document("$ne", state.get("attempt")));
+        // The immutable id distinguishes a settled contribution from coverage and
+        // staged rows even when the duplicated active flag is missing.
+        var settled = new Document("_id", range).append("_id.value", new Document("$exists", true))
+                .append("_id.staged", new Document("$exists", false));
+        var filter = new Document("$or", java.util.List.of(owner.append("active", true), settled))
+                .append("attempt", new Document("$ne", state.get("attempt")));
         var row = results.find(session, filter).first();
         return row == null ? null : checkedContribution(row);
     }

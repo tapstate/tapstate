@@ -306,10 +306,13 @@ final class PdkValueConversions {
 
         private static Object retain(TapValue<?, ?> value, Object result) {
             // A codec returning null must not drop the portable value or its container.
-            if (result != null) return result;
-            if (value instanceof TapNumberValue && value.getOriginValue() instanceof Number original) return original;
-            return payloadValue(value);
+            return result != null ? result : originalPayload(value);
         }
+    }
+
+    private static Object originalPayload(TapValue<?, ?> value) {
+        if (value instanceof TapNumberValue && value.getOriginValue() instanceof Number original) return original;
+        return payloadValue(value);
     }
 
     private static Object restore(Object value, java.util.function.Function<ConvertedValue, Object> legacy) {
@@ -415,8 +418,11 @@ final class PdkValueConversions {
             return restoreTime(carrier.temporalDescription(), carrier.valueKind());
         }
         Object payload = carrier.value();
-        if (payload instanceof ConvertedValue number && SourceNumbers.marked(number)) {
-            return SourceNumbers.restore(number);
+        if (payload instanceof ConvertedValue inner) {
+            // Only the outer codec runs. Restore the inner payload exactly as a
+            // standalone value, including a narrow number kept on its PDK box.
+            var restored = restoreCarrier(inner, legacy);
+            return restored instanceof TapValue<?, ?> box ? originalPayload(box) : restored;
         }
         if (payload instanceof Bytes bytes) {
             return new ByteData(bytes.tag(), bytes.value());
