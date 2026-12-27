@@ -6109,7 +6109,7 @@
     {
       "id": "mongo.config.ai_pipeline_bindings",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
@@ -6125,7 +6125,7 @@
       ],
       "recovery": "builder-conversations-v1",
       "consistency": "builder-conversations-v1",
-      "growth": "One live binding per workspace and draft identifier. Retired epochs retain a bounded cleanup marker until their last live head is retired. Replace the epoch on recreation. Enforce workspace and caller limits. Clean retired content in bounded batches.",
+      "growth": "One live binding per workspace and draft identifier. Retired epochs retain a bounded cleanup marker until their last live head is retired. A non-unique epoch index checks for a remaining binding before any marker can retire history, including during recovery. Conflicts preserve live content. Replace the epoch on recreation. Enforce workspace and caller limits. Clean retired content in bounded batches.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java",
         "arch-tests/src/test/java/io/tapstate/archtests/SystemCollectionsGatesTest.java"

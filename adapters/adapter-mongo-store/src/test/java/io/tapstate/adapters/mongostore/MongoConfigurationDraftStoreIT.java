@@ -1483,7 +1483,7 @@ class MongoConfigurationDraftStoreIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"flag", "epoch", "version"})
+    @ValueSource(strings = {"flag", "epoch", "version", "liveEpoch"})
     void malformedRetirementCannotDeleteLiveHistoryOrStarveExpiry(String damage) {
         withConfiguration((domain, database) -> {
             var history = domain.drafts().conversations().orElseThrow();
@@ -1500,13 +1500,14 @@ class MongoConfigurationDraftStoreIT {
                     return null;
                 });
             }
-            var binding = bindings.find().first();
-            var epoch = binding.getString("epoch");
+            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
+            var active = heads.find(new Document("_id", "active")).first();
+            var epoch = active.getString("epoch");
+            var binding = bindings.find(new Document("epoch", epoch)).first();
             if (damage.equals("flag")) bindings.updateOne(binding, new Document("$set", new Document("retired", true)));
             else bindings.insertOne(new Document("_id", "retired/" + epoch).append("retired", true)
                     .append("formatVersion", damage.equals("version") ? 2 : 1)
                     .append("epoch", damage.equals("epoch") ? 7 : epoch));
-            var heads = SystemCollections.AI_CONVERSATIONS.on(database);
             int failures = 0;
             for (int i = 0; i < 6; i++) {
                 try { history.maintain(90, MongoConfigurationDraftStoreIT::interruptWorker); }
@@ -1516,6 +1517,7 @@ class MongoConfigurationDraftStoreIT {
                 }
             }
             assertThat(heads.countDocuments(new Document("deleted", false))).isEqualTo(2);
+            assertThat(heads.find(new Document("_id", "active")).first()).isEqualTo(active);
             assertThat(SystemCollections.AI_TURNS.on(database).countDocuments()).isEqualTo(2);
             assertThat(SystemCollections.AI_ATTEMPTS.on(database).find().first()).containsEntry("leaseUntil", 0L);
             assertThat(failures).isPositive();

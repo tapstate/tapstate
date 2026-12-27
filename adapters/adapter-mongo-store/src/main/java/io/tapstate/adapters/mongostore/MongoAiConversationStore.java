@@ -336,12 +336,7 @@ final class MongoAiConversationStore implements AiConversationStore {
         }
         if (obsolete != null) cleanHeader(session, key, obsolete, now);
         if (retirement != null) {
-            var damage = retirementDamage(retirement);
-            if (damage != null) {
-                beginCleanupRecovery(session);
-                skipDamagedRetirement(session, retirement);
-                throw unreadable(retirement, damage);
-            }
+            requireRetired(session, retirement);
             // Only payload-free pending tombstones can defer cleanup to the deletion path.
             var live = heads.find(session, new Document(EPOCH, retirement.getString(EPOCH))
                     .append("$or", List.of(new Document(DELETED, new Document("$ne", true)),
@@ -380,6 +375,20 @@ final class MongoAiConversationStore implements AiConversationStore {
                 .append(ID, new Document("$type", "string"))).sort(new Document(ID, -1))
                 .projection(new Document(ID, 1)).first();
         if (last != null) retirementRecovery = new RecoveryCursor<>(null, text(last, ID));
+    }
+
+    private void requireRetired(ClientSession session, Document marker) {
+        String damage = retirementDamage(marker);
+        if (damage == null && !stillBound(session, marker.getString(EPOCH))) return;
+        beginCleanupRecovery(session);
+        skipDamagedRetirement(session, marker);
+        throw unreadable(marker, damage == null ? EPOCH : damage);
+    }
+
+    // Even a well-formed marker is not proof of retirement if another binding has this epoch.
+    private boolean stillBound(ClientSession session, String epoch) {
+        var other = new Document(EPOCH, epoch).append(ID, new Document("$ne", RETIRED_PREFIX + epoch));
+        return AI_PIPELINE_BINDINGS.on(db).find(session, other).projection(new Document(ID, 1)).first() != null;
     }
 
     private static String retirementDamage(Document marker) {
@@ -444,13 +453,18 @@ final class MongoAiConversationStore implements AiConversationStore {
                 .map(row -> RETIRED_PREFIX + row.get(EPOCH)).distinct().toList();
         var retired = AI_PIPELINE_BINDINGS.on(db).find(session, new Document(ID, new Document("$in", bindings))
                 .append(RETIRED, true)).into(new ArrayList<>()).stream()
-                .filter(row -> retirementDamage(row) == null).map(row -> text(row, ID))
+                .filter(row -> retirementDamage(row) == null).map(row -> text(row, EPOCH))
                 .collect(java.util.stream.Collectors.toSet());
         for (var row : page) {
             boolean pending = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.FALSE.equals(row.get(CLEANED));
             boolean obsolete = Boolean.TRUE.equals(row.get(DELETED)) && Boolean.TRUE.equals(row.get(CLEANED))
                     && row.get(ACTIVITY) instanceof Long activity && activity < now - TOMBSTONE_RETENTION_MILLIS;
-            boolean retiring = Boolean.FALSE.equals(row.get(DELETED)) && retired.contains(RETIRED_PREFIX + row.get(EPOCH));
+            boolean retiring = Boolean.FALSE.equals(row.get(DELETED)) && retired.contains(row.get(EPOCH));
+            if (retiring && stillBound(session, text(row, EPOCH))) {
+                // Check only the candidate for this batch. Leave it intact and visit the next head.
+                cleanupRecovery = cleanupRecovery.advance(text(row, ID));
+                return;
+            }
             if (pending || obsolete || retiring) {
                 cleanHeader(session, key, heads.find(session, id(text(row, ID))).first(), now);
                 return;

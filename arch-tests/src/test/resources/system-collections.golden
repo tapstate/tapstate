@@ -121,7 +121,7 @@ alert_delivery_intents | config | MongoAlertNotificationStore | migrated | 2 | _
 alert_target_limits | config | MongoAlertNotificationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_test_quotas | config | MongoAlertNotificationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_node_lifecycles | config | MongoAlertNodeLifecycleStore | migrated | 1 | authorityId+clusterId+phase+nodeId+bootId
-ai_pipeline_bindings | config | MongoAiConversationStore | migrated | 1 | retired
+ai_pipeline_bindings | config | MongoAiConversationStore | migrated | 1 | retired, epoch
 ai_conversations | config | MongoAiConversationStore | migrated | 1 | scope+createKey (unique), scope+deleted+activity+_id, deleted+cleaned+activity, epoch+deleted
 ai_turns | config | MongoAiConversationStore | migrated | 1 | scope+conversation+clientKey (unique), scope+conversation+seq (unique)
 ai_attempts | config | MongoAiConversationStore | migrated | 1 | scope+conversation+turn+attempt (unique), leaseUntil
