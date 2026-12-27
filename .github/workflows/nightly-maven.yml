@@ -52,6 +52,7 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
             /.github/scripts/maven_repository_sources.py
             /.github/scripts/maven-transfer-retry.py
+            /.github/scripts/maven-central/
             /.github/scripts/maven-cache-state.py
             /.github/scripts/nightly_chain.py
             /.github/actions/download-maven-inputs/action.yml
@@ -73,6 +74,9 @@ jobs:
       - name: Set up the pinned reactor Maven
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: inputs.existing-artifact-id == '' && github.run_attempt == 1
+        run: bash .connector-maven-tools/.github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: ./.connector-maven-tools/.github/actions/restore-maven-dependencies
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
         with:

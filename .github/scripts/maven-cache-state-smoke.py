@@ -180,6 +180,52 @@ class StateTest(unittest.TestCase):
 
 
 class ConnectorReleaseTest(unittest.TestCase):
+    def test_public_release_fallback(self):
+        spec = importlib.util.spec_from_file_location(
+            'releases', Path(__file__).with_name('nightly-maven-releases.py'))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        item = 'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0.pom'
+        mirror = helper.URL + item
+        upstream = 'https://repo.maven.apache.org/maven2/' + item
+
+        class Response(BytesIO):
+            headers = {}
+
+            def geturl(self):
+                return upstream
+
+        def missing(url=mirror, length=0):
+            return HTTPError(url, 404, 'missing', {'Content-Length': str(length)}, BytesIO())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / 'receipt'
+            digest = hashlib.sha256(b'release').hexdigest()
+            receipt.write_text(json.dumps({item: digest}))
+            with patch.object(helper, 'urlopen', side_effect=[missing(), Response(b'release')]) as get:
+                helper.publish(receipt, root / 'valid', None)
+                self.assertEqual([call.args[0] for call in get.call_args_list], [mirror, upstream])
+                self.assertEqual(list(helper.releases(root / 'valid', helper.KEY)), [Path(item)])
+            for index, failures in enumerate((
+                [missing(length=7)], [missing(upstream)], [missing(), missing(upstream)],
+                [missing(), Response(b'corrupt')], [HTTPError(mirror, 302, 'redirect', {}, BytesIO())],
+                [HTTPError(mirror, 403, 'forbidden', {}, BytesIO())],
+                [HTTPError(mirror, 503, 'unavailable', {}, BytesIO()) for _ in range(3)],
+            )):
+                target = root / str(index)
+                with patch.object(helper, 'urlopen', side_effect=failures) as get, patch.object(helper.time, 'sleep'):
+                    with self.assertRaises((ValueError, HTTPError)):
+                        helper.publish(receipt, target, None)
+                    self.assertEqual([call.args[0] for call in get.call_args_list],
+                                     [mirror, upstream] if len(failures) == 2 else [mirror] * len(failures))
+                    self.assertEqual(list(helper.releases(target, helper.KEY)), [])
+            for prefix in ('io/tapdata', 'io/tapstate', '../private', 'io/grpc?key=private'):
+                receipt.write_text(json.dumps({item.replace('io/grpc', prefix): digest}))
+                with patch.object(helper, 'urlopen') as get, self.assertRaises(ValueError):
+                    helper.publish(receipt, root / 'denied', None)
+                get.assert_not_called()
+
     def test_public_release_round_trip(self):
         spec = importlib.util.spec_from_file_location(
             'releases', Path(__file__).with_name('nightly-maven-releases.py'))

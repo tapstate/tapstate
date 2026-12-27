@@ -65,7 +65,8 @@ def simulated_response(mode, args):
 
 
 def failed_transfer(mode, args, **kwargs):
-    run_transfer(args, **kwargs)
+    if not args[-1].startswith('https://repo.maven.apache.org/maven2/'):
+        run_transfer(args, **kwargs)
     return simulated_response(mode, args)
 
 
@@ -87,7 +88,7 @@ if sys.argv[1:2] == ['--cli-fixture']:
 
 def check_cli_failures(source, root):
     diagnostics = {
-        '404': f'Central mirror transfer failed for {compiler_pom} (HTTP 404, curl exit 0)',
+        '404': f'Maven Central fallback transfer failed for {compiler_pom} (HTTP 404, curl exit 0) after Central mirror HTTP 404',
         **{status: f'Central mirror transfer failed for {compiler_pom} (HTTP {status}, curl exit 0)'
            for status in ('401', '403', '429', '503')},
         'tls': f'Central mirror transfer failed for {compiler_pom} (HTTP 000, curl exit 60)',
@@ -132,6 +133,7 @@ def check_executable_fallback(source, root):
                 if args[-1] == mirror_executable:
                     return failed_transfer('404', args, **kwargs)
                 return run_transfer(args, **kwargs)
+            assert args[args.index('--retry') + 1] == '0'
             assert args[args.index('--proto') + 1] == '=https'
             assert '--location' not in args and '--insecure' not in args and '-k' not in args
             assert kwargs['timeout'] == 25
@@ -230,3 +232,65 @@ with tempfile.TemporaryDirectory() as temporary:
             assert not transfer.called and not (root / 'other-version').exists()
 
 print('Oracle compiler preparation: safe CLI failures, scoped fallback, verified reuse and input scoping passed')
+
+
+def check_grpc(root):
+    source = root / 'oracle.xml'
+    source.write_text(pom.replace('</properties>', '<grpc.version>1.43.0</grpc.version></properties>')
+                      .replace('</configuration>', '<pluginId>grpc-java</pluginId>'
+                               '<pluginArtifact>io.grpc:protoc-gen-grpc-java:${grpc.version}:exe:'
+                               '${os.detected.classifier}</pluginArtifact></configuration>'))
+    relative = Path('io/grpc/protoc-gen-grpc-java/1.43.0')
+    names = ['protoc-gen-grpc-java-1.43.0.pom', 'protoc-gen-grpc-java-1.43.0-linux-x86_64.exe']
+    data = {name: name.encode() for name in names}
+    digests = {name: hashlib.sha256(value).hexdigest() for name, value in data.items()}
+    upstream = 'https://repo.maven.apache.org/maven2/'
+    for mode in ('404', '200', 'corrupt', 'bad-fallback', '403', '429', '503', 'incomplete-404', 'tls', 'timeout'):
+        target = root / mode
+        calls = []
+
+        def transfer(args, **kwargs):
+            url = args[-1]
+            calls.append(url)
+            name = url.rsplit('/', 1)[1]
+            if name not in data:
+                return run_transfer(args, **kwargs)
+            if url.startswith(releases.URL) and mode not in ('200', 'corrupt'):
+                return simulated_response('404' if mode == 'bad-fallback' else mode, args)
+            Path(args[args.index('--output') + 1]).write_bytes(
+                b'wrong' if mode in ('corrupt', 'bad-fallback') and name == names[1] else data[name])
+            return SimpleNamespace(returncode=0, stdout='200', stderr='')
+
+        with (
+            patch.object(releases, 'ORACLE_GRPC_FILES', digests),
+            patch.object(releases.subprocess, 'run', side_effect=transfer),
+            redirect_stdout(io.StringIO()),
+        ):
+            try:
+                releases.prepare_oracle_protoc(source, target)
+            except releases.ProtocPreparationError as error:
+                assert mode not in ('404', '200') and 'io.grpc:protoc-gen-grpc-java' in str(error)
+                assert not list((target / relative).iterdir())
+            else:
+                assert mode in ('404', '200')
+                assert all((target / relative / name).is_file() for name in names), 'missing pinned gRPC inputs'
+                assert {path.name for path in releases.releases(target, 'central')} == {compiler_pom, names[0]}
+                count = len(calls)
+                releases.prepare_oracle_protoc(source, target)
+                assert len(calls) == count
+        assert [url for url in calls if url.startswith(upstream)] == (
+            [upstream + str(relative / name) for name in names] if mode in ('404', 'bad-fallback') else [])
+
+    source.write_text(source.read_text().replace('1.43.0', '1.44.0'))
+    with patch.object(releases.subprocess, 'run', side_effect=run_transfer) as curl:
+        releases.prepare_oracle_protoc(source, root / 'drift')
+        assert curl.call_count == 2 and not (root / 'drift' / relative).exists()
+
+
+with (
+    tempfile.TemporaryDirectory() as temporary,
+    patch.object(releases.platform, 'system', return_value='Linux'),
+    patch.object(releases.platform, 'machine', return_value='x86_64'),
+    patch.object(releases, 'ORACLE_PROTOC_FILES', pinned),
+):
+    check_grpc(Path(temporary))
