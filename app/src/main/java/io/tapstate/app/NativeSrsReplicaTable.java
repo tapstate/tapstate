@@ -65,8 +65,8 @@ final class NativeSrsReplicaTable {
         this.target = Objects.requireNonNull(target, "target");
     }
 
-    SrsReplicaJob submit(Map<String, Supplier<SrsReplicaTableRun>> admittedTables) {
-        return SrsReplicaJob.submit(member, admittedTables);
+    SrsReplicaJob submit(Map<String, Supplier<SrsReplicaTableRun>> admittedTables, Runnable requireActive) {
+        return SrsReplicaJob.submit(member, admittedTables, requireActive);
     }
 
     SrsReplicaControl beginBuild(SrsReplicaControl mapping, String owner, long keyVersion, ReplicaSource input) {

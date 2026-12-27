@@ -24,6 +24,15 @@ final class ObservedDummyConnectorJar {
     }
 
     static byte[] build(byte[] original, Path witness, boolean countsOnly) throws IOException, URISyntaxException {
+        return build(original, witness, countsOnly, false);
+    }
+
+    static byte[] buildForFixedInputs(byte[] original, Path witness) throws IOException, URISyntaxException {
+        return build(original, witness, false, true);
+    }
+
+    private static byte[] build(byte[] original, Path witness, boolean countsOnly, boolean fixedInputs)
+            throws IOException, URISyntaxException {
         Manifest manifest;
         byte[] spec = null;
         try (JarInputStream in = new JarInputStream(new ByteArrayInputStream(original))) {
@@ -48,6 +57,9 @@ final class ObservedDummyConnectorJar {
             }
             if (countsOnly) {
                 put(out, "dummy-counts-only.txt", new byte[0]);
+            }
+            if (fixedInputs) {
+                put(out, "dummy-fixed-inputs.txt", new byte[0]);
             }
             put(out, "observed-dummy-spec.json", spec);
             put(out, "dummy-witness-path.txt", witness.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8));

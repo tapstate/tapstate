@@ -277,6 +277,21 @@ class MongoAlertCoordinatorIT {
         });
     }
 
+    @Test void admittedNodePollingReadsTheHostAndRowsWithoutAReadOnlyCommit() {
+        withStore(f -> {
+            bindForPolling(f);
+            var nodes = f.domain.alertNodeLifecycles(SCOPE, f.host.setup(), () -> {});
+            var commands = new ArrayList<String>();
+            MongoCommandObservation.CURRENT.set(commands::add);
+            try {
+                assertThat(nodes.list()).isEmpty();
+                assertThat(commands).containsSubsequence("aggregate", "find").doesNotContain("commitTransaction");
+            } finally {
+                MongoCommandObservation.CURRENT.remove();
+            }
+        });
+    }
+
     @Test void aLegacyNodeReadStillRequiresTheLivePersistentKey(){
         withStore(f->{
             bindForPolling(f);var nodes=f.domain.alertNodeLifecycles(SCOPE,f.host.setup(),()->{});

@@ -18,11 +18,14 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /** One table's bounded scan and durable-log replay under an already acquired replica writer. */
 public final class SrsReplicaTableRun implements AutoCloseable {
+    private static final long IDLE_RECHECK_NANOS = TimeUnit.SECONDS.toNanos(2);
+
     public record ReplayEvent(SrsItem item, long sequence) { }
 
     @FunctionalInterface
@@ -43,6 +46,7 @@ public final class SrsReplicaTableRun implements AutoCloseable {
     private final UnaryOperator<Envelope> snapshotRows;
     private final ReplayBatch replayRows;
     private final int batchSize;
+    private long nextControlCheck = System.nanoTime();
     private SrsReplicaControl control;
     private CaptureBatch snapshot;
     private SrsRingReader reader;
@@ -89,10 +93,20 @@ public final class SrsReplicaTableRun implements AutoCloseable {
         return cleared != null || writes.hasCompletedWrite();
     }
 
+    // Only an empty replay can defer the next remote fence check. A new event always enters pump
+    // through reload, and pause, handoff and close independently verify the original writer.
+    synchronized boolean idle(long now, Runnable requireActive) {
+        if (control.phase() != SrsReplicaControl.Phase.READY || control.pendingWrite() != null
+                || now - nextControlCheck >= 0) return false;
+        requireActive.run();
+        return ring.tailSequence() < control.nextSequence();
+    }
+
     /** Executes one bounded table batch. A caller waits for completion before invoking another pump. */
     public synchronized CompletionStage<SrsReplicaControl> pump() {
         if (closed || inFlight) throw new IllegalStateException("replica run is closed or has an outstanding batch");
         if (scanFailure != null) throw scanFailure;
+        nextControlCheck = System.nanoTime();
         reload();
         if (control.phase() == SrsReplicaControl.Phase.CLEARING) clearOriginal();
         CompletionStage<SrsReplicaControl> result = control.phase() == SrsReplicaControl.Phase.BUILDING
@@ -189,7 +203,10 @@ public final class SrsReplicaTableRun implements AutoCloseable {
                 reader = null;
                 throw failure;
             }
-            if (batch.isEmpty()) return CompletableFuture.completedFuture(publishIfCaughtUp());
+            if (batch.isEmpty()) {
+                nextControlCheck = System.nanoTime() + IDLE_RECHECK_NANOS;
+                return CompletableFuture.completedFuture(publishIfCaughtUp());
+            }
         }
         return writes.replay(control, control.nextSequence(), pendingReplay).thenApply(next -> {
             synchronized (this) {

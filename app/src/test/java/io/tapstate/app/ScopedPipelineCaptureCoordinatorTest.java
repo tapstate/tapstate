@@ -3019,7 +3019,33 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aFencedOpeningRetiresOnlyAnUnneededReplacementTail(boolean demanded) {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var fenced = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            var held = prepareMismatchedTail(f, "input", SHARED_CHAIN, () -> { throw fenced; });
+            if (demanded) {
+                var capture = held.preparation().captureId();
+                doAnswer(call -> {
+                    retainSourceLog(f, held, "input");
+                    return held.tail();
+                }).when(f.runtime).startTail(eq(BUSINESS), argThat(chain -> chain != null
+                        && chain.captureId().equals(capture) && chain.pendingFreshFull() != null),
+                        eq(WorkloadClaimFence.from(held.claim())), any(), any(), any(), any(), anyBoolean());
+            }
+            assertThatThrownBy(() -> held.run().startCapture("flow", f.snapshot(), f.models())).isSameAs(fenced);
+            verify(f.runtime, times(2)).startTail(eq(BUSINESS), any(), eq(WorkloadClaimFence.from(held.claim())),
+                    any(), any(), any(), any(), eq(true));
+            verify(held.tail(), times(demanded ? 0 : 1)).close();
+            verify(f.ownership, times(demanded ? 0 : 1)).release(held.claim());
+        }
+    }
+
     private static OwnedShared prepareMismatchedTail(Fixture f, String binding, String canonical) {
+        return prepareMismatchedTail(f, binding, canonical, () -> {});
+    }
+
+    private static OwnedShared prepareMismatchedTail(Fixture f, String binding, String canonical, Runnable afterTail) {
         String physical="srs-recovery-"+"c".repeat(64),captureId=SourceCaptureIdentity.sharedCapture(canonical);
         var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
                 SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),UUID.randomUUID().toString(),canonical,UUID.randomUUID().toString());
@@ -3068,6 +3094,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         doAnswer(call -> {
             Runnable guard=call.getArgument(5);guard.run();
             java.util.function.Consumer<SrsFreshFullReceipt> callback=call.getArgument(8);callback.accept(receipt);
+            afterTail.run();
             return healthyCaptureRun();
         }).when(f.runtime).beginSnapshot(any(),any(),eq(2L),any(),any(),any(),eq(full),any(),any());
         return new OwnedShared(f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL), capture, tail, physical, prepared);
