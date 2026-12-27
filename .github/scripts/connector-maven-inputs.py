@@ -133,9 +133,27 @@ def remote_files(record):
     return {name: ids for name, ids in origins.items() if name not in installed}
 
 
-def snapshot_lock(repository, target):
+def snapshot_lock(repository, target, *, seed=None):
+    # Before tolerating a prefix warning, check the original downloads. The
+    # public split drops aliases and filters origins, losing that evidence.
+    verify_downloads = seed is not None
+    references = snapshot_references(repository) if verify_downloads else set()
     allowed = public_origins(include_legacy=True)
     entries = {}
+    if verify_downloads:
+        for directory in repository.rglob("*-SNAPSHOT"):
+            if not directory.is_dir():
+                continue
+            record = directory / "_remote.repositories"
+            tracked = {line.partition(">")[0] for line in record.read_text().splitlines()
+                       if ">" in line and line.endswith("=")} if record.is_file() else set()
+            # A repository metadata file can start with the artifact ID (e.g. maven).
+            prefix = directory.parent.name + "-" + directory.name.removesuffix("-SNAPSHOT")
+            artifact_name = re.compile(re.escape(prefix) + r"-(?:SNAPSHOT|[0-9]{8}\.[0-9]{6}-[0-9]+)[.-]")
+            for path in directory.iterdir():
+                if (artifact_name.match(path.name) and path.name not in tracked
+                        and path.suffix in {".jar", ".pom", ".zip", ".war", ".xml"}):
+                    raise ValueError(f"Untracked Maven SNAPSHOT input: {path.name}")
     for record in sorted(repository.rglob("_remote.repositories")):
         directory = record.parent
         base_version = directory.name
@@ -144,6 +162,7 @@ def snapshot_lock(repository, target):
         group, artifact, _ = directory.relative_to(repository).as_posix().rsplit("/", 2)
         group = group.replace("/", ".")
         origins = remote_files(record)
+        verified = {}
         timestamp_prefix = base_version.removesuffix("-SNAPSHOT")
         version_pattern = re.compile(re.escape(timestamp_prefix) + r"-[0-9]{8}\.[0-9]{6}-[0-9]+")
         for path in sorted(directory.glob("maven-metadata-*.xml")):
@@ -176,6 +195,38 @@ def snapshot_lock(repository, target):
                 if coordinate in entries and entries[coordinate] != entry:
                     raise ValueError(f"Conflicting Maven SNAPSHOT sources for {coordinate}")
                 entries[coordinate] = entry
+                if verify_downloads:
+                    verified[filename] = verified[f"{artifact}-{base_version}{suffix}"] = entry
+        if verify_downloads:
+            pins = {v for g, a, v in references if (g, a) == (group, artifact)}
+            downloads, pinned_aliases = split_snapshots(directory, origins, pins)
+            seed_dir = seed / directory.relative_to(repository)
+            seed_record = seed_dir / "_remote.repositories"
+            seeded = remote_files(seed_record) if seed_record.is_file() else {}
+            for name, ids in origins.items():
+                path = directory / name
+                sources = {allowed.get(i) for i in ids}
+                if not path.is_file() or path.is_symlink() or None in sources or len(sources) != 1:
+                    raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")
+                # A timestamped seed is immutable even when pinned or selected
+                # again. Comparing the current alias alone cannot detect both
+                # local copies changing together.
+                old = seed_dir / name
+                if name in seeded and (seeded[name] != ids or not old.is_file()
+                                       or old.is_symlink() or digest(old) != digest(path)):
+                    raise ValueError(f"Changed Maven SNAPSHOT seed: {name}")
+                if name in pinned_aliases or (
+                        name not in downloads and not dynamic_artifact(path.relative_to(repository).as_posix())):
+                    continue
+                entry = verified.get(name)
+                # Shared caches retain older timestamped files without metadata.
+                # Never exempt an alias, a selected file or a changed download.
+                if not entry and name in downloads and name in seeded:
+                    continue
+                if not entry or sources != {entry["source"]} or digest(path) != entry["sha256"]:
+                    raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")
+    if verify_downloads:
+        return
     target.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
 def split(repository, stable, overlay):
@@ -287,6 +338,9 @@ def main():
         discard_untracked(*paths)
     elif command == "mirror-settings":
         mirror_settings(*paths)
+    elif command == "verify-snapshots":
+        repository, seed = paths
+        snapshot_lock(repository, None, seed=seed)
     elif command == "snapshot-lock":
         snapshot_lock(*paths)
     elif command == "split":
