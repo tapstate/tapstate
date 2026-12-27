@@ -28,6 +28,8 @@ public final class MongoJoinResultStore {
     private static final String KEYED_CONTRACT = "keyed-v3/";
     private static final String COUNTED_CONTRACT = "counted-v3/";
     private static final int PAGE_BYTES = 1024 * 1024;
+    // A BSON document has at least a length and a trailing zero.
+    private static final int MIN_DOCUMENT_BYTES = Integer.BYTES + 1;
     private static final int WINDOW_ITEMS = 16_384;
     private static final long WINDOW_BYTES = 64L * PAGE_BYTES;
     private final MongoCachePipelineAccess access;
@@ -499,7 +501,10 @@ public final class MongoJoinResultStore {
         if (!(fact instanceof String) || !fact.equals(state.get("fact")) || !(state.get("input") instanceof Document head)
                 || !fact.equals(head.get("fact")) || !(head.get("image") instanceof Binary image))
             throw access.unreadable("join-recovery-input");
-        requireBudget(state, 1, reservation(head, "join-recovery-input"), "join-recovery-input");
+        long inputBytes = reservation(head, "join-recovery-input");
+        requireBudget(state, 1, inputBytes, "join-recovery-input");
+        if (!state.containsKey("pending") && fragment(state) > 0)
+            requireBudget(state, 2, inputBytes + MIN_DOCUMENT_BYTES, "join-results");
         return image;
     }
 
@@ -650,11 +655,21 @@ public final class MongoJoinResultStore {
     }
 
     public Optional<Effect> pending() {
+        return pendingIntent().map(MongoJoinResultStore::effect);
+    }
+
+    /** Check the dispatch fence and report whether the frozen total includes another fact. */
+    public boolean requirePendingAndCheckShared(String operation) {
+        var head = pendingIntent().filter(row -> operation.equals(row.get("_id"))).orElseThrow(this::refused);
+        return head.getLong("desired") > head.getLong("count");
+    }
+
+    private Optional<Document> pendingIntent() {
         return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
             var owner = requireWriter(session);
             var state = state(session);
             if (!Objects.equals(owner.get("pending"), state.get("pending"))) throw refused();
-            return Optional.ofNullable(state.getString("pending")).map(id -> effect(intent(session, state, id)));
+            return Optional.ofNullable(state.getString("pending")).map(id -> intent(session, state, id));
         });
     }
 
@@ -771,7 +786,7 @@ public final class MongoJoinResultStore {
             var progress = state(session);
             var head = intent(session, progress, operation);
             if (!head.getBoolean("keyed")) throw refused();
-            if (!writer.equals(head.get("writer"))) checkReplayBudget(progress, head, 0, 0);
+            if (!writer.equals(head.get("writer"))) checkReplayBudget(progress, head, 0, 0, MIN_DOCUMENT_BYTES);
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             Document previous = null;
             if (requiresStage(progress, head)) {
@@ -824,7 +839,8 @@ public final class MongoJoinResultStore {
             int size = encodedSize(candidate);
             if (!(state.get("candidateItems") instanceof Integer items) || items < 1 || items > 256
                     || !(state.get("candidateBytes") instanceof Integer bytes) || bytes > PAGE_BYTES
-                    || (items == 1 ? bytes != size : bytes <= size)) throw access.unreadable("join-results");
+                    || (items == 1 ? bytes != size : bytes < size + (items - 1) * MIN_DOCUMENT_BYTES))
+                throw access.unreadable("join-results");
         }
     }
 
@@ -836,18 +852,17 @@ public final class MongoJoinResultStore {
 
     // Count only the records in hand. The input and pending effect remain reserved
     // after this page of temporary copies is removed.
-    private void checkReplayBudget(Document state, Document head, int items, long bytes) {
+    private void checkReplayBudget(Document state, Document head, int items, long bytes, long priorBytes) {
         bytes = addCount(bytes, reservation(head, "join-results"));
         items++;
         if (state.get("input") instanceof Document input) {
             bytes = addCount(bytes, reservation(input, "join-recovery-input"));
             items++;
         }
-        // The immediately preceding receipt survives until this fragment settles.
-        // Its exact size is unknown here, but it must occupy a slot and some bytes.
+        // Use a lower bound until settlement reads the actual preceding receipt.
         if (head.getLong("fragment") > 1) {
             items++;
-            bytes = addCount(bytes, 1);
+            bytes = addCount(bytes, priorBytes);
         }
         requireBudget(state, items, bytes, "join-results");
     }
@@ -941,7 +956,7 @@ public final class MongoJoinResultStore {
                         }
                     }
                 }
-                checkReplayBudget(state, head, temporary.size(), bytes);
+                checkReplayBudget(state, head, temporary.size(), bytes, MIN_DOCUMENT_BYTES);
                 if (!live.isEmpty()) {
                     var marked = new Document(group).append("active", true).append("_id", new Document("$in", live));
                     if (results.updateMany(session, marked, removePeerMarker()).getMatchedCount() != live.size()) throw refused();
@@ -1129,7 +1144,9 @@ public final class MongoJoinResultStore {
             if (intent.getLong("fragment") > 1) {
                 var prior = replay.findOneAndDelete(session, new Document("run", run).append("batch", intent.get("batch"))
                         .append("fragment", intent.getLong("fragment") - 1).append("settled", true));
-                release(state, 1, checked(prior).getLong("size"));
+                long debit = reservation(checked(prior), "join-results");
+                checkReplayBudget(state, intent, 0, 0, debit);
+                release(state, 1, debit);
             }
             return null;
         });
@@ -1367,7 +1384,8 @@ public final class MongoJoinResultStore {
     }
 
     private long fragment(Document state) {
-        if (!(state.get("fragment") instanceof Long fragment)) throw access.unreadable("join-results");
+        if (!(state.get("fragment") instanceof Long fragment) || fragment < 0 || fragment == Long.MAX_VALUE)
+            throw access.unreadable("join-results");
         return fragment;
     }
 

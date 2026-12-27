@@ -305,10 +305,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         if (delivery == Delivery.REPLAY && previous != null) writer.requireSameKey(previous, row);
         // Only a resumed operation can have surviving comparison markers.
         if (delivery == Delivery.REPLAY && !effect.keyed()) store.clearPeers(effect.operation());
-        writer.reconcile(row, effect.desired(), peers(effect, delivery), () -> {
-            if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
-                throw refused();
-        }, previous);
+        var peers = peers(effect, delivery);
+        writer.reconcile(row, effect.desired(), peers, peers::checkFence, previous);
         store.committed(effect.operation());
         store.settle(effect.operation());
     }
@@ -330,9 +328,19 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         });
     }
 
-    private PdkJoinWriter.Peers peers(Effect effect, Delivery delivery) {
+    private interface DispatchPeers extends PdkJoinWriter.CountedPeers {
+        void checkFence();
+    }
+
+    private DispatchPeers peers(Effect effect, Delivery delivery) {
         var operation = effect.operation();
-        return new PdkJoinWriter.CountedPeers() {
+        return new DispatchPeers() {
+            private boolean shared;
+
+            @Override public void checkFence() {
+                shared = store.requirePendingAndCheckShared(operation);
+            }
+
             @Override public void record(Map<String, Object> peer, boolean verify) {
                 var image = canonical(matches.peerImage(peer));
                 byte[] bytes = countedImage(image);
@@ -347,6 +355,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             }
 
             @Override public boolean owns(long observed, java.util.function.Predicate<Map<String, Object>> samePredicate) {
+                // An empty lookup can repair an exclusive image. Another fact still owns
+                // at least one occurrence even after a successful commit without a receipt.
+                if (observed == 0) return !shared;
                 var prior = confirmed();
                 if (observed <= prior.total()) {
                     // Identical images share a predicate. A replay may also observe the

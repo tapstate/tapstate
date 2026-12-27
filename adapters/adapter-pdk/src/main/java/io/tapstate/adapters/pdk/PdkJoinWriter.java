@@ -120,7 +120,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                 // A matching lookup alone cannot transfer ownership of those rows.
                 long observed = keys.isEmpty() ? current.exact - siblings : current.total;
                 if (observed < 0) throw refused("target key equivalence conflict");
-                if (observed > 0 && peers instanceof CountedPeers counted
+                if ((observed > 0 || keys.isEmpty()) && peers instanceof CountedPeers counted
                         && !counted.owns(observed, candidate -> {
                             var other = targetRow(candidate);
                             return (keys.isEmpty() ? fields : keys).stream().allMatch(field ->

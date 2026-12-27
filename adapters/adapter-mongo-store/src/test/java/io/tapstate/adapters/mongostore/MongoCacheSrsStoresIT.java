@@ -861,7 +861,8 @@ class MongoCacheSrsStoresIT {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"true,valid", "false,valid", "true,revision", "false,revision",
-            "true,items", "false,items", "true,bytes", "false,bytes"})
+            "true,items", "false,items", "true,bytes", "false,bytes", "true,debit", "false,debit",
+            "true,open", "false,open"})
     void aSecondWithdrawalRetainsThePriorReceipt(boolean keyed, String edit) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -882,14 +883,29 @@ class MongoCacheSrsStoresIT {
             var removed = first.dispatch(first.stale().orElseThrow());
             first.committed(removed.operation());
             first.settle(removed.operation());
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+            if (edit.equals("open")) {
+                var fact = new Document("fact", "order");
+                var settled = receipts.find(new Document("_id", removed.operation())).first();
+                assertThat(progress.updateOne(fact, new Document("$set", new Document("items", 1L)))
+                        .getModifiedCount()).isOne();
+                var retained = progress.find(fact).first();
+                assertThatThrownBy(acquire::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                            Map.entry("field", "join-results"));
+                });
+                assertThat(receipts.find(new Document("_id", removed.operation())).first()).isEqualTo(settled);
+                assertThat(progress.find(fact).first()).isEqualTo(retained);
+                return;
+            }
             var pending = first.dispatch(first.stale().orElseThrow());
             var next = acquire.get();
             var frozen = next.checkpoint();
             var owner = new Document("fact", "order").append("active", true);
             var rows = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
-            var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
             var previous = receipts.find(new Document("_id", removed.operation())).first();
-            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
             var position = new Document("pending", pending.operation());
             Runnable recover = () -> {
                 if (keyed) next.keyedBeforeImage(pending.operation());
@@ -902,7 +918,13 @@ class MongoCacheSrsStoresIT {
                 var state = progress.find(position).first();
                 long onlyOpen = edit.equals("items") ? 2L : state.get("input", Document.class).getLong("size")
                         + receipts.find(new Document("_id", pending.operation())).first().getLong("size");
-                assertThat(progress.updateOne(position, new Document("$set", new Document(edit, onlyOpen)))
+                if (edit.equals("debit")) {
+                    next.committed(pending.operation());
+                    recover = () -> next.settle(pending.operation());
+                    onlyOpen++;
+                }
+                String field = edit.equals("items") ? "items" : "bytes";
+                assertThat(progress.updateOne(position, new Document("$set", new Document(field, onlyOpen)))
                         .getModifiedCount()).isOne();
             }
             var retained = progress.find(position).first();
