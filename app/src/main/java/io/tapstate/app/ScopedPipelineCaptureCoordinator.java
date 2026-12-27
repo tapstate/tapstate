@@ -862,9 +862,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (var child : session.nestChildren) {
             var source = session.sources.get(child.source());
             var logged = bindings.logged().get(child.source());
-            if (source == null || logged == null || source.expectedModels == null) throw refused();
+            if (source == null || logged == null || source.expectedModels() == null) throw refused();
             var definition = inputs.sources().get(source.sourceId);
-            var model = source.expectedModels.get(child.table());
+            var model = source.expectedModels().get(child.table());
             if (model == null) throw modelUnproven(source);
             var input = replicas.prepareSnapshot(child, definition, model, logged, () -> requireSession(session));
             snapshots.computeIfAbsent(child.owner(), ignored -> new ArrayList<>()).add(input);
@@ -1225,7 +1225,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (source.shared || !previous.context().scope().equals(session.original.scope())
                     || !source.prepared.captureId().equals(previous.context().captureId())
                     || !previous.tables().equals(Set.copyOf(source.selected.tables()))
-                    || source.expectedModels == null || !previous.tables().equals(source.expectedModels.keySet())
+                    || source.expectedModels() == null || !previous.tables().equals(source.expectedModels().keySet())
                     || session.snapshot && (previous.cursor().snapshotEpoch() == 0
                             || !previous.cursor().snapshotCompletedTables().containsAll(previous.tables()))
                     || source.artifact != null && source.previousArtifact != null
@@ -1620,7 +1620,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 || published.orElseThrow().values().stream()
                         .anyMatch(model -> model.captureEpoch() != chain.epoch()))
             throw awaiting(source);
-        if (source.owner == null && session.snapshot && source.expectedModels != null && needsInitialBaseline(progress))
+        if (source.owner == null && session.snapshot && source.expectedModels() != null && needsInitialBaseline(progress))
             requireRemoteModels(session, source, chain, published.orElseThrow(), bodies);
     }
 
@@ -1642,7 +1642,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (model == null && chain.pendingFreshFull() == null && published.containsKey(table))
                 model = source.srs.models().require(published.get(table));
             if (model == null) throw awaiting(source);
-            var expected = source.expectedModels.get(table);
+            var expected = source.expectedModels().get(table);
             if (expected == null || !comparison.acceptsObservation(model.table(), expected)) throw modelUnproven(source);
         }
         source.tailOpening = notes;
@@ -1703,10 +1703,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 session.original.scope(), session.inputs, PipelineInputClosure.dependencyHashes(artifacts, authored, session.inputs));
         var live = originalOwner.physical;
         if (live != null && live.live.get() && live.tail != null && session.snapshot
-                && source.expectedModels != null && before.servingTables().containsAll(source.selected.tables())) {
+                && source.expectedModels() != null && before.servingTables().containsAll(source.selected.tables())) {
             // Recovery can finish the writer before it detaches the physical tail.
             requireAvailableTail(session, source, live);
-            if (needsInitialBaseline(retained) && live.tail.differsFrom(source.expectedModels)) {
+            if (needsInitialBaseline(retained) && live.tail.differsFrom(source.expectedModels())) {
                 prepareLiveReplacement(session, source, before, retained, node, live, completed);
                 return;
             }
@@ -1752,7 +1752,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             Supplier<Optional<CompletedPipelineFull>> completed) {
         requireLiveOwner(session, source, live);
         if (before.consumerCount() != 1 || before.resumeOverride() != null
-                || !before.servingTables().equals(source.expectedModels.keySet())) throw modelUnproven(source);
+                || !before.servingTables().equals(source.expectedModels().keySet())) throw modelUnproven(source);
         var full = completed.get().orElseThrow(() -> modelUnproven(source));
         source.freshFull = source.srs.consumers().inspectLiveFreshFull(
                 full, source.consumer, retained.revision(), node, source.owner.fence, before);
@@ -1988,9 +1988,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private static CapturePort snapshotReplay(Session session, Source source, CapturePort port) {
-        if (session.replaysKeyedCopies && source.expectedModels != null
+        if (session.replaysKeyedCopies && source.expectedModels() != null
                 && port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk) {
-            var keyed = source.expectedModels.values().stream()
+            var keyed = source.expectedModels().values().stream()
                     .filter(model -> !model.primaryKey().isEmpty())
                     .map(SourceTable::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
             pdk.withReplayableSnapshotTables(keyed::contains);
@@ -2422,10 +2422,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final String sourceId;
         final SourceCaptureResolution selected;final boolean shared;boolean positionEditsRestricted; final Map<String,Long> rows=new ConcurrentHashMap<>();
         final Set<String> completed=ConcurrentHashMap.newKeySet();
-        volatile Map<String,SourceTable> expectedModels;
+        private final AtomicReference<Map<String, SourceTable>> openingModels = new AtomicReference<>();
+        Map<String, SourceTable> expectedModels() {
+            return openingModels.get();
+        }
         volatile boolean snapshotCheckPending;
         void releaseOpeningModels() {
-            if (!snapshotCheckPending && expectedModels != null) expectedModels = Map.of();
+            if (!snapshotCheckPending && openingModels.get() != null) openingModels.set(Map.of());
         }
         final Map<String,Long> estimates = new LinkedHashMap<>();
         Owner owner;CapturePreparation prepared;WorkloadClaimFence foreign;SrsStores srs;SrsConsumerRun consumer;SrsFreshFullPreparation freshFull; CaptureRun run; DirectChannelStore channels; DirectChannelProgress direct; CaptureStart start; long snapshotEpoch; Set<String> readTables=Set.of();
@@ -2442,23 +2445,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         SrsConsumerProgress handoff;
         Source(String id,SourceCaptureResolution selected,boolean shared,SourceModel frozen,String sourceId) {
             this.id=id;this.sourceId=sourceId;this.selected=selected;this.shared=shared;
-            if(frozen==null)expectedModels=null;
-            else {
+            if (frozen != null) {
                 var fixed=new LinkedHashMap<String,SourceTable>();
                 for(var table:frozen.tables())if(selected.tables().contains(table.name())) {
                     if(fixed.put(table.name(),new SourceTable(table.name(),table.fields(),table.primaryKey(),table.indexes()))!=null)
                         throw modelUnproven(this);
                     if (table.approximateRowCount() != null) estimates.put(table.name(), table.approximateRowCount());
                 }
-                expectedModels=Map.copyOf(fixed);
+                openingModels.set(Map.copyOf(fixed));
             }
         }
     }
     private static void requireSnapshotModels(Source source,Map<String,SourceTable> actual,SourceModelComparison comparison) {
-        if(source.expectedModels==null) {if(source.freshFull!=null)throw modelUnproven(source);return;}
+        var retained = source.expectedModels();
+        if(retained==null) {if(source.freshFull!=null)throw modelUnproven(source);return;}
         for(var entry:actual.entrySet()) {
             var table=entry.getValue();
-            var expected=source.expectedModels.get(entry.getKey());
+            var expected=retained.get(entry.getKey());
             if(!entry.getKey().equals(table.name()) || expected==null
                     || !comparison.acceptsObservation(expected,table))throw modelUnproven(source);
         }
