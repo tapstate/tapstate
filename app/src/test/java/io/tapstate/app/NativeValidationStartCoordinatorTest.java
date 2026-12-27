@@ -295,6 +295,15 @@ class NativeValidationStartCoordinatorTest {
 
     @Test @Timeout(30)
     void maintenanceBeforeScheduledControlPublishesALateSkip() {
+        verifyReclaimedSchedule(false);
+    }
+
+    @Test @Timeout(30)
+    void reclamationBeforeControlRefusalStillPublishesALateSkip() {
+        verifyReclaimedSchedule(true);
+    }
+
+    private void verifyReclaimedSchedule(boolean refuseControl) {
         var due = java.time.Instant.parse("2026-11-19T00:01:00Z");
         var now = new AtomicReference<>(due.minusSeconds(1));
         var clock = mock(java.time.Clock.class);
@@ -315,14 +324,23 @@ class NativeValidationStartCoordinatorTest {
         var facts = new MemoryValidationSchedules();
         var current = new AtomicReference<NativeValidationStartCoordinator>();
         var reclaimed = new AtomicBoolean();
+        var bound = new AtomicReference<ValidationMemberResources.Member>();
+        var held = new AtomicReference<ValidationMemberResources.Unbound>();
         try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5), 1);
                 var process = new ValidationMemberResources()) {
             var member = process.bind("cluster", "a", "boot-a", 4, () -> {
                 if (inScheduledControl() && now.compareAndSet(due, due.plusSeconds(31))) {
                     org.springframework.test.util.ReflectionTestUtils.invokeMethod(current.get(), "dispatchStops");
                     reclaimed.set(entryCount(current.get()) == 0);
+                    if (refuseControl) {
+                        var budget = bound.get().snapshot();
+                        int available = budget.data().capacity().workers() - budget.processReserved().workers();
+                        held.set(bound.get().reserve(new io.tapstate.runtime.engine.validation.ValidationLocalBudget.Amount(
+                                1, available, 0, 0), 0));
+                    }
                 }
             });
+            bound.set(member);
             try (var coordinator = new NativeValidationStartCoordinator(routing.a, config, routing.left,
                     member, process, () -> {}, Duration.ofSeconds(5), clock);
                     var scheduler = new NativeValidationScheduler(config, member, process, () -> coordinator,
@@ -337,11 +355,15 @@ class NativeValidationStartCoordinatorTest {
                         view.read(saved.task(), 1).filter(fact -> due.equals(fact.lastDue())).isPresent());
                 var observed = view.read(saved.task(), 1).orElseThrow();
                 assertThat(reclaimed).isTrue();
+                assertThat(held.get() != null).isEqualTo(refuseControl);
                 assertThat(observed.state()).isEqualTo(ValidationScheduleObservations.State.SKIPPED_LATE);
                 assertThat(observed.reason()).isNull();
                 assertThat(observed.run()).isNull();
                 assertThat(observed.sequence()).isZero();
                 assertThat(routing.manualCounts).hasValue(0);
+                assertThat(routing.calls.values().stream().mapToInt(AtomicInteger::get).sum()).isZero();
+            } finally {
+                if (held.get() != null) held.get().close();
             }
         }
     }

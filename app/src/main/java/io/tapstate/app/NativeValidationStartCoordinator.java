@@ -362,27 +362,29 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         scope.scheduledEntry = null;
         final ValidationMemberResources.Control body;
         try{body=scope.control();}
-        catch(TapstateException refused){return scheduledRefusal(entry,
+        catch(TapstateException refused){return scheduledRefusal(entry,scope,
                 refused.code()==ValidationError.VALUE_LIMIT_EXCEEDED?Outcome.CAPACITY:Outcome.UNKNOWN,refused.code().code());}
         try{return paid(body,()->{
             synchronized(entries){
                 if (closed) return status(original, Outcome.REJECTED, null);
                 // Only expiry of this pending memo proves a late skip. A fence can also remove a route.
-                if (entry.reclaimedLate) {
-                    scope.skippedLate = true;
-                    return status(original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code());
-                }
+                if (entry.reclaimedLate) return lateSkip(original, scope);
                 if (entries.get(Key.of(original)) != entry) return status(original, Outcome.REJECTED, null);
                 if(entry.inFlight||entry.reservationAttempted&&entry.owner==null)return entry.observed;
                 entry.inFlight=true;entry.body=body;
             }
             advance(entry,Verb.START,scope);
             synchronized(entries){return entry.observed;}
-        }, preparationTimeoutNanos);}catch(TapstateException refused){return scheduledRefusal(entry,Outcome.UNKNOWN,refused.code().code());}
+        }, preparationTimeoutNanos);}catch(TapstateException refused){return scheduledRefusal(entry,scope,Outcome.UNKNOWN,refused.code().code());}
     }
-    private Status scheduledRefusal(Entry entry,Outcome outcome,String reason){
+    private static Status lateSkip(ValidationOperation original, ResponseScope scope) {
+        scope.skippedLate = true;
+        return status(original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code());
+    }
+    private Status scheduledRefusal(Entry entry,ResponseScope scope,Outcome outcome,String reason){
         synchronized(entries){
             var original = entry.original;
+            if (!closed && entry.reclaimedLate) return lateSkip(original, scope);
             if (entries.get(Key.of(original)) != entry) return status(original, outcome, reason);
             if(entry.observed.outcome()==Outcome.PENDING&&(outcome==Outcome.UNKNOWN||!entry.inFlight&&!entry.reservationAttempted))
                 entry.observed=status(original,outcome,reason);
