@@ -67,6 +67,74 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void aFailedSourceListKeepsDemandUntilTheRequestedRetry() throws Exception {
+        verifyFailedSourceRead(false);
+    }
+
+    @Test void aFailedSourceRemovalLookupKeepsDemandUntilTheRequestedRetry() throws Exception {
+        verifyFailedSourceRead(true);
+    }
+
+    private static void verifyFailedSourceRead(boolean failLookup) throws Exception {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(ScopedPipelineCaptureCoordinator.class);
+        var previous = logger.getLevel();
+        var events = new LinkedBlockingQueue<ch.qos.logback.classic.spi.ILoggingEvent>();
+        var appender = new ch.qos.logback.core.AppenderBase<ch.qos.logback.classic.spi.ILoggingEvent>() {
+            @Override protected void append(ch.qos.logback.classic.spi.ILoggingEvent event) {
+                if ("Could not read enabled SRS Sources".equals(event.getFormattedMessage())) events.add(event);
+            }
+        };
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var capture = held.preparation().captureId();
+            when(f.sources.srs(BUSINESS, () -> {}).chains().trimOnlyChains(null, 8))
+                    .thenReturn(new SrsChainStore.TrimOnlyPage(List.of(), null));
+            var artifacts = mock(ArtifactStore.class);
+            var failure = new IllegalStateException("Source configuration unavailable");
+            var allowRecovery = new CountDownLatch(1);
+            var scans = new AtomicInteger();
+            when(artifacts.list()).thenAnswer(call -> {
+                int scan = scans.incrementAndGet();
+                if (scan == 1) return List.of(f.source);
+                if (scan == 2 && !failLookup) throw failure;
+                if (scan == 3 && !allowRecovery.await(4, TimeUnit.SECONDS)) throw new AssertionError("Retry blocked");
+                return List.of();
+            });
+            when(artifacts.getAll(Set.of("input"))).thenAnswer(call -> {
+                if (failLookup && scans.get() == 2) throw failure;
+                return Map.of();
+            });
+            appender.start();
+            logger.addAppender(appender);
+            logger.setLevel(ch.qos.logback.classic.Level.DEBUG);
+            try {
+                f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+                verify(artifacts, timeout(4000)).list();
+                f.coordinator.sourceLogDisabled();
+                var event = events.poll(4, TimeUnit.SECONDS);
+                assertThat(event).isNotNull();
+                assertThat(event.getLevel()).isEqualTo(ch.qos.logback.classic.Level.DEBUG);
+                assertThat(((ch.qos.logback.classic.spi.ThrowableProxy) event.getThrowableProxy()).getThrowable())
+                        .isSameAs(failure);
+                assertThat(f.coordinator.isSourceLogAttached("input", capture)).isTrue();
+                verify(held.tail(), never()).close();
+            } finally {
+                allowRecovery.countDown();
+            }
+            awaitDemandRemoval(f, "input", capture);
+            verify(held.tail(), timeout(4000)).close();
+            assertThat(scans).hasValue(3);
+            verify(artifacts, times(failLookup ? 2 : 1)).getAll(Set.of("input"));
+            assertThat(events).isEmpty();
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+            logger.setLevel(previous);
+        }
+    }
+
     @Test void aReenabledSourceSurvivesAStaleRemovalSnapshot() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var held = ownedShared(f);
