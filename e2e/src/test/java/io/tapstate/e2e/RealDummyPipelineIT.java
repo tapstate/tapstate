@@ -247,7 +247,10 @@ class RealDummyPipelineIT {
                                 + rows(witness, "FIXED_INPUT_TAIL").size() + "; durable execution="
                                 + documents.pipelineExecutionGeneration(id) + "; " + control.logs(id));
                 assertFixedInputMetrics(release, deadline, () -> documents.pipelineExecutionGeneration(id),
-                        () -> control.errorCount(id));
+                        () -> {
+                            var response = control.metricsResponse(id);
+                            return fixedInputMetrics(response.statusCode(), response.body(), id);
+                        });
                 control.stop(id, false);
                 awaitState(control, id, PipelineState.STOPPED);
                 var cdc = fixedInputCohort(witness, rows(witness, "CDC"));
@@ -293,30 +296,48 @@ class RealDummyPipelineIT {
         }
     }
 
+    record FixedMetrics(long errors, Optional<Instant> outputAt) {}
+
+    static Optional<FixedMetrics> fixedInputMetrics(int status, String body, String id) {
+        // Bind the count and the output sample to one publication, never two independent HTTP reads.
+        return ControlPlane.interpretErrorCount(status, body, id).map(errors -> {
+            var facts = ControlPlane.interpretMetricFacts(status, body, id);
+            var outputAt = metricPoints(facts, "tapstate.pipeline.records").stream()
+                    .filter(point -> "out".equals(metricAttribute(point, "direction")))
+                    .map(point -> Instant.parse((String) point.get("observedAt")))
+                    .max(Instant::compareTo);
+            return new FixedMetrics(errors, outputAt);
+        });
+    }
+
     static void assertFixedInputMetrics(Path release, long deadline, LongSupplier execution,
-            Supplier<Optional<Long>> errors) throws IOException {
-        long acknowledged = System.nanoTime();
+            Supplier<Optional<FixedMetrics>> metrics) throws IOException {
+        // The OP and witness run on the same host. This lower bound follows all three confirmed ACKs.
+        Instant afterAcks = Instant.now();
+        long remaining = deadline - System.nanoTime();
+        assertThat(remaining).as("time left before the fixed input deadline").isPositive();
+        Instant cutoff = afterAcks.plusNanos(remaining);
         long generation = execution.getAsLong();
         assertFixedInputExecution(release, generation);
-        // The write callback can precede the first metrics publication. Only absence is retryable.
-        long count = Await.answered("fixed input metrics for execution " + generation,
-                Duration.ofNanos(Math.max(0, deadline - System.nanoTime())), () -> {
-                    var reading = errors.get();
-                    long observed = System.nanoTime();
-                    System.out.printf("Fixed Dummy execution %d after ACK confirmation at +%s: error count %s%n",
-                            generation, Duration.ofNanos(observed - acknowledged), reading);
-                    if (reading.isPresent()) {
-                        assertThat(observed - deadline).as("fixed input metrics before the original deadline").isNegative();
-                    }
-                    return reading;
-                });
-        assertFixedInputExecution(release, execution.getAsLong());
-        assertThat(count).as("fixed input error count").isZero();
+        Await.answered("fresh fixed input output for execution " + generation + " after " + afterAcks
+                + " before deadline " + cutoff, Duration.ofNanos(remaining), () -> {
+            var reading = metrics.get();
+            assertFixedGeneration(generation, execution.getAsLong());
+            System.out.printf("Fixed Dummy execution %d, after ACKs %s, deadline %s, metrics %s%n",
+                    generation, afterAcks, cutoff, reading);
+            return reading.flatMap(sample -> {
+                assertThat(sample.errors()).as("fixed input error count").isZero();
+                return sample.outputAt().filter(afterAcks::isBefore).filter(cutoff::isAfter);
+            });
+        });
+    }
+
+    private static void assertFixedGeneration(long expected, long current) {
+        assertThat(current).as("pipeline execution after the first fixed input ACKs").isEqualTo(expected);
     }
 
     static void assertFixedInputExecution(Path release, long currentExecution) throws IOException {
-        assertThat(currentExecution).as("pipeline execution after the first fixed input ACKs")
-                .isEqualTo(Long.parseLong(Files.readString(release)));
+        assertFixedGeneration(Long.parseLong(Files.readString(release)), currentExecution);
     }
 
     static Optional<Document> fixedInputArrival(Document member, Document cursor, long execution) {

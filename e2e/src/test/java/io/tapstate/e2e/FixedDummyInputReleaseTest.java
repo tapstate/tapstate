@@ -3,19 +3,25 @@ package io.tapstate.e2e;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tapstate.e2e.RealDummyPipelineIT.FixedMetrics;
 import io.tapstate.e2e.dummywitness.ObservedDummyConnector;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class FixedDummyInputReleaseTest {
     @TempDir Path directory;
@@ -117,21 +123,33 @@ class FixedDummyInputReleaseTest {
                 .isInstanceOf(AssertionError.class).hasMessageContaining("pipeline execution");
     }
 
+    private static Optional<FixedMetrics> sample(Instant outputAt, long errors) {
+        String body = """
+                {"metrics":{"errors.write":%d},"facts":[{"name":"tapstate.pipeline.records","points":[
+                  {"attributes":{"direction":"in"},"observedAt":"%s"},
+                  {"attributes":{"direction":"out"},"observedAt":"%s"}]}]}
+                """.formatted(errors, Instant.now(), outputAt);
+        return RealDummyPipelineIT.fixedInputMetrics(200, body, "fixed_inserts");
+    }
+
     @Test
-    void waitsForTheFirstPublishedCountAfterAcknowledgement() throws Exception {
+    void waitsForFreshOutputAfterAnAbsentReadingAndAStaleZero() throws Exception {
         Path release = Files.writeString(directory.resolve("release"), "7");
-        var readings = List.of(Optional.<Long>empty(), Optional.of(0L)).iterator();
+        var readings = List.<Supplier<Optional<FixedMetrics>>>of(
+                Optional::empty, () -> sample(Instant.EPOCH, 0), () -> sample(Instant.now(), 0)).iterator();
         RealDummyPipelineIT.assertFixedInputMetrics(release, System.nanoTime() + Duration.ofSeconds(5).toNanos(),
-                () -> 7L, readings::next);
+                () -> 7L, () -> readings.next().get());
         assertThat(readings.hasNext()).isFalse();
     }
 
     @Test
-    void neverWaitsOutAPublishedError() throws Exception {
+    void aStaleZeroCannotMaskTheNextError() throws Exception {
         Path release = Files.writeString(directory.resolve("release"), "7");
-        var readings = List.of(Optional.of(1L), Optional.of(0L)).iterator();
-        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
-                System.nanoTime() + Duration.ofSeconds(5).toNanos(), () -> 7L, readings::next))
+        var readings = List.<Supplier<Optional<FixedMetrics>>>of(
+                () -> sample(Instant.EPOCH, 0), () -> sample(Instant.now(), 1), () -> sample(Instant.now(), 0)).iterator();
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release, deadline,
+                () -> 7L, () -> readings.next().get()))
                 .isInstanceOf(AssertionError.class).hasMessageContaining("error count");
         assertThat(readings.hasNext()).isTrue();
     }
@@ -139,20 +157,39 @@ class FixedDummyInputReleaseTest {
     @Test
     void failsOnMissingOrLateMetrics() throws Exception {
         Path release = Files.writeString(directory.resolve("release"), "7");
-        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
-                System.nanoTime() + Duration.ofMillis(50).toNanos(), () -> 7L, Optional::empty))
+        long deadline = System.nanoTime() + Duration.ofMillis(100).toNanos();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release, deadline,
+                () -> 7L, Optional::empty))
                 .isInstanceOf(AssertionError.class).hasMessageContaining("nothing was ever answered");
-        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
-                System.nanoTime() - 1, () -> 7L, () -> Optional.of(0L)))
+        long late = System.nanoTime() + Duration.ofMillis(100).toNanos();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release, late,
+                () -> 7L, () -> sample(Instant.MAX, 0)))
                 .isInstanceOf(AssertionError.class).hasMessageContaining("deadline");
     }
 
-    @Test
-    void rejectsMetricsIfTheExecutionChangedDuringTheRead() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expiredDeadlineDoesNotPoll(boolean present) throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        long expired = System.nanoTime() - 1;
+        var reads = new AtomicInteger();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release, expired,
+                () -> 7L, () -> {
+                    reads.incrementAndGet();
+                    return present ? sample(Instant.now(), 0) : Optional.empty();
+                }))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("deadline");
+        assertThat(reads.get()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsReplacementDuringTheMetricsRead(boolean present) throws Exception {
         Path release = Files.writeString(directory.resolve("release"), "7");
         var generations = List.of(7L, 8L).iterator();
-        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release,
-                System.nanoTime() + Duration.ofSeconds(5).toNanos(), generations::next, () -> Optional.of(0L)))
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release, deadline,
+                generations::next, () -> present ? sample(Instant.now(), 0) : Optional.empty()))
                 .isInstanceOf(AssertionError.class).hasMessageContaining("pipeline execution");
     }
 }
