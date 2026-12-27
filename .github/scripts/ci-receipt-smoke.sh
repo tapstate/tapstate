@@ -5,6 +5,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 python3 - "$here" <<'PY'
 import argparse
 import copy
+import contextlib
+import runpy
+from unittest.mock import patch
 import hashlib
 import os
 import struct
@@ -258,6 +261,76 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
               'actual input recorder must retain the original runner context separately')
     finally:
         m.git,m.command,m.subprocess.run,m.time.monotonic_ns,m.runtime_class_metadata=originals
+
+    # Exercise the actual inputs command and its stderr handler with local tool facts.
+
+    module = timing_root/'fixture'
+    module.mkdir()
+    (timing_root/'target').rename(module/'target')
+    (timing_root/'pom.xml').write_text('<project><properties><plugin.jacoco.version>0.8.13</plugin.jacoco.version></properties><modules><module>fixture</module></modules></project>')
+    (module/'pom.xml').write_text('<project/>')
+
+    def local_tool(command, **kwargs):
+        stdout = git_boundary(None, *command[3:]) if command[0] == 'git' else 'fixture Maven'
+        return SimpleNamespace(returncode=0, stderr='fixture JDK21', stdout=stdout)
+
+    def run_capture():
+        command = [m.__file__, 'inputs', '--root', str(timing_root), '--repo-local', str(repository),
+                   '--phase', args.phase, '--runtime-class-dir', str(dumps), '--output', args.output]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', command), patch.object(subprocess, 'run', local_tool), \
+                patch.dict(os.environ, {'RUNNER_TEMP': str(worker)}, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                runpy.run_path(m.__file__, run_name='__main__')
+            except SystemExit as exit_status:
+                return exit_status.code, stdout.getvalue(), stderr.getvalue()
+            raise AssertionError('receipt command did not exit')
+
+    first.with_name('GeneratedFixture.'+'0'*16+'.class').rename(first)
+    private = first.with_name('private-file\n::warning::hidden.class')
+    private.symlink_to(first)
+    check(run_capture() == (1, '', 'ci-receipt: symlink evidence in runtime capture\n')
+          and not Path(args.output).exists(), 'reject capture symlinks without disclosing the name')
+    private.unlink()
+    for owner, method, target, operation in [
+            (os, 'scandir', private.parent, 'enumerate'),
+            (Path, 'lstat', dumps, 'metadata'),
+            (Path, 'lstat', marker, 'metadata'),
+            (Path, 'read_text', marker, 'read'),
+            (Path, 'open', marker, 'read'),
+            (Path, 'lstat', private, 'metadata'),
+            (Path, 'stat', private, 'metadata'),
+            (Path, 'read_bytes', private, 'read')]:
+        if target == private:
+            private.write_bytes(first.read_bytes())
+        original = getattr(owner, method)
+        for number, category in [(2, 'missing'), (13, 'permission-denied'), (5, 'io-error')]:
+            def unavailable(path, *positional, **options):
+                if path == target and options.get('follow_symlinks', True) and (
+                        method != 'open' or positional == ('rb',)):
+                    raise OSError(number, 'private-runtime-sentinel', str(private))
+                return original(path, *positional, **options)
+            with patch.object(owner, method, unavailable):
+                status, stdout, stderr = run_capture()
+            check(status == 1 and not stdout and not Path(args.output).exists(),
+                  'failed capture must not issue a receipt: ' + operation + ' ' + category)
+            check(stderr == f'ci-receipt: runtime capture {operation} failed: {category}\n',
+                  'only the capture operation and safe category may reach stderr: ' + operation + ' ' + category)
+        if target == private:
+            private.unlink()
+    failure = PermissionError('private-runtime-sentinel')
+    with patch.dict(os.environ, {'RUNNER_TEMP': str(worker)}), patch.object(Path, 'read_bytes', side_effect=failure):
+        try:
+            m.runtime_class_metadata(args, value)
+        except OSError as error:
+            check(error.__cause__ is failure, 'preserve the original capture failure internally')
+        else:
+            raise AssertionError('read failure ignored')
+    status, stdout, stderr = run_capture()
+    check(status == 0 and not stderr and json.loads(Path(args.output).read_text())['runtime_class_capture']['dump_class_count'] == 2,
+          'valid captures still issue the post-test receipt')
+
     # Equal source labels and totals do not excuse different current build bytes.
     input_plan = dict(source_sha='a'*40, cohort_hash='b'*64,
                       shards=[dict(id='e2e-1'), dict(id='engine'), dict(id='rest')])
