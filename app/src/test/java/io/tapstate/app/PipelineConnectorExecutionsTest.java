@@ -1442,8 +1442,17 @@ class PipelineConnectorExecutionsTest {
         var direct = privateBinding(node, NEW_HASH);
         var pending = new Handoff(3, Phase.PREPARED, List.of(direct, sink), List.of());
         var published = new Handoff(3, Phase.PUBLISHED, List.of(direct, sink), List.of(sink));
-        assertThat(f.executions.replacementVersions(state(2, List.of(sink), pending), ACTIVE))
+        var switching = state(2, List.of(sink), pending);
+        when(f.bindings.loadCurrent(pipeline.id())).thenReturn(Optional.of(switching));
+        when(f.bindings.loadAll()).thenReturn(Map.of(pipeline.id(), switching));
+        when(progress.writerRun()).thenReturn(null);
+        var observed = peer.forPipeline(pipeline.id());
+        assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).as("reported %s", observed).isZero();
+        assertThat(observed).extracting(version -> version.purpose()).containsExactly(PipelineNode.Purpose.SYNC);
+        when(progress.writerRun()).thenReturn(mock(io.tapstate.spi.store.SrsConsumerWriterRun.class));
+        assertThat(f.executions.replacementVersions(switching, ACTIVE))
                 .extracting(version -> version.chainId()).containsExactly(recovery.chainId());
+        assertThat(peer.usages(CONNECTOR, OLD_HASH, null, 1, 10).total()).isOne();
         assertThat(f.executions.replacementVersions(state(3, List.of(direct, sink), published), ACTIVE)).isEmpty();
         var stopped = f.executions.stopped(new ExecutionFence(SCOPE, CLAIM), List.of(node),
                 Map.of("input", recovery.chainId()), ACTIVE);

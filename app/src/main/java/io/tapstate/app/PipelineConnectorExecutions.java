@@ -378,18 +378,18 @@ final class PipelineConnectorExecutions {
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
         if (members.isEmpty()) return List.of();
         // A retained stop may abort a prepared replacement without publishing its reader.
-        boolean unpublished = state == null || state.handoff() == null
+        var handoff = state == null ? null : state.handoff();
+        boolean pending = handoff != null && handoff.phase() != Phase.PUBLISHED;
+        boolean needsWriter = state == null || pending || handoff == null
                 && intents.guardedBy(guard).load(scope.pipelineId())
                         .filter(intent -> scope.equals(intent.scope()) && unpublishedStart(state, intent.intentRevision())).isPresent();
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
             if (readers.size() != 1) return;
             var reader = readers.getFirst();
-            boolean needsWriter = unpublished;
-            if (state != null && state.handoff() != null && state.handoff().phase() != Phase.PUBLISHED) {
-                var candidate = find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE);
+            if (pending) {
+                var candidate = find(handoff.candidates(), node, PipelineNode.Purpose.CAPTURE);
                 if (candidate != null && candidate.chainId() != null) return;
-                needsWriter = candidate == null;
             }
             // Attachment precedes publication. A writer on the retained reader is visible across members
             // even if recovery skipped the binding roster or a new handoff is still preparing.
