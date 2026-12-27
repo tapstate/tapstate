@@ -103,15 +103,6 @@ jobs:
             --tapstate-revision "${{ inputs.source-sha }}" \
             --release-version "${{ inputs.release-version }}" \
             --output app/target/generated-resources/tapstate-web
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21.0.13+9.0.LTS"
-          cache: ${{ inputs.maven-input-id == '' && 'maven' || '' }}
-      - name: Verify exact Java build
-        shell: bash
-        run: |
-          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
       - name: Use the Maven input reader from the active workflow
         if: inputs.maven-input-id != ''
         uses: actions/checkout@v4
@@ -125,6 +116,21 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
             /.github/scripts/maven_repository_sources.py
             /.github/scripts/setup-ci-maven.sh
+            /.github/actions/setup-ci-java/action.yml
+      - uses: ./.release-maven-tools/.github/actions/setup-ci-java
+        if: inputs.maven-input-id != ''
+        with:
+          java-version: '21.0.13+9.0.LTS'
+      - uses: actions/setup-java@v4
+        if: inputs.maven-input-id == ''
+        with:
+          distribution: temurin
+          java-version: "21.0.13+9.0.LTS"
+          cache: maven
+      - name: Verify exact Java build
+        shell: bash
+        run: |
+          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
       - name: Set up the pinned reactor Maven
         if: inputs.maven-input-id != ''
         run: bash .release-maven-tools/.github/scripts/setup-ci-maven.sh
@@ -314,15 +320,6 @@ jobs:
             --tapstate-revision "${{ inputs.source-sha }}" \
             --release-version "${{ inputs.release-version }}" \
             --output app/target/generated-resources/tapstate-web
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21.0.13+9.0.LTS"
-          cache: ${{ inputs.maven-input-id == '' && 'maven' || '' }}
-      - name: Verify exact Java build
-        shell: bash
-        run: |
-          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
       - name: Use the Maven input reader from the active workflow
         if: inputs.maven-input-id != ''
         uses: actions/checkout@v4
@@ -336,6 +333,21 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
             /.github/scripts/maven_repository_sources.py
             /.github/scripts/setup-ci-maven.sh
+            /.github/actions/setup-ci-java/action.yml
+      - uses: ./.release-maven-tools/.github/actions/setup-ci-java
+        if: inputs.maven-input-id != ''
+        with:
+          java-version: '21.0.13+9.0.LTS'
+      - uses: actions/setup-java@v4
+        if: inputs.maven-input-id == ''
+        with:
+          distribution: temurin
+          java-version: "21.0.13+9.0.LTS"
+          cache: maven
+      - name: Verify exact Java build
+        shell: bash
+        run: |
+          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
       - name: Set up the pinned reactor Maven
         if: inputs.maven-input-id != ''
         run: bash .release-maven-tools/.github/scripts/setup-ci-maven.sh
@@ -437,7 +449,22 @@ jobs:
             --input "$RUNNER_TEMP/cloud-boot-jar/cloud-server-boot-jar.enc" \
             --output "app/target/app-${{ inputs.release-version }}-boot.jar" \
             --context "$ARTIFACT_CONTEXT"
+      - name: Use the verified Java installer from the active workflow
+        if: inputs.maven-input-id != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-maven-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/setup-ci-java/action.yml
+      - uses: ./.release-maven-tools/.github/actions/setup-ci-java
+        if: inputs.maven-input-id != ''
+        with:
+          java-version: '21.0.13+9.0.LTS'
       - uses: actions/setup-java@v4
+        if: inputs.maven-input-id == ''
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"

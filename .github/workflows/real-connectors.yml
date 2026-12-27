@@ -116,6 +116,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/download-maven-inputs
+            .github/actions/setup-ci-java
             .github/scripts
       - uses: ./.github/actions/download-maven-inputs
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
@@ -126,10 +127,9 @@ jobs:
           release-seed: connector-m2
       - name: Connector JDK compatible with its pinned Lombok
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
-        uses: actions/setup-java@v4
+        uses: ./.github/actions/setup-ci-java
         with:
-          distribution: temurin
-          java-version: "17"
+          java-version: '17.0.21.1+2'
       - name: Pin the connector Maven toolchain
         if: env.CONNECTOR_INPUT_MODE == 'upstream'
         env:
@@ -311,17 +311,23 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
             /.github/scripts/maven_repository_sources.py
             /.github/scripts/nightly-test-entry.py
+            /.github/actions/setup-ci-java/action.yml
       - name: Use the preparation scripts for the selected source
         if: inputs.source-sha != github.workflow_sha
         timeout-minutes: ${{ inputs.nightly-lane == 'feature' && 1 || 100 }}
         run: |
           cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .connector-maven-tools/.github/scripts/maven_repository_sources.py .github/scripts/
           cp .connector-maven-tools/.github/scripts/nightly-test-entry.py .github/scripts/
-      - uses: actions/setup-java@v4
+      - uses: ./.github/actions/setup-ci-java
+        if: inputs.source-sha == github.workflow_sha
         timeout-minutes: 3
         with:
-          distribution: temurin
-          java-version: "21"
+          java-version: '21.0.13+9.0.LTS'
+      - uses: ./.connector-maven-tools/.github/actions/setup-ci-java
+        if: inputs.source-sha != github.workflow_sha
+        timeout-minutes: 3
+        with:
+          java-version: '21.0.13+9.0.LTS'
       - name: Set up the pinned reactor Maven
         timeout-minutes: 3
         run: bash .github/scripts/setup-ci-maven.sh
