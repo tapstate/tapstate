@@ -71,6 +71,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private NativeSrsReplicaCoordinator replicas;
     private final AtomicReference<SavedSources> savedSources = new AtomicReference<>();
     private long nextSourceReconcile;
+    enum SourceScan { NONE, PERIODIC, REQUESTED, RETRY }
+    private final AtomicReference<SourceScan> sourceRecheck = new AtomicReference<>(SourceScan.NONE);
     private long nextStoppedPrune;
     private String stoppedPruneCursor;
     private final SnapshotBuffer buffer;
@@ -3058,16 +3060,50 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    // Coalesce notifications without doing storage or reader I/O on the request thread.
+    void sourceLogDisabled() {
+        sourceRecheck.set(SourceScan.REQUESTED);
+    }
+
+    SourceScan sourceScanDue(long now) {
+        var requested = sourceRecheck.getAndSet(SourceScan.NONE);
+        boolean due = nextSourceReconcile == 0 || now - nextSourceReconcile >= 0;
+        // A notification racing this read stays pending. Early reads never postpone the periodic scan.
+        if (due) nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        return due && requested == SourceScan.NONE ? SourceScan.PERIODIC : requested;
+    }
+
     private void reconcileSavedSources() {
         var configured = savedSources.get();
         long now = System.nanoTime();
-        if (configured == null || closed.get() || nextSourceReconcile != 0 && now - nextSourceReconcile < 0) return;
-        nextSourceReconcile = now + Duration.ofSeconds(10).toNanos();
+        if (configured == null || closed.get()) return;
+        var scan = sourceScanDue(now);
+        if (scan == SourceScan.NONE) return;
         try {
             active();
-            var enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
-                    .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).toList();
-            var enabledIds = enabled.stream().map(SourceResource::id).collect(java.util.stream.Collectors.toSet());
+            List<SourceResource> enabled;
+            Set<String> enabledIds = new HashSet<>();
+            try {
+                enabled = configured.artifacts().list().stream().filter(SourceResource.class::isInstance)
+                        .map(SourceResource.class::cast).filter(ScopedPipelineCaptureCoordinator::ownsSharedLog).toList();
+                enabled.forEach(source -> enabledIds.add(source.id()));
+                // Recheck only apparent removals, outside the monitor. A source can be re-enabled
+                // after the inventory snapshot but before the last demand is detached.
+                var missing = new HashSet<String>();
+                synchronized (this) {
+                    for (var owner : owners.values()) missing.addAll(owner.sourceDemand.keySet());
+                }
+                missing.removeAll(enabledIds);
+                if (!missing.isEmpty()) {
+                    configured.artifacts().getAll(missing).forEach((id, resource) -> {
+                        if (resource instanceof SourceResource source && ownsSharedLog(source)) enabledIds.add(id);
+                    });
+                }
+            } catch (RuntimeException unavailable) {
+                // Retry only a requested CONFIG read once. Never overwrite a newer notification.
+                if (scan == SourceScan.REQUESTED) sourceRecheck.compareAndSet(SourceScan.NONE, SourceScan.RETRY);
+                throw unavailable;
+            }
             sourceLogFailures.keySet().removeIf(id -> !enabledIds.contains(id));
             synchronized (this) {
                 for (var owner : owners.values()) {

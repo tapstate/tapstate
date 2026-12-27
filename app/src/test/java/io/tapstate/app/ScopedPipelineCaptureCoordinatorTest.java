@@ -26,6 +26,115 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ScopedPipelineCaptureCoordinatorTest {
+    @Test void repeatedDisableHintsCoalesceWithoutPostponingTheFallbackScan() {
+        try (var f = new Fixture()) {
+            long first = TimeUnit.SECONDS.toNanos(1);
+            assertThat(f.coordinator.sourceScanDue(first)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.PERIODIC);
+            assertThat(f.coordinator.sourceScanDue(first + 1)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.NONE);
+            f.coordinator.sourceLogDisabled();
+            f.coordinator.sourceLogDisabled();
+            assertThat(f.coordinator.sourceScanDue(first + 2)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.REQUESTED);
+            assertThat(f.coordinator.sourceScanDue(first + 3)).isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.NONE);
+            assertThat(f.coordinator.sourceScanDue(first + TimeUnit.SECONDS.toNanos(10)))
+                    .isEqualTo(ScopedPipelineCaptureCoordinator.SourceScan.PERIODIC);
+        }
+    }
+
+    @Test void aFailedFastReadGetsOneMoreChanceBeforeThePeriodicScan() {
+        try (var f = new Fixture()) {
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenReturn(List.of()).thenThrow(new IllegalStateException("unavailable"))
+                    .thenReturn(List.of());
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            verify(artifacts, timeout(4000)).list();
+            f.coordinator.sourceLogDisabled();
+            verify(artifacts, timeout(4000).times(3)).list();
+        }
+    }
+
+    @Test void aNewHintDuringFailureKeepsItsOwnBoundedReadRetry() {
+        try (var f = new Fixture()) {
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenReturn(List.of()).thenAnswer(call -> {
+                f.coordinator.sourceLogDisabled();
+                throw new IllegalStateException("first read unavailable");
+            }).thenThrow(new IllegalStateException("still unavailable"));
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            verify(artifacts, timeout(4000)).list();
+            f.coordinator.sourceLogDisabled();
+            verify(artifacts, timeout(5000).times(4)).list();
+            verify(artifacts, after(1500).times(4)).list();
+        }
+    }
+
+    @Test void aReenabledSourceSurvivesAStaleRemovalSnapshot() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            held.run().stopCapture("flow", false);
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenReturn(List.of(f.source)).thenAnswer(call -> {
+                // The list has been read, but the source was enabled again before detachment.
+                f.coordinator.sourceLogDisabled();
+                return List.of();
+            }).thenReturn(List.of(f.source));
+            when(artifacts.getAll(Set.of("input"))).thenReturn(Map.of("input", f.source));
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            verify(artifacts, timeout(4000)).list();
+            f.coordinator.sourceLogDisabled();
+            verify(artifacts, timeout(4000).times(3)).list();
+            verify(artifacts).getAll(Set.of("input"));
+            assertThat(f.coordinator.isSourceLogAttached("input", held.preparation().captureId())).isTrue();
+            verify(held.tail(), never()).close();
+        }
+    }
+
+    @Test void disablingAfterAScanRechecksOnlyTheDemandThatIsStillSaved() throws Exception {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f);
+            retainSourceLog(f, held, "input");
+            retainSourceLog(f, held, "other");
+            held.run().stopCapture("flow", false);
+            var other = new SourceResource("other", null, f.source.connector(), f.source.config(),
+                    SourceMode.CDC, f.source.tables(), f.source.srs(), null);
+            var saved = new AtomicReference<List<Resource>>(List.of(f.source, other));
+            var firstScan = new CountDownLatch(1);
+            var secondScan = new CountDownLatch(2);
+            var artifacts = mock(ArtifactStore.class);
+            when(artifacts.list()).thenAnswer(call -> {
+                var snapshot = saved.get();
+                firstScan.countDown();
+                secondScan.countDown();
+                return snapshot;
+            });
+            f.coordinator.withSavedSources(artifacts, f.memory.schemas());
+            assertThat(firstScan.await(4, TimeUnit.SECONDS)).isTrue();
+            var disabled = new SourceResource("input", null, f.source.connector(), f.source.config(),
+                    SourceMode.CDC, f.source.tables(), new Srs("key", null, null, null, false), null);
+            saved.set(List.of(disabled, other));
+            // A late hint for a disable that has already been reversed cannot detach the live source.
+            saved.set(List.of(f.source, other));
+            f.coordinator.sourceLogDisabled();
+            assertThat(secondScan.await(4, TimeUnit.SECONDS)).isTrue();
+            assertThat(f.coordinator.isSourceLogAttached("input", held.preparation().captureId())).isTrue();
+            saved.set(List.of(disabled, other));
+            f.coordinator.sourceLogDisabled();
+            String capture = held.preparation().captureId();
+            awaitDemandRemoval(f, "input", capture);
+            assertThat(f.coordinator.isSourceLogAttached("other", capture)).isTrue();
+            verify(held.tail(), never()).close();
+            saved.set(List.of());
+            f.coordinator.sourceLogDisabled();
+            awaitDemandRemoval(f, "other", capture);
+            verify(held.tail(), timeout(4000)).close();
+        }
+    }
+
+    private static void awaitDemandRemoval(Fixture f, String source, String capture) {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4))
+                .until(() -> !f.coordinator.isSourceLogAttached(source, capture));
+    }
+
     @Test void anExpiredCallbackDrainCancelsWithoutCheckpointOrRelease() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var readers = mock(PdkCapturePort.HostShutdown.class);
