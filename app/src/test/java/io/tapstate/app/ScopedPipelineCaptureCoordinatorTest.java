@@ -26,6 +26,59 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ScopedPipelineCaptureCoordinatorTest {
+    @Test void anExpiredCallbackDrainCancelsWithoutCheckpointOrRelease() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            var drain = new CompletableFuture<Void>();
+            when(readers.drain()).thenReturn(drain);
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            long expired = System.nanoTime();
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(expired))
+                    .isInstanceOf(TapstateException.class);
+            verify(readers).stop(expired);
+            verify(held.tail(), never()).finishCheckpointing();
+            verify(f.ownership, never()).release(held.claim());
+            drain.complete(null);
+            f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @Test void orderlyStopPreservesTheFirstCheckpointFailureAndStillRetiresTheOriginalReader() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            when(readers.drain()).thenReturn(CompletableFuture.completedFuture(null));
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            var refused = StorageRuntime.unavailable();
+            doAnswer(call -> {
+                f.tailGuard.get().run();
+                throw refused;
+            }).when(held.tail()).finishCheckpointing();
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline())).isSameAs(refused);
+            var order = inOrder(readers, held.tail(), f.ownership);
+            order.verify(readers).drain();
+            order.verify(held.tail()).finishCheckpointing();
+            order.verify(readers).stop(anyLong());
+            order.verify(held.tail()).close();
+            order.verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @Test void anUnconfirmedReaderCannotReleaseItsClaimAtOrderlyStop() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var held = ownedShared(f, true);
+            var timeout = StorageRuntime.unavailable();
+            doThrow(timeout).doNothing().when(held.tail()).close();
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline())).isSameAs(timeout);
+            verify(f.ownership, never()).release(held.claim());
+            f.coordinator.close();
+            verify(f.ownership).release(held.claim());
+            verify(held.tail()).finishCheckpointing();
+        }
+    }
+
     private static final String BOUNDED_CHAIN = "mck-key";
     private static final String SHARED_CHAIN = SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "key", Map.of());
 

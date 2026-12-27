@@ -50,6 +50,48 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * deterministically without any real connector jar.
  */
 class PdkCapturePortTest {
+    @Test void hostDrainRejectsLaterCallbacksBeforePositionAndPreservesTheActiveBatch() throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var delivery = new PdkCapturePort.CdcDelivery();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var saved = new AtomicBoolean();
+        var stopped = new AtomicBoolean();
+        host.register(delivery, () -> {
+            assertThat(saved).isTrue();
+            stopped.set(delivery.cancel());
+        });
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var batch = executor.submit(() -> delivery.accept(() -> {
+                entered.countDown();
+                try {
+                    assertThat(resume.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var drain = host.drain();
+                assertThat(drain.isDone()).isFalse();
+                assertThatThrownBy(() -> delivery.accept(() -> { throw new AssertionError("late position"); }))
+                        .isInstanceOf(CancellationException.class)
+                        .satisfies(failure -> {
+                            assertThat(delivery.refusedByHost(failure)).isTrue();
+                            assertThat(delivery.refusedByHost(new CancellationException(failure.getMessage()))).isFalse();
+                        });
+                resume.countDown();
+                batch.get(5, TimeUnit.SECONDS);
+                drain.get(5, TimeUnit.SECONDS);
+                assertThat(stopped).isFalse();
+                saved.set(true);
+                host.stop(System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+                assertThat(stopped).isTrue();
+            } finally {
+                resume.countDown();
+            }
+        }
+    }
 
     /** A provisioner that hands back one fixed connector ref, whatever id is asked for. */
     private static ConnectorProvisioner provisioner(Path jar, String className, String requiredLevel) {

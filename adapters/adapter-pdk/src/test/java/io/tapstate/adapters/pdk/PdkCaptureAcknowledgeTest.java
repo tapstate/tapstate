@@ -42,6 +42,31 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class PdkCaptureAcknowledgeTest {
 
+    @Test
+    void hostDrainRefusesALatePositionBeforeDeliveryOrAcknowledgement(@TempDir Path dir) throws Exception {
+        var recorder = new Recorder();
+        var jar = Synthetic.naturallyCompletingAcknowledgingSource(dir, channel.key);
+        var ref = new ConnectorRef(List.of(jar), "synthetic.AcknowledgingSource", "2.0.8", null);
+        var port = new PdkCapturePort(id -> ref, null, PdkCapturePort.DEFAULT_PREFLIGHT_TIMEOUT, INTERVAL, clock::get);
+        var host = new PdkCapturePort.HostShutdown();
+        host.bind(port);
+        try (var sub = port.cdc(new CaptureConfig("demo", Map.of(), List.of("t1")), CaptureStart.present(), recorder)) {
+            sub.acknowledge(deliver(recorder, "rows").position().orElseThrow());
+            awaitTheSourceBetweenDeliveries();
+            host.drain().get(AWAIT_SECONDS, TimeUnit.SECONDS);
+            channel.orders.add("rows");
+            awaitFiniteSourceExit();
+            assertThat(channel.failure.get()).isInstanceOf(java.util.concurrent.CancellationException.class);
+            assertThat(channel.deliveredOn).hasSize(2);
+            assertThat(channel.handedOver).hasSize(1);
+            assertThat(recorder.deliveries).isEmpty();
+            assertThat(channel.flushes).isEmpty();
+            assertThat(recorder.acknowledged).isEmpty();
+            assertThat(recorder.errors).isEmpty();
+            host.stop(System.nanoTime() + INTERVAL.toNanos());
+        }
+    }
+
     private static final Duration INTERVAL = Duration.ofSeconds(5);
     private static final long AWAIT_SECONDS = 10;
 
