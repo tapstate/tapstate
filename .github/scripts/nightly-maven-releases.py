@@ -117,6 +117,30 @@ class PublicationTransferError(ValueError):
     """Safe transfer context for an approved public release."""
 
 
+def check_mirror_miss(error, relative):
+    # Never include the server-controlled reason, headers or body in the failure.
+    try:
+        with error:
+            body = error.read(65537)
+            length = error.headers.get('Content-Length')
+    except (OSError, HTTPException, ValueError) as failure:
+        detail = type(failure).__name__
+    else:
+        if len(body) > 65536:
+            detail = 'oversized body'
+        elif length is None:
+            return
+        elif not re.fullmatch(r'[0-9]+', length):
+            detail = 'invalid content length'
+        elif (length.lstrip('0') or '0') != str(len(body)):
+            detail = 'incomplete body'
+        else:
+            return
+    raise PublicationTransferError(
+        f'Central mirror response rejected for {relative.as_posix()} (HTTP 404, {detail})'
+    ) from None
+
+
 def fetch_release(relative, destination):
     mirror = URL + relative.as_posix()
     url = mirror
@@ -143,11 +167,7 @@ def fetch_release(relative, destination):
                 if error.code == 404 and error.filename == mirror:
                     fallback = central_fallback(relative, error.code)
                     if fallback:
-                        with error:
-                            body = error.read(65537)
-                            length = error.headers.get('Content-Length')
-                            if len(body) > 65536 or (length is not None and len(body) != int(length)):
-                                raise ValueError('Incomplete or oversized mirror error response') from None
+                        check_mirror_miss(error, relative)
                         url = fallback
                         continue
                 if error.code not in (408, 429, 500, 502, 503, 504):
