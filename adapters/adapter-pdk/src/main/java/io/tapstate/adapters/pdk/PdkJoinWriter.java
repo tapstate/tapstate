@@ -128,6 +128,10 @@ public final class PdkJoinWriter implements AutoCloseable {
                 // Logical readback cannot prove delivery of a changed width or zone. A settled
                 // contribution with identical bytes still takes the lookup-only replay path.
                 if (previous == null && current.exact == required && (keys.isEmpty() || current.total == desired)) {
+                    // A sibling total alone cannot prove that the current contribution was withdrawn.
+                    if (siblings > 0 && peers instanceof CountedPeers counted
+                            && counted.confirmedCount(observed, observed).orElse(-1) != observed)
+                        throw refused("target key equivalence conflict");
                     if (current.total != current.exact) {
                         read(projection, encoded, peers, true);
                         if (peers.next(null) != null) throw refused("unconfirmed target peers");
@@ -296,7 +300,8 @@ public final class PdkJoinWriter implements AutoCloseable {
         if (comparison == Comparison.DELIVERY) return Objects.deepEquals(left, right);
         if (left instanceof Float original && right instanceof Double stored)
             return Double.compare(original.doubleValue(), stored) == 0;
-        if (comparison == Comparison.CONFIRMED) {
+        // Confirm clocks by instant below, then reinsert the retained representation.
+        if (comparison == Comparison.CONFIRMED && left instanceof Number) {
             if (left instanceof Byte || left instanceof Short || left instanceof Integer) {
                 if (right instanceof Long || right instanceof Integer && !(left instanceof Integer)
                         || right instanceof Short && left instanceof Byte)

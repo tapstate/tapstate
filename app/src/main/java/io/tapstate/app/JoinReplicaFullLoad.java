@@ -260,13 +260,18 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private Map<String, Object> resultRow(byte[] bytes) {
+        Map<String, Object> row;
         try {
-            return JoinStateEncoding.decodeRow(bytes);
+            row = JoinStateEncoding.decodeRow(bytes);
         } catch (TapstateException failure) {
             if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", pipeline, "field", "join-results"), failure);
         }
+        if (keys.stream().anyMatch(key -> row.get(key) == null))
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", pipeline, "field", "join-results"), null);
+        return row;
     }
 
     private void apply(Effect effect, boolean replaying) {

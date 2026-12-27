@@ -134,7 +134,9 @@ class JoinStateMapStoreTest {
                         assertThat(failure.getCause()).isNull();
                     });
         }
-        var values = List.of(new ConvertedValue(2147483648L, null, "FutureNumber", null, null),
+        var values = List.of(new ConvertedValue(2147483648L, null, "FutureNumber", "opaque", null),
+                new ConvertedValue(7L, null, "ExactNumber", "{\"precision\":17}", null),
+                new ConvertedValue(7L, null, "RawNumber", "{}", null),
                 new ConvertedValue(2147483647L, null, "Int32", null, null),
                 new ConvertedValue((double) 0.1f, null, "Float32", null, null));
         var row = Map.<String, Object>of("items", values);

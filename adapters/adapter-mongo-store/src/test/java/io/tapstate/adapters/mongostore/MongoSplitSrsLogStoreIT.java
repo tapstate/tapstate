@@ -104,6 +104,8 @@ class MongoSplitSrsLogStoreIT {
                     new ConvertedValue(java.time.LocalDate.EPOCH.atStartOfDay(), null, "LocalDateTime", "1970-01-02T00:00", null),
                     new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "1970-01-02", null),
                     new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "[\"12:00:00.001\",\"{}\"]", null),
+                    new ConvertedValue(25L, null, "ExactNumber", "{private-row", null),
+                    new ConvertedValue(25L, null, "RawNumber", "{private-row", null),
                     new ConvertedValue(25L, null, "ExactNumber", null, time),
                     new ConvertedValue(25L, null, "RawNumber", null, time),
                     new ConvertedValue(25L, null, "Int32", null, time),

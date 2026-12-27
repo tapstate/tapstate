@@ -42,6 +42,13 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         boolean customContainer = retainContainerClass(value);
         Object traversed = children(value, path, filter, customContainer, originals);
         Object converted = filter.filter(path, traversed, nested);
+        // A codec may introduce a new container after the input children were visited.
+        // Only filter its contents, never the same outer value or a reused payload.
+        if (converted != traversed && converted instanceof TapValue<?, ?> box
+                && (box instanceof TapRawValue || box instanceof TapArrayValue || box instanceof TapMapValue)
+                && box.getValue() != traversed) {
+            converted = children(box, path, filter, false, originals);
+        }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
             originals.converted(tap, value);
         }

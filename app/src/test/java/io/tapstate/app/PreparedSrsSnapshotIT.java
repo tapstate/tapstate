@@ -320,14 +320,16 @@ class PreparedSrsSnapshotIT {
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"WRONG_PRIOR", "NATIVE_PRIOR", "INVALID_INT32", "INVALID_FLOAT32", "INVALID_EXACT", "INVALID_RAW",
             "ACK_IMAGE", "INVALID_CLOCK", "INVALID_ZONE", "RAW_ZONE_PAIR", "RAW_OFFSET_PAIR",
-            "NUMBER_CLOCK", "EXACT_CLOCK", "STAGED_TOTAL", "INT_CLOCK", "ZONE_CLOCK"})
+            "NUMBER_CLOCK", "EXACT_CLOCK", "STAGED_TOTAL", "INT_CLOCK", "ZONE_CLOCK",
+            "MISSING_KEY", "NULL_KEY", "EXACT_DESCRIPTOR", "RAW_DESCRIPTOR"})
     void damagedResultImagesStopTakeoverBeforeAnyTargetEffect(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL", "BAD_OWNER"})
+    @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL", "BAD_OWNER",
+            "DELETED_COUNT", "SHARED_COUNT"})
     void aDamagedRetractionNeverTouchesTheNeighbor(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -375,6 +377,7 @@ class PreparedSrsSnapshotIT {
         WIDTH_KEY, REVERSE_WIDTH_KEY, WIDTH_COUNT, REVERSE_WIDTH_COUNT, FLOAT_FIRST, DOUBLE_FIRST,
         NO_RECEIPT, INVALID_RECEIPT, INVALID_COUNT, INVALID_BINARY,
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
+        MISSING_KEY, NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT,
         OLD_DIMENSION, SAMPLED_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
@@ -385,6 +388,7 @@ class PreparedSrsSnapshotIT {
         List<Number> numericPair() {
             var decimal = new java.math.BigDecimal("7.00");
             return switch (this) {
+                case SHARED_COUNT -> List.of(25L, 25);
                 case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
                 case KEY_DOUBLE_LONG, COUNT_DOUBLE_LONG -> List.of(7.0d, 7L);
                 case KEY_LONG_DECIMAL, COUNT_LONG_DECIMAL -> List.of(7L, decimal);
@@ -401,10 +405,10 @@ class PreparedSrsSnapshotIT {
         boolean changedPrior() { return this == WRONG_PRIOR || this == NATIVE_PRIOR; }
         boolean conflictingMetadata() {
             return this == RAW_ZONE_PAIR || this == RAW_OFFSET_PAIR || this == NUMBER_CLOCK || this == EXACT_CLOCK
-                    || this == INT_CLOCK || this == ZONE_CLOCK;
+                    || this == INT_CLOCK || this == ZONE_CLOCK || this == RAW_DESCRIPTOR || this == EXACT_DESCRIPTOR;
         }
         boolean damagedIntent() {
-            return this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
+            return this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
                     || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
                     || this == INVALID_EXACT || this == INVALID_RAW
                     || this == ACK_IMAGE || conflictingMetadata() || this == STAGED_TOTAL || this == INVALID_CLOCK || this == INVALID_ZONE;
@@ -445,7 +449,8 @@ class PreparedSrsSnapshotIT {
         boolean keyedNumbers = !numericPair.isEmpty() && scenario.name().startsWith("KEY_");
         boolean countedNumbers = !numericPair.isEmpty() && !keyedNumbers;
         boolean badOwner = scenario == JoinScenario.BAD_OWNER;
-        boolean badCounted = badOwner || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL;
+        boolean badCounted = badOwner || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL
+                || scenario == JoinScenario.DELETED_COUNT;
         boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN;
         boolean mixedArrays = scenario == JoinScenario.MIXED_ARRAYS;
         boolean clockKey = scenario == JoinScenario.ZONE_NATIVE || scenario == JoinScenario.OFFSET_NATIVE;
@@ -837,6 +842,7 @@ class PreparedSrsSnapshotIT {
                             ? new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null) : 8L;
                     var damage = switch (scenario) {
                         case BAD_OWNER -> new Document("fact", "42");
+                        case DELETED_COUNT -> new Document("count", 2L).append("desired", 2L);
                         case BAD_TOTAL -> new Document("desired", 0L);
                         default -> new Document("row", new org.bson.types.Binary(
                                 io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", wrong))));
@@ -994,6 +1000,26 @@ class PreparedSrsSnapshotIT {
                     calls.clear();
                     assertThat(load.fact("42", second)).isTrue();
                     assertThat(calls).containsOnly("lookup");
+                    if (scenario == JoinScenario.SHARED_COUNT) {
+                        var collection = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                        var owner = new Document("fact", "42").append("active", true);
+                        assertThat(collection.updateOne(owner, new Document("$set", new Document("count", 2L)))
+                                .getModifiedCount()).isOne();
+                        var prefix = results.checkpoint().prefix();
+                        calls.clear();
+                        var error = catchThrowable(() -> load.fact("41", null));
+                        assertThat(calls).containsExactly("lookup");
+                        assertThat(targetRows).containsExactlyInAnyOrder(Map.of("code", 25), Map.of("code", 25L));
+                        assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code().code()).isEqualTo("TS0060003");
+                            assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                    Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                        });
+                        assertThat(results.pending()).isPresent();
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        return;
+                    }
                     assertThat(load.fact("41", null)).isTrue();
                     assertThat(targetRows).containsExactly(Map.of("code", numericPair.getLast()));
                     assertThat(load.fact("42", null)).isTrue();
@@ -1572,11 +1598,21 @@ class PreparedSrsSnapshotIT {
                                     ? Map.of("code", wrong) : Map.of("code", 7L, "amount", clock));
                             yield new Document("$set", new Document("row", new org.bson.types.Binary(damaged)));
                         }
+                        case MISSING_KEY, NULL_KEY -> {
+                            var incomplete = new LinkedHashMap<String, Object>();
+                            if (scenario == JoinScenario.NULL_KEY) incomplete.put("code", null);
+                            var damaged = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(incomplete);
+                            yield new Document("$set", new Document("row", new org.bson.types.Binary(damaged)));
+                        }
                         case STAGED_TOTAL -> new Document("$set", new Document("count", 2L).append("desired", 2L));
                         case INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
-                                RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, INT_CLOCK, ZONE_CLOCK -> {
+                                RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, INT_CLOCK, ZONE_CLOCK,
+                                EXACT_DESCRIPTOR, RAW_DESCRIPTOR -> {
                             var time = "{\"seconds\":0,\"nano\":0,\"origin\":0,\"fraction\":0}";
                             var invalid = switch (scenario) {
+                                case EXACT_DESCRIPTOR, RAW_DESCRIPTOR -> new io.tapstate.core.event.ConvertedValue(
+                                        7L, null, scenario == JoinScenario.EXACT_DESCRIPTOR ? "ExactNumber" : "RawNumber",
+                                        "{private-row", null);
                                 case INT_CLOCK -> new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, time);
                                 case ZONE_CLOCK -> new io.tapstate.core.event.ConvertedValue(
                                         Instant.EPOCH, null, "RawZonedDateTime", "UTC", time);

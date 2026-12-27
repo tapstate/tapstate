@@ -180,6 +180,50 @@ class CopySourceValueWriterTest {
 
     private record DriverNumber(Number value) { }
 
+    private record DriverGroup(Number number) { }
+
+    @Test
+    void aSourceCodecCanIntroduceRegisteredChildren(@TempDir Path directory) throws Exception {
+        var calls = new ArrayList<String>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (value, type) -> {
+            calls.add("group");
+            return new TapRawValue(List.of(new DriverNumber(((DriverGroup) value).number())));
+        }).registerToTapValue(DriverNumber.class, (value, type) -> {
+            calls.add("number");
+            return TapNumberValue.ofNumber(((DriverNumber) value).value());
+        });
+        var wide = BigInteger.TEN.pow(38);
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                for (Number number : List.of(wide, invalid, new BigDecimal(invalid))) {
+                    calls.clear();
+                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("data", new DriverGroup(number)));
+                    var count = writes.size();
+                    if (number.equals(wide)) {
+                        var event = snapshot ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                                : TapEventCodec.decodeChange(input, source, Map.of());
+                        writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                        assertThat(writes).hasSize(count + 1);
+                        assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                                .containsEntry("data", List.of(new BigDecimal(wide)));
+                    } else {
+                        assertThatThrownBy(() -> {
+                            if (snapshot) TapEventCodec.decodeSnapshotRow(input, source, Map.of());
+                            else TapEventCodec.decodeChange(input, source, Map.of());
+                        }).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
+                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                        });
+                        assertThat(writes).hasSize(count);
+                    }
+                    assertThat(calls).containsExactly("group", "number");
+                }
+            }
+        }
+    }
+
     @Test
     void exactPdkNumbersReachTheCallbackFromBothNativeAndRegisteredSources(@TempDir Path directory) throws Exception {
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,

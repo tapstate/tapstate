@@ -78,8 +78,10 @@ class PdkSinkPortTest {
     @Test
     void aContainingArrayKeepsTheOtherColumnsOfItsOwnContribution(@TempDir Path dir) throws Exception {
         var stamp = java.time.ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var utc = stamp.withZoneSameInstant(java.time.ZoneOffset.UTC);
         for (var pair : List.<List<?>>of(List.of(25, 25L), List.of(25L, 25), List.of(stamp, stamp.toOffsetDateTime()),
-                List.of(Map.of("n", List.of(25)), Map.of("n", List.of(25L))))) {
+                List.of(Map.of("n", List.of(25)), Map.of("n", List.of(25L))),
+                List.of(utc, stamp), List.of(utc, stamp.toOffsetDateTime()))) {
             var scalar = Map.<String, Object>of("id", pair.getFirst(), "value", "x");
             var peer = Map.<String, Object>of("id", pair.getLast(), "value", List.of("x"));
             var codecs = new TapCodecsRegistry();
@@ -89,6 +91,8 @@ class PdkSinkPortTest {
                     codecs, Map.of()).after();
             try (var target = new JoinTransactionTarget(dir, List.of(scalar, peer));
                     var writer = target.writer(List.of())) {
+                if (pair.getFirst().equals(utc))
+                    target.readback = row -> Map.of("id", utc, "value", row.get("value"));
                 writer.reconcile(projection, 0, new RetainedJoinPeers(committed), () -> {});
                 assertThat(target.rows).containsExactly(peer);
                 target.calls.clear();

@@ -1143,6 +1143,10 @@ public final class MongoJoinResultStore {
                 || !(row.get("count") instanceof Long count) || count < 0
                 || !(row.get("desired") instanceof Long desired) || desired < count
                 || keyed && (desired > 1 || !desired.equals(count))) throw access.unreadable("join-results");
+        // A retained deletion can only withdraw this fact, even if other facts still contribute.
+        if (count > 0 && state.get("input") instanceof Document input
+                && input.get("image") instanceof Binary image && image.length() == 0)
+            throw access.unreadable("join-results");
         if (row.getBoolean("settled") || !row.getString("fact").equals(state.get("fact"))
                 || row.getLong("batch") != state.getLong("prefix") + 1
                 || row.getLong("fragment") != state.getLong("fragment") + 1) throw refused();
