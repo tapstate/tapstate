@@ -690,8 +690,10 @@ class JoinReplicaMatchesTest {
                 new MongoJoinResultStore.ConfirmedCount(1, false), new MongoJoinResultStore.ConfirmedCount(0, false));
         var other = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "other"));
         var alias = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "alias"));
-        when(store.countedImages("op", null)).thenReturn(List.of(new MongoJoinResultStore.Peer("a", other, 1)));
-        when(store.countedImages("op", "a")).thenReturn(List.of(new MongoJoinResultStore.Peer("b", alias, 1)));
+        var otherKey = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(other));
+        var aliasKey = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(alias));
+        when(store.countedImages("op", null)).thenReturn(List.of(new MongoJoinResultStore.Peer(otherKey, other, 1)));
+        when(store.countedImages("op", otherKey)).thenReturn(List.of(new MongoJoinResultStore.Peer(aliasKey, alias, 1)));
         var refused = new IllegalStateException("alias");
         doAnswer(call -> {
             var owners = call.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class);
@@ -707,7 +709,7 @@ class JoinReplicaMatchesTest {
         verify(store, never()).countedImages(any(), any());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null)).isSameAs(refused);
         verify(store, times(2)).confirmedCount("op");
-        verify(store).countedImages("op", "a");
+        verify(store).countedImages("op", otherKey);
         verify(store).settle("op");
     }
 

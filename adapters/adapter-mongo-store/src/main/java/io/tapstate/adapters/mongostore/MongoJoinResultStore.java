@@ -499,6 +499,7 @@ public final class MongoJoinResultStore {
         if (!(fact instanceof String) || !fact.equals(state.get("fact")) || !(state.get("input") instanceof Document head)
                 || !fact.equals(head.get("fact")) || !(head.get("image") instanceof Binary image))
             throw access.unreadable("join-recovery-input");
+        reservation(head, "join-recovery-input");
         return image;
     }
 
@@ -611,11 +612,13 @@ public final class MongoJoinResultStore {
         return update((session, state) -> {
             if (!change.fact().equals(state.get("fact")) || state.containsKey("pending")) throw refused();
             var group = new Document("run", run).append("value", change.identity()).append("active", true);
+            long batch = state.getLong("prefix") + 1;
+            long fragment = state.getLong("fragment") + 1;
             long desired = change.count();
             var row = new Binary(change.row());
             try (var cursor = results.find(session, group).batchSize(1).iterator()) {
                 while (cursor.hasNext()) {
-                    var contribution = checkedContribution(cursor.next());
+                    var contribution = checkedOwner(cursor.next(), batch, fragment, change.fact());
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
                     if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
                     if (change.fact().equals(contribution.get("fact"))) {
@@ -630,8 +633,8 @@ public final class MongoJoinResultStore {
             }
             var operation = UUID.randomUUID().toString();
             var intent = new Document("_id", operation).append("version", 1).append("run", run)
-                    .append("writer", writer).append("batch", state.getLong("prefix") + 1)
-                    .append("fragment", state.getLong("fragment") + 1).append("fact", change.fact())
+                    .append("writer", writer).append("batch", batch)
+                    .append("fragment", fragment).append("fact", change.fact())
                     .append("value", change.identity()).append("row", row).append("keyed", change.keyed())
                     .append("count", change.count()).append("desired", desired).append("target", false)
                     .append("settled", false);
@@ -759,6 +762,7 @@ public final class MongoJoinResultStore {
             var progress = state(session);
             var head = intent(session, progress, operation);
             if (!head.getBoolean("keyed")) throw refused();
+            if (!writer.equals(head.get("writer"))) checkReplayBudget(progress, head, 0, 0);
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             Document previous = null;
             if (requiresStage(progress, head)) {
@@ -770,7 +774,7 @@ public final class MongoJoinResultStore {
                     if (staged.equals(row.get("_id"))) candidate = row;
                     else previous = row;
                 }
-                checkStagedImage(head, candidate);
+                checkStagedImage(progress, head, candidate);
             } else {
                 previous = results.find(session, new Document("_id", id)).first();
             }
@@ -802,11 +806,36 @@ public final class MongoJoinResultStore {
         return state.containsKey("candidateItems") || state.containsKey("input") && head.getLong("count") > 0;
     }
 
-    private void checkStagedImage(Document head, Document candidate) {
+    private void checkStagedImage(Document state, Document head, Document candidate) {
         checkedContribution(candidate);
         if (!head.get("batch").equals(candidate.get("revision"))
                 || !head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
                 || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
+        if (!writer.equals(head.get("writer")) && (state.containsKey("candidateItems") || state.containsKey("candidateBytes"))) {
+            int size = encodedSize(candidate);
+            if (!(state.get("candidateItems") instanceof Integer items) || items < 1 || items > 256
+                    || !(state.get("candidateBytes") instanceof Integer bytes) || bytes > PAGE_BYTES
+                    || (items == 1 ? bytes != size : bytes <= size)) throw access.unreadable("join-results");
+        }
+    }
+
+    private long reservation(Document row, String field) {
+        if (!(row.get("size") instanceof Long size) || size > PAGE_BYTES || size != encodedSize(row))
+            throw access.unreadable(field);
+        return size;
+    }
+
+    // Count only the records in hand. The input and pending effect remain reserved
+    // after this page of temporary copies is removed.
+    private void checkReplayBudget(Document state, Document head, int items, long bytes) {
+        bytes = addCount(bytes, reservation(head, "join-results"));
+        items++;
+        if (state.get("input") instanceof Document input) {
+            bytes = addCount(bytes, reservation(input, "join-recovery-input"));
+            items++;
+        }
+        if (!(state.get("bytes") instanceof Long budget) || bytes > budget
+                || !(state.get("items") instanceof Long slots) || items > slots) throw access.unreadable("join-results");
     }
 
     // The serialized writer freezes the active group until settlement. Check the
@@ -853,7 +882,7 @@ public final class MongoJoinResultStore {
                 if (validate) {
                     if (requiresStage(state, head)) {
                         var id = stagedId(head.getString("fact"), head.getString("value"));
-                        checkStagedImage(head, results.find(session, new Document("_id", id)).first());
+                        checkStagedImage(state, head, results.find(session, new Document("_id", id)).first());
                     }
                     checkCountedReplay(session, head);
                 }
@@ -880,11 +909,9 @@ public final class MongoJoinResultStore {
                         var id = row.get("_id");
                         if (new Document("operation", operation).append("peer", value).equals(id)) {
                             // Project every field used by reserve. The counter is always an Int64.
-                            if (row.containsKey("active") || !(row.get("size") instanceof Long size)
-                                    || size > PAGE_BYTES || size != encodedSize(row))
-                                throw access.unreadable("join-results");
+                            if (row.containsKey("active")) throw access.unreadable("join-results");
                             temporary.add(id);
-                            bytes = addCount(bytes, size);
+                            bytes = addCount(bytes, reservation(row, "join-results"));
                         } else {
                             if (!checkedOwner(row, head).getBoolean("active") || row.getBoolean("keyed")
                                     || !(row.get("peerTotal") instanceof Long total) || total < count
@@ -895,9 +922,7 @@ public final class MongoJoinResultStore {
                         }
                     }
                 }
-                if (!temporary.isEmpty() && (!(state.get("bytes") instanceof Long budget) || bytes > budget
-                        || !(state.get("items") instanceof Long items) || temporary.size() > items))
-                    throw access.unreadable("join-results");
+                checkReplayBudget(state, head, temporary.size(), bytes);
                 if (!live.isEmpty()) {
                     var marked = new Document(group).append("active", true).append("_id", new Document("$in", live));
                     if (results.updateMany(session, marked, removePeerMarker()).getMatchedCount() != live.size()) throw refused();
@@ -1324,9 +1349,15 @@ public final class MongoJoinResultStore {
     }
 
     private Document checkedOwner(Document row, Document intent) {
-        // Earlier fragments of the current batch may already have settled.
+        return checkedOwner(row, intent.getLong("batch"), intent.getLong("fragment"), intent.getString("fact"));
+    }
+
+    private Document checkedOwner(Document row, long batch, long fragment, String fact) {
+        // A batch belongs to one fact. Only its earlier fragments can already have settled.
         if (!(checkedContribution(row).get("revision") instanceof Long revision)
-                || revision < 1 || revision > intent.getLong("batch")) throw access.unreadable("join-results");
+                || revision < 1 || revision > batch
+                || revision == batch && (fragment == 1 || !fact.equals(row.get("fact"))))
+            throw access.unreadable("join-results");
         return row;
     }
 

@@ -554,6 +554,12 @@ class MongoCacheSrsStoresIT {
         for (String input : List.of("valid", "conflict", "missing")) checkCoordinatedInput(input);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"truncated", "oversized"})
+    void coordinatedInputKeepsItsOriginalReservation(String input) throws Exception {
+        checkCoordinatedInput(input);
+    }
+
     private void checkCoordinatedInput(String input) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         withFixture(f -> {
@@ -591,8 +597,12 @@ class MongoCacheSrsStoresIT {
             if (!input.equals("valid")) {
                 var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
                 var peer = new Document("_id.destination", "copy").append("pending", pending.operation());
-                var edit = input.equals("missing") ? new Document("$unset", new Document("input", 1))
-                        : new Document("$set", new Document("input.fact", "42"));
+                var edit = switch (input) {
+                    case "missing" -> new Document("$unset", new Document("input", 1));
+                    case "truncated" -> new Document("$set", new Document("input.image", new org.bson.types.Binary(new byte[0])));
+                    case "oversized" -> new Document("$set", new Document("input.size", Long.MAX_VALUE));
+                    default -> new Document("$set", new Document("input.fact", "42"));
+                };
                 assertThat(progress.updateOne(peer, edit)
                         .getModifiedCount()).isOne();
                 var retained = progress.find(peer).first();
@@ -735,7 +745,7 @@ class MongoCacheSrsStoresIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"valid", "size", "budget"})
+    @ValueSource(strings = {"valid", "size", "budget", "peer-only", "single-slot"})
     void temporaryPeerReleasesOnlyItsReservation(String edit) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -757,8 +767,13 @@ class MongoCacheSrsStoresIT {
             if (edit.equals("size")) {
                 assertThat(results.updateOne(tag, new Document("$set", new Document("size", Long.MAX_VALUE)))
                         .getModifiedCount()).isOne();
-            } else if (edit.equals("budget")) {
-                assertThat(progress.updateOne(new Document("pending", op), new Document("$set", new Document("bytes", 1L)))
+            } else if (!edit.equals("valid")) {
+                var budget = switch (edit) {
+                    case "peer-only" -> new Document("bytes", results.find(tag).first().getLong("size"));
+                    case "single-slot" -> new Document("items", 1L);
+                    default -> new Document("bytes", 1L);
+                };
+                assertThat(progress.updateOne(new Document("pending", op), new Document("$set", budget))
                         .getModifiedCount()).isOne();
             }
             var next = acquire.get();

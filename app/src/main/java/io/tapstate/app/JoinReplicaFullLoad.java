@@ -361,8 +361,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     var page = store.countedImages(operation, after);
                     if (page.isEmpty()) return true;
                     for (var candidate : page) {
-                        if (!candidate.identity().startsWith(prefix) && samePredicate.test(resultRow(candidate.before())))
-                            return false;
+                        if (candidate.identity().startsWith(prefix)) continue;
+                        var bytes = candidate.before();
+                        var image = resultRow(bytes);
+                        requireIdentity(candidate.identity(), effect.keyed() ? selectedIdentity(image) : countedKey(image, bytes));
+                        if (samePredicate.test(image)) return false;
                     }
                     after = page.getLast().identity();
                 }
