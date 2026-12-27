@@ -515,12 +515,20 @@ jobs:
           echo "::error::$reason"
           {
             printf '## Blocked connector witnesses\n%s\n' "$reason"
-            jq -er --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
+            jq -ser --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
+              def field: type == "string" and length > 0 and (test("[\\r\\n]") | not);
+              def invalid: error("Invalid connector shard plan");
+              if length != 1 or (.[0] | type) != "object" then invalid else .[0] end |
               (if has("connector_input_mode") then .connector_input_mode else "upstream" end) as $plan_mode |
               if .source_sha != $source or .nightly_lane != (if $lane == "" then null else $lane end) or $plan_mode != $mode
               then error("Connector shard plan does not match the tested source, lane and input mode")
-              else .expected[] |
-                "- Not covered: " + .module + "/" + ([.class, .example, .method] | map(select(. != null)) | join("#"))
+              elif (.expected | type) != "array" or (.expected | length) == 0 then invalid
+              else .expected | map(
+                if type == "object" and (.module | field) and (.class | field)
+                   and (.example == null or (.example | field)) and (.method == null or (.method | field))
+                then "- Not covered: " + .module + "/" + ([.class, .example, .method] | map(select(. != null)) | join("#"))
+                else invalid end
+              ) | join("\n")
               end
             ' "$RUNNER_TEMP/connector-shards.json"
           } >> "$GITHUB_STEP_SUMMARY"

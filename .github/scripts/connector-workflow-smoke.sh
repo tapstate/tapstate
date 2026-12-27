@@ -347,16 +347,25 @@ with TemporaryDirectory() as tmp:
         mismatch_env = dict(env, JARS_RESULT='cancelled', MISSING_IDENTITY_PREFIX='true')
         cancelled_message = 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'
         marker = 'PRIVATE_FIXTURE_VALUE'
-        for key, mismatch in (('source_sha', 'a' * 40), ('nightly_lane', 'wrong'),
-                              ('connector_input_mode', 'release'), ('truncated', None)):
-            payload = json.dumps(dict(plan_data, private=marker, **{key: mismatch}))
-            plan.write_text(payload[:-1] if key == 'truncated' else payload)
+        def payload(**changes):
+            return json.dumps(dict(plan_data, private=marker, **changes))
+
+        complete = payload()
+        invalid = 'Invalid connector shard plan'
+        for data, error in (
+            (payload(source_sha='a' * 40), 'plan does not match'),
+            (payload(nightly_lane='wrong'), 'plan does not match'),
+            (payload(connector_input_mode='release'), 'plan does not match'),
+            (complete[:-1], 'parse error'),
+            (complete + '\n' + complete[:-1], 'parse error'),
+            (complete + '\n' + complete, invalid),
+            (payload(expected=[selectors[0], 17]), invalid),
+            (payload(expected=[selectors[0], dict(selectors[1], method=False)]), invalid),
+        ):
+            plan.write_text(data)
             result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work, env=mismatch_env,
                                     capture_output=True, text=True)
-            if key == 'truncated':
-                assert result.returncode != 0 and 'parse error' in result.stderr, result
-            else:
-                assert result.returncode != 0 and 'plan does not match' in result.stderr, result
+            assert result.returncode != 0 and error in result.stderr, result
             assert marker not in result.stdout + result.stderr + summary.read_text()
             assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
             assert result.stdout.strip() == '::error::' + cancelled_message
