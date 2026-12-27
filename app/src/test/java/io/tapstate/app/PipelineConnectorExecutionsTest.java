@@ -1169,6 +1169,36 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void aRepeatedOptionCannotJoinAnotherPhysicalSourceWithTheSameKey() {
+        var f = new Fixture();
+        var source = new SourceResource("input", null, CONNECTOR, Map.of("database", "orders", "preImage", true),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), new Srs("orders", "3d", null, null, true), null);
+        var other = new SourceResource("other", null, CONNECTOR, Map.of("database", "archive", "preImage", true),
+                SourceMode.CDC, source.tables(), source.srs(), null);
+        var reference = new SourceRef.Spec("input", true, Map.of("preImage", true));
+        var pipeline = new PipelineResource("flow", null, List.of(reference), null, null, null, null, null);
+        var resolution = SourceCaptureResolution.forSelectedTables(pipeline, reference, source, List.of("orders")).orElseThrow();
+        var node = StoreBackedDagSource.captureConnectorNode(pipeline, reference, source, resolution, false);
+        var chain = PipelineSourceConfig.chain(SourceRef.bare("other"), other);
+        assertThat(node.subscription().canonicalSharedChain()).isEqualTo(chain);
+        var capture = SourceCaptureIdentity.sharedCapture(chain);
+        var existing = new CapturePreparation(PipelineConnectorExecutions.business(SCOPE), CapturePreparation.Mode.SHARED_SRS,
+                chain, capture, SourceCaptureIdentity.physical(CONNECTOR, other.config()), UUID.randomUUID().toString());
+        when(f.capture.read(existing.scope(), capture)).thenReturn(Optional.of(existing));
+        when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(
+                ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), other.config(), Map.of())));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(0, List.of(), new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
+        prepareEmptySelection(f);
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(node), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+        verify(f.bindings, never()).prepare(any(), any());
+    }
+
+    @Test
     void enteringSharedModeChecksTheEffectivePreImageOfTheRetainedLog() {
         var f = new Fixture();
         var source = preImageSource(Map.of("preImage", true));

@@ -1149,14 +1149,24 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (candidate) {
             var notes = stores.notes().guardedBy(() -> requireSession(session));
             var owner = PipelineConnectorExecutions.chainOwner(session.original.scope(), fixed.canonicalChainId());
-            var published = notes.originIfPresent(notes.open(owner));
-            // Only the owner can publish the first origin. A remote reader must wait before
-            // it creates replica settings or attaches to a log opened by another artifact.
-            if (published.isEmpty() && source.owner == null)
-                throw awaiting(session, source);
-            if (published.isPresent() && !binding.sha256().equals(published.orElseThrow().artifactHash()))
+            var token = notes.open(owner);
+            var origin = notes.originIfPresent(token).orElse(null);
+            // A prepared route may predate admission checks. A shared key alone does not prove
+            // physical identity, and the same artifact may have opened without effective PreImage.
+            var config = resolutionBeforePreparation.config();
+            boolean compatible = fixed.sourceIdentityHash().equals(SourceCaptureIdentity.physical(config.connectorId(), config.settings()));
+            if (compatible && origin != null) {
+                compatible = binding.sha256().equals(origin.artifactHash())
+                        && (LegacySharedCapture.member(session.original.scope(), reference.binding(), fixed, consumers.get()).isPresent()
+                        || io.tapstate.adapters.pdk.ConnectorNoteOrigin.sourcePreImageMatches(origin,
+                                connectors.resolveRetained(notes, token, origin), config.settings(), config.nodeConfig()));
+            }
+            if (!compatible)
                 throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", definition.id(),
                         "capture", fixed.captureId(), "pipelines", pipeline.id()), null);
+            // Only the owner can publish the first origin. A remote reader must wait before
+            // it creates replica settings or attaches to a log opened by another artifact.
+            if (origin == null && source.owner == null) throw awaiting(session, source);
         }
         source.preparedCache = source.owner == null ? prepared : new CaptureCacheState(prepared.preparation(),
                 source.owner.fence, prepared.chain());

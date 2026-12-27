@@ -1023,7 +1023,8 @@ final class PipelineConnectorExecutions {
         if (existing.isEmpty()) return;
         var preparation = existing.orElseThrow();
         if (preparation.mode() != CapturePreparation.Mode.SHARED_SRS
-                || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings()))) return;
+                || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings())))
+            throw settingsConflict(scope, node, preparation.captureId());
         var token = fixed.open(chainOwner(scope, preparation.canonicalChainId()));
         var origin = startupOrigin(fixed, token, preparation).orElseThrow(PipelineConnectorExecutions::noteScopeUnavailable);
         if (ConnectorNoteOrigin.sourcePreImageMatches(origin, ref, node.settings(), node.nodeConfig())) {

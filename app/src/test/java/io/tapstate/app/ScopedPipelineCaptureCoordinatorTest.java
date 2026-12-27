@@ -2636,16 +2636,21 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published",
+    @ValueSource(strings = {"preimage", "preimage-ready", "physical",
+            "local", "conflict", "timeout", "fresh-local", "fresh-conflict", "fresh-timeout", "fresh-published",
             "retry-local", "retry-conflict", "retry-timeout", "cancel-timeout", "generation-timeout"})
     void aPreparedReaderWaitsForTheRemoteOriginBeforeRequestingReplicas(String outcome) {
         boolean local = outcome.endsWith("local");
-        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+        boolean preImage = outcome.startsWith("preimage");
+        boolean physical = outcome.equals("physical");
+        var mockStores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
+                mock(SrsLogStore.class), mock(SrsConsumerStore.class));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", mockStores, preImage, false)) {
             var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
             var aggregate = Step.inline("counts", FromClause.list(FromRef.literal("input.orders")),
                     new TransformBody.Aggregate(List.of("id"), null, Map.of(),
                             Map.of("count", RollupField.of(RollupFunction.COUNT, true, null, null, null))), null);
-            f.memory.artifacts().save(new PipelineResource("flow", null, pipeline.sources(), List.of(aggregate),
+            f.memory.artifacts().save(new PipelineResource("flow", null, List.of(SourceRef.spec("input", true)), List.of(aggregate),
                     null, null, pipeline.settings(), null));
             var table = new SourceTable("orders", List.of(new SourceField("id", "INTEGER")), List.of("id"), List.of());
             f.memory.schemas().save(new DiscoveredSourceModel("input", "fixture", 1, new SourceModel(List.of(table))));
@@ -2653,13 +2658,27 @@ class ScopedPipelineCaptureCoordinatorTest {
             var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1);
             var artifact = f.connectors.resolve("fixture");
             var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE,
-                    "fixture", "1.0", local || outcome.endsWith("timeout") ? artifact.contentHash() : "b".repeat(64), notes,
+                    "fixture", "1.0", physical || preImage || local || outcome.endsWith("timeout") ? artifact.contentHash() : "b".repeat(64), notes,
                     SourceCaptureIdentity.sharedCapture(chain), chain, chain);
-            var origin = ConnectorNoteOrigin.capturePipeline("fixture", artifact, f.source.config(), Map.of());
+            if (preImage) {
+                artifact = new ConnectorRef(List.of(), "fixture.Connector", "2.0.8", null,
+                        "{\"configOptions\":{\"node\":{\"properties\":{\"preImage\":{\"type\":\"boolean\"}}}}}", artifact.contentHash(), false);
+            }
+            var settingsAtOpen = physical ? Map.<String, Object>of("database", "archive") : f.source.config();
+            var origin = outcome.equals("preimage") ? new RequiredNoteOrigin("fixture", artifact.contentHash(), """
+                    ["pipeline-source-settings-v2",["map",{"database":["string","x"],"preImage":["boolean",true]}],\
+                    ["map",{}],["map",{"database":["string","x"]}],["map",{}]]
+                    """.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                    : ConnectorNoteOrigin.capturePipeline("fixture", artifact, settingsAtOpen, Map.of());
+            when(f.connectors.resolveRetained(f.notes, notes, origin)).thenReturn(artifact);
+            var direct = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "fixture", "1.0",
+                    artifact.contentHash(), new RequiredNoteScope(RequiredNoteOwner.forNode(1, new PipelineNode("flow", "input"),
+                            PipelineNode.Purpose.CAPTURE, SCOPE.stateGeneration()), 1), null, null);
             when(f.notes.originIfPresent(notes)).thenReturn(Optional.empty());
             var executions = mock(PipelineConnectorExecutions.class);
             when(executions.selection(eq(SCOPE), any())).thenReturn(
-                    new PipelineConnectorExecutions.Selection(1, outcome.startsWith("retry-") ? List.of() : List.of(binding), List.of(), true));
+                    new PipelineConnectorExecutions.Selection(1, outcome.startsWith("retry-") ? List.of() : List.of(binding),
+                            preImage ? List.of(direct) : List.of(), true));
             var configuration = mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class);
             var settings = mock(SrsReplicaSettingsStore.class);
             when(configuration.srsReplicaSettings()).thenReturn(settings);
@@ -2697,13 +2716,28 @@ class ScopedPipelineCaptureCoordinatorTest {
                 boolean timeout = outcome.endsWith("timeout");
                 if (timeout) when(f.ownership.ttl()).thenReturn(Duration.ofNanos(1));
                 when(f.ownership.acquire(any())).thenReturn(CaptureOwnership.Permit.denied());
-                if (outcome.equals("fresh-published")) {
+                if (physical) {
+                    var prepared = f.configuration.read(BUSINESS, binding.captureId()).orElseThrow();
+                    var state = f.cache.load(prepared);
+                    var other = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain, binding.captureId(),
+                            SourceCaptureIdentity.physical("fixture", settingsAtOpen), UUID.randomUUID().toString());
+                    when(f.configuration.read(BUSINESS, binding.captureId())).thenReturn(Optional.of(other));
+                    when(f.cache.load(other)).thenReturn(new CaptureCacheState(other, state.claim(), state.chain()));
+                }
+                if (physical || preImage || outcome.equals("fresh-published")) {
                     when(f.notes.originIfPresent(notes)).thenReturn(Optional.of(origin));
-                    assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
-                            .isInstanceOfSatisfying(TapstateException.class, error ->
-                                    assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT));
+                    var failure = org.assertj.core.api.Assertions.catchThrowable(() -> run.startCapture("flow", f.snapshot(), f.models()));
+                    if (outcome.equals("preimage-ready")) {
+                        verify(settings).compareAndSave(id, 0, true, key);
+                        assertThat(failure).isInstanceOf(RingNotOpenYet.class);
+                        return;
+                    }
                     verify(settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
                     verify(readers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                    assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                        assertThat(error.args()).isEqualTo(Map.of("source", "input", "capture", binding.captureId(), "pipelines", "flow"));
+                    });
                     return;
                 }
                 assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isInstanceOf(RingNotOpenYet.class);
