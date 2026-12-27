@@ -166,11 +166,11 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
     origin=dict(schema=1,execution='local',source_sha='a'*40,run_id=None,run_attempt=None,shard_id='fixture',cohort_hash='b'*64,invocation_id='c'*32,status='success',case_observer={'build_inputs_sha256':m.digest(before)},runtime_class_capture=dict(enabled=True,jacoco_version='0.8.13',raw_scope='worker-private-input-sibling'),reset=observation('reset-test-evidence',1,2,'2026-10-11T18:00:00+00:00','2026-10-11T18:00:01+00:00'),verify=observation('selected-verify',3,4,'2026-10-11T18:00:02+00:00','2026-10-11T18:00:03+00:00'))
     marker=dumps/'capture-origin.json'; marker.write_text(json.dumps(origin))
     args=argparse.Namespace(runtime_class_dir=str(dumps),phase='post-test-before-pack',output=str(capture_inputs/'post-test-inputs.json'),root=str(checkout),repo_local=str(repository))
-    def bytecode(name,literal='private-runtime-sentinel'):
+    def bytecode(name,literal='private-runtime-sentinel',*,this=2,parent=4):
         def utf(text):
             data=text.encode(); return b'\x01'+struct.pack('>H',len(data))+data
         pool=utf(name)+b'\x07\x00\x01'+utf('java/lang/Object')+b'\x07\x00\x03'+utf(literal)+b'\x08\x00\x05'
-        return b'\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x07'+pool+struct.pack('>7H',1,2,4,0,0,0,0)
+        return b'\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x07'+pool+struct.pack('>7H',1,this,parent,0,0,0,0)
     def put_dump(data):
         name=m.class_structure(data)['name']; path=dumps/(name+'.'+m.crc64(data)+'.class');path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data);return path
     saved_worker=os.environ.get('RUNNER_TEMP');os.environ['RUNNER_TEMP']=str(worker)
@@ -181,6 +181,18 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
         package_dump.unlink()
         check(m.class_structure(bytecode('module-info'))['name']=='module-info', 'compiler module metadata is recognized')
         rejected(lambda:m.class_structure(bytecode('io/tapstate/fixture/unsafe-name')), 'arbitrary hyphenated names remain unsafe')
+        obj=m.class_structure(bytecode('java/lang/Object',parent=0))
+        check(obj['name']=='java/lang/Object' and obj['super_class'] is None,'Object has no superclass')
+        malformed=bytecode('io/tapstate/PrivateFixture',this=0)
+        invalid=dumps/('io/tapstate/PrivateFixture.'+m.crc64(malformed)+'.class')
+        invalid.write_bytes(malformed)
+        try:
+            m.runtime_class_metadata(args,value)
+        except ValueError as error:
+            check(str(error)=='invalid runtime this_class index','reject zero this_class without exposing the dump')
+        else:
+            raise AssertionError('zero this_class accepted')
+        invalid.unlink()
         first=put_dump(bytecode('io/tapstate/GeneratedFixture'))
         capture,rows=m.runtime_class_metadata(args,value)
         check(len(rows)==1 and rows[0]['name']=='io/tapstate/GeneratedFixture' and 'private-runtime-sentinel' not in json.dumps(rows),'runtime structure emits only Class constants')

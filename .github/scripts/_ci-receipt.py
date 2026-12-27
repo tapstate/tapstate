@@ -259,6 +259,7 @@ def class_structure(data):
     require(position+8 <= len(data), 'truncated runtime class header')
     flags, this, parent, interfaces = (int.from_bytes(data[position+i:position+i+2], 'big') for i in [0,2,4,6])
     require(position+8+interfaces*2 <= len(data), 'truncated runtime interface list')
+    require(this != 0, 'invalid runtime this_class index')
     return dict(name=name(this), access_flags=flags, super_class=name(parent),
                 interfaces=[name(int.from_bytes(data[position+8+i*2:position+10+i*2], 'big')) for i in range(interfaces)],
                 class_references=sorted({name(index) for index in classes}))
