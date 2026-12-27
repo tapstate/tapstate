@@ -168,6 +168,7 @@ jobs:
         id: seed
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Resolve and seal this run's dependencies
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}

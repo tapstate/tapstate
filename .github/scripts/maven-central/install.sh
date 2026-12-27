@@ -10,7 +10,7 @@ if compgen -G "$home/lib/maven-resolver-spi-2.*.jar" >/dev/null; then
 fi
 javac --release 17 -proc:none -cp "$home/lib/*" -d "$classes" "$here/CentralTransport.java" "$here/$resolver"
 echo io.tapstate.ci.CentralTransport > "$classes/META-INF/sisu/javax.inject.Named"
-cp "$here/public-groups.txt" "$classes/"
+cp "$here/public-paths.txt" "$classes/"
 jar --create --file "$home/lib/ext/tapstate-central.jar" -C "$classes" .
 if [[ "${2:-}" == --verify ]]; then
     javac --release 17 -proc:none -cp "$home/lib/*:$classes" -d "$classes" "$here/TransportSmoke.java"

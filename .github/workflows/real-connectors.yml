@@ -163,7 +163,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-branch.py
             /.github/scripts/nightly-maven-releases.py
-            /.github/scripts/maven-central/public-groups.txt
+            /.github/scripts/maven-central/public-paths.txt
             /.github/scripts/maven_repository_sources.py
       - name: Select connector branch for the tested engine
         if: env.CONNECTOR_INPUT_MODE == 'upstream'

@@ -80,6 +80,7 @@ jobs:
       - uses: ./.connector-maven-tools/.github/actions/restore-maven-dependencies
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Resolve and verify Maven inputs
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1

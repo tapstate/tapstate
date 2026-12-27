@@ -180,6 +180,61 @@ class StateTest(unittest.TestCase):
 
 
 class ConnectorReleaseTest(unittest.TestCase):
+    def test_verified_generation_extends_exact_paths_only(self):
+        from maven_repository_sources import public_origins, PUBLIC_REPOSITORIES
+
+        origin = next(k for k, url in public_origins().items() if url == PUBLIC_REPOSITORIES['central'])
+        spec = importlib.util.spec_from_file_location(
+            'releases', Path(__file__).with_name('nightly-maven-releases.py'))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'repository'
+            env = root / 'env'
+            new = 'org/example/first-release/1/first-release-1.jar'
+            self.assertIsNone(helper.central_fallback(Path(new), 404))
+            for name, keys in (
+                (new, [origin]),
+                ('org/example/other/1/other-1.jar', ['central']),
+                ('org/example/mixed/1/mixed-1.jar', [origin, 'private']),
+                ('io/tapdata/secret/1/secret-1.jar', [origin]),
+                ('io/tapstate/secret/1/secret-1.jar', [origin]),
+                ('org/example/foo/1-SNAPSHOT/foo-1-SNAPSHOT.jar', [origin]),
+            ):
+                path = repo / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b'release')
+                (path.parent / '_remote.repositories').write_text(''.join(
+                    f'{path.name}>{key}=\n' for key in keys))
+            manifest = root / 'manifest.json'
+            files = {p.relative_to(repo).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                     for p in repo.rglob('*') if p.is_file()}
+            manifest.write_text(json.dumps({'schema': 1, 'files': files}))
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            args = ['state.py', 'verify', '--root', directory, '--digest', digest, '--central-paths']
+            with patch.dict(os.environ, {'RUNNER_TEMP': directory, 'GITHUB_ENV': str(env)}), patch('sys.argv', args):
+                (repo / new).write_bytes(b'corrupt')
+                with self.assertRaisesRegex(ValueError, 'inventory'):
+                    state.main()
+                self.assertFalse(env.exists())
+                (repo / new).write_bytes(b'release')
+                state.main()
+                index = root / 'verified-central-paths'
+                self.assertEqual(index.read_text().splitlines(), [new])
+                key, value = env.read_text().strip().split('=')
+                with patch.dict(os.environ, {key: value}):
+                    helper.public_paths.cache_clear()
+                    self.assertEqual(helper.central_fallback(Path(new), 404), helper.CENTRAL + new)
+                    self.assertIsNone(helper.central_fallback(Path(new), 403))
+                    self.assertIsNone(helper.central_fallback(Path(new.replace('.jar', '.pom')), 404))
+                    metadata = Path('org/example/first-release/maven-metadata.xml')
+                    self.assertEqual(helper.central_fallback(metadata, 404), helper.CENTRAL + str(metadata))
+                    index.write_text('org/example/secret/1/secret-1.jar\n')
+                    helper.public_paths.cache_clear()
+                    with self.assertRaisesRegex(ValueError, 'list changed'):
+                        helper.central_fallback(Path(new), 404)
+
     def test_public_release_fallback(self):
         spec = importlib.util.spec_from_file_location(
             'releases', Path(__file__).with_name('nightly-maven-releases.py'))
@@ -220,6 +275,13 @@ class ConnectorReleaseTest(unittest.TestCase):
                     self.assertEqual([call.args[0] for call in get.call_args_list],
                                      [mirror, upstream] if len(failures) == 2 else [mirror] * len(failures))
                     self.assertEqual(list(helper.releases(target, helper.KEY)), [])
+            for path in ('io/grpc/company-internal/1/company-internal-1.jar',
+                         'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0-private.jar',
+                         'io/grpc/company-internal/maven-metadata.xml'):
+                self.assertIsNone(helper.central_fallback(Path(path), 404))
+            for path in ('org/apache/camel/camel-core/4.15.0/camel-core-4.15.0.jar',
+                         'joda-time/joda-time/maven-metadata.xml'):
+                self.assertEqual(helper.central_fallback(Path(path), 404), helper.CENTRAL + path)
             unknown = item.replace('io/grpc/', 'io/grpc/unknown/')
             receipt.write_text(json.dumps({unknown: digest}))
             with patch.object(helper, 'urlopen', side_effect=missing(helper.URL + unknown)) as get:

@@ -5,7 +5,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
@@ -79,27 +83,40 @@ public final class CentralTransport implements TransporterFactory {
 
     static boolean eligible(String path) {
         if (path.contains("..") || path.toUpperCase(Locale.ROOT).contains("SNAPSHOT") || !path.matches("[a-zA-Z0-9_./+-]+")) return false;
-        String[] parts = path.split("/", -1);
-        int n = parts.length;
-        if (n < 4 || path.contains("//") || path.contains("/.")) return false;
-        String prefix = parts[n-3] + "-" + parts[n-2];
-        String file = parts[n-1];
-        if (!file.startsWith(prefix) || !file.substring(prefix.length()).matches(
-                "(-[a-zA-Z0-9_+.-]+)?[.](jar|pom|zip|war)([.](sha1|sha256|sha512|md5))?")) return false;
-        String group = path.substring(0, path.length() - file.length() - prefix.length() - 1);
-        return Groups.VALUES.contains(group);
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("io/tapdata/") || lower.startsWith("io/tapstate/")) return false;
+        String file = path.replaceFirst("[.](sha1|sha256|sha512|md5)$", "");
+        return !file.endsWith(".exe") && Paths.VALUES.contains(file);
     }
 
-    private static class Groups {
+    private static class Paths {
         static final Set<String> VALUES = load();
+
         static Set<String> load() {
-            try (InputStream in = CentralTransport.class.getResourceAsStream("/public-groups.txt")) {
-                return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII).lines()
-                        .filter(line -> line.matches("(?:[A-Za-z0-9_-]+/)+"))
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            } catch (IOException e) {
+            var result = new HashSet<String>();
+            try (InputStream in = CentralTransport.class.getResourceAsStream("/public-paths.txt")) {
+                add(result, in.readAllBytes());
+                String expected = System.getenv("TAPSTATE_CENTRAL_PATHS_SHA256");
+                if (expected != null) {
+                    byte[] extra = Files.readAllBytes(Path.of(System.getenv("RUNNER_TEMP"), "verified-central-paths"));
+                    String actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(extra));
+                    if (!actual.equals(expected)) throw new IOException("Verified Central list changed");
+                    add(result, extra);
+                }
+                return Set.copyOf(result);
+            } catch (IOException | java.security.NoSuchAlgorithmException e) {
                 throw new ExceptionInInitializerError(e);
             }
+        }
+
+        static void add(Set<String> result, byte[] bytes) {
+            new String(bytes, StandardCharsets.US_ASCII).lines().filter(line -> !line.startsWith("#"))
+                    .filter(line -> line.matches("(?:[a-zA-Z0-9_+-][a-zA-Z0-9_.+-]*/){3,}[a-zA-Z0-9_+.-]+[.](jar|pom|zip|war)"))
+                    .forEach(line -> {
+                        result.add(line);
+                        int version = line.lastIndexOf('/', line.lastIndexOf('/') - 1);
+                        result.add(line.substring(0, version) + "/maven-metadata.xml");
+                    });
         }
     }
 

@@ -49,12 +49,20 @@ public final class TransportSmoke implements Transporter {
                 "org/junit/junit-bom/5.11.0/junit-bom-5.11.0.pom",
                 "org/apache/maven/plugins/maven-clean-plugin/3.4.0/maven-clean-plugin-3.4.0.jar",
                 "org/sonarsource/scanner/maven/sonar-maven-plugin/3.11.0.3922/sonar-maven-plugin-3.11.0.3922.jar",
-                "io/micrometer/micrometer-core/1.14.0/micrometer-core-1.14.0.jar",
-                "io/grpc/grpc-stub/1.43.0/grpc-stub-1.43.0.jar")) {
+                "io/micrometer/micrometer-core/1.17.0/micrometer-core-1.17.0.jar",
+                "io/grpc/grpc-bom/1.80.0/grpc-bom-1.80.0.pom",
+                "org/graalvm/buildtools/native-maven-plugin/0.10.6/native-maven-plugin-0.10.6.jar",
+                "org/apache/camel/camel-core/4.15.0/camel-core-4.15.0.jar",
+                "org/apache/maven/plugins/maven-source-plugin/maven-metadata.xml",
+                "org/apache/maven/plugins/maven-failsafe-plugin/maven-metadata.xml",
+                "joda-time/joda-time/maven-metadata.xml.sha1")) {
             smoke.check(path, null, false);
             smoke.check(path, missing, true);
         }
         for (String path : List.of("io/tapdata/a/1/a-1.jar", "io/tapstate/a/1/a-1.jar",
+                "io/grpc/company-internal/1/company-internal-1.jar", "io/grpc/company-internal/maven-metadata.xml",
+                "io/grpc/grpc-bom/1.80.0/grpc-bom-1.80.0-private.jar",
+                "io/grpc/grpc-bom/1.81.0/grpc-bom-1.81.0.pom", "io/grpc/grpc-bom/1-SNAPSHOT/maven-metadata.xml",
                 "org/apache/unknown/a/1/a-1.jar", "org/apachex/a/1/a-1.jar", "org/apache/a/1-SNAPSHOT/a-1-SNAPSHOT.jar",
                 "org/apache/a/maven-metadata.xml", jar + "?secret=1", "org/apache/../a/1/a-1.jar",
                 "io/grpc/a/1/a-1-linux-x86_64.exe")) smoke.check(path, missing, false);

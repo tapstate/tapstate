@@ -1,10 +1,12 @@
 """Bridge verified repository URL keys and Maven 3.9's ID-only tracking."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from hashlib import sha256
 from http.client import IncompleteRead
 from pathlib import Path
 import json
+import os
 import platform
 import re
 import subprocess
@@ -30,14 +32,27 @@ class NoRedirect(HTTPRedirectHandler):
 urlopen = build_opener(NoRedirect).open
 
 
-# A receipt originates in the connector build. Do not disclose arbitrary group names
-# to another repository, even when the receipt claims a Central origin.
+# A connector receipt by itself cannot authorize disclosing new coordinates.
+@lru_cache(maxsize=1)
+def public_paths():
+    baseline = Path(__file__).with_name('maven-central') / 'public-paths.txt'
+    paths = {line for line in baseline.read_text().splitlines() if line and not line.startswith('#')}
+    expected = os.environ.get('TAPSTATE_CENTRAL_PATHS_SHA256')
+    if expected:
+        extra = (Path(os.environ['RUNNER_TEMP']) / 'verified-central-paths').read_bytes()
+        if sha256(extra).hexdigest() != expected:
+            raise ValueError('Verified Central list changed')
+        paths.update(extra.decode('ascii').splitlines())
+    paths.update({path.rsplit('/', 2)[0] + '/maven-metadata.xml' for path in paths})
+    return paths
+
+
 def central_fallback(relative, status):
-    groups = Path(__file__).with_name('maven-central') / 'public-groups.txt'
-    group = relative.parents[2].as_posix() + '/'
-    allowed = groups.read_text().splitlines()
-    if str(status) == '404' and group in allowed:
-        return CENTRAL + relative.as_posix()
+    name = relative.as_posix()
+    if (str(status) == '404' and 'SNAPSHOT' not in name.upper()
+            and not name.lower().startswith(('io/tapdata/', 'io/tapstate/'))
+            and name in public_paths()):
+        return CENTRAL + name
     return None
 
 
