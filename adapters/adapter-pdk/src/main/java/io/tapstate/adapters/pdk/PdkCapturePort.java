@@ -803,13 +803,17 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         public void stop(long limit) {
             List<Runnable> stops;
             synchronized (this) {
-                // Each wait starts at cancellation, including readers joined later in the owner list.
-                long now = System.nanoTime();
-                deadline = now + Math.min(limit - now, TimeUnit.MILLISECONDS.toNanos(
-                        CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS));
+                setCloseDeadline(limit);
                 stops = List.copyOf(readers.values());
             }
             stops.forEach(Runnable::run);
+        }
+
+        /** All readers in one host close share the same allowance. Clear it when that close returns. */
+        public synchronized void setCloseDeadline(Long limit) {
+            long now = System.nanoTime();
+            deadline = limit == null ? null : now + Math.min(limit - now, TimeUnit.MILLISECONDS.toNanos(
+                    CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS));
         }
 
         private long remainingNanos() {
@@ -835,17 +839,19 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             @Override
             public void close() {
                 recovery.close();closeObserver(connector);acknowledgements.close();
-                awaitCdcExit(connector, delivery, closing.attempt(true));
+                awaitCdcExit(closing);
             }
         };
     }
 
-    private void awaitCdcExit(PdkConnector connector, CdcDelivery delivery, CompletableFuture<Void> ended) {
+    private void awaitCdcExit(CdcClose closing) {
+        var ended = closing.attempt(true);
+        var connector = closing.connector;
         try {
             if (hostShutdown == null)
                 ended.get(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS, TimeUnit.MILLISECONDS);
             else ended.get(hostShutdown.remainingNanos(), TimeUnit.NANOSECONDS);
-            if (hostShutdown != null) hostShutdown.remove(delivery);
+            if (hostShutdown != null) hostShutdown.remove(closing.delivery);
         } catch (TimeoutException waiting) {
             throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
                     DETAIL, "the original capture is still ending; retry its stop"), waiting);
@@ -854,6 +860,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
                     DETAIL, "waiting for the original capture to stop was interrupted"), stopping);
         } catch (ExecutionException failed) {
+            closing.observedFailure(ended);
             if(failed.getCause() instanceof RuntimeException runtime)throw runtime;
             if(failed.getCause() instanceof Error error)throw error;
             throw new IllegalStateException("unexpected capture cleanup failure",failed.getCause());
@@ -976,7 +983,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         // Published to the next caller by completion of the current attempt.
         private boolean retryable;
         private boolean stopped;
-        private boolean closeRequested;
+        private boolean failureObserved;
 
         CdcClose(StreamOwner owner, PdkConnector connector, Thread worker, CdcDelivery delivery) {
             this.owner = owner;
@@ -985,17 +992,20 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             this.delivery = delivery;
         }
 
+        synchronized void observedFailure(CompletableFuture<Void> failed) {
+            // A late waiter on an older attempt cannot authorize a retry of a newer failure.
+            if (current == failed) failureObserved = true;
+        }
+
         synchronized CompletableFuture<Void> attempt(boolean explicitClose) {
-            // The first explicit close must observe any failure from host-initiated cancellation.
-            boolean retry = explicitClose && closeRequested;
-            closeRequested |= explicitClose;
             boolean first = current == null;
             if (first) {
                 synchronized (closingStreams) { closingStreams.add(this); }
                 delivery.cancel();
-            } else if (!retry || !current.isDone() || !retryable) {
+            } else if (!explicitClose || !failureObserved || !retryable) {
                 return current;
             }
+            failureObserved = false;
             retryable = false;
             var result = new CompletableFuture<Void>();
             current = result;

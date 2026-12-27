@@ -352,18 +352,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         var log = mock(SrsLogStore.class);
         var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class));
         var ring = SrsRingbuffer.ringName("chain", "orders");
-        var member = mock(HazelcastInstance.class);
-        var hz = new com.hazelcast.config.Config();
-        hz.addRingBufferConfig(new com.hazelcast.config.RingbufferConfig(ring)
-                .setInMemoryFormat(com.hazelcast.config.InMemoryFormat.OBJECT)
-                .setRingbufferStoreConfig(new com.hazelcast.config.RingbufferStoreConfig().setEnabled(true)
-                        .setFactoryImplementation(new SrsLogRingbufferStoreFactory(log))));
-        when(member.getConfig()).thenReturn(hz);
-        var key = new SrsModelKey("chain", "orders", BUSINESS.cacheIncarnation(), 1, 0);
-        when(models.publishObservedInitials(anyMap(), eq(fence), any())).thenAnswer(call -> {
-            Map<SrsModelKey, SrsModelStore.InitialObservation> observed = call.getArgument(0);
-            return Map.of(key, new SrsModel(key, ring, observed.get(key).table(), 0));
-        });
+        var member = sharedStartupMember("chain", fence, models, log);
         var barrier = new StartupBarrier();
         var writes = new CopyOnWriteArrayList<String>();
         when(chains.checkpoint(eq("chain"), eq(0L), any(), eq(fence))).thenAnswer(call -> {
@@ -397,10 +386,165 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    private static HazelcastInstance sharedStartupMember(String chain, WorkloadClaimFence fence,
+            SrsModelStore models, SrsLogStore log) {
+        var ring = SrsRingbuffer.ringName(chain, "orders");
+        var member = mock(HazelcastInstance.class);
+        var hz = new com.hazelcast.config.Config();
+        hz.addRingBufferConfig(new com.hazelcast.config.RingbufferConfig(ring)
+                .setInMemoryFormat(com.hazelcast.config.InMemoryFormat.OBJECT)
+                .setRingbufferStoreConfig(new com.hazelcast.config.RingbufferStoreConfig().setEnabled(true)
+                        .setFactoryImplementation(new SrsLogRingbufferStoreFactory(log))));
+        when(member.getConfig()).thenReturn(hz);
+        var key = new SrsModelKey(chain, "orders", BUSINESS.cacheIncarnation(), 1, 0);
+        when(models.publishObservedInitials(anyMap(), eq(fence), any())).thenAnswer(call -> {
+            Map<SrsModelKey, SrsModelStore.InitialObservation> observed = call.getArgument(0);
+            return Map.of(key, new SrsModel(key, ring, observed.get(key).table(), 0));
+        });
+        return member;
+    }
+
+    @Test void ordinaryCloseWaitsForCancelledSharedStartupBeforeFinalCheckpoint(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            f.coordinator.withOrderlyCaptureShutdown(host);
+            var held = ownedShared(f, true);
+            var fence = WorkloadClaimFence.from(held.claim());
+            var chain = held.chain();
+            var capture = held.preparation().captureId();
+            var tables = Set.of("orders");
+            var opened = new SrsChainState(chain, capture, null, 1, tables, tables, 0, null, null, 0, 0);
+            var chains = mock(SrsChainStore.class, RETURNS_SELF);
+            when(chains.load(chain)).thenReturn(Optional.of(opened));
+            var models = mock(SrsModelStore.class, RETURNS_SELF);
+            var log = mock(SrsLogStore.class);
+            var stores = new SrsStores(chains, models, log, mock(SrsConsumerStore.class, RETURNS_SELF));
+            var member = sharedStartupMember(chain, fence, models, log);
+            var entered = new CountDownLatch(1);
+            var cancelled = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var reader = new AtomicReference<Thread>();
+            when(chains.checkpoint(eq(chain), eq(0L), any(), eq(fence))).thenAnswer(call -> {
+                reader.set(Thread.currentThread());
+                entered.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("missing cancellation");
+                } catch (InterruptedException stopping) {
+                    cancelled.countDown();
+                    if (!release.await(4, TimeUnit.SECONDS)) throw new AssertionError("startup not released");
+                }
+                return Optional.of(new SrsChainState(chain, capture, null, 1, tables, tables, 1,
+                        call.getArgument(2), Instant.EPOCH, 0, 0));
+            });
+            var type = io.tapstate.app.fixture.DirectDrainSource.class;
+            var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+            var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+            var config = new CaptureConfig("fixture", Map.of("directory", directory.toString()), List.of("orders"));
+            try (var runtime = new NativeSrsCaptureRunUnit(BUSINESS, stores, member);
+                    var callers = Executors.newSingleThreadExecutor()) {
+                var tail = runtime.startTail(BUSINESS, opened, fence, config, CaptureStart.present(), writer -> {
+                    var port = new PdkCapturePort(id -> ref).withStreamPreparation(writer::prepare);
+                    host.bind(port);
+                    return port;
+                }, () -> {}, false, true);
+                doAnswer(call -> { tail.finishCheckpointing(); return null; }).when(held.tail()).finishCheckpointing();
+                doAnswer(call -> { tail.close(); return null; }).when(held.tail()).close();
+                doAnswer(call -> {
+                    assertThat(reader.get().isAlive()).as("reader at claim release").isFalse();
+                    return null;
+                }).when(f.ownership).release(held.claim());
+                try {
+                    assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                    assertDrainTimeout(() -> f.coordinator.closeForOrderlyStop(
+                            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)));
+                    assertThat(cancelled.await(2, TimeUnit.SECONDS)).isTrue();
+                    var retry = callers.submit(() -> assertDrainTimeout(() ->
+                            ShutdownAwait.within(Duration.ofMillis(350), f.coordinator::close)));
+                    try {
+                        retry.get(2, TimeUnit.SECONDS);
+                    } finally {
+                        verify(held.tail(), never()).finishCheckpointing();
+                        verify(f.ownership, never()).release(held.claim());
+                    }
+                } finally {
+                    release.countDown();
+                }
+                f.coordinator.close();
+                verify(held.tail()).finishCheckpointing();
+                verify(f.ownership).release(held.claim());
+                verify(chains).checkpoint(eq(chain), eq(0L), any(), eq(fence));
+                assertThat(directory.resolve("flush")).doesNotExist();
+            }
+        }
+    }
+
+    @Test void completedDrainStillBoundsTheOriginalReaderWait(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var resolving = new StartupBarrier();
+        var config = new CaptureConfig("fixture", Map.of("directory", directory.toString(),
+                "resolving", (Runnable) resolving::pause), List.of("orders"));
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC); var port = new PdkCapturePort(id -> ref);
+                var callers = Executors.newSingleThreadExecutor()) {
+            f.coordinator.withOrderlyCaptureShutdown(host);
+            var held = ownedShared(f, true);
+            host.bind(port);
+            var source = port.cdc(config, CaptureStart.present(), (events, position) -> fail("unexpected batch"));
+            doAnswer(call -> { source.close(); return null; }).when(held.tail()).close();
+            try {
+                assertThat(resolving.parked.await(3, TimeUnit.SECONDS)).isTrue();
+                assertReaderTimeout(() -> f.coordinator.closeForOrderlyStop(
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)));
+                verify(held.tail()).finishCheckpointing();
+                var retry = callers.submit(() -> assertReaderTimeout(() ->
+                        ShutdownAwait.within(Duration.ofMillis(350), f.coordinator::close)));
+                retry.get(2, TimeUnit.SECONDS);
+                verify(f.ownership, never()).release(held.claim());
+            } finally {
+                resolving.release.countDown();
+            }
+            f.coordinator.close();
+            assertThat(resolving.worker.get().isAlive()).isFalse();
+            verify(held.tail()).finishCheckpointing();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
+    private static void assertReaderTimeout(Runnable close) {
+        assertThatThrownBy(close::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+            assertThat(failure.getCause()).isInstanceOf(TimeoutException.class);
+        });
+    }
+
+    private static void assertDrainTimeout(Runnable close) {
+        assertThatThrownBy(close::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+            assertThat(failure.getSuppressed()).singleElement().isInstanceOf(TimeoutException.class);
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"complete", "timeout", "fenced"})
     void orderlyShutdownDrainsThePrivateCdcWriterUnderItsOriginalFence(
             String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        checkDirectDrain(outcome, directory);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ordinary", "renewed"})
+    void closeAfterDrainTimeoutWaitsForTheOriginalReader(
+            String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        checkDirectDrain(outcome, directory);
+    }
+
+    private void checkDirectDrain(String outcome, java.nio.file.Path directory) throws Exception {
+        boolean retry = outcome.equals("ordinary") || outcome.equals("renewed");
+        var cancelledReader = new CountDownLatch(1);
         var type = io.tapstate.app.fixture.DirectDrainSource.class;
         var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
         var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
@@ -451,6 +595,10 @@ class ScopedPipelineCaptureCoordinatorTest {
                     if (!proceed.await(5, TimeUnit.SECONDS)) throw new AssertionError("direct writer stayed blocked");
                     guard.get().run();
                 } catch (InterruptedException cancelled) {
+                    if (retry) {
+                        cancelledReader.countDown();
+                        if (!proceed.await(4, TimeUnit.SECONDS)) throw new AssertionError("reader never released");
+                    }
                     throw new CancellationException();
                 } catch (TapstateException fenced) {
                     refusal.set(fenced);
@@ -466,7 +614,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var drained = (CompletableFuture<?>) call.callRealMethod();
                 if (!drained.isDone()) pendingAtDrain.set(true);
                 if (outcome.equals("fenced")) revoked.set(true);
-                if (!outcome.equals("timeout")) proceed.countDown();
+                if (!retry && !outcome.equals("timeout")) proceed.countDown();
                 return drained;
             }).when(readers).drain();
             f.coordinator.withOrderlyCaptureShutdown(readers);
@@ -478,7 +626,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var bufferKey = run.captureBindings().bufferKey("input");
                 var delivered = new AtomicReference<List<Envelope>>();
                 doAnswer(call -> {
-                    if (!outcome.equals("timeout") && pendingAtDrain.get()) {
+                    if (!retry && !outcome.equals("timeout") && pendingAtDrain.get()) {
                         // Let the connector try the next batch before physical cancellation can mask a missing drain.
                         worker.get().join(3000);
                         assertThat(worker.get().isAlive()).isFalse();
@@ -486,7 +634,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                     }
                     return call.callRealMethod();
                 }).when(readers).stop(anyLong());
-                if (outcome.equals("timeout")) {
+                if (retry || outcome.equals("timeout")) {
                     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350);
                     assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(deadline))
                             .isInstanceOfSatisfying(TapstateException.class, failure -> {
@@ -495,9 +643,43 @@ class ScopedPipelineCaptureCoordinatorTest {
                             });
                     verify(readers).stop(deadline);
                     verify(f.ownership, never()).release(claim);
-                    worker.get().join(3000);
-                    assertThat(worker.get().isAlive()).isFalse();
-                    f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                    if (retry) {
+                        assertThat(cancelledReader.await(2, TimeUnit.SECONDS)).isTrue();
+                        doAnswer(call -> {
+                            assertThat(worker.get().isAlive()).as("reader at claim release").isFalse();
+                            return null;
+                        }).when(f.ownership).release(claim);
+                        if (outcome.equals("ordinary")) {
+                            assertDrainTimeout(() -> ShutdownAwait.within(Duration.ofMillis(350), f.coordinator::close));
+                            verify(f.ownership, never()).release(claim);
+                        }
+                        var closing = new FutureTask<Void>(() -> {
+                            if (outcome.equals("ordinary")) f.coordinator.close();
+                            else f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                            return null;
+                        });
+                        var caller = new Thread(closing, "retry-capture-close");
+                        caller.start();
+                        try {
+                            long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                            while (!closing.isDone() && caller.getState() != Thread.State.TIMED_WAITING
+                                    && System.nanoTime() < limit) {
+                                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000);
+                            }
+                            verify(f.ownership, never()).release(claim);
+                            if (closing.isDone()) closing.get();
+                            assertThat(caller.getState()).isEqualTo(Thread.State.TIMED_WAITING);
+                        } finally {
+                            proceed.countDown();
+                            caller.join(3000);
+                        }
+                        closing.get(1, TimeUnit.SECONDS);
+                        assertThat(worker.get().isAlive()).isFalse();
+                    } else {
+                        worker.get().join(3000);
+                        assertThat(worker.get().isAlive()).isFalse();
+                        f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                    }
                 } else {
                     f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
                 }

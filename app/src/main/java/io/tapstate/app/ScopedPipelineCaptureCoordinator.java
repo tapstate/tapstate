@@ -167,6 +167,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private final AtomicReference<Predicate<String>> driving=new AtomicReference<>(id -> true);
     private final AtomicBoolean closed=new AtomicBoolean();
     private final Object hostShutdown = new Object();
+    // Guarded by hostShutdown. Cancellation does not prove an admitted writer released its lock.
+    private CompletableFuture<Void> pendingHostDrain;
     private boolean hostClosing;
     private final Map<SrsConsumerKey,Long> waiting=new HashMap<>();
     private final ScheduledExecutorService maintenance=Executors.newSingleThreadScheduledExecutor(task -> {
@@ -3938,12 +3940,22 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var readers = orderlyDeadline == null ? null : hostShutdownReaders;
             ShutdownAwait.executor(ownerOperations, deadline);
             for (var attempt : active) ShutdownAwait.future(attempt, deadline);
-            if (readers != null) {
-                var failure = cleanup(null, () -> ShutdownAwait.future(readers.drain(), deadline));
-                // A deadline requests cancellation but cannot establish physical exit or release a claim.
-                if (failure != null) rethrow(cleanup(failure, () -> readers.stop(deadline)));
+            try {
+                if (readers != null) {
+                    var failure = cleanup(null, () -> {
+                        pendingHostDrain = readers.drain();
+                        ShutdownAwait.future(pendingHostDrain, deadline);
+                    });
+                    // A deadline requests cancellation but cannot establish physical exit or release a claim.
+                    if (failure != null) rethrow(cleanup(failure, () -> readers.stop(deadline)));
+                } else if (pendingHostDrain != null) {
+                    ShutdownAwait.future(pendingHostDrain, deadline);
+                }
+                pendingHostDrain = null;
+                closeRetained(deadline, readers);
+            } finally {
+                if (hostShutdownReaders != null) hostShutdownReaders.setCloseDeadline(null);
             }
-            closeRetained(deadline, readers);
         }
     }
 
@@ -3961,6 +3973,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         // Start independent source stops together. Each tail still waits for its own physical exit.
         if (readers != null) first = cleanup(first, () -> readers.stop(deadline));
+        else if (hostShutdownReaders != null) hostShutdownReaders.setCloseDeadline(deadline);
         closed.set(true);
         capturedOwners.forEach(owner -> owner.ended.set(true));
         for (var session : capturedSessions) first = cleanup(first, () -> stop(session, deadline));

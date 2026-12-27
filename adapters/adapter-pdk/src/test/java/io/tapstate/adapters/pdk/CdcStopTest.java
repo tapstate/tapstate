@@ -315,6 +315,61 @@ class CdcStopTest implements CaptureListener {
         assertThat(stops).hasValue(1);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aTimedOutWaitDoesNotConsumeALateStopFailure(boolean timeOutFirst) throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var allowFailure = new CountDownLatch(1);
+        var workers = new LinkedBlockingQueue<Thread>();
+        stopping = () -> {
+            workers.add(Thread.currentThread());
+            await(allowFailure);
+            throw refused;
+        };
+        try (var port = port()) {
+            host.bind(port);
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            host.drain().get(5, TimeUnit.SECONDS);
+            host.stop(System.nanoTime());
+            var worker = workers.poll(7, TimeUnit.SECONDS);
+            try {
+                assertThat(worker).isNotNull();
+                if (timeOutFirst) {
+                    var timeout = assertThrows(TapstateException.class, sub::close);
+                    assertThat(timeout.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(timeout.getCause()).isInstanceOf(java.util.concurrent.TimeoutException.class);
+                }
+                assertBlocked(port, config(false));
+                assertThat(stops).hasValue(1);
+                assertThat(held).hasValue(1);
+            } finally {
+                allowFailure.countDown();
+            }
+            worker.join(2000);
+            assertThat(worker.isAlive()).isFalse();
+            stopping = () -> {};
+            // Renew the host budget so a stale deadline cannot mask an early retry.
+            host.stop(System.nanoTime() + TimeUnit.SECONDS.toNanos(7));
+            assertThat(stops).hasValue(1);
+            var observed = org.assertj.core.api.Assertions.catchThrowable(sub::close);
+            assertThat(stops).as("stop attempts before reporting the original failure, held=%s", held.get()).hasValue(1);
+            assertThat(observed).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                assertThat(failure.getCause()).isSameAs(refused);
+                assertThat(failure.args().toString()).contains("stop").doesNotContain(refused.getMessage());
+                assertThat(failure.getMessage()).doesNotContain(refused.getMessage());
+            });
+            assertBlocked(port, config(false));
+            assertThat(held).hasValue(1);
+            sub.close();
+            sub.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+        }
+    }
+
     @Test void firstExplicitCloseReportsTheCompletedHostStopFailureBeforeRetry() throws Exception {
         var host = new PdkCapturePort.HostShutdown();
         var config = config(false);
