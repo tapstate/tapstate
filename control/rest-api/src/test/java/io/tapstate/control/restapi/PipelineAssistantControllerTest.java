@@ -66,7 +66,7 @@ class PipelineAssistantControllerTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+    @org.junit.jupiter.params.provider.CsvSource(delimiter = '|', value = {
             "customer | {'name': after.customer.name} | false",
             "customer | has(after.customer) ? {'name': after.customer.name} : dyn(null) | true",
             "customerName | after.customer.name | false",
