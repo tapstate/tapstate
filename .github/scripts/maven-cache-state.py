@@ -75,9 +75,10 @@ def write(repository, expected, state):
 def verify(root, expected):
     root = Path(root)
     manifest = root / 'manifest.json'
-    if manifest.is_symlink() or hashlib.sha256(manifest.read_bytes()).hexdigest() != expected:
+    encoded = b'' if manifest.is_symlink() else manifest.read_bytes()
+    if not encoded or hashlib.sha256(encoded).hexdigest() != expected:
         raise ValueError('Maven manifest digest mismatch')
-    state = json.loads(manifest.read_text())
+    state = json.loads(encoded)
     if state.get('schema') != 1 or not isinstance(state.get('files'), dict) or not state['files']:
         raise ValueError('Invalid Maven manifest')
     repository = root / 'repository'
@@ -97,7 +98,9 @@ def verify(root, expected):
             del data
     if actual != state['files']:
         raise ValueError('Maven cache file inventory mismatch')
-    return actual, markers
+    evidence = state.get('centralPaths', {})
+    return {name for name, digest in actual.items()
+            if isinstance(evidence, dict) and evidence.get(name) == digest}, markers
 
 
 def export_central_paths(files, markers):

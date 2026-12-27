@@ -234,6 +234,10 @@ elif [[ -f "$cache/manifest.json" ]]; then
   fi
 fi
 
+if [[ -n "${MAVEN_CENTRAL_EVIDENCE:-}" ]]; then
+  "${helper[@]}" record-seed "$repo"
+fi
+
 if [[ "$1" == prepare-ci ]]; then
   run_maven -U -C -T 2 "-Dmaven.repo.local=$repo" -DskipTests install
   run_maven -nsu -C -N "-Dmaven.repo.local=$repo" \

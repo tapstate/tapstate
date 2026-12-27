@@ -178,9 +178,32 @@ def snapshot_lock(repository, target):
                 entries[coordinate] = entry
     target.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
+
+def record_seed(repository):
+    # A restored marker may have lost an origin in an older public-only split.
+    evidence = Path(os.environ["MAVEN_CENTRAL_EVIDENCE"])
+    seeded = {p.relative_to(repository).as_posix() for p in repository.rglob("*") if p.is_file()}
+    expected = os.environ.get("TAPSTATE_CENTRAL_PATHS_SHA256")
+    if expected:
+        root = Path(os.environ["RUNNER_TEMP"])
+        previous = (root / "verified-central-paths").read_bytes()
+        if hashlib.sha256(previous).hexdigest() != expected:
+            raise ValueError("Verified Central list changed")
+        for name in seeded.intersection(previous.decode("ascii").splitlines()):
+            old = root / "shared-maven-cache" / "repository" / name
+            if old.is_file() and not old.is_symlink() and digest(old) == digest(repository / name):
+                seeded.remove(name)
+    evidence.with_suffix(".seed").write_text(json.dumps(sorted(seeded)))
+
+
 def split(repository, stable, overlay):
     allowed = public_origins(include_legacy=True)
     public_only = os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") == "true"
+    evidence = os.environ.get("MAVEN_CENTRAL_EVIDENCE") if public_only else None
+    if evidence:
+        seeded = set(json.loads(Path(evidence).with_suffix(".seed").read_text()))
+        central = next(k for k, url in public_origins().items() if url == PUBLIC_REPOSITORIES["central"])
+        clean = {}
     references = defaultdict(set)
     for group, artifact, version in snapshot_references(repository):
         references[group, artifact].add(version)
@@ -189,6 +212,15 @@ def split(repository, stable, overlay):
         if len(directory.parts) < 3:
             continue
         origins = remote_files(record)
+        if evidence:
+            # Decide before dropping private origins. Never write private IDs to the candidate.
+            for name, ids in origins.items():
+                path = directory / name
+                source = record.parent / name
+                if (ids == {central} and path.as_posix() not in seeded and source.is_file()
+                        and not source.is_symlink() and "SNAPSHOT" not in path.as_posix().upper()
+                        and name.endswith((".jar", ".pom", ".zip", ".war"))):
+                    clean[path.as_posix()] = digest(source)
         if public_only:
             origins = {name: ids & allowed.keys() for name, ids in origins.items()}
             origins = {name: ids for name, ids in origins.items() if ids}
@@ -221,6 +253,8 @@ def split(repository, stable, overlay):
                 repo_id = source.name.removeprefix("maven-metadata-").removesuffix(".xml")
                 if not public_only or repo_id in allowed:
                     shutil.copyfile(source, metadata_root / directory / source.name)
+    if evidence:
+        Path(evidence).write_text(json.dumps(clean, sort_keys=True))
 
 
 def model(overlay):
@@ -289,6 +323,8 @@ def main():
         mirror_settings(*paths)
     elif command == "snapshot-lock":
         snapshot_lock(*paths)
+    elif command == "record-seed":
+        record_seed(*paths)
     elif command == "split":
         split(*paths)
     elif command == "seal":

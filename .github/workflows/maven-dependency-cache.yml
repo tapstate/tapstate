@@ -283,8 +283,7 @@ jobs:
             candidates+=("$candidate")
           done
           rm -rf "$store"
-          python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store"
-          digest=$(python3 .github/scripts/shared-maven-repository.py seal "$store")
+          digest=$(python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store" --seal)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           if [[ "$MODE" != clean && "$OLD_HIT" == true && "$OLD_DIGEST" == "$digest" ]]; then
             echo "key=$OLD_KEY" >> "$GITHUB_OUTPUT"

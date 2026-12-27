@@ -6,6 +6,8 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import subprocess
+import xml.etree.ElementTree as ET
 
 from maven_repository_sources import public_origins
 
@@ -89,24 +91,81 @@ def collect(source, target):
             origin_file.write_text('\n'.join(sorted(existing)) + '\n')
 
 
+def public_declarations(source_sha):
+    """Use only the public reactor's pinned declarations, never a downloaded or working-tree POM."""
+    if not re.fullmatch('[a-f0-9]{40}', source_sha):
+        raise ValueError('Missing immutable Maven source revision')
+    paths = set()
+    properties = {}
+    for name in ('pom.xml', 'bom/pom.xml'):
+        project = ET.fromstring(subprocess.check_output(['git', 'show', f'{source_sha}:{name}']))
+        for element in project.iter():
+            element.tag = element.tag.rsplit('}', 1)[-1]
+        for prop in project.findall('./properties/*'):
+            properties[prop.tag] = (prop.text or '').strip()
+        for entry in project.findall('.//dependencies/dependency') + project.findall('.//plugins/plugin'):
+            group = entry.findtext('groupId', 'org.apache.maven.plugins' if entry.tag == 'plugin' else '')
+            artifact = entry.findtext('artifactId', '')
+            version = entry.findtext('version', '')
+            if version.startswith('${') and version.endswith('}'):
+                version = properties.get(version[2:-1], '')
+            extension = entry.findtext('type', 'jar')
+            if (extension not in ('jar', 'pom', 'zip', 'war') or entry.find('classifier') is not None
+                    or not all(re.fullmatch('[A-Za-z0-9_+-][A-Za-z0-9_.+-]*', part)
+                               for part in (group, artifact, version))
+                    or 'SNAPSHOT' in version.upper() or group.lower().startswith(('io.tapdata', 'io.tapstate'))):
+                continue
+            prefix = f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}."
+            paths.update((prefix + 'pom', prefix + extension))
+    return paths
+
+
+def seal(root, evidence):
+    files = inventory(root / 'repository')
+    state = {'schema': 1, 'files': files}
+    approved = {name: value for name, value in evidence.items() if files.get(name) == value}
+    if approved:
+        state['centralPaths'] = approved
+    (root / 'manifest.json').write_text(json.dumps(state, sort_keys=True, separators=(',', ':')) + '\n')
+    print(verify(root))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['collect', 'seal', 'verify', 'merge'])
     parser.add_argument('paths', nargs='+', type=Path)
+    parser.add_argument('--central-evidence', type=Path)
+    parser.add_argument('--source-sha')
+    parser.add_argument('--seal', action='store_true')
     args = parser.parse_args()
     if args.command == 'collect':
         source, target = args.paths
         collect(source, target)
     elif args.command == 'merge':
         *sources, target = args.paths
+        approved = {}
+        denied = set()
         for source in sources:
             verify(source)
             collect(source / 'repository', target / 'repository')
+            if args.seal:
+                state = json.loads((source / 'manifest.json').read_text())
+                # Every contributing platform must independently support the exact path.
+                for name, digest_value in state['files'].items():
+                    if state.get('centralPaths', {}).get(name) == digest_value:
+                        approved[name] = digest_value
+                    else:
+                        denied.add(name)
+        if args.seal:
+            seal(target, {k: v for k, v in approved.items() if k not in denied})
     elif args.command == 'seal':
         root, = args.paths
-        state = {'schema': 1, 'files': inventory(root / 'repository')}
-        (root / 'manifest.json').write_text(json.dumps(state, sort_keys=True, separators=(',', ':')) + '\n')
-        print(verify(root))
+        evidence = {}
+        if args.central_evidence:
+            declarations = public_declarations(args.source_sha)
+            evidence = {name: value for name, value in json.loads(args.central_evidence.read_text()).items()
+                        if name in declarations}
+        seal(root, evidence)
     else:
         root, = args.paths
         print(verify(root))
