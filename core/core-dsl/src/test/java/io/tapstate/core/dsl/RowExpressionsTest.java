@@ -21,13 +21,37 @@ class RowExpressionsTest {
     @Test
     void memberProjectionDistinguishesArrayFieldsFromElementBindings() {
         var arrays = Set.of("items");
-        assertThat(RowExpressions.readsAfterColumnMember("[{'name': after.items.name}]", arrays)).isTrue();
-        assertThat(RowExpressions.readsAfterColumnMember("after.items.map(item, item.name)", arrays)).isFalse();
-        assertThat(RowExpressions.readsAfterColumnMember("after.items.map(after, after.items.name)", arrays)).isFalse();
-        assertThat(RowExpressions.readsAfterColumnMember("string(after.items.name)", arrays)).isTrue();
-        assertThat(RowExpressions.readsAfterColumnMember("after.customer.name", arrays)).isFalse();
-        assertThat(RowExpressions.readsAfterColumnMember("before.items.name", arrays)).isFalse();
-        assertThat(RowExpressions.readsAfterColumnMember("after.items", arrays)).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("[{'name': after.items.name}]", arrays, Set.of())).isTrue();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items.map(item, item.name)", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items.map(after, after.items.name)", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("string(after.items.name)", arrays, Set.of())).isTrue();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.customer.name", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("before.items.name", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items[0].product", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items.map(after, after.items['name'])", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("after.items['product']", arrays, Set.of())).isTrue();
+    }
+
+    @Test
+    void indexedPredicatesDistinguishArrayElementsFromNamedFields() {
+        var arrays = Set.of("items");
+        assertThat(RowExpressions.unsafePredicateMemberRead("after.items[0].product == 'book'", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafePredicateMemberRead(
+                "after.items.exists(item, item['product'] == 'book')", arrays, Set.of())).isFalse();
+        assertThat(RowExpressions.unsafePredicateMemberRead("after.items['product'] == 'book'", arrays, Set.of())).isTrue();
+    }
+
+    @Test
+    void optionalMemberReadsRespectConditionalEvaluation() {
+        var optional = Set.of("customer");
+        assertThat(RowExpressions.unsafeValueMemberRead(
+                "has(after.customer) ? string(after.customer.name) : ''", Set.of(), optional)).isFalse();
+        assertThat(RowExpressions.unsafeValueMemberRead("string(after.customer.name)", Set.of(), optional)).isTrue();
+        assertThat(RowExpressions.unsafePredicateMemberRead(
+                "has(after.customer) && after.customer.name == 'Ada'", Set.of(), optional)).isFalse();
+        assertThat(RowExpressions.unsafePredicateMemberRead(
+                "after.customer.name == 'Ada'", Set.of(), optional)).isTrue();
     }
 
     @Test

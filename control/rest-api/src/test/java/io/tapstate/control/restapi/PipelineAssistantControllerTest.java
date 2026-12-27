@@ -65,7 +65,16 @@ class PipelineAssistantControllerTest {
         assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(invented, List.of(), List.of(), append), context)).isFalse();
     }
 
-    @Test void validatedProposalRequiresAGuardForAnOptionalChildProjection() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+            "customer | {'name': after.customer.name} | false",
+            "customer | has(after.customer) ? {'name': after.customer.name} : dyn(null) | true",
+            "customerName | after.customer.name | false",
+            "customerName | after.customer['name'] | false",
+            "customerName | has(after.customer) ? after.customer.name : '' | true"
+    })
+    void validatedProposalRequiresAGuardForAnOptionalChildProjection(
+            String target, String expression, boolean valid) throws Exception {
         var mapper = JsonMapper.builder().build();
         var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
                 .readAllBytes(), Map.class));
@@ -85,17 +94,17 @@ class PipelineAssistantControllerTest {
         Map<String,Object> context = Map.of("proposalEnabled", true,
                 "sources", List.of(Map.of("sourceId", "orders_mysql", "tables", tables)));
         var assistant = controller(service);
-        String projection = "{'name': after.customer.name}";
-        for (String expr : List.of(projection, "has(after.customer) ? " + projection + " : dyn(null)")) {
-            var rule = Map.of("outputField", "customer", "ruleType", "compute", "value", "=" + expr);
-            candidate.put("transforms", List.of(Map.of("id", "project", "type", "map", "enabled", true,
-                    "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))))));
-            var result = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
-            if (expr.equals(projection)) {
-                assertThat(result).containsEntry("valid", false);
-                continue;
-            }
-            assertThat(result).containsEntry("valid", true);
+        var rule = Map.of("outputField", target, "ruleType", "compute", "value", "=" + expression);
+        candidate.put("transforms", List.of(Map.of("id", "project", "type", "map", "enabled", true,
+                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))))));
+        var result = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
+        assertThat(result).containsEntry("valid", valid);
+        if (!valid) {
+            assertThat(result).doesNotContainKey("candidateWizard");
+            var diagnostics = AssistantWizardJson.list(AssistantWizardJson.object(result.get("validation")).get("diagnostics"));
+            assertThat(AssistantWizardJson.object(diagnostics.getFirst()))
+                    .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code());
+        } else if (target.equals("customer")) {
             var paths = AssistantWizardJson.list(result.get("outputFields")).stream()
                     .map(row -> AssistantWizardJson.object(row).get("path")).toList();
             assertThat(paths).contains("items", "customer");

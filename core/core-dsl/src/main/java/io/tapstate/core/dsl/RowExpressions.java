@@ -595,36 +595,48 @@ public final class RowExpressions {
         return movedColumn(checked(result).getExpr());
     }
 
-    /** Finds member reads of after-image columns, excluding locally bound macro variables. */
-    public static boolean readsAfterColumnMember(String expression, Set<String> columns) {
-        return readsAfterColumnMember(valueAst(expression), columns);
+    /** Check computed fields against known list and optional object shapes in the after image. */
+    public static boolean unsafeValueMemberRead(String expression, Set<String> arrays, Set<String> optional) {
+        return unsafeMemberRead(valueAst(expression), arrays, optional);
     }
 
     /** Predicates use a boolean result constraint and the same row bindings as computed fields. */
-    public static boolean predicateReadsAfterColumnMember(String expression, Set<String> columns) {
-        return readsAfterColumnMember(predicateAst(expression), columns);
+    public static boolean unsafePredicateMemberRead(String expression, Set<String> arrays, Set<String> optional) {
+        return unsafeMemberRead(predicateAst(expression), arrays, optional);
     }
 
-    private static boolean readsAfterColumnMember(CelAbstractSyntaxTree ast, Set<String> columns) {
-        return CelNavigableAst.fromAst(ast).getRoot().allNodes()
-                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT)
-                .anyMatch(node -> {
-                    String column = directAfterColumn(node.expr().select().operand());
-                    return column != null && columns.contains(column) && !isComprehensionVariable(node, AFTER);
-                });
+    private static boolean unsafeMemberRead(CelAbstractSyntaxTree ast, Set<String> arrays, Set<String> optional) {
+        return CelNavigableAst.fromAst(ast).getRoot().allNodes().anyMatch(node -> {
+            String column = memberColumn(node.expr());
+            if (column == null || isComprehensionVariable(node, AFTER)) return false;
+            return arrays.contains(column) || optional.contains(column) && unconditional(node);
+        });
     }
 
-    /** Only unconditional member values of a direct map literal. Conditional values may guard absence. */
-    public static boolean projectsMissingMember(String expression, Set<String> optional) {
-        var root = valueAst(expression).getExpr();
-        if (root.getKind() != CelExpr.ExprKind.Kind.MAP) return false;
-        for (var entry : root.map().entries()) {
-            var value = entry.value();
-            if (value.getKind() != CelExpr.ExprKind.Kind.SELECT || value.select().testOnly()) continue;
-            var field = directAfterColumn(value.select().operand());
-            if (field != null && optional.contains(field)) return true;
+    // Both row.address.city and row.address['city'] read a named member. A numeric
+    // index instead selects an element, whose own fields may be read normally.
+    private static String memberColumn(CelExpr expression) {
+        if (expression.getKind() == CelExpr.ExprKind.Kind.SELECT)
+            return directAfterColumn(expression.select().operand());
+        if (binary(expression, Operator.INDEX) && stringLiteral(expression.call().args().getLast()))
+            return directAfterColumn(expression.call().args().getFirst());
+        return null;
+    }
+
+    // Only reject reads that must execute when the object is absent. A branch,
+    // short-circuit expression or comprehension body may guard the access.
+    private static boolean unconditional(CelNavigableExpr node) {
+        for (var parent = node.parent().orElse(null); parent != null; parent = node.parent().orElse(null)) {
+            var expr = parent.expr();
+            if (expr.getKind() == CelExpr.ExprKind.Kind.COMPREHENSION
+                    && expr.comprehension().iterRange().id() != node.expr().id()) return false;
+            if (binary(expr, Operator.LOGICAL_AND) || binary(expr, Operator.LOGICAL_OR)) return false;
+            if (expr.getKind() == CelExpr.ExprKind.Kind.CALL
+                    && Operator.CONDITIONAL.getFunction().equals(expr.call().function())
+                    && expr.call().args().getFirst().id() != node.expr().id()) return false;
+            node = parent;
         }
-        return false;
+        return true;
     }
 
     /** A joined object can be absent. A previous projection may also have materialized it as null. */

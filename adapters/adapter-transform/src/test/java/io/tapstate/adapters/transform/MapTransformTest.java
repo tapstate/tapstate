@@ -76,10 +76,13 @@ class MapTransformTest {
                 .containsEntry("customer", Map.of("name", "Ada", "phone", "555-0100"));
     }
 
-    @Test
-    void unguardedNestedProjectionDiagnosesAnUnmatchedCustomer() {
-        var transform = map(fields("customer", FieldRule.computed(
-                "{'name': after.customer.name, 'phone': after.customer.phone}")));
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "{'name': after.customer.name, 'phone': after.customer.phone}",
+            "after.customer.name", "after.customer['name']", "string(after.customer.name)"
+    })
+    void unguardedNestedProjectionDiagnosesAnUnmatchedCustomer(String expression) {
+        var transform = map(fields("customer", FieldRule.computed(expression)));
         var unmatched = Envelope.insert(1L, "orders", Map.of("id", 10086, "customer_id", 2048), null);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> transform.transform(unmatched))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {

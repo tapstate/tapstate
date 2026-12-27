@@ -110,7 +110,9 @@ class ConversationDraftContractTest {
         }
     }
 
-    @Test void arrayElementsCannotProveADirectObjectProjection() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"after.items.product", "after.items['product']"})
+    void arrayElementsCannotProveADirectObjectProjection(String member) throws Exception {
         var fixture = AssistantWizardJson.object(json.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
                 .readAllBytes(), Map.class));
         var wizard = PipelineDraftJson.read(json, AssistantWizardJson.object(fixture.get("draft")),
@@ -119,7 +121,7 @@ class ConversationDraftContractTest {
                 "tables", List.of(table("order_items", List.of("id"), "int", "product")))));
         var rows = List.of(Map.of("id", 1L, "product", "keyboard"), Map.of("id", 2L, "product", "mouse"));
         var runtime = dev.cel.runtime.CelRuntimeFactory.standardCelRuntimeBuilder().build();
-        String objectProjection = "{'product': after.items.product}";
+        String objectProjection = "{'product': " + member + "}";
         var invalid = runtime.createProgram(io.tapstate.core.dsl.RowExpressions.valueAst(objectProjection));
         assertThatThrownBy(() -> invalid.eval(Map.of("after", Map.of("items", rows))))
                 .isInstanceOf(dev.cel.runtime.CelEvaluationException.class);
@@ -147,10 +149,13 @@ class ConversationDraftContractTest {
             var unsafe = new PipelineDraft.Wizard(wizard.root(), wizard.related(), steps, wizard.output());
             assertThat(AssistantModelEvidence.supports(unsafe, inputs)).as(steps.toString()).isFalse();
         }
-        String predicate = "after.items.product == 'keyboard'";
+        String predicate = member + " == 'keyboard'";
         var badFilter = runtime.createProgram(io.tapstate.core.dsl.RowExpressions.predicateAst(predicate));
         assertThatThrownBy(() -> badFilter.eval(Map.of("after", Map.of("items", rows))))
                 .isInstanceOf(dev.cel.runtime.CelEvaluationException.class);
+        assertThat(AssistantModelEvidence.supports(new PipelineDraft.Wizard(wizard.root(), wizard.related(),
+                List.of(new PipelineDraft.Transform("first", "map", Map.of("product", "=after.items[0].product"))),
+                wizard.output()), inputs)).isTrue();
         var matches = new PipelineDraft.Transform("matches", "filter",
                 Map.of("expr", "after.items.exists(item, item.product == 'keyboard')"));
         var move = new PipelineDraft.Transform("move", "map", Map.of("products", "$items"));

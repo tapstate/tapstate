@@ -108,8 +108,8 @@ final class AssistantModelEvidence {
         for (var step : steps) {
             if (arrays.isEmpty() && optional.isEmpty()) break;
             if (FILTER.equals(step.type())) {
-                if (!arrays.isEmpty() && RowExpressions.predicateReadsAfterColumnMember(
-                        text(step.fields().get("expr")), arrays)) return false;
+                if (RowExpressions.unsafePredicateMemberRead(
+                        text(step.fields().get("expr")), arrays, optional)) return false;
             } else if (MAP.equals(step.type())) {
                 if (!validMapReads(step, arrays, optional)) return false;
                 moveColumns(step, arrays);
@@ -122,9 +122,7 @@ final class AssistantModelEvidence {
     private static boolean validMapReads(PipelineDraft.Transform step, Set<String> arrays, Set<String> optional) {
         for (var value : step.fields().values()) {
             if (!(value instanceof String expression) || !expression.startsWith("=")) continue;
-            var body = expression.substring(1);
-            if (!arrays.isEmpty() && RowExpressions.readsAfterColumnMember(body, arrays)) return false;
-            if (!optional.isEmpty() && RowExpressions.projectsMissingMember(body, optional)) return false;
+            if (RowExpressions.unsafeValueMemberRead(expression.substring(1), arrays, optional)) return false;
         }
         return true;
     }
