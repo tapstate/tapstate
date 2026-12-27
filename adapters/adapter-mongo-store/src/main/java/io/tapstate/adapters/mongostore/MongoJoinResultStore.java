@@ -7,6 +7,8 @@ import io.tapstate.spi.store.IoError;
 import org.bson.Document;
 import org.bson.RawBsonDocument;
 import org.bson.types.Binary;
+import org.bson.types.MaxKey;
+import org.bson.types.MinKey;
 
 import java.util.Arrays;
 import java.util.Map;
@@ -797,7 +799,9 @@ public final class MongoJoinResultStore {
             more = update((session, state) -> {
                 var head = intent(session, state, operation);
                 if (validate) {
-                    if (state.containsKey("candidateItems")) {
+                    // A positive contribution on a recovered fact must still be staged.
+                    // Once the last candidate settles only withdrawals can remain.
+                    if (state.containsKey("candidateItems") || state.containsKey("input") && head.getLong("count") > 0) {
                         var id = stagedId(head.getString("fact"), head.getString("value"));
                         checkStagedImage(head, results.find(session, new Document("_id", id)).first());
                     }
@@ -1021,8 +1025,14 @@ public final class MongoJoinResultStore {
     }
 
     private Document stale(ClientSession session, Document state) {
-        var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
-                .append("active", true).append("attempt", new Document("$ne", state.get("attempt")))).first();
+        // Either copy of the owner can locate a contribution. Bound both index
+        // scans to this fact before treating absence as a completed withdrawal.
+        var owner = new Document("run", run).append("fact", state.get("fact"));
+        var range = new Document("$gte", new Document(owner).append("value", new MinKey()))
+                .append("$lte", new Document(owner).append("value", new MaxKey()));
+        var filter = new Document("$or", java.util.List.of(owner, new Document("_id", range)))
+                .append("active", true).append("attempt", new Document("$ne", state.get("attempt")));
+        var row = results.find(session, filter).first();
         return row == null ? null : checkedContribution(row);
     }
 

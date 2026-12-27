@@ -329,7 +329,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL", "BAD_OWNER",
-            "DELETED_COUNT", "SHARED_COUNT"})
+            "DELETED_COUNT", "SHARED_COUNT", "EXCESS_COUNT", "WITHDRAW_OWNER", "REPLACED_COUNT"})
     void aDamagedRetractionNeverTouchesTheNeighbor(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -378,7 +378,7 @@ class PreparedSrsSnapshotIT {
         NO_RECEIPT, INVALID_RECEIPT, INVALID_COUNT, INVALID_BINARY,
         MISSING_IMAGE, BAD_IMAGE, BAD_COUNT, ZERO_COUNT, KEYED_DELIVERY, WIDE_MATCH, LOCAL_CLOCK,
         MISSING_KEY, NULL_KEY, EXACT_DESCRIPTOR, RAW_DESCRIPTOR, DELETED_COUNT, SHARED_COUNT,
-        OLD_DIMENSION, SAMPLED_DIMENSION,
+        EXCESS_COUNT, WITHDRAW_OWNER, REPLACED_COUNT, OLD_DIMENSION, SAMPLED_DIMENSION,
         EMPTY, OVERSIZED, OFFSET_ASSOCIATION, NATIVE_KEY,
         REPLAY, AMBIGUOUS, ZONE, WIDTH, OPEN_FACT, SELECTED_INPUT, RETAINED, ORDINARY, PARTITIONED, LEGACY_COUNTED, LEGACY_KEYED, EARLIER_KEYED, MIXED,
         UNSIGNED, WIDE_KEY, JSON_KEY, JSON_OWNER, NESTED_KEY, NESTED_OWNER,
@@ -388,7 +388,7 @@ class PreparedSrsSnapshotIT {
         List<Number> numericPair() {
             var decimal = new java.math.BigDecimal("7.00");
             return switch (this) {
-                case SHARED_COUNT -> List.of(25L, 25);
+                case SHARED_COUNT, EXCESS_COUNT -> List.of(25L, 25);
                 case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
                 case KEY_DOUBLE_LONG, COUNT_DOUBLE_LONG -> List.of(7.0d, 7L);
                 case KEY_LONG_DECIMAL, COUNT_LONG_DECIMAL -> List.of(7L, decimal);
@@ -444,13 +444,13 @@ class PreparedSrsSnapshotIT {
         boolean otherOwner = scenario == JoinScenario.FLOAT_OWNER || scenario == JoinScenario.DOUBLE_OWNER;
         boolean neighbor = scenario == JoinScenario.FLOAT_NEIGHBOR || scenario == JoinScenario.DOUBLE_NEIGHBOR;
         boolean selectedFloat = otherOwner || neighbor || scenario == JoinScenario.FLOAT_KEY || scenario == JoinScenario.DOUBLE_KEY;
-        boolean sharedPredicate = scenario.name().startsWith("SHARED_") || scenario == JoinScenario.REVERSE_SHARED_HALF;
+        boolean sharedPredicate = scenario == JoinScenario.EXCESS_COUNT || scenario.name().startsWith("SHARED_") || scenario == JoinScenario.REVERSE_SHARED_HALF;
         var numericPair = scenario.numericPair();
         boolean keyedNumbers = !numericPair.isEmpty() && scenario.name().startsWith("KEY_");
         boolean countedNumbers = !numericPair.isEmpty() && !keyedNumbers;
-        boolean badOwner = scenario == JoinScenario.BAD_OWNER;
+        boolean badOwner = scenario == JoinScenario.BAD_OWNER || scenario == JoinScenario.WITHDRAW_OWNER;
         boolean badCounted = badOwner || scenario == JoinScenario.BAD_COUNTED || scenario == JoinScenario.BAD_TOTAL
-                || scenario == JoinScenario.DELETED_COUNT;
+                || scenario == JoinScenario.DELETED_COUNT || scenario == JoinScenario.REPLACED_COUNT;
         boolean badWithdrawal = scenario == JoinScenario.BAD_WITHDRAWAL || scenario == JoinScenario.BAD_FROZEN;
         boolean mixedArrays = scenario == JoinScenario.MIXED_ARRAYS;
         boolean clockKey = scenario == JoinScenario.ZONE_NATIVE || scenario == JoinScenario.OFFSET_NATIVE;
@@ -830,8 +830,23 @@ class PreparedSrsSnapshotIT {
                     assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
                     calls.clear();
                     boolean resume = !badOwner && scenario != JoinScenario.BAD_WITHDRAWAL;
+                    var replacement = scenario == JoinScenario.REPLACED_COUNT
+                            ? Map.<String, Object>of("code", 7L, "amount", 9L) : null;
                     if (resume) {
-                        results.beginFact("41", new byte[0]);
+                        results.beginFact("41", replacement == null ? new byte[0]
+                                : io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(replacement));
+                        if (replacement != null) {
+                            var bytes = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", 9L));
+                            var resultId = java.util.HexFormat.of().formatHex(
+                                    java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+                            var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                                    "41", resultId + ":" + resultId, bytes, 1, false);
+                            results.stage(change);
+                            var effect = results.dispatch(change);
+                            targetRows.add(Map.of("code", 9L));
+                            results.committed(effect.operation());
+                            results.settle(effect.operation());
+                        }
                         var withdrawal = results.dispatch(results.stale().orElseThrow());
                         assertThat(withdrawal.desired()).isEqualTo(badTotal ? 1L : 0L);
                     }
@@ -841,8 +856,8 @@ class PreparedSrsSnapshotIT {
                     Object wrong = scenario == JoinScenario.BAD_FROZEN
                             ? new io.tapstate.core.event.ConvertedValue(7.0d, null, "Float32", null, null) : 8L;
                     var damage = switch (scenario) {
-                        case BAD_OWNER -> new Document("fact", "42");
-                        case DELETED_COUNT -> new Document("count", 2L).append("desired", 2L);
+                        case BAD_OWNER, WITHDRAW_OWNER -> new Document("fact", "42");
+                        case DELETED_COUNT, REPLACED_COUNT -> new Document("count", 2L).append("desired", 2L);
                         case BAD_TOTAL -> new Document("desired", 0L);
                         default -> new Document("row", new org.bson.types.Binary(
                                 io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("code", wrong))));
@@ -851,13 +866,14 @@ class PreparedSrsSnapshotIT {
                     if (badOwner) selector = new Document("_id.fact", "41").append("active", true);
                     var retained = collection.find(selector).first();
                     var prefix = results.checkpoint().prefix();
+                    var beforeRows = List.copyOf(targetRows);
                     var error = catchThrowable(() -> {
-                        if (resume) load.resume("41", null);
-                        else if (badOwner) load.fact("41", Map.of("code", 7L, "amount", 7L));
+                        if (resume) load.resume("41", replacement);
+                        else if (scenario == JoinScenario.BAD_OWNER) load.fact("41", Map.of("code", 7L, "amount", 7L));
                         else load.fact("41", null);
                     });
                     assertThat(calls).as("rows %s", targetRows).isEmpty();
-                    assertThat(targetRows).containsExactly(Map.of("code", 7L), Map.of("code", second));
+                    assertThat(targetRows).containsExactlyElementsOf(beforeRows);
                     assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
                         assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                         assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
@@ -1000,10 +1016,11 @@ class PreparedSrsSnapshotIT {
                     calls.clear();
                     assertThat(load.fact("42", second)).isTrue();
                     assertThat(calls).containsOnly("lookup");
-                    if (scenario == JoinScenario.SHARED_COUNT) {
+                    if (scenario == JoinScenario.SHARED_COUNT || scenario == JoinScenario.EXCESS_COUNT) {
                         var collection = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
                         var owner = new Document("fact", "42").append("active", true);
-                        assertThat(collection.updateOne(owner, new Document("$set", new Document("count", 2L)))
+                        long count = scenario == JoinScenario.SHARED_COUNT ? 2L : 3L;
+                        assertThat(collection.updateOne(owner, new Document("$set", new Document("count", count)))
                                 .getModifiedCount()).isOne();
                         var prefix = results.checkpoint().prefix();
                         calls.clear();
@@ -1560,7 +1577,7 @@ class PreparedSrsSnapshotIT {
                     var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
                             "41", collision || stagedTotal ? resultKey + ":" + resultKey : resultKey, result, 1,
                             selectedInput || scenario.damagedIntent() && !stagedTotal || refusal || scenario.pendingNumber());
-                    if (acknowledged || stagedTotal) results.stage(change);
+                    if (acknowledged || stagedTotal || collision) results.stage(change);
                     var effect = results.dispatch(change);
                     if (acknowledged) {
                         targetRows.add(Map.of("code", 7L));

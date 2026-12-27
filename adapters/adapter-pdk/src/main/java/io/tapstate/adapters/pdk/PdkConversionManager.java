@@ -39,14 +39,15 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             io.tapstate.spi.sink.internal.SourceNumbers.exactDecimal(n);
             if (codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
         }
-        boolean customContainer = retainContainerClass(value);
-        Object traversed = children(value, path, filter, customContainer, originals);
+        // Registered arrays reach their codec with the original component type.
+        boolean deferred = value instanceof Object[] && codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
+        Object traversed = deferred ? value : children(value, path, filter, retainContainerClass(value), originals);
         Object converted = filter.filter(path, traversed, nested);
         // A codec may introduce a new container after the input children were visited.
-        // Only filter its contents, never the same outer value or a reused payload.
+        // A reused array still needs its first visit if its codec ran before its children.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && (box instanceof TapRawValue || box instanceof TapArrayValue || box instanceof TapMapValue)
-                && box.getValue() != traversed) {
+                && (deferred || box.getValue() != traversed)) {
             converted = children(box, path, filter, false, originals);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
@@ -59,7 +60,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
             PdkSourceRow originals) {
         PdkContainerValues.Child child = (key, index, item) ->
                 to(item, PdkContainerValues.childPath(path, key, index), true, filter, originals);
-        if (value instanceof Object[] array && codecsRegistry.getCustomToTapValueCodec(array.getClass()) == null) {
+        if (value instanceof Object[] array) {
             return PdkContainerValues.array(array, child);
         }
         if (value instanceof TapMapValue || value instanceof TapArrayValue || value instanceof TapRawValue) {

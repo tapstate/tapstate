@@ -117,6 +117,29 @@ class RowImagesTest {
     }
 
     @Test
+    void aNullMarkerCannotDistinguishAnExistingUserDocumentFromALostPayload() {
+        String payload = "__tapstate_carried";
+        String kind = "__tapstate_valueKind";
+        var user = new Document(payload, null).append(kind, "Int32");
+        var unknown = new Document(payload, null).append(kind, "FutureNumber");
+        var ordinary = new Document("qty", null).append("name", "order");
+        var row = Map.<String, Object>of("items", List.of(user, unknown, ordinary),
+                "typed", new ConvertedValue(7L, null, "FutureNumber", null, null));
+        assertThat(overTheWire(row)).isEqualTo(row);
+
+        var stored = RowImages.toDocument(Map.of("item", new ConvertedValue(25L, null, "Int32", null, null)));
+        stored.get("item", Document.class).put(payload, null);
+        var codec = new DocumentCodec();
+        var userBytes = new org.bson.RawBsonDocument(RowImages.toDocument(Map.of("item", user)), codec);
+        var damagedBytes = new org.bson.RawBsonDocument(stored, codec);
+        assertThat(userBytes.getByteBuffer().asNIO()).isEqualTo(damagedBytes.getByteBuffer().asNIO());
+        assertThat(RowImages.toRow(userBytes.decode(codec))).containsEntry("item", user);
+
+        stored.get("item", Document.class).put(payload, 2147483648L);
+        assertThatThrownBy(() -> RowImages.toRow(stored)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void omitOnlyNullCarrierDescriptionsAndReadOlderExplicitNulls() {
         String type = "__tapstate_typeDescription";
         String temporal = "__tapstate_temporalDescription";
