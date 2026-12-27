@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoCaptureCancellation;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.adapters.mongostore.MongoSourceDiagnostics;
@@ -100,6 +101,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             this(tables, retentionDays, sourceHash, null);
         }
         SourceLogDemand(Set<String> tables, Integer retentionDays) { this(tables, retentionDays, null); }
+    }
+
+    private PdkCapturePort.HostShutdown hostShutdownReaders;
+
+    ScopedPipelineCaptureCoordinator withOrderlyCaptureShutdown(PdkCapturePort.HostShutdown readers) {
+        hostShutdownReaders = Objects.requireNonNull(readers);
+        return this;
     }
 
     private boolean boundedPdkDeliveries;
@@ -2908,6 +2916,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> open = writer -> {
             CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
             if(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk){
+                if (hostShutdownReaders != null) hostShutdownReaders.bind(pdk);
                 pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
                         .withStreamRecovery(physical::interrupted, physical::recovered, owner.retry::inProgress);
                 if (lockedStartup) pdk.withDeferredPreflightClose(SrsBaselineModelMismatch.class::isInstance);
@@ -3856,7 +3865,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
     private static CacheBusinessScope business(PipelineIntentScope scope) { return new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation()); }
     private static TapstateException refused() { return new TapstateException(IoError.PIPELINE_INTENT_FENCED,Map.of(),null); }
-    @Override public void close() {
+    @Override public void close() { closeHost(null); }
+
+    void closeForOrderlyStop(long deadline) { closeHost(deadline); }
+
+    private void closeHost(Long orderlyDeadline) {
         synchronized (hostShutdown) {
             List<CompletableFuture<Void>> active;
             synchronized (this) {
@@ -3865,14 +3878,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 ownerOperations.shutdown();
                 active = owners.values().stream().map(owner -> owner.operationAttempt).filter(Objects::nonNull).toList();
             }
-            long deadline = ShutdownAwait.deadline();
+            long deadline = orderlyDeadline == null ? ShutdownAwait.deadline() : orderlyDeadline;
+            var readers = orderlyDeadline == null ? null : hostShutdownReaders;
             ShutdownAwait.executor(ownerOperations, deadline);
             for (var attempt : active) ShutdownAwait.future(attempt, deadline);
-            closeRetained(deadline);
+            if (readers != null) {
+                try { ShutdownAwait.future(readers.drain(), deadline); }
+                catch (RuntimeException | Error failure) {
+                    // A deadline requests cancellation but cannot establish physical exit or release a claim.
+                    cleanup(failure, () -> readers.stop(deadline));
+                    throw failure;
+                }
+            }
+            closeRetained(deadline, readers);
         }
     }
 
-    private void closeRetained(long deadline) {
+    private void closeRetained(long deadline, PdkCapturePort.HostShutdown readers) {
         List<Owner> capturedOwners;
         List<Session> capturedSessions;
         synchronized (this) {
@@ -3884,6 +3906,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             for (var owner : capturedOwners)
                 first = cleanup(first, () -> withShutdownOwner(owner, deadline, owner::finishCheckpointingForRetirement));
         }
+        // Start independent source stops together. Each tail still waits for its own physical exit.
+        if (readers != null) first = cleanup(first, () -> readers.stop(deadline));
         closed.set(true);
         capturedOwners.forEach(owner -> owner.ended.set(true));
         for (var session : capturedSessions) first = cleanup(first, () -> stop(session, deadline));

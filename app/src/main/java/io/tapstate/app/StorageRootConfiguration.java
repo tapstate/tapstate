@@ -89,7 +89,7 @@ class StorageRootConfiguration {
             if(event.getApplicationContext()!=owner)return;
             try {root.runtime().businessForLiveness().ifPresent(StorageRuntime.Business::beforeOrderlyClose);}
             catch(io.tapstate.core.common.TapstateException unavailable) {
-                org.slf4j.LoggerFactory.getLogger(StorageRootConfiguration.class).warn("Orderly node monitoring could not be confirmed [{}]",unavailable.code().code());
+                org.slf4j.LoggerFactory.getLogger(StorageRootConfiguration.class).warn("Orderly business shutdown could not be confirmed [{}]",unavailable.code().code());
             }
         };
     }

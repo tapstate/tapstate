@@ -752,6 +752,24 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         return null;
     }
+
+    @Override public void beforeOrderlyClose() {
+        if (root.mode() != StorageBinding.Mode.OP || context == null) return;
+        var captures = context.getBeanFactory().getSingleton("pipelineCaptureCoordinator");
+        if (!(captures instanceof ScopedPipelineCaptureCoordinator coordinator)) return;
+        var owners = ShutdownOwners.capture(context);
+        if (nodeEngineAlerts != null) nodeEngineAlerts.orderlyShutdown();
+        active.set(false);
+        long deadline = ShutdownAwait.deadline();
+        ShutdownAwait.stage("OP capture drain", () -> {
+            if (owners.driver() != null) owners.driver().stopForShutdown();
+            if (owners.pipelines() != null) owners.pipelines().stopForShutdown();
+            if (owners.driver() != null) owners.driver().awaitStopped(deadline);
+            if (owners.pipelines() != null) owners.pipelines().awaitStopped(deadline);
+            coordinator.closeForOrderlyStop(deadline);
+        });
+    }
+
     @Override public void close() { close(ShutdownAwait.deadline()); }
     void close(long deadline) {
         shutdown.complete(deadline, () -> closeOwned(deadline));
@@ -1148,6 +1166,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     .withSavedSources(owner.configuration.artifacts(), owner.port.schemas())
                     .withBoundedPdkDeliveries(cluster.getProfile() != ClusterProperties.Profile.SINGLE)
                     .withReadRetries(new RetryPolicies(owner.configuration.retrySettings())::policy);
+            if (owner.root.mode() == StorageBinding.Mode.OP)
+                coordinator.withOrderlyCaptureShutdown(new io.tapstate.adapters.pdk.PdkCapturePort.HostShutdown());
             owner.port.attachSrsCapture(coordinator);
             return coordinator;
         }

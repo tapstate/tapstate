@@ -216,6 +216,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
     private Function<String, RetryPolicy> readRetries = operation -> RetrySettingsStore.DEFAULT.disabled();
     private boolean boundedDeliveries;
+    private HostShutdown hostShutdown;
     private java.util.function.Predicate<String> replayableSnapshot = table -> false;
     private Set<String> replicaCoveredSnapshotTables = Set.of();
     private Runnable beforeSnapshotRows = () -> {};
@@ -345,6 +346,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     }
 
     private PdkCapturePort withPortSettings(PdkCapturePort configured) {
+        configured.hostShutdown = hostShutdown;
         configured.streamInterrupted = streamInterrupted;
         configured.streamRecovered = streamRecovered;
         configured.streamReopening = streamReopening;
@@ -749,10 +751,66 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         return cdcSubscription(connector, thread, recovery, acknowledgements, delivery);
     }
 
+    /** Tapstate host shutdown only. Normal subscription cancellation retains its own interrupt policy. */
+    public static final class HostShutdown {
+        private final Map<CdcDelivery, Runnable> readers = new LinkedHashMap<>();
+        private boolean stopping;
+        private volatile Long deadline;
+
+        public void bind(PdkCapturePort port) {
+            port.hostShutdown = this;
+        }
+
+        synchronized void register(CdcDelivery delivery, Runnable stop) {
+            if (stopping) stop.run();
+            else readers.put(delivery, stop);
+        }
+
+        synchronized void remove(CdcDelivery delivery) {
+            readers.remove(delivery);
+        }
+
+        public CompletableFuture<Void> drain() {
+            List<CdcDelivery> current;
+            synchronized (this) {
+                stopping = true;
+                current = List.copyOf(readers.keySet());
+            }
+            return CompletableFuture.allOf(current.stream().map(CdcDelivery::drain)
+                    .toArray(CompletableFuture[]::new));
+        }
+
+        public void stop(long limit) {
+            List<Runnable> stops;
+            synchronized (this) {
+                // Each wait starts at cancellation, including readers joined later in the owner list.
+                long now = System.nanoTime();
+                deadline = now + Math.min(limit - now, TimeUnit.MILLISECONDS.toNanos(
+                        CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS));
+                stops = List.copyOf(readers.values());
+            }
+            stops.forEach(Runnable::run);
+        }
+
+        private long remainingNanos() {
+            Long limit = deadline;
+            long budget = TimeUnit.MILLISECONDS.toNanos(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS);
+            return limit == null ? budget : Math.min(budget, Math.max(0L, limit - System.nanoTime()));
+        }
+    }
+
     private Subscription cdcSubscription(PdkConnector connector, Thread thread, StreamRecovery recovery,
             Acknowledgements acknowledgements, CdcDelivery delivery) {
+        var ended = new CompletableFuture<Void>();
+        Runnable stop = () -> {
+            if (!delivery.cancel()) return;
+            Thread cleanup = new Thread(() -> finishCdc(connector, thread, delivery, ended),
+                    "tapstate-cdc-ending-" + connector.connectorId());
+            cleanup.setDaemon(true);
+            cleanup.start();
+        };
+        if (hostShutdown != null) hostShutdown.register(delivery, stop);
         return new Subscription() {
-            private final CompletableFuture<Void> ended = new CompletableFuture<>();
             @Override
             public void acknowledge(SourcePosition durable) {
                 acknowledgements.offer(durable);
@@ -761,14 +819,12 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             @Override
             public void close() {
                 recovery.close();closeObserver(connector);acknowledgements.close();
-                if (delivery.cancel()) {
-                    Thread cleanup = new Thread(() -> finishCdc(connector, thread, delivery, ended),
-                            "tapstate-cdc-ending-" + connector.connectorId());
-                    cleanup.setDaemon(true);
-                    cleanup.start();
-                }
+                stop.run();
                 try {
-                    ended.get(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS, TimeUnit.MILLISECONDS);
+                    if (hostShutdown == null)
+                        ended.get(CDC_SHUTDOWN_GRACE_MILLIS + SHUTDOWN_JOIN_MILLIS, TimeUnit.MILLISECONDS);
+                    else ended.get(hostShutdown.remainingNanos(), TimeUnit.NANOSECONDS);
+                    if (hostShutdown != null) hostShutdown.remove(delivery);
                 } catch (TimeoutException waiting) {
                     throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
                             DETAIL, "the original capture is still ending; retry its stop"), waiting);
@@ -902,6 +958,18 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private final ReentrantLock staging;
         private volatile boolean closed;
 
+        private CompletableFuture<Void> draining;
+        private static final class HostCancellation extends CancellationException {
+            private static final long serialVersionUID = 1L;
+            HostCancellation() { super("the change capture was closed"); }
+        }
+
+        synchronized CompletableFuture<Void> drain() {
+            if (draining == null) draining = new CompletableFuture<>();
+            if (active.isEmpty()) draining.complete(null);
+            return draining;
+        }
+
         CdcDelivery() { this(false); }
 
         CdcDelivery(boolean bounded) { staging = bounded ? new ReentrantLock(true) : null; }
@@ -933,9 +1001,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 throw new IllegalStateException("a connector reentered its own bounded delivery");
             Thread current = Thread.currentThread();
             synchronized (this) {
-                if (closed) {
-                    throw new CancellationException("the change capture was closed");
-                }
+                // A normal return could let the source commit an undelivered batch.
+                if (draining != null) throw new HostCancellation();
+                if (closed) throw new CancellationException("the change capture was closed");
                 active.add(current);
             }
             try {
@@ -949,6 +1017,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             } finally {
                 synchronized (this) {
                     active.remove(current);
+                    if (active.isEmpty() && draining != null) draining.complete(null);
                     notifyAll();
                     if (closed) {
                         // Our listener wake-up must not prevent a connector's finally block doing I/O.
@@ -1614,13 +1683,15 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer);
                     return null;
                 }, recovery, callbackFailure, failure -> {
+                    if (failure instanceof CdcDelivery.HostCancellation) return;
                     recordStreamFailureFact(connector, delivery, captured, failure);
                     recordStreamReadFailure(connector, config, tables, delivery, interrupted, failure);
                 });
             });
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
-            verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
+            if (!(failure instanceof CdcDelivery.HostCancellation))
+                verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
         }
     }
 

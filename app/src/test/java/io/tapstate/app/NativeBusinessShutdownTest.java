@@ -23,6 +23,39 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.Mockito.*;
 
 class NativeBusinessShutdownTest {
+    @Test void onlyTheMainOpCloseDrainsCaptureBeforeTheOriginalStorageProofExpires() {
+        var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        when(root.mode()).thenReturn(io.tapstate.spi.store.StorageBinding.Mode.OP);
+        var runtime = root.runtime();
+        try (var parent = new GenericApplicationContext(); var child = new GenericApplicationContext()) {
+            var owner = new NativeBusinessContext(root, null, parent);
+            var driver = mock(ConvergenceDriver.class);
+            var pipelines = mock(PipelineActuationOwnership.class);
+            var capture = mock(ScopedPipelineCaptureCoordinator.class);
+            var beans = child.getBeanFactory();
+            beans.registerSingleton("convergenceDriver", driver);
+            beans.registerSingleton("pipelineActuationOwnership", pipelines);
+            beans.registerSingleton("pipelineCaptureCoordinator", capture);
+            child.refresh();
+            ReflectionTestUtils.setField(owner, "context", child);
+            when(runtime.businessForLiveness()).thenReturn(java.util.Optional.of(owner));
+            var listener = new StorageRootConfiguration().alertNodeOrderlyStop(root, parent);
+            listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(child));
+            when(root.mode()).thenReturn(io.tapstate.spi.store.StorageBinding.Mode.CLOUD);
+            listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(parent));
+            verifyNoInteractions(driver, pipelines, capture);
+            when(root.mode()).thenReturn(io.tapstate.spi.store.StorageBinding.Mode.OP);
+            listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(parent));
+            var order = inOrder(driver, pipelines, capture);
+            order.verify(driver).stopForShutdown();
+            order.verify(pipelines).stopForShutdown();
+            order.verify(driver).awaitStopped(anyLong());
+            order.verify(pipelines).awaitStopped(anyLong());
+            order.verify(capture).closeForOrderlyStop(anyLong());
+            verify(runtime, never()).close(anyLong());
+        }
+    }
+
     @Test
     void retryAttemptsMemberStopAgainAfterAStopFailure() {
         var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);

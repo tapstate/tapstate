@@ -202,6 +202,17 @@ class RealDummyPipelineIT {
         assertThat(second.inserts()).isEqualTo(first.inserts());
         assertThat(second.firstEventTime()).isGreaterThan(first.firstEventTime());
         assertThat(second.randomValues()).doesNotContainAnyElementsOf(first.randomValues());
+        for (var run : List.of(first, second)) assertCaptureShutdown(Files.readString(run.output()));
+    }
+
+    static void assertCaptureShutdown(String output) {
+        assertThat(output.contains("Graceful shutdown complete")).as("OP completed graceful shutdown").isTrue();
+        assertThat(output.contains("Shutdown stage failed [OP capture drain]"))
+                .as("the original capture drained within its deadline").isFalse();
+        assertThat(output.contains("Invocation of close method failed on bean with name 'pipelineCaptureCoordinator'"))
+                .as("capture coordinator closed").isFalse();
+        assertThat(output.lines().filter(line -> line.startsWith("Exception in thread ")).count())
+                .as("uncaught exceptions in this isolated OP process").isZero();
     }
 
     private InputRun qualifyInputs(int run) throws Exception {
@@ -260,7 +271,7 @@ class RealDummyPipelineIT {
                 assertThat(confirmedInputCohort(witness, writeStart))
                         .as("every fixed input write call acknowledged its full insert batch").isTrue();
                 return new InputRun(left, right, cdc.stream().map(row -> row[5]).toList(),
-                        stamps.getFirst(), randomValues);
+                        stamps.getFirst(), randomValues, server.output());
             } finally {
                 if (Files.exists(witness)) System.out.println(Files.readString(witness));
                 System.out.println("OP server log: " + server.output());
@@ -421,7 +432,7 @@ class RealDummyPipelineIT {
     }
 
     private record InputRun(List<Integer> left, List<Integer> right, List<String> inserts,
-            long firstEventTime, List<String> randomValues) {}
+            long firstEventTime, List<String> randomValues, Path output) {}
 
     @Test
     void qualifiesSourceAndSinkLimitsWithoutAnObserver() throws Exception {
