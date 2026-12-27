@@ -14,6 +14,7 @@ import io.tapstate.spi.sink.TargetIndex;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.*;
 import io.tapstate.spi.store.internal.PreparedTargetReader;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -127,6 +128,46 @@ class PdkRuntimeModelsTest {
                 assertThat(next.bind(body, "new", () -> body, bytes -> "new").get()).isEqualTo("new");
                 assertThat(next.directory()).isNotEqualTo(original);
             }
+        }
+    }
+
+    @Test void unavailableTempStorageStillEvictsAndReloadsFromTheOriginal(@TempDir Path root) throws Exception {
+        var blocked = Files.createFile(root.resolve("not-a-directory"));
+        var log = root.resolve("reload.log");
+        var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx64m", "-Djava.io.tmpdir=" + blocked, "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                NoDisk.class.getName());
+        for (var key : List.of("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")) builder.environment().remove(key);
+        var child = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        try {
+            assertThat(child.waitFor(45, TimeUnit.SECONDS)).isTrue();
+            assertThat(child.exitValue()).withFailMessage("%s", Files.readString(log)).isZero();
+        } finally {
+            child.destroyForcibly();
+        }
+    }
+
+    public static final class NoDisk {
+        public static void main(String[] args) {
+            var reads = new AtomicInteger();
+            try (var models = new PdkRuntimeModels()) {
+                byte[] body = new byte[128 * 1024];
+                var first = models.bind(body, "initial", () -> {
+                    reads.incrementAndGet();
+                    return body;
+                }, bytes -> "original");
+                assertThat(first.get()).isEqualTo("initial");
+                try (var other = new PdkRuntimeModels()) {
+                    var second = other.bind(body, "second", () -> body, bytes -> "reloaded");
+                    assertThat(second.get()).isEqualTo("second");
+                }
+                assertThat(first.get()).isEqualTo("original");
+                assertThat(first.get()).isEqualTo("original");
+                assertThat(reads).hasValue(1);
+                assertThat(models.freeze(body, "source", ConnectorError.CAPTURE_FAILED).get()).isEqualTo(body);
+            }
+            assertThat(PdkRuntimeModels.activeSessions()).isZero();
         }
     }
 

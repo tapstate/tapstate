@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.ehcache.Cache;
+import org.ehcache.CacheManager;
 import org.ehcache.PersistentCacheManager;
 import org.ehcache.config.builders.CacheConfigurationBuilder;
 import org.ehcache.config.builders.CacheManagerBuilder;
@@ -38,20 +39,29 @@ final class PdkRuntimeModels implements AutoCloseable {
     private Pool pool;
     private boolean closed;
 
-    private record Pool(Path directory, PersistentCacheManager manager, Cache<Long, Object> small,
+    private record Pool(Path directory, CacheManager manager, Cache<Long, Object> small,
                         Cache<Long, Object> large, Cache<Long, byte[]> disk) {
-        static Pool open() throws IOException {
-            var path = Files.createTempDirectory("tapstate-pdk-models-",
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-            PersistentCacheManager manager = null;
+        static Pool open() {
             try {
-                manager = CacheManagerBuilder.newCacheManagerBuilder()
+                return open(Files.createTempDirectory("tapstate-pdk-models-",
+                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))));
+            } catch (IOException | RuntimeException failure) {
+                unavailable(failure);
+                // A missing disk tier must not turn every initial descriptor into a permanent heap entry.
+                return open(null);
+            }
+        }
+
+        private static Pool open(Path path) {
+            CacheManager manager = null;
+            try {
+                var hot = CacheManagerBuilder.newCacheManagerBuilder()
                         .withClassLoader(PdkRuntimeModels.class.getClassLoader())
-                        .with(CacheManagerBuilder.persistence(path.toFile()))
                         .withCache("tables", CacheConfigurationBuilder.newCacheConfigurationBuilder(
                                 Long.class, Object.class, ResourcePoolsBuilder.heap(32)))
                         .withCache("wide", CacheConfigurationBuilder.newCacheConfigurationBuilder(
-                                Long.class, Object.class, ResourcePoolsBuilder.heap(1)))
+                                Long.class, Object.class, ResourcePoolsBuilder.heap(1)));
+                manager = path == null ? hot.build(false) : hot.with(CacheManagerBuilder.persistence(path.toFile()))
                         .withCache("bodies", CacheConfigurationBuilder.newCacheConfigurationBuilder(
                                 Long.class, byte[].class, ResourcePoolsBuilder.newResourcePoolsBuilder()
                                         .disk(64, MemoryUnit.MB, false))).build(false);
@@ -65,15 +75,18 @@ final class PdkRuntimeModels implements AutoCloseable {
             }
         }
 
-        static void dispose(Path path, PersistentCacheManager manager) {
+        static void dispose(Path path, CacheManager manager) {
             if (manager != null) {
                 try {
                     manager.close();
                 } catch (RuntimeException failure) {
                     unavailable(failure);
                 }
+            }
+            if (path == null) return;
+            if (manager instanceof PersistentCacheManager persistent) {
                 try {
-                    manager.destroy();
+                    persistent.destroy();
                 } catch (Exception failure) {
                     unavailable(failure);
                 }
@@ -91,7 +104,7 @@ final class PdkRuntimeModels implements AutoCloseable {
         LOG.log(System.Logger.Level.DEBUG, "Disposable connector model cache unavailable", failure);
     }
 
-    private static synchronized Pool acquire() throws IOException {
+    private static synchronized Pool acquire() {
         if (shared == null) shared = Pool.open();
         users++;
         return shared;
@@ -140,6 +153,7 @@ final class PdkRuntimeModels implements AutoCloseable {
             if (reserved + length > RESERVE) return () -> compressed;
             try {
                 if (pool == null) pool = acquire();
+                if (pool.directory == null) return () -> compressed;
                 if (originals == null) {
                     file = Files.createTempFile(pool.directory, "open-", ".bin",
                             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
@@ -211,7 +225,7 @@ final class PdkRuntimeModels implements AutoCloseable {
                 try {
                     var value = hot.get(key);
                     if (value != null) return (T) value;
-                    bytes = pool.disk.get(key);
+                    if (pool.disk != null) bytes = pool.disk.get(key);
                 } catch (RuntimeException failure) {
                     unavailable(failure);
                 }
@@ -229,7 +243,7 @@ final class PdkRuntimeModels implements AutoCloseable {
 
         private void save(byte[] bytes, T value, boolean disk) {
             try {
-                if (disk) pool.disk.put(key, bytes);
+                if (disk && pool.disk != null) pool.disk.put(key, bytes);
                 hot.put(key, value);
             } catch (RuntimeException failure) {
                 unavailable(failure);
@@ -242,9 +256,9 @@ final class PdkRuntimeModels implements AutoCloseable {
         if (body.length > LARGE) return () -> initial;
         try {
             if (pool == null) pool = acquire();
-        } catch (IOException | RuntimeException failure) {
+        } catch (RuntimeException failure) {
             unavailable(failure);
-            return () -> initial;
+            return () -> decode.apply(original.get());
         }
         var entry = new Entry<>(body, original, decode);
         entry.save(body, initial, true);
@@ -263,7 +277,7 @@ final class PdkRuntimeModels implements AutoCloseable {
             try {
                 pool.small.remove(key);
                 pool.large.remove(key);
-                pool.disk.remove(key);
+                if (pool.disk != null) pool.disk.remove(key);
             } catch (RuntimeException failure) {
                 unavailable(failure);
             }
