@@ -3789,6 +3789,33 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void planningDistinguishesKeyReuseFromAnInvalidReservation(boolean invalid) {
+        var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class),
+                mock(SrsLogStore.class), mock(SrsConsumerStore.class));
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10),
+                "mongodb", stores, true, false)) {
+            when(f.sources.srs(any(), any())).thenReturn(stores);
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var canonical = PipelineSourceConfig.chain(pipeline, f.source);
+            var capture = SourceCaptureIdentity.sharedCapture(canonical);
+            var other = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS,
+                    invalid ? "mck-other" : canonical, capture,
+                    SourceCaptureIdentity.physical("mongodb", Map.of("database", "archive", "preImage", true)),
+                    UUID.randomUUID().toString());
+            when(f.configuration.read(BUSINESS, capture)).thenReturn(Optional.of(other));
+            var pass = mock(PipelineConvergencePass.class);
+            when(pass.scope()).thenReturn(SCOPE);
+            assertThatThrownBy(() -> f.coordinator.retainedPlanningModels(pass, f.snapshot(), f.models(), guard -> false))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(invalid ? IoError.PIPELINE_INTENT_FENCED : IoError.SHARED_CAPTURE_SETTINGS_CONFLICT);
+                        if (!invalid) assertThat(failure.args()).isEqualTo(Map.of("source", "input", "capture", capture, "pipelines", "flow"));
+                    });
+            verify(f.configuration, never()).inspectSharedOrigin(any(), anyString(), anyString(), anyString(), anyString());
+        }
+    }
+
     @Test void retainedPlanningWaitsOnlyForTheSameReservedFirstOrigin() {
         try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb")) {
             var captureId = SourceCaptureIdentity.sharedCapture(SHARED_CHAIN);

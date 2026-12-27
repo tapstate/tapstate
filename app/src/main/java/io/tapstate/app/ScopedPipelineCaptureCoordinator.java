@@ -265,7 +265,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         boolean authored = PipelineConnectorExecutions.usesAuthoredChain(held, authoredChain)
                 || original.canonicalChainId().equals(resolution.priorAuthoredChain());
         requirePlanningPreparation(original, grandfathered ? original.canonicalChainId() : authored ? authoredChain : canonical,
-                io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
+                io.tapstate.core.model.PipelineSourceConfig.effective(reference, source),
+                held == null && !grandfathered && canonical.equals(original.canonicalChainId()) ? pipeline.id() : null);
         var notes = stores.notes().guardedBy(guard);
         var token = notes.open(PipelineConnectorExecutions.chainOwner(scope, original.canonicalChainId()));
         var origin = held == null && !grandfathered ? stores.configuration().inspectSharedOrigin(stores.scope(), reference.binding(),
@@ -319,15 +320,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void requirePlanningPreparation(
-            CapturePreparation original, String canonical, SourceResource source) {
+            CapturePreparation original, String canonical, SourceResource source, String subscribingPipeline) {
         if (!original.scope().equals(stores.scope())
                 || original.mode() != CapturePreparation.Mode.SHARED_SRS
                 || !original.captureId().equals(SourceCaptureIdentity.sharedCapture(original.canonicalChainId()))
-                || !original.canonicalChainId().startsWith("mcv-") && !original.canonicalChainId().equals(canonical)
-                || !original.sourceIdentityHash()
-                        .equals(
-                                SourceCaptureIdentity.physical(
-                                        source.connector(), source.config()))) throw refused();
+                || !original.canonicalChainId().startsWith("mcv-") && !original.canonicalChainId().equals(canonical)) throw refused();
+        if (!original.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), source.config()))) {
+            if (subscribingPipeline == null) throw refused();
+            throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT, Map.of("source", source.id(),
+                    "capture", original.captureId(), "pipelines", subscribingPipeline), null);
+        }
     }
 
     private Map<String, SourceTable> retainedTables(
@@ -1084,7 +1086,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         stores.scope(), SourceCaptureIdentity.sharedCapture(canonical)).orElseThrow(
                                 ScopedPipelineCaptureCoordinator::refused);
             if (!opportunity.replacement() || !canonical.equals(opportunity.canonicalChainId())) throw refused();
-            requirePlanningPreparation(opportunity, canonical, PipelineSourceConfig.effective(reference, definition));
+            requirePlanningPreparation(opportunity, canonical, PipelineSourceConfig.effective(reference, definition), null);
             var notes = stores.notes().guardedBy(() -> requireSession(session));
             var token = notes.open(PipelineConnectorExecutions.chainOwner(session.original.scope(), canonical));
             if (!io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(notes.origin(token), definition.connector(),
