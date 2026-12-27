@@ -166,6 +166,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     }
     private final class ResponseScope implements AutoCloseable {
         private boolean skippedLate;
+        private Entry scheduledEntry;
         private final ValidationMemberResources.Metadata frame;
         private final long lookupTimeout;
         ResponseScope() { this(resources.admitMetadata(), ioTimeoutNanos); }
@@ -230,15 +231,6 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 |com.hazelcast.spi.exception.TargetDisconnectedException|com.hazelcast.spi.exception.TargetNotMemberException|OperationTimeoutException unavailable){return status(original,Outcome.UNKNOWN,null);}
         catch(ExecutionException failed){return failed(original,failed.getCause());}
     }
-    private Status accept(ValidationOperation original,Verb verb,Fence fence,java.time.Instant latest){
-        return accept(original,verb,fence,latest,true);
-    }
-    private Status accept(ValidationOperation original,Verb verb,Fence fence,java.time.Instant latest,boolean dispatch){
-        return accept(original,verb,fence,latest,dispatch,false);
-    }
-    private Status accept(ValidationOperation original,Verb verb,Fence fence,java.time.Instant latest,boolean dispatch,boolean known){
-        return accept(original,verb,fence,latest,dispatch,known,null);
-    }
     private Status accept(ValidationOperation original,Verb verb,Fence fence,java.time.Instant latest,boolean dispatch,boolean known,ResponseScope scope){
         require();if(!context.equals(original.context()))return status(original,Outcome.REJECTED,null);
         Entry entry;
@@ -253,6 +245,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
             }
             if(!entry.original.equals(original))return status(original,Outcome.REJECTED,null);
             if(verb==Verb.START&&!Objects.equals(entry.latest,latest))return status(original,Outcome.REJECTED,null);
+            if (!dispatch && entry.observed.outcome() == Outcome.PENDING) scope.scheduledEntry = entry;
             if(known)entry.reservationAttempted=true;
             if(verb==Verb.START&&entry.inFlight)entry.retryStart=true;
             if(verb==Verb.STOP){entry.stop=true;entry.retryStart=false;}
@@ -316,7 +309,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 dispatchReceipt(entry,verb);return entry.observed;
             }
         }
-        return accept(original,verb,fence,latest,true,known);
+        return accept(original,verb,fence,latest,true,known,null);
     }
     private void dispatchReceipt(Entry entry,Verb verb){dispatchReceipt(entry,verb,false);}
     private void dispatchReceipt(Entry entry,Verb verb,boolean maintenance){
@@ -363,28 +356,34 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     /** The timer caller has no later HTTP poll: return its paid attempt's actual admission outcome.
      * Its existing response frame also pays for the worker, so owner admission can retain inputs. */
     private Status scheduled(ValidationOperation original,Fence fence,java.time.Instant latest,ResponseScope scope){
-        var initial=accept(original,Verb.START,fence,latest,false);
+        var initial=accept(original,Verb.START,fence,latest,false,false,scope);
         if(initial.outcome()!=Outcome.PENDING)return initial;
+        var entry = scope.scheduledEntry;
+        scope.scheduledEntry = null;
         final ValidationMemberResources.Control body;
         try{body=scope.control();}
-        catch(TapstateException refused){return scheduledRefusal(original,
+        catch(TapstateException refused){return scheduledRefusal(entry,
                 refused.code()==ValidationError.VALUE_LIMIT_EXCEEDED?Outcome.CAPACITY:Outcome.UNKNOWN,refused.code().code());}
         try{return paid(body,()->{
-            final Entry entry;
             synchronized(entries){
-                entry=entries.get(Key.of(original));
-                if(entry==null||closed)return status(original,Outcome.REJECTED,null);
+                if (closed) return status(original, Outcome.REJECTED, null);
+                // Only expiry of this pending memo proves a late skip. A fence can also remove a route.
+                if (entry.reclaimedLate) {
+                    scope.skippedLate = true;
+                    return status(original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code());
+                }
+                if (entries.get(Key.of(original)) != entry) return status(original, Outcome.REJECTED, null);
                 if(entry.inFlight||entry.reservationAttempted&&entry.owner==null)return entry.observed;
                 entry.inFlight=true;entry.body=body;
             }
             advance(entry,Verb.START,scope);
             synchronized(entries){return entry.observed;}
-        }, preparationTimeoutNanos);}catch(TapstateException refused){return scheduledRefusal(original,Outcome.UNKNOWN,refused.code().code());}
+        }, preparationTimeoutNanos);}catch(TapstateException refused){return scheduledRefusal(entry,Outcome.UNKNOWN,refused.code().code());}
     }
-    private Status scheduledRefusal(ValidationOperation original,Outcome outcome,String reason){
+    private Status scheduledRefusal(Entry entry,Outcome outcome,String reason){
         synchronized(entries){
-            var entry=entries.get(Key.of(original));
-            if(entry==null)return status(original,outcome,reason);
+            var original = entry.original;
+            if (entries.get(Key.of(original)) != entry) return status(original, outcome, reason);
             if(entry.observed.outcome()==Outcome.PENDING&&(outcome==Outcome.UNKNOWN||!entry.inFlight&&!entry.reservationAttempted))
                 entry.observed=status(original,outcome,reason);
             return entry.observed;
@@ -615,6 +614,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         @SuppressWarnings("java:S3077")
         volatile Status observed;
         boolean inFlight,reservationAttempted,unsubmitted,stop,completed,originalClosed;
+        boolean reclaimedLate;
         ValidationOwner owner;ValidationOwnerRouter.Receiver receiver;ValidationMemberResources.Control body;boolean retryStart;
         Entry(ValidationOperation original,long bytes,java.time.Instant latest){this.original=original;this.bytes=bytes;this.latest=latest;observed=status(original,Outcome.PENDING,null);}
     }
@@ -637,6 +637,8 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                     ||entry.stop&&entry.observed.drain()!=Drain.DRAINED)continue;
             boolean disposed=entry.observed.drain()==Drain.DRAINED&&!entry.observed.admitted();
             if(entry.owner==null&&(!entry.reservationAttempted||entry.unsubmitted)||disposed){
+                entry.reclaimedLate = !entry.stop && !entry.reservationAttempted && entry.owner == null
+                        && entry.observed.outcome() == Outcome.PENDING;
                 iterator.remove();retainedBytes-=entry.bytes;
             }
         }

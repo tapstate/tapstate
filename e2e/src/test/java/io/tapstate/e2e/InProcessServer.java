@@ -730,6 +730,32 @@ final class InProcessServer implements ServerHandle {
         }).get(10, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    /** Hold one scheduled start between registration and control submission until real maintenance reclaims it. */
+    AutoCloseable awaitValidationReclamation(java.util.concurrent.atomic.AtomicBoolean reclaimed)
+            throws ReflectiveOperationException {
+        var business = (ConfigurableApplicationContext) field(nativeBusiness(), "context");
+        var coordinator = business.getBean("nativeValidationStartCoordinator");
+        var entries = (java.util.Map<?, ?>) field(coordinator, "entries");
+        var resources = field(coordinator, "resources");
+        var active = resources.getClass().getDeclaredField("active");
+        active.setAccessible(true);
+        var original = (Runnable) active.get(resources);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        active.set(resources, (Runnable) () -> {
+            original.run();
+            if (!armed.get() || !StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                    frame.getClassName().equals(coordinator.getClass().getName())
+                            && frame.getMethodName().equals("scheduled"))) || !armed.compareAndSet(true, false)) return;
+            synchronized (entries) {
+                if (entries.size() != 1) throw new AssertionError("expected one pending scheduled start");
+            }
+            Await.until("expired validation memo reclamation", java.time.Duration.ofSeconds(40),
+                    () -> { synchronized (entries) { return entries.isEmpty(); } }, () -> "memo still present");
+            reclaimed.set(true);
+        });
+        return () -> active.set(resources, original);
+    }
+
     /** Stop the next snapshot after registration, before the caller can hand off its first row. */
     AutoCloseable cancelNextRegisteredSnapshot() throws ReflectiveOperationException {
         var context = (ConfigurableApplicationContext) field(nativeBusiness(), "context");

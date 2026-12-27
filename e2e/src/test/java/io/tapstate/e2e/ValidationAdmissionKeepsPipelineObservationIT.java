@@ -243,7 +243,7 @@ class ValidationAdmissionKeepsPipelineObservationIT {
     @Test @Timeout(105)
     void aStaleValidationScheduleOpensAFaultWithoutAdmittingARun() throws Exception {
         RealConnectorGate.require("mongodb");
-        verifyScheduledCount(null);
+        verifyScheduledCount(null, false);
     }
 
     @Test @Timeout(150)
@@ -253,11 +253,17 @@ class ValidationAdmissionKeepsPipelineObservationIT {
         try (var source = new MongoDBContainer(SharedMongo.IMAGE)
                 .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
             source.start();
-            verifyScheduledCount(source.getReplicaSetUrl("slow_source"));
+            verifyScheduledCount(source.getReplicaSetUrl("slow_source"), false);
         }
     }
 
-    private static void verifyScheduledCount(String slowSource) throws Exception {
+    @Test @Timeout(120)
+    void reclaimedScheduledCountIsSkippedWithoutConsumingASequence() throws Exception {
+        RealConnectorGate.require("mongodb");
+        verifyScheduledCount(null, true);
+    }
+
+    private static void verifyScheduledCount(String slowSource, boolean reclaim) throws Exception {
         try (var storage = PreparedNativeStore.create()) {
             prepareValidation(storage);
             String targetName = "validation_target_" + UUID.randomUUID().toString().replace("-", "");
@@ -311,6 +317,23 @@ class ValidationAdmissionKeepsPipelineObservationIT {
                         "historyLimit", 10, "schedule", schedule, "scheduleEnabled", true));
                 assertThat(saved).containsEntry("outcome", "APPLIED");
                 String taskPath = "/api/pipelines/" + PIPELINE + "/validation-tasks/" + task;
+                if (reclaim) {
+                    var reclaimed = new AtomicBoolean();
+                    try (var barrier = server.awaitValidationReclamation(reclaimed)) {
+                        var row = Await.answered("the first scheduled count result", Duration.ofSeconds(70), () ->
+                                Optional.of(request(http, endpoint, token, taskPath, null))
+                                        .filter(value -> value.get("scheduleObservation") instanceof Map<?, ?> observation
+                                                && observation.get("lastDue") != null));
+                        assertThat(reclaimed).isTrue();
+                        assertThat(row).containsEntry("nextStartSequence", "1").containsEntry("permission", null);
+                        var observation = (Map<?, ?>) row.get("scheduleObservation");
+                        assertThat(observation.get("state")).isEqualTo("SKIPPED_LATE");
+                        assertThat(observation.get("reason")).isNull();
+                        assertThat(observation.get("run")).isNull();
+                        assertThat(observation.get("sequence")).isNull();
+                    }
+                    return;
+                }
                 if (slowSource != null) {
                     verifySlowCount(http, endpoint, token, taskPath, slowSource);
                     return;
