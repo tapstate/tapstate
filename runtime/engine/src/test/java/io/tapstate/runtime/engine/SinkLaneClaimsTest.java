@@ -21,12 +21,19 @@ class SinkLaneClaimsTest {
                 Map.of("number", 2L, "_id", newId), null));
     }
 
+    private static void rejected(Object oldId, Object newId) {
+        assertThatThrownBy(() -> admit(oldId, newId)).isInstanceOfSatisfying(TapstateException.class, error -> {
+            assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN);
+            assertThat(error.args()).isEqualTo(Map.of("node", "copy", "stream", "orders"));
+        });
+    }
+
     @Test
     void aKeyMoveAcceptsTheSameNumericDocumentIdAcrossWidthsButRejectsOtherChanges() {
         var qty = new ConvertedValue(25L, null, "Int32", null, null);
         assertThat(admit(qty, 25L)).isTrue();
         for (Object changed : List.of(26L, "25", new ConvertedValue(25L, "other"))) {
-            assertThatThrownBy(() -> admit(qty, changed)).isInstanceOf(TapstateException.class);
+            rejected(qty, changed);
         }
     }
 
@@ -36,19 +43,16 @@ class SinkLaneClaimsTest {
         assertThat(admit(Map.of("sub", qty), Map.of("sub", 25L))).isTrue();
         assertThat(admit(Map.of("sub", List.of(qty)), Map.of("sub", List.of(25L)))).isTrue();
         assertThat(admit(new Object[] {qty, new byte[] {1}}, new Object[] {25L, new byte[] {1}})).isTrue();
-        assertThatThrownBy(() -> admit(new Object[] {qty}, new Object[] {26L})).isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> admit(new Object[] {qty}, new Object[] {25L, 1L})).isInstanceOf(TapstateException.class);
+        rejected(new Object[] {qty}, new Object[] {26L});
+        rejected(new Object[] {qty}, new Object[] {25L, 1L});
         var left = new ConvertedValue(Map.of("sub", List.of(qty)), "DOCUMENT", "TapMapValue", "a", null);
         var right = new ConvertedValue(Map.of("sub", List.of(25L)), "DOCUMENT", "TapMapValue", "a", null);
         assertThat(admit(left, right)).isTrue();
-        assertThatThrownBy(() -> admit(left, new ConvertedValue(right.value(), "DOCUMENT", "TapMapValue", "b", null)))
-                .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> admit(Map.of("sub", new ConvertedValue("25", "OBJECT_ID")), Map.of("sub", "25")))
-                .isInstanceOf(TapstateException.class);
+        rejected(left, new ConvertedValue(right.value(), "DOCUMENT", "TapMapValue", "b", null));
+        rejected(Map.of("sub", new ConvertedValue("25", "OBJECT_ID")), Map.of("sub", "25"));
         var ordered = new LinkedHashMap<String, Object>();
         ordered.put("a", qty);
         ordered.put("b", 1L);
-        assertThatThrownBy(() -> admit(ordered, new LinkedHashMap<>(ordered.reversed())))
-                .isInstanceOf(TapstateException.class);
+        rejected(ordered, new LinkedHashMap<>(ordered.reversed()));
     }
 }

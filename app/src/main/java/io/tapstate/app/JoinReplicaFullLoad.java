@@ -275,7 +275,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", pipeline, "field", "join-results"), failure);
         }
-        if (keys.stream().anyMatch(key -> row.get(key) == null))
+        if (matches.missingOutput(row) || keys.stream().anyMatch(key -> row.get(key) == null))
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", pipeline, "field", "join-results"), null);
         return row;

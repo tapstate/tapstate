@@ -499,7 +499,7 @@ public final class MongoJoinResultStore {
         if (!(fact instanceof String) || !fact.equals(state.get("fact")) || !(state.get("input") instanceof Document head)
                 || !fact.equals(head.get("fact")) || !(head.get("image") instanceof Binary image))
             throw access.unreadable("join-recovery-input");
-        reservation(head, "join-recovery-input");
+        requireBudget(state, 1, reservation(head, "join-recovery-input"), "join-recovery-input");
         return image;
     }
 
@@ -738,8 +738,11 @@ public final class MongoJoinResultStore {
                 while (rows.hasNext()) {
                     var row = checkedOwner(rows.next(), head);
                     var identity = row.getString("value");
-                    if (!page.isEmpty() && identity.equals(page.getLast().identity())) continue;
                     var image = row.get("row", Binary.class).getData();
+                    if (!page.isEmpty() && identity.equals(page.getLast().identity())) {
+                        if (!Arrays.equals(image, page.getLast().before())) throw access.unreadable("join-results");
+                        continue;
+                    }
                     if (!page.isEmpty() && bytes + image.length > PAGE_BYTES) break;
                     page.add(new Peer(identity, image, row.getLong("count")));
                     bytes += image.length;
@@ -811,7 +814,7 @@ public final class MongoJoinResultStore {
         if (!head.get("batch").equals(candidate.get("revision"))
                 || !head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
                 || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
-        if (!writer.equals(head.get("writer")) && (state.containsKey("candidateItems") || state.containsKey("candidateBytes"))) {
+        if (!writer.equals(head.get("writer"))) {
             int size = encodedSize(candidate);
             if (!(state.get("candidateItems") instanceof Integer items) || items < 1 || items > 256
                     || !(state.get("candidateBytes") instanceof Integer bytes) || bytes > PAGE_BYTES
@@ -834,8 +837,12 @@ public final class MongoJoinResultStore {
             bytes = addCount(bytes, reservation(input, "join-recovery-input"));
             items++;
         }
+        requireBudget(state, items, bytes, "join-results");
+    }
+
+    private void requireBudget(Document state, int items, long bytes, String field) {
         if (!(state.get("bytes") instanceof Long budget) || bytes > budget
-                || !(state.get("items") instanceof Long slots) || items > slots) throw access.unreadable("join-results");
+                || !(state.get("items") instanceof Long slots) || items > slots) throw access.unreadable(field);
     }
 
     // The serialized writer freezes the active group until settlement. Check the
@@ -1256,6 +1263,7 @@ public final class MongoJoinResultStore {
         if (!(row.get("target") instanceof Boolean) || !(row.get("settled") instanceof Boolean)
                 || !(row.get("fact") instanceof String fact) || !fact.equals(state.get("fact"))
                 || !(row.get("value") instanceof String)
+                || !(state.get("fragment") instanceof Long fragment)
                 || !(row.get("batch") instanceof Long) || !(row.get("fragment") instanceof Long)
                 || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed)
                 || !(row.get("count") instanceof Long count) || count < 0
@@ -1267,7 +1275,7 @@ public final class MongoJoinResultStore {
             throw access.unreadable("join-results");
         if (row.getBoolean("settled")
                 || row.getLong("batch") != state.getLong("prefix") + 1
-                || row.getLong("fragment") != state.getLong("fragment") + 1) throw refused();
+                || row.getLong("fragment") != fragment + 1) throw refused();
         return row;
     }
 

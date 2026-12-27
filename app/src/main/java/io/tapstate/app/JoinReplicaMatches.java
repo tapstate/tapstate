@@ -353,6 +353,13 @@ final class JoinReplicaMatches {
         return image;
     }
 
+    boolean missingOutput(Map<String, Object> row) {
+        for (var field : plan.outputFields()) {
+            if (!row.containsKey(field.name())) return true;
+        }
+        return false;
+    }
+
     boolean enumerate(Map<String, Object> fact, Consumer<Result> stage) {
         var sources = new LinkedHashMap<String, Map<String, Object>>();
         sources.put(plan.factSource().name(), fact);
