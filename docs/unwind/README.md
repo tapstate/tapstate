@@ -261,6 +261,13 @@ the predecessor's version.
    set to `false` and `expectedKeyVersion` set to that replica's returned
    `keyVersion`. Omit `rowKey`.
 
+   If a rebuild or key change is pending for a stopped historical replica,
+   use the latest settings version from GET. Manual disable can proceed when
+   the stored replica is READY, exactly one version behind and has no pending
+   write. All associated readers must be stopped with no start pending.
+   Disabling preserves the rows and progress. It does not apply the pending
+   change while the replica is disabled.
+
    Use the original capture ID for each retained Pipeline replica. An
    earlier connector upgrade can leave both the old and the versioned
    replica enabled. Disable the versioned replica while the original

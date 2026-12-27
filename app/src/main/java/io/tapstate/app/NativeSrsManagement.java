@@ -414,7 +414,12 @@ final class NativeSrsManagement implements SrsManagementViews {
                 || !preparation.chainId().equals(attached.chain().miningChainId())) return Optional.empty();
         for (var member : attached.topology().consumers())
             if (member.tables().contains(id.table())) readers.add(member.context().key().pipelineId());
-        if (previous.keyVersion() != expectedVersion || control.keyVersion() != expectedVersion) throw ThreeLayerStorePort.refused();
+        // A stopped capture cannot reconcile a requested rebuild or key change.
+        // Disable only the current settings, leaving the old rows and progress intact.
+        boolean pendingChange = control.keyVersion() == expectedVersion - 1
+                && control.phase() == SrsReplicaControl.Phase.READY && control.pendingWrite() == null;
+        if (previous.keyVersion() != expectedVersion || control.keyVersion() != expectedVersion && !pendingChange)
+            throw ThreeLayerStorePort.refused();
         for (String reader : readers) {
             if (port.state().read(reader).filter(state -> StateJson.parse(state.stateJson()) == PipelineState.STOPPED).isEmpty()
                     || port.desired().read(reader).filter(intent -> intent.targetState() != PipelineState.STOPPED).isPresent())

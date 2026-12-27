@@ -21,6 +21,7 @@ import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.Arguments;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import static io.tapstate.spi.store.SrsManagementViews.LogState.*;
 import static io.tapstate.spi.store.SrsManagementViews.ReplicaState.*;
@@ -212,11 +214,19 @@ class NativeSrsManagementTest {
         assertThat(fixture.management.replica(SOURCE, override, TABLE, null)).isEmpty();
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"stopped", "nest", "join", "nest-running", "join-paused",
+    static Stream<Arguments> historicalReplicas() {
+        var scenarios = Stream.of("stopped", "nest", "join", "nest-running", "join-paused",
             "versioned", "versioned-default", "repeat-default", "predecessor", "foreign-base", "unpublished", "running", "paused", "pending", "unknown",
-            "foreign", "wrong-table", "stale", "concurrent-edit", "rekey", "enable", "missing-control", "missing-setting"})
-    void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario) {
+            "foreign", "wrong-table", "stale", "concurrent-edit", "rekey", "enable", "missing-control", "missing-setting")
+                .flatMap(scenario -> Stream.of(false, true)
+                        .map(pending -> Arguments.of(scenario, pending)));
+        return Stream.concat(scenarios, Stream.of("ahead", "gap", "building", "writing")
+                .map(scenario -> Arguments.of(scenario, true)));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("historicalReplicas")
+    void onlyTheOriginalStoppedReaderCanRetireItsHistoricalReplica(String scenario, boolean pendingChange) {
         var f = new Fixture();
         var source = scenario.equals("repeat-default") || scenario.equals("predecessor")
                 ? new SourceResource(SOURCE, null, "mongodb", Map.of("database", "events", "preImage", true),
@@ -271,10 +281,18 @@ class NativeSrsManagementTest {
         var physical = new SrsReplicaId(CACHE.businessScope(), SOURCE, capture, "events", "", TABLE);
         var control = mock(SrsReplicaControl.class);
         when(control.id()).thenReturn(physical);
-        when(control.keyVersion()).thenReturn(2L);
+        when(control.keyVersion()).thenReturn(switch (scenario) {
+            case "ahead" -> 3L;
+            case "gap" -> 1L;
+            default -> pendingChange ? 1L : 2L;
+        });
+        if (scenario.equals("writing")) when(control.pendingWrite()).thenReturn(new SrsReplicaControl.Write("write", 1));
+        when(control.phase()).thenReturn(scenario.equals("building")
+                ? SrsReplicaControl.Phase.BUILDING : SrsReplicaControl.Phase.READY);
         if (!scenario.equals("missing-control")) when(f.controls.load(physical)).thenReturn(Optional.of(control));
+        long currentVersion = scenario.equals("gap") ? 3L : 2L;
         if (!scenario.equals("missing-setting")) when(f.settings.get(id)).thenReturn(Optional.of(
-                new SrsReplicaSettingsStore.Settings(id, true, DISCOVERED_KEY, 2)));
+                new SrsReplicaSettingsStore.Settings(id, true, DISCOVERED_KEY, currentVersion)));
         var root = mock(SrsChainState.class);
         when(root.captureId()).thenReturn(capture);
         when(root.miningChainId()).thenReturn(chain);
@@ -297,7 +315,7 @@ class NativeSrsManagementTest {
         when(f.settings.compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY)).thenReturn(Optional.of(disabled));
         java.util.function.Supplier<Optional<SrsManagementViews.Replica>> edit = () -> f.management.update(SOURCE, capture,
                 scenario.equals("wrong-table") ? "other" : TABLE, scenario.equals("enable"),
-                scenario.equals("rekey") ? DISCOVERED_KEY : null, scenario.equals("stale") ? 1L : 2L, null);
+                scenario.equals("rekey") ? DISCOVERED_KEY : null, scenario.equals("stale") ? 1L : currentVersion, null);
         if (scenario.equals("concurrent-edit")) {
             when(f.settings.compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY)).thenReturn(Optional.empty());
             assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
@@ -310,9 +328,10 @@ class NativeSrsManagementTest {
             verify(f.settings).compareAndSave(id, CONFIG_REVISION, false, DISCOVERED_KEY);
             return;
         }
-        if (Set.of("running", "paused", "nest-running", "join-paused", "pending", "unknown", "stale").contains(scenario))
+        boolean fenced = Set.of("stale", "ahead", "gap", "building", "writing").contains(scenario);
+        if (fenced || Set.of("running", "paused", "nest-running", "join-paused", "pending", "unknown").contains(scenario))
             assertThatThrownBy(edit::get).isInstanceOfSatisfying(TapstateException.class,
-                    error -> assertThat(error.code()).isEqualTo(scenario.equals("stale")
+                    error -> assertThat(error.code()).isEqualTo(fenced
                             ? IoError.WORKLOAD_CLAIM_FENCED : IoError.SRS_REPLICA_IN_USE));
         else assertThat(edit.get()).isEmpty();
         verify(f.settings, never()).compareAndSave(any(), anyLong(), anyBoolean(), any());
