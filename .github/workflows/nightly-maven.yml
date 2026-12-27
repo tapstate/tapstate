@@ -56,6 +56,7 @@ jobs:
             /.github/scripts/nightly_chain.py
             /.github/actions/download-maven-inputs/action.yml
             /.github/actions/restore-maven-dependencies/action.yml
+            /.github/actions/setup-ci-java/action.yml
       - uses: ./.connector-maven-tools/.github/actions/download-maven-inputs
         id: original
         if: inputs.existing-artifact-id != '' || github.run_attempt != 1
@@ -65,10 +66,9 @@ jobs:
       - name: Require the original sealed run inputs
         if: inputs.existing-artifact-id != '' || github.run_attempt != 1
         run: bash .connector-maven-tools/.github/scripts/connector-maven-inputs.sh verify
-      - uses: actions/setup-java@v4
+      - uses: ./.connector-maven-tools/.github/actions/setup-ci-java
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
         with:
-          distribution: temurin
           java-version: '21.0.13+9.0.LTS'
       - name: Set up the pinned reactor Maven
         if: inputs.existing-artifact-id == '' && github.run_attempt == 1
