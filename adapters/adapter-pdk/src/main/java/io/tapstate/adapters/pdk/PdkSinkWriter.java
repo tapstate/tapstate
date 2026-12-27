@@ -504,12 +504,22 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         Map<String, Object> after = resolveNonUniqueAfter(target, matchFields, row);
         Envelope normalized = normalizeNonUniqueWriteRow(row, after);
         TapRecordEvent encoded = encode(normalized, target);
+        if (selectedDocumentKey(target) && encoded instanceof TapUpdateRecordEvent update
+                && row.before() != null && row.before().containsKey(DOCUMENT_ID)
+                && update.getAfter().containsKey(DOCUMENT_ID)) {
+            // Non-unique upserts omit the before image. Convert only its identifier for validation.
+            var fields = tableModel(row.src(), target).write().getNameFieldMap();
+            var id = java.util.Collections.singletonMap(DOCUMENT_ID, row.before().get(DOCUMENT_ID));
+            requireNativeDocumentId(target, TapEventCodec.mutable(id, connector.conversions(), fields), update.getAfter());
+        }
         verifyDocumentKeys(identity, normalized, encoded);
         return new PreparedRow(row, identity, target, encoded, null);
     }
 
     private PreparedRow prepareUniqueMatchKeyUpdate(Envelope row, TargetIdentityPlan identity, TargetTable target) {
         TapRecordEvent preview = encode(row, target);
+        if (preview instanceof TapUpdateRecordEvent update)
+            requireNativeDocumentId(target, update.getBefore(), update.getAfter());
         verifyDocumentKeys(identity, row, preview);
         TargetTable requiredTarget = Objects.requireNonNull(target, "target");
         if (preview instanceof TapUpdateRecordEvent update && matchFieldsChanged(requiredTarget, update)) {
@@ -525,6 +535,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
                     .withRemoved(removed);
             TapDeleteRecordEvent delete = (TapDeleteRecordEvent) encode(deleteEnv, requiredTarget);
             TapUpdateRecordEvent upsert = (TapUpdateRecordEvent) encode(upsertEnv, requiredTarget);
+            requireNativeDocumentId(requiredTarget, delete.getBefore(), upsert.getAfter());
             verifyDocumentKeys(identity, deleteEnv, delete);
             verifyDocumentKeys(identity, upsertEnv, upsert);
             return new PreparedRow(row, identity, requiredTarget, null, new UniqueMove(delete, upsert, removed));
@@ -1113,6 +1124,17 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
                     PdkDeferredDecimal.fields(target, fields, env.after()));
         }
         return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(), fields);
+    }
+
+    private void requireNativeDocumentId(TargetTable target, Map<String, Object> before, Map<String, Object> after) {
+        if (selectedDocumentKey(target) && before != null && after != null
+                && before.containsKey(DOCUMENT_ID) && after.containsKey(DOCUMENT_ID)
+                && !DocumentIdentity.same(before.get(DOCUMENT_ID), after.get(DOCUMENT_ID), PdkSinkWriter::nativeIdScalar))
+            throw identityCheckFailed(target, "cannot change or remove immutable _id");
+    }
+
+    private static Object nativeIdScalar(Object value) {
+        return value instanceof ByteData ? binaryValue(value) : normalizeKeyComponent(value);
     }
 
     /** Validate the whole batch before the connector can apply the preceding writes or modifier. */

@@ -689,6 +689,47 @@ class PdkSinkPortTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void selectedDocumentKeysCheckTheConvertedIdentifierBeforeTheFirstWrite(boolean unique, @TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var target = new TargetTable("orders", List.of(new TargetField("number", "int", true)), List.of(), null, List.of("number"), null, unique, false);
+        for (boolean custom : List.of(false, true)) {
+            var connection = PdkConnector.open("mongodb-atlas", ref, Map.of());
+            if (custom) connection.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class,
+                    raw -> raw.getValue().getClass().getSimpleName() + ":" + raw.getValue());
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            try (var writer = new PdkSinkWriter(connection, (context, events, table, result) -> {
+                calls.incrementAndGet();
+                result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) events.size(), 0L, 0L));
+            }, WriteMode.UPSERT, DdlPolicy.FAIL, target)) {
+                var first = Envelope.insert(1L, "orders", Map.of("number", 1L, "_id", "ordinary"), null);
+                var input = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders")
+                        .before(Map.of("number", 2L, "_id", new io.tapdata.entity.schema.value.TapRawValue((short) 25)))
+                        .after(Map.of("number", 2L, "_id", new io.tapdata.entity.schema.value.TapRawValue(25L)));
+                var change = TapEventCodec.decodeChange(input, new TapCodecsRegistry(), Map.of());
+                if (custom) {
+                    var error = org.assertj.core.api.Assertions.catchThrowable(() -> await(writer, List.of(first, change)));
+                    assertThat(calls).hasValue(0);
+                    assertThat(error).hasCauseInstanceOf(TapstateException.class);
+                    var failure = (TapstateException) error.getCause();
+                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                    assertThat(failure.args()).containsOnly(Map.entry("connector", "mongodb-atlas"),
+                            Map.entry("table", "orders"), Map.entry("detail", "cannot change or remove immutable _id"));
+                } else {
+                    var exact = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create().table("orders")
+                            .before(Map.of("number", 3L, "_id", Map.of("n", List.of(
+                                    io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25L)))))
+                            .after(Map.of("number", 3L, "_id", Map.of("n", List.of(
+                                    io.tapdata.entity.schema.value.TapNumberValue.ofNumber(25d)))));
+                    var same = TapEventCodec.decodeChange(exact, new TapCodecsRegistry(), Map.of());
+                    await(writer, List.of(first, change, same));
+                    assertThat(calls).hasValue(1);
+                }
+            }
+        }
+    }
+
     @Test
     void aJoinRecognizesAnAlreadyCommittedZonedTimestamp(@TempDir Path dir) throws Exception {
         var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");

@@ -149,7 +149,8 @@ class MongoIdentityKeysTest {
         assertThatThrownBy(() -> MongoIdentityKeys.verifyEncoded(conversions, PLAN, projected, wrong))
                 .isInstanceOfSatisfying(TapstateException.class, error -> {
                     assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CONFLICT);
-                    assertThat(error.args()).containsEntry("reason", "key-representation-unsupported");
+                    assertThat(error.args()).containsOnly(Map.entry("reason", "key-representation-unsupported"),
+                            Map.entry("field", "_id"), Map.entry("table", "orders"), Map.entry("preserved", "original"));
                 });
     }
 

@@ -14,7 +14,7 @@ public final class NumericCarriers {
     /** A future kind can still carry a portable value. A known box must fit its declared width. */
     public static boolean malformed(ConvertedValue value) {
         return switch (value.valueKind()) {
-            case "RawNumber", "ExactNumber" -> !(value.value() instanceof Number
+            case "RawNumber", "ExactNumber" -> value.temporalDescription() != null || !(value.value() instanceof Number
                     || value.value() instanceof ConvertedValue number && marked(number));
             case null, default -> !validPayload(value, true);
         };

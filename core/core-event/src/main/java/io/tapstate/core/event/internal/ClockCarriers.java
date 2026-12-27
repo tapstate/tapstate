@@ -23,10 +23,8 @@ public final class ClockCarriers {
         var description = carrier.typeDescription();
         try {
             return switch (carrier.valueKind()) {
-                case "ZonedDateTime", "RawZonedDateTime" ->
-                        invalidZone(value, description, false);
-                case "OffsetDateTime", "RawOffsetDateTime" ->
-                        invalidZone(value, description, true);
+                case "ZonedDateTime", "RawZonedDateTime", "OffsetDateTime", "RawOffsetDateTime" ->
+                        invalidZone(carrier);
                 case "LocalDateTime" -> !(value instanceof LocalDateTime) || !matches(value, description);
                 case "LocalDate" -> !(value instanceof LocalDate) || !matches(value, description);
                 case "LocalTime" -> !(value instanceof LocalTime) || !matches(value, description);
@@ -42,10 +40,12 @@ public final class ClockCarriers {
         return description == null || value.toString().equals(typedClock(description));
     }
 
-    private static boolean invalidZone(Object value, String description, boolean offset) {
-        if (!(value instanceof Instant instant) || description == null) return true;
-        var zone = description.startsWith("[") ? typedClock(description) : description;
-        if (offset) instant.atOffset(ZoneOffset.of(zone));
+    private static boolean invalidZone(ConvertedValue carrier) {
+        var zone = carrier.typeDescription();
+        if (!(carrier.value() instanceof Instant instant) || zone == null) return true;
+        // Only typed carriers can include a second, serialized type descriptor.
+        if (zone.startsWith("[") && !carrier.valueKind().startsWith("Raw")) zone = typedClock(zone);
+        if (carrier.valueKind().endsWith("OffsetDateTime")) instant.atOffset(ZoneOffset.of(zone));
         else instant.atZone(ZoneId.of(zone));
         return false;
     }

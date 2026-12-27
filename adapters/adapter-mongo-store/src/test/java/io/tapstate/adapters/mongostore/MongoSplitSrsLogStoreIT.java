@@ -96,10 +96,18 @@ class MongoSplitSrsLogStoreIT {
         withCache(f -> {
             var store = f.log();
             var unknown = new ConvertedValue(25L, null, "FutureInteger", null, null);
+            var time = "{\"seconds\":0,\"nano\":0,\"origin\":0,\"fraction\":0}";
             var kinds = List.of(unknown, new ConvertedValue(2147483648L, null, "Int32", null, null),
                     new ConvertedValue(0.1d, null, "Float32", null, null),
                     new ConvertedValue("private-row", null, "ExactNumber", null, null),
                     new ConvertedValue("private-row", null, "RawNumber", null, null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH.atStartOfDay(), null, "LocalDateTime", "1970-01-02T00:00", null),
+                    new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "1970-01-02", null),
+                    new ConvertedValue(java.time.LocalTime.NOON, null, "LocalTime", "[\"12:00:00.001\",\"{}\"]", null),
+                    new ConvertedValue(25L, null, "ExactNumber", null, time),
+                    new ConvertedValue(25L, null, "RawNumber", null, time),
+                    new ConvertedValue(java.time.Instant.EPOCH, null, "RawZonedDateTime", "[\"Asia/Kathmandu\",\"{}\"]", null),
+                    new ConvertedValue(java.time.Instant.EPOCH, null, "RawOffsetDateTime", "[\"+05:45\",\"{}\"]", null),
                     new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "[12345678901234567890e+]", null),
                     new ConvertedValue("private-row", null, "OffsetTime", null, null),
                     new ConvertedValue(java.time.LocalDate.EPOCH, null, "LocalDate", "private-row", null),

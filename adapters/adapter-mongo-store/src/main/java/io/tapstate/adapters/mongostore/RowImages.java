@@ -113,9 +113,7 @@ final class RowImages {
             String description = carrier.typeDescription();
             Object stored = switch (carrier.valueKind()) {
                 case "WideInteger" -> new BigDecimal((BigInteger) payload);
-                case "LocalDateTime" -> bsonDate(((LocalDateTime) payload).toInstant(ZoneOffset.UTC));
-                case "LocalDate" -> bsonDate(((LocalDate) payload).atStartOfDay().toInstant(ZoneOffset.UTC));
-                case "LocalTime" -> Date.from(((LocalTime) payload).atDate(LocalDate.EPOCH).toInstant(ZoneOffset.UTC));
+                case "LocalDateTime", "LocalDate", "LocalTime" -> bsonDate(localInstant(payload));
                 case "OffsetTime" -> payload.toString();
                 case null, default -> encoded(payload);
             };
@@ -160,6 +158,15 @@ final class RowImages {
         return value;
     }
 
+    private static Instant localInstant(Object value) {
+        var local = switch (value) {
+            case LocalDate date -> date.atStartOfDay();
+            case LocalTime time -> time.atDate(LocalDate.EPOCH);
+            default -> (LocalDateTime) value;
+        };
+        return local.toInstant(ZoneOffset.UTC);
+    }
+
     private static Date bsonDate(Instant instant) {
         try {
             return new Date(instant.toEpochMilli());
@@ -201,8 +208,8 @@ final class RowImages {
                 String kind = (String) map.get(VALUE_KIND);
                 String description = (String) map.get(TYPE_DESCRIPTION);
                 Object stored = decoded(map.get(CARRIED));
-                boolean local = stored instanceof Date && ("LocalDateTime".equals(kind)
-                        || "LocalDate".equals(kind) || "LocalTime".equals(kind));
+                boolean local = "LocalDateTime".equals(kind) || "LocalDate".equals(kind) || "LocalTime".equals(kind);
+                if (local && (!(stored instanceof Date) || description == null)) throw new IllegalArgumentException();
                 // A typed raw clock also retains its descriptor alongside the exact wall time.
                 String clock = description;
                 if (local && description.startsWith("[")) {
@@ -218,6 +225,8 @@ final class RowImages {
                     case "OffsetTime" -> OffsetTime.parse((String) stored);
                     case null, default -> stored;
                 };
+                if (local && !localInstant(payload).truncatedTo(java.time.temporal.ChronoUnit.MILLIS)
+                        .equals(((Date) stored).toInstant())) throw new IllegalArgumentException();
                 var carrier = new ConvertedValue(payload, (String) map.get(ORIGIN_TYPE), kind,
                         description, (String) map.get(TEMPORAL_DESCRIPTION));
                 if (io.tapstate.core.event.internal.NumericCarriers.malformed(carrier)

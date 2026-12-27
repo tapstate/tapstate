@@ -739,8 +739,7 @@ public final class MongoJoinResultStore {
                     if (staged.equals(row.get("_id"))) candidate = row;
                     else previous = row;
                 }
-                if (!checkedContribution(candidate).getBoolean("keyed") || !head.get("count").equals(candidate.get("count"))
-                        || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
+                checkStagedImage(head, candidate);
             } else {
                 previous = results.find(session, new Document("_id", id)).first();
             }
@@ -758,6 +757,12 @@ public final class MongoJoinResultStore {
 
     private static Document removePeerMarker() {
         return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
+    }
+
+    private void checkStagedImage(Document head, Document candidate) {
+        checkedContribution(candidate);
+        if (!head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
+                || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
     }
 
     // The serialized writer freezes the active group until settlement. Check the
@@ -791,7 +796,13 @@ public final class MongoJoinResultStore {
             first = false;
             more = update((session, state) -> {
                 var head = intent(session, state, operation);
-                if (validate) checkCountedReplay(session, head);
+                if (validate) {
+                    if (state.containsKey("candidateItems")) {
+                        var id = stagedId(head.getString("fact"), head.getString("value"));
+                        checkStagedImage(head, results.find(session, new Document("_id", id)).first());
+                    }
+                    checkCountedReplay(session, head);
+                }
                 var group = new Document("run", run).append("peerOf", operation);
                 var rows = results.find(session, group).projection(new Document("size", 1).append("active", 1))
                         .limit(256).into(new java.util.ArrayList<>());

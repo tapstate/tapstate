@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 /** Shared only by sink admission and the native writer's immutable document key check. */
 public final class DocumentIdentity {
@@ -14,6 +15,11 @@ public final class DocumentIdentity {
 
     /** A BSON document's field order is part of its identity, including documents nested inside it. */
     public static boolean same(Object before, Object after) {
+        return same(before, after, null);
+    }
+
+    /** The writer supplies its native scalar normalization after applying the destination codecs. */
+    public static boolean same(Object before, Object after, UnaryOperator<Object> nativeScalar) {
         if (before == after) return true;
         if (before instanceof ConvertedValue left && SourceNumbers.marked(left)) {
             before = left.value();
@@ -27,25 +33,30 @@ public final class DocumentIdentity {
             for (var field : left.entrySet()) {
                 var other = next.next();
                 if (!Objects.equals(field.getKey(), other.getKey())
-                        || !same(field.getValue(), other.getValue())) return false;
+                        || !same(field.getValue(), other.getValue(), nativeScalar)) return false;
             }
             return true;
         }
         if (before instanceof Object[] left && after instanceof Object[] right) {
             if (left.length != right.length) return false;
-            for (int i = 0; i < left.length; i++) if (!same(left[i], right[i])) return false;
+            for (int i = 0; i < left.length; i++) if (!same(left[i], right[i], nativeScalar)) return false;
             return true;
         }
         if (before instanceof Collection<?> left && after instanceof Collection<?> right) {
             if (left.size() != right.size()) return false;
             var next = right.iterator();
             for (Object item : left) {
-                if (!same(item, next.next())) return false;
+                if (!same(item, next.next(), nativeScalar)) return false;
             }
             return true;
         }
         if (before instanceof ConvertedValue left && after instanceof ConvertedValue right) {
             return sameCarrier(left, right);
+        }
+        if (nativeScalar != null) {
+            before = nativeScalar.apply(before);
+            after = nativeScalar.apply(after);
+            if (before instanceof Number && after instanceof Number) return sameNumber(before, after);
         }
         return Objects.deepEquals(before, after);
     }
