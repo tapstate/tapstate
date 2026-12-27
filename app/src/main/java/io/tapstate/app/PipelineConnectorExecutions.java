@@ -374,12 +374,18 @@ final class PipelineConnectorExecutions {
         var active = consumers instanceof MongoSrsConsumerStore mongo
                 ? mongo.activeMemberships(scope) : LegacySharedCapture.active(scope, consumers);
         var members = active.stream()
+                .filter(member -> state == null || state.find(member.context().key().sourceId(), PipelineNode.Purpose.CAPTURE).isEmpty())
                 .collect(java.util.stream.Collectors.groupingBy(member -> member.context().key().sourceId()));
+        if (members.isEmpty()) return List.of();
+        boolean unpublished = state == null || state.handoff() == null
+                && intents.guardedBy(guard).load(scope.pipelineId())
+                        .filter(intent -> scope.equals(intent.scope()) && intent.desired().targetState() == PipelineState.RUNNING
+                                && retryAfterAbort(state, intent.intentRevision())).isPresent();
         var versions = new ArrayList<Version>();
         members.forEach((node, readers) -> {
-            if (readers.size() != 1 || state != null && state.find(node, PipelineNode.Purpose.CAPTURE).isPresent()) return;
+            if (readers.size() != 1) return;
             var reader = readers.getFirst();
-            boolean needsWriter = state == null;
+            boolean needsWriter = unpublished;
             if (state != null && state.handoff() != null && state.handoff().phase() == Phase.PREPARED) {
                 var candidate = find(state.handoff().candidates(), node, PipelineNode.Purpose.CAPTURE);
                 if (candidate != null && candidate.chainId() != null) return;
@@ -553,8 +559,11 @@ final class PipelineConnectorExecutions {
                 if (node.sourceSharedChain() == null) continue;
                 var old = state.find(node.id(), node.purpose()).orElse(null);
                 if (old != null) {
-                    if (old.chainId() != null) requireRetainedCapture(scope, node, old, fixed);
-                } else if (LegacySharedCapture.published(scope, node.id(), srs.srs(business(scope), guard).consumers()).isEmpty()) {
+                    select(scope, intent.intentRevision(), node, old, fixed, guard);
+                    // A route switch must publish the shared candidate with the committed boundary.
+                    // A direct binding cannot authorize that switch after its handoff was aborted.
+                    if (old.chainId() == null) throw fenced();
+                } else if (publishedCapture(scope, node, fixed, guard, false) == null) {
                     var ref = newSubscription(scope, node, fixed, guard);
                     var binding = selectArtifactBinding(scope, intent.intentRevision(), node.subscription(), null,
                             ref.contentHash(), fixed, guard);
