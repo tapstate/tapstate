@@ -71,6 +71,34 @@ def failed_transfer(mode, args, **kwargs):
 
 
 def run_cli_fixture(mode, source, target):
+    if mode == 'corrupt-executable':
+        # Supply only the prerequisite POM digest. The executable uses the real SHA-256 and pin.
+        requests = [(releases.URL + (paths / compiler_pom).as_posix(), '200'),
+                    (releases.URL + (paths / executable).as_posix(), '404'),
+                    (releases.CENTRAL + (paths / executable).as_posix(), 'corrupt')]
+
+        def verify_pom(body):
+            assert body == payloads[compiler_pom]
+
+        pom_digest = SimpleNamespace(update=verify_pom, hexdigest=lambda: releases.ORACLE_PROTOC_FILES[compiler_pom])
+
+        def transfer(args, **kwargs):
+            url, response = requests.pop(0)
+            assert args[-1] == url
+            return simulated_response(response, args)
+
+        with (
+            patch.object(platform, 'system', return_value='Linux'),
+            patch.object(platform, 'machine', return_value='x86_64'),
+            patch.object(subprocess, 'run', side_effect=transfer),
+            patch.object(hashlib, 'sha256', side_effect=[pom_digest, hashlib.sha256()]),
+            patch.object(sys, 'argv', [str(script), 'prepare-oracle-protoc', source, target]),
+        ):
+            try:
+                runpy.run_path(str(script), run_name='__main__')
+            finally:
+                assert not requests
+        return
     # Fail the first transfer so the CLI uses its real pins and exception handler.
     with (
         patch.object(platform, 'system', return_value='Linux'),
@@ -136,6 +164,7 @@ def check_cli_failures(source, root):
         'timeout': 'Central mirror transfer timed out',
         'curl-timeout': 'Central mirror transfer timed out',
         'corrupt': f'SHA-256 mismatch for {compiler_pom}',
+        'corrupt-executable': f'SHA-256 mismatch for {executable} from Maven Central fallback after Central mirror HTTP 404',
     }
     for mode, diagnostic in diagnostics.items():
         target = root / f'cli-{mode}'

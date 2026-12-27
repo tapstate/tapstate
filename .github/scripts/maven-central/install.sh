@@ -16,4 +16,10 @@ if [[ "${2:-}" == --verify ]]; then
     javac --release 17 -proc:none -cp "$home/lib/*:$classes" -d "$classes" "$here/TransportSmoke.java"
     java -Dhttps.proxyHost=system.invalid -Dhttps.proxyPort=8124 -Dhttp.nonProxyHosts= \
         -cp "$home/lib/*:$classes" io.tapstate.ci.TransportSmoke
+
+    # Keep the offline HTTP factory out of both the extension and the native transport smoke.
+    fixture="$(mktemp -d "$RUNNER_TEMP/central-response.XXXXXXXX")"
+    javac --release 17 -proc:none -cp "$home/lib/*:$classes" -d "$fixture" \
+        "$here/HttpClients.java" "$here/DigestSmoke.java"
+    java -cp "$fixture:$home/lib/ext/tapstate-central.jar:$home/lib/*" io.tapstate.ci.DigestSmoke
 fi

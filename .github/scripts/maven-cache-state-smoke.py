@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
@@ -187,6 +188,59 @@ class ConnectorReleaseTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_verified_index_and_seed_cli_integrity(self):
+        shared = self.load('shared-maven-repository')
+        helper = self.load('nightly-maven-releases')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / 'shared-maven-cache'
+            repo = store / 'repository'
+            item = 'org/example/new/2/new-2.jar'
+            jar = repo / item
+            jar.parent.mkdir(parents=True)
+            jar.write_bytes(b'release')
+            (jar.parent / '_remote.repositories').write_text(f'{jar.name}>{helper.KEY}=\n')
+            shared.seal(store, {item: hashlib.sha256(jar.read_bytes()).hexdigest()})
+            digest = shared.verify(store)
+            index = root / 'verified-central-paths'
+            env = root / 'env'
+            evidence = root / 'origin.json'
+            seed = evidence.with_suffix('.seed')
+            settings = dict(os.environ, RUNNER_TEMP=directory, GITHUB_ENV=str(env),
+                            MAVEN_CENTRAL_EVIDENCE=str(evidence))
+
+            def check(script, args, error=None):
+                result = subprocess.run([sys.executable, '-B', Path(__file__).with_name(script), *args],
+                                        env=settings, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 1 if error else 0)
+                self.assertEqual(result.stdout, '')
+                if error:
+                    self.assertEqual(result.stderr.splitlines()[-1], error)
+                    self.assertNotIn('private-sentinel', result.stderr)
+                    self.assertNotIn('https://', result.stderr)
+                else:
+                    self.assertEqual(result.stderr, '')
+
+            verify = ['verify', '--root', store, '--digest', digest, '--central-paths']
+            jar.write_bytes(b'https://private-sentinel.invalid')
+            check('maven-cache-state.py', verify, 'Maven cache state failed: Maven cache file inventory mismatch')
+            self.assertFalse(index.exists())
+            self.assertFalse(env.exists())
+            jar.write_bytes(b'release')
+            check('maven-cache-state.py', verify)
+            original = index.read_bytes()
+            self.assertEqual(original, (item + '\n').encode())
+            key, value = env.read_text().strip().split('=', 1)
+            self.assertEqual(key, 'TAPSTATE_CENTRAL_PATHS_SHA256')
+            self.assertEqual(value, hashlib.sha256(original).hexdigest())
+            settings[key] = value
+            index.write_bytes(b'https://private-sentinel.invalid')
+            check('connector-maven-inputs.py', ['record-seed', repo], 'ValueError: Verified Central list changed')
+            self.assertFalse(seed.exists())
+            index.write_bytes(original)
+            check('connector-maven-inputs.py', ['record-seed', repo])
+            self.assertEqual(json.loads(seed.read_text()), [str(Path(item).with_name('_remote.repositories'))])
+
     def test_verified_generation_extends_exact_paths_only(self):
         from maven_repository_sources import public_origins, PUBLIC_REPOSITORIES
 
@@ -231,6 +285,9 @@ class ConnectorReleaseTest(unittest.TestCase):
                     inputs.split(repo, root / 'stable', root / 'overlay')
                 shared.collect(root / 'stable', candidate / 'repository')
                 self.assertTrue((candidate / 'repository' / mixed).is_file())
+                for exported in (root / 'stable', candidate / 'repository'):
+                    marker = (exported / mixed).with_name('_remote.repositories')
+                    self.assertEqual(marker.read_text().splitlines(), [f'{Path(mixed).name}>{origin}='])
                 def run(*args):
                     with patch('sys.argv', ['shared', *map(str, args)]):
                         shared.main()
@@ -392,6 +449,28 @@ class ConnectorReleaseTest(unittest.TestCase):
                         helper.public_paths.cache_clear()
                         self.assertIsNone(helper.central_fallback(Path(item), 403))
                         result = helper.central_fallback(Path(item), 404)
+                        # Exercise the transfer as well as the policy decision on this exact generation.
+                        for status in (403, 404):
+                            with self.subTest(label=label, status=status):
+                                mirror, upstream = helper.URL + item, helper.CENTRAL + item
+                                miss = HTTPError(mirror, status, 'fixture', {}, BytesIO())
+                                reply = Response(payload)
+                                reply.geturl = lambda: upstream
+                                target = root / 'download'
+                                allowed = status == 404 and label in (
+                                    'matching', 'only-maven-candidate-X64', 'only-maven-candidate-ARM64')
+                                with patch.object(helper, 'urlopen', side_effect=[miss, reply]) as get:
+                                    if allowed:
+                                        self.assertTrue(helper.fetch_release(Path(item), target))
+                                        self.assertEqual(target.read_bytes(), payload)
+                                        target.unlink()
+                                    else:
+                                        with self.assertRaises(HTTPError) as caught:
+                                            helper.fetch_release(Path(item), target)
+                                        self.assertIs(caught.exception, miss)
+                                        self.assertFalse(target.exists())
+                                    self.assertEqual([call.args[0] for call in get.call_args_list],
+                                                     [mirror, upstream] if allowed else [mirror])
                     (root / 'verified-central-paths').unlink()
                     return result
 
@@ -436,6 +515,7 @@ class ConnectorReleaseTest(unittest.TestCase):
                 shared.seal(connector, {})
                 with self.assertRaisesRegex(ValueError, 'Conflicting Maven artifact'):
                     eligible('conflict')
+                self.assertFalse((root / 'conflict' / 'manifest.json').exists())
 
     def test_public_release_fallback(self):
         spec = importlib.util.spec_from_file_location(
