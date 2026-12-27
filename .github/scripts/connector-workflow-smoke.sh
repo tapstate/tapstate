@@ -263,9 +263,48 @@ def check_blocked_connector_verdict(text):
     assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
     assert not any('continue-on-error:' in step for step in (plan_guard, plan, blocked, identity))
     assert 'if:' not in identity and not any('always()' in step for step in steps[steps.index(identity):])
-    return [dedent(step.split('run: |\n', 1)[1]) for step in (plan_guard, blocked)]
+    inventory = next(step for step in steps if 'id: connector-inventory' in step)
+    assert steps[1:6] == [plan_guard, plan, blocked, identity, inventory]
+    assert "if: inputs.artifact-lane != ''" in inventory
+    assert "if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''" in steps[6]
+    assert "MISSING_IDENTITY_PREFIX: ${{ inputs.artifact-lane != '' && needs.connector-jars.outputs.artifact-prefix == '' }}" in blocked
+    for step, producer in ((plan, 'connector-plan'), (identity, 'connector-jars')):
+        assert 'name: ${{ needs.' + producer + '.outputs.artifact-prefix }}connector-' in step
+        assert step.startswith('uses: actions/download-artifact@v4\n') and 'if:' not in step
+    assert not any(re.search(r'\b(?:failure|cancelled)\(', step) for step in steps[2:])
+    scripts = [dedent(step.split('run: |\n', 1)[1]) for step in (plan_guard, blocked)]
+    return scripts, steps[2:7]
 
-plan_script, blocked_script = check_blocked_connector_verdict(workflow)
+(plan_script, blocked_script), collection_steps = check_blocked_connector_verdict(workflow)
+
+# Simulate artifact availability and default success gating in workflow order.
+# The producer guards and inventory conditions above constrain this small fixture.
+def collect(prefix, available, cancelled=False):
+    calls = []
+    jar_prefix = '' if cancelled else prefix
+    for step in collection_steps:
+        if step.startswith('name: Report blocked connector witnesses'):
+            if cancelled:
+                result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work,
+                                        env=mismatch_env, capture_output=True, text=True)
+                assert result.returncode == 1 and not result.stderr, result
+                return calls, result.stdout.strip()
+        elif 'id: connector-inventory' in step:
+            if prefix:
+                return calls, 'inventory'
+        elif 'connector-results-*' in step:
+            return calls, 'unscoped results'
+        else:
+            template = re.search(r'^          name: (.+)$', step, re.M).group(1)
+            name = template.replace('${{ needs.connector-plan.outputs.artifact-prefix }}', prefix)
+            name = name.replace('${{ needs.connector-jars.outputs.artifact-prefix }}', jar_prefix)
+            calls.append(name)
+            if name not in available:
+                return calls, 'download failed'
+            if name.endswith('connector-shard-plan'):
+                plan.write_text(available[name])
+    raise AssertionError('Collector did not reach reconciliation')
+
 with TemporaryDirectory() as tmp:
     work = pathlib.Path(tmp)
     plan = work/'connector-shards.json'
@@ -306,13 +345,51 @@ with TemporaryDirectory() as tmp:
             assert set(work.iterdir()) == {plan, summary}, 'Blocked witnesses must not produce test reports'
             summary.unlink()
         mismatch_env = dict(env, JARS_RESULT='cancelled', MISSING_IDENTITY_PREFIX='true')
-        for key, mismatch in (('source_sha', 'a' * 40), ('nightly_lane', 'wrong'), ('connector_input_mode', 'release')):
-            plan.write_text(json.dumps(dict(plan_data, **{key: mismatch})))
+        cancelled_message = 'Connector input identity unavailable: missing artifact prefix (connector-jars: cancelled).'
+        marker = 'PRIVATE_FIXTURE_VALUE'
+        for key, mismatch in (('source_sha', 'a' * 40), ('nightly_lane', 'wrong'),
+                              ('connector_input_mode', 'release'), ('truncated', None)):
+            payload = json.dumps(dict(plan_data, private=marker, **{key: mismatch}))
+            plan.write_text(payload[:-1] if key == 'truncated' else payload)
             result = subprocess.run(['bash', '-e', '-c', blocked_script], cwd=work, env=mismatch_env,
                                     capture_output=True, text=True)
-            assert result.returncode != 0 and 'plan does not match' in result.stderr, result
+            if key == 'truncated':
+                assert result.returncode != 0 and 'parse error' in result.stderr, result
+            else:
+                assert result.returncode != 0 and 'plan does not match' in result.stderr, result
+            assert marker not in result.stdout + result.stderr + summary.read_text()
+            assert summary.read_text().splitlines() == ['## Blocked connector witnesses', cancelled_message]
+            assert result.stdout.strip() == '::error::' + cancelled_message
             assert 'Not covered:' not in summary.read_text()
             summary.unlink()
+
+        prefix = lane + '-1-'
+        scoped_plan = prefix + 'connector-shard-plan'
+        method = {'module': 'e2e', 'class': 'sample.OtherIT', 'method': 'runCase'}
+        data = json.dumps(dict(plan_data, expected=selectors + [method]))
+        calls, annotation = collect(prefix, {scoped_plan: data}, cancelled=True)
+        assert calls == [scoped_plan] and annotation == '::error::' + cancelled_message
+        assert summary.read_text().splitlines() == [
+            '## Blocked connector witnesses', cancelled_message,
+            '- Not covered: e2e/sample.ConnectorIT',
+            '- Not covered: e2e/sample.PublishedExamplesIT#examples/one/case.e2e.yml',
+            '- Not covered: e2e/sample.OtherIT#runCase',
+        ]
+        assert set(work.iterdir()) == {plan, summary}
+        summary.unlink()
+        plan.unlink()
+        print(lane, 'collector: mismatched and malformed plans rejected, cancelled producer stopped after plan')
+
+    for prefix, count, outcome in (('basic-1-', 0, 'download failed'), ('basic-1-', 1, 'download failed'),
+                                   ('basic-1-', 2, 'inventory'), ('', 2, 'unscoped results')):
+        names = [prefix + 'connector-shard-plan', prefix + 'connector-input-identity']
+        available = dict.fromkeys(names[:count], '{}')
+        trace = collect(prefix, available)
+        assert trace == (names[:count+1], outcome), trace
+        assert not summary.exists() and plan.exists() == (count > 0)
+        if plan.exists():
+            plan.unlink()
+        print('Collector download boundary:', *trace)
 
     # Historical unscoped plans predate the input mode and lane fields.
     legacy = dict(source_sha=revision, expected=selectors)
