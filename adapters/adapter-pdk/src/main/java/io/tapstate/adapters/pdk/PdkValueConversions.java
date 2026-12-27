@@ -115,6 +115,19 @@ final class PdkValueConversions {
         return tap.getClass() == TapNumberValue.class ? ((TapNumberValue) tap).numberValue() : tap.getValue();
     }
 
+    private static String valueKind(TapValue<?, ?> tap) {
+        String kind = CANONICAL_KINDS.get(tap.getClass());
+        return kind.isEmpty() ? TYPE_KINDS.get(tap.tapTypeClass()) : kind;
+    }
+
+    static Supplier<TapValue<?, ?>> containerFactory(TapValue<?, ?> tap) {
+        String kind = valueKind(tap);
+        return switch (kind) {
+            case "TapRawValue", "TapMapValue", "TapArrayValue" -> VALUES.get(kind);
+            case null, default -> null;
+        };
+    }
+
     private static Object carryTapValue(TapValue<?, ?> tap, Object original, String path,
             String schemaPath, ReadContext context) {
         original = context.originals().original(tap, original);
@@ -129,9 +142,9 @@ final class PdkValueConversions {
         if (payload instanceof BigDecimal decimal) RowDecimals.requireExact(decimal);
         Object originalPayload = original instanceof TapValue<?, ?> previous ? payloadValue(previous) : original;
         String temporal = payload instanceof DateTime time ? describeTime(time) : null;
-        boolean rawBox = tap instanceof TapRawValue && original instanceof TapRawValue;
-        String kind = CANONICAL_KINDS.get(tap.getClass());
-        if (kind.isEmpty()) kind = TYPE_KINDS.get(tap.tapTypeClass());
+        String kind = valueKind(tap);
+        boolean raw = "TapRawValue".equals(kind);
+        boolean rawBox = raw && original instanceof TapValue<?, ?> previous && "TapRawValue".equals(valueKind(previous));
         // Resolve connector-defined wrappers before marking current numbers. A retained
         // TapNumberValue with a Double payload may already have lost precision.
         boolean exact = "TapNumberValue".equals(kind) && payload instanceof Number;
@@ -149,7 +162,7 @@ final class PdkValueConversions {
         if (exact) kind = EXACT_NUMBER;
         // Older readers recursively unwrap unknown kinds. Their TapRawValue path would
         // otherwise hand the inner physical-number carrier to a connector as a raw object.
-        if (tap instanceof TapRawValue && portable instanceof ConvertedValue inner && SourceNumbers.marked(inner)) {
+        if (raw && portable instanceof ConvertedValue inner && SourceNumbers.marked(inner)) {
             kind = "RawNumber";
         }
         // The PDK flattens array indexes when finding fields. An element must not inherit
@@ -164,7 +177,7 @@ final class PdkValueConversions {
             type = field.getTapType();
         }
         String declared = declaredType(tap, matches ? field : null, original, path, context);
-        if (tap instanceof TapRawValue && payload instanceof java.time.temporal.Temporal time
+        if (raw && payload instanceof java.time.temporal.Temporal time
                 && !(time instanceof Instant)) {
             Object carried = carryTime(time, declared, rawBox && type == null, context.schema().description(type));
             if (carried instanceof ConvertedValue) return carried;

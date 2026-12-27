@@ -7,10 +7,15 @@ import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.entity.schema.type.TapArray;
+import io.tapdata.entity.schema.type.TapMap;
+import io.tapdata.entity.schema.type.TapRaw;
+import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapRawValue;
+import io.tapdata.entity.schema.value.TapValue;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
@@ -608,23 +613,126 @@ class CopySourceValueWriterTest {
         assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("list", list).containsEntry("map", map);
     }
 
-    private record DriverClock(Object value) { }
+    private static final class DriverBox extends TapValue<Object, TapType> {
+        private final TapType type;
+
+        DriverBox(TapType type, Object payload) {
+            this.type = type;
+            value = payload;
+        }
+
+        @Override public TapType createDefaultTapType() { return type; }
+        @Override public Class<? extends TapType> tapTypeClass() { return type.getClass(); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"map,true", "array,true", "raw,true", "map,false", "array,false", "raw,false"})
+    void connectorBoxesConvertRegisteredMembersOnce(String kind, boolean exact, @TempDir Path directory) throws Exception {
+        var calls = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) -> {
+            var number = ((DriverNumber) raw).value();
+            calls.add(number);
+            return TapNumberValue.ofNumber(number);
+        }).registerToTapValue(DriverGroup.class, (raw, field) -> {
+            var leaf = new DriverNumber(((DriverGroup) raw).number());
+            return driverContainer(kind, leaf);
+        });
+        var wide = BigInteger.TEN.pow(38);
+        var invalid = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        List<Number> numbers = exact ? List.of(wide, new BigDecimal("7.00")) : List.of(invalid, new BigDecimal(invalid));
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                for (Number number : numbers) {
+                    var direct = driverContainer(kind, new DriverNumber(number));
+                    direct.setOriginType("driver");
+                    direct.setTapType(direct.createDefaultTapType());
+                    var payload = direct.getValue();
+                    for (Object value : List.of(new DriverGroup(number), direct)) {
+                        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", value));
+                        java.util.function.Supplier<Envelope> decode = () -> snapshot
+                                ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                                : TapEventCodec.decodeChange(input, source, Map.of());
+                        calls.clear();
+                        if (!exact) {
+                            assertThatThrownBy(decode::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(number instanceof BigInteger
+                                        ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+                                assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                                assertThat(failure.getMessage()).doesNotContain(number.toString());
+                            });
+                        } else {
+                            var event = decode.get();
+                            if (value == direct) {
+                                var box = (io.tapstate.core.event.ConvertedValue) event.after().get("v");
+                                assertThat(box.originType()).isEqualTo("driver");
+                                assertThat(box.typeDescription()).isNotNull();
+                            }
+                            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                            var expected = number.equals(wide) ? new BigDecimal(wide) : number;
+                            assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter()).containsOnly(
+                                    Map.entry("v", kind.equals("map") ? Map.of("n", expected) : List.of(expected)));
+                        }
+                        assertThat(calls).containsExactly(number);
+                        assertThat(direct.getValue()).isSameAs(payload);
+                        assertThat(payload).isEqualTo(driverContainer(kind, new DriverNumber(number)).getValue());
+                    }
+                }
+            }
+        }
+        assertThat(writes).hasSize(exact ? 8 : 0);
+    }
+
+    private static DriverBox driverContainer(String kind, DriverNumber leaf) {
+        return switch (kind) {
+            case "map" -> new DriverBox(new TapMap(), Map.of("n", leaf));
+            case "array" -> new DriverBox(new TapArray(), List.of(leaf));
+            default -> new DriverBox(new TapRaw(), List.of(leaf));
+        };
+    }
 
     @Test
-    void registeredRawClocksRetainTheirOriginalZoneForTheReverseCodec(@TempDir Path directory) throws Exception {
-        var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
-        var values = List.of(first, first.withLaterOffsetAtOverlap(), first.toOffsetDateTime());
-        var source = new TapCodecsRegistry().registerToTapValue(DriverClock.class,
-                (value, type) -> new TapRawValue(((DriverClock) value).value()));
-        var input = TapInsertRecordEvent.create().table("orders")
-                .after(Map.of("values", values.stream().map(DriverClock::new).toList()));
-        var event = TapEventCodec.decodeChange(input, source, Map.of());
-        try (var writer = writer(directory)) {
-            writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+    void connectorRawNumbersMatchStandardBoxesWithoutChangingRegisteredConversions() {
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
+                (raw, field) -> new DriverBox(new TapRaw(), ((DriverNumber) raw).value()));
+        var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, TapRawValue::getValue);
+        for (Number number : List.of((short) 25, 25, 25L, new BigDecimal("7.00"), BigInteger.TEN.pow(38))) {
+            var row = Map.<String, Object>of("standard", new TapRawValue(number),
+                    "direct", new DriverBox(new TapRaw(), number), "registered", new DriverNumber(number));
+            var input = TapInsertRecordEvent.create().table("orders").after(row);
+            var event = TapEventCodec.decodeChange(input, source, Map.of());
+            var output = ((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter();
+            Object expected = number instanceof BigInteger n ? new BigDecimal(n) : number;
+            assertThat(output).containsEntry("standard", expected).containsEntry("direct", expected)
+                    .containsEntry("registered", number instanceof Short || number instanceof Integer ? 25L : expected);
         }
-        assertThat(((TapInsertRecordEvent) writes.getFirst()).getAfter()).containsEntry("values", values);
+    }
+
+    private record DriverClock(Object value) { }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void registeredRawClocksRetainTheirOriginalZoneForTheReverseCodec(boolean custom, @TempDir Path directory)
+            throws Exception {
+        var first = ZonedDateTime.parse("2026-11-01T01:30:12.123456789-04:00[America/New_York]");
+        var second = first.withLaterOffsetAtOverlap();
+        var values = List.of(first, second, first.toOffsetDateTime(), second.toOffsetDateTime(), first.toLocalDateTime());
+        var source = new TapCodecsRegistry().registerToTapValue(DriverClock.class,
+                (value, type) -> custom ? new DriverBox(new TapRaw(), ((DriverClock) value).value())
+                        : new TapRawValue(((DriverClock) value).value()));
+        var registered = values.stream().map(DriverClock::new).toList();
+        var direct = values.stream().map(value -> custom ? new DriverBox(new TapRaw(), value) : new TapRawValue(value)).toList();
+        var input = TapInsertRecordEvent.create().table("orders").after(Map.of("values", registered, "direct", direct));
         var target = new TapCodecsRegistry().registerFromTapValue(TapRawValue.class, raw -> new DriverClock(raw.getValue()));
-        assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter()).isEqualTo(input.getAfter());
+        try (var writer = writer(directory)) {
+            for (var event : List.of(TapEventCodec.decodeSnapshotRow(input, source, Map.of()),
+                    TapEventCodec.decodeChange(input, source, Map.of()))) {
+                writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                        .isEqualTo(Map.of("values", values, "direct", values));
+                assertThat(((TapInsertRecordEvent) TapEventCodec.encode(event, target)).getAfter())
+                        .isEqualTo(Map.of("values", registered, "direct", registered));
+            }
+        }
     }
 
     @Test
