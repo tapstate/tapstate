@@ -92,6 +92,31 @@ class MapTransformTest {
     }
 
     @Test
+    void snapshotFilterExcludesUnmatchedCustomersBeforeProjection() {
+        var filter = StatelessTransforms.filter("op == 'r' && has(after.customer)");
+        var project = map(fields("customerName", FieldRule.computed("after.customer.name")));
+        var unmatched = Envelope.read(1L, "orders", Map.of("id", 10086), null);
+        var matched = Envelope.read(2L, "orders", Map.of("id", 10086, "customer", Map.of("name", "Ada")), null);
+
+        assertThat(filter.transform(unmatched)).isEmpty();
+        assertThat(project.transform(filter.transform(matched).getFirst()).getFirst().after())
+                .containsEntry("customerName", "Ada");
+
+        var afterOnly = StatelessTransforms.filter("has(after.customer)");
+        var document = Envelope.insert(2L, "orders", matched.after(), null);
+        assertThat(afterOnly.transform(unmatched)).isEmpty();
+        assertThat(project.transform(afterOnly.transform(document).getFirst()).getFirst().after())
+                .containsEntry("customerName", "Ada");
+
+        var update = Envelope.update(3L, "orders", unmatched.after(), matched.after(), null);
+        assertThat(filter.transform(update)).isEmpty();
+        assertThat(afterOnly.transform(update)).containsExactly(update);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> project.transform(update))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(TransformError.EXPRESSION_FAILED));
+    }
+
+    @Test
     void guardedNestedProjectionHandlesUnmatchedRowsAndCustomerArrivalAndDeletion() {
         var transform = map(fields("customer", FieldRule.computed(
                 "has(after.customer) ? {'name': after.customer.name, 'phone': after.customer.phone} : dyn(null)")));

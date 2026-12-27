@@ -35,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Compiles + type-checks the row expressions (CEL): the single place the cel-java dependency is
@@ -313,10 +314,10 @@ public final class RowExpressions {
         CelExpr condition = call.args().get(0);
         CelExpr deleteBranch;
         CelExpr liveBranch;
-        if (isDeleteOpCheck(condition, Operator.EQUALS.getFunction())) {
+        if (isOpCheck(condition, Operator.EQUALS, "d")) {
             deleteBranch = call.args().get(1);
             liveBranch = call.args().get(2);
-        } else if (isDeleteOpCheck(condition, Operator.NOT_EQUALS.getFunction())) {
+        } else if (isOpCheck(condition, Operator.NOT_EQUALS, "d")) {
             liveBranch = call.args().get(1);
             deleteBranch = call.args().get(2);
         } else {
@@ -327,12 +328,11 @@ public final class RowExpressions {
                 && isSafeDeleteBranch(deleteBranch, liveBranch);
     }
 
-    private static boolean isDeleteOpCheck(CelExpr expr, String operator) {
-        if (expr.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
-        CelExpr.CelCall call = expr.call();
-        if (call.target().isPresent() || !operator.equals(call.function()) || call.args().size() != 2) return false;
-        return (isOpIdent(call.args().get(0)) && isStringLiteral(call.args().get(1), "d"))
-                || (isOpIdent(call.args().get(1)) && isStringLiteral(call.args().get(0), "d"));
+    private static boolean isOpCheck(CelExpr expr, Operator comparison, String operation) {
+        if (!binary(expr, comparison)) return false;
+        var args = expr.call().args();
+        return (isOpIdent(args.getFirst()) && isStringLiteral(args.getLast(), operation))
+                || (isOpIdent(args.getLast()) && isStringLiteral(args.getFirst(), operation));
     }
 
     private static boolean isOpIdent(CelExpr expr) {
@@ -600,9 +600,25 @@ public final class RowExpressions {
         return unsafeMemberRead(valueAst(expression), arrays, optional);
     }
 
-    /** Predicates use a boolean result constraint and the same row bindings as computed fields. */
-    public static boolean unsafePredicateMemberRead(String expression, Set<String> arrays, Set<String> optional) {
-        return unsafeMemberRead(predicateAst(expression), arrays, optional);
+    /** Required predicates describe the after image only. Updates can also carry a before image. */
+    public record FilterMemberReads(boolean unsafe, boolean afterOnly, Set<String> presentAfter) {}
+
+    public static FilterMemberReads filterMemberReads(String expression, Set<String> arrays, Set<String> optional) {
+        var ast = predicateAst(expression);
+        boolean unsafe = unsafeMemberRead(ast, arrays, optional);
+        if (unsafe || optional.isEmpty()) return new FilterMemberReads(unsafe, false, Set.of());
+        boolean afterOnly = requires(ast.getExpr(), term ->
+                isOpCheck(term, Operator.EQUALS, "r") || isOpCheck(term, Operator.EQUALS, "i"));
+        var present = new LinkedHashSet<String>();
+        for (String field : optional) {
+            if (requires(ast.getExpr(), term -> presenceTest(term, field))) present.add(field);
+        }
+        return new FilterMemberReads(false, afterOnly, Set.copyOf(present));
+    }
+
+    private static boolean requires(CelExpr expr, Predicate<CelExpr> guard) {
+        if (!binary(expr, Operator.LOGICAL_AND)) return guard.test(expr);
+        return expr.call().args().stream().anyMatch(term -> requires(term, guard));
     }
 
     private static boolean unsafeMemberRead(CelAbstractSyntaxTree ast, Set<String> arrays, Set<String> optional) {

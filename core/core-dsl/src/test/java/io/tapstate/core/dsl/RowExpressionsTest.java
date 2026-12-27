@@ -36,10 +36,10 @@ class RowExpressionsTest {
     @Test
     void indexedPredicatesDistinguishArrayElementsFromNamedFields() {
         var arrays = Set.of("items");
-        assertThat(RowExpressions.unsafePredicateMemberRead("after.items[0].product == 'book'", arrays, Set.of())).isFalse();
-        assertThat(RowExpressions.unsafePredicateMemberRead(
-                "after.items.exists(item, item['product'] == 'book')", arrays, Set.of())).isFalse();
-        assertThat(RowExpressions.unsafePredicateMemberRead("after.items['product'] == 'book'", arrays, Set.of())).isTrue();
+        assertThat(RowExpressions.filterMemberReads("after.items[0].product == 'book'", arrays, Set.of()).unsafe()).isFalse();
+        assertThat(RowExpressions.filterMemberReads(
+                "after.items.exists(item, item['product'] == 'book')", arrays, Set.of()).unsafe()).isFalse();
+        assertThat(RowExpressions.filterMemberReads("after.items['product'] == 'book'", arrays, Set.of()).unsafe()).isTrue();
     }
 
     @Test
@@ -48,10 +48,30 @@ class RowExpressionsTest {
         assertThat(RowExpressions.unsafeValueMemberRead(
                 "has(after.customer) ? string(after.customer.name) : ''", Set.of(), optional)).isFalse();
         assertThat(RowExpressions.unsafeValueMemberRead("string(after.customer.name)", Set.of(), optional)).isTrue();
-        assertThat(RowExpressions.unsafePredicateMemberRead(
-                "has(after.customer) && after.customer.name == 'Ada'", Set.of(), optional)).isFalse();
-        assertThat(RowExpressions.unsafePredicateMemberRead(
-                "after.customer.name == 'Ada'", Set.of(), optional)).isTrue();
+        assertThat(RowExpressions.filterMemberReads(
+                "has(after.customer) && after.customer.name == 'Ada'", Set.of(), optional).unsafe()).isFalse();
+        assertThat(RowExpressions.filterMemberReads(
+                "after.customer.name == 'Ada'", Set.of(), optional).unsafe()).isTrue();
+    }
+
+    @Test
+    void onlyNecessarySnapshotConditionsEstablishObjectPresenceForLaterSteps() {
+        var children = Set.of("customer", "address");
+        var read = RowExpressions.filterMemberReads(
+                "has(after.customer) && ('r' == op && after.id > 0)", Set.of(), children);
+        assertThat(read.afterOnly()).isTrue();
+        assertThat(read.presentAfter()).containsExactly("customer");
+        var anyOp = RowExpressions.filterMemberReads("has(after.customer)", Set.of(), children);
+        assertThat(anyOp.afterOnly()).isFalse();
+        assertThat(anyOp.presentAfter()).containsExactly("customer");
+        for (String predicate : java.util.List.of(
+                "op == 'r' || has(after.customer)",
+                "op == 'r' && (has(after.customer) || has(after.address))",
+                "op == 'r' && !has(after.customer)",
+                "op == 'r' && has(before.customer)")) {
+            assertThat(RowExpressions.filterMemberReads(predicate, Set.of(), children).presentAfter())
+                    .as(predicate).isEmpty();
+        }
     }
 
     @Test

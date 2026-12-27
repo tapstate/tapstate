@@ -75,10 +75,58 @@ class PipelineAssistantControllerTest {
     })
     void validatedProposalRequiresAGuardForAnOptionalChildProjection(
             String target, String expression, boolean valid) throws Exception {
+        var rule = Map.of("outputField", target, "ruleType", "compute", "value", "=" + expression);
+        var change = Map.<String, Object>of("id", "project", "type", "map", "enabled", true,
+                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))));
+        var result = validateOrderChange("snapshot_and_cdc", List.of(), change);
+        assertThat(result).containsEntry("valid", valid);
+        if (!valid) {
+            assertThat(result).doesNotContainKey("candidateWizard");
+            var diagnostics = AssistantWizardJson.list(AssistantWizardJson.object(result.get("validation")).get("diagnostics"));
+            assertThat(AssistantWizardJson.object(diagnostics.getFirst()))
+                    .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code());
+        } else if (target.equals("customer")) {
+            var paths = AssistantWizardJson.list(result.get("outputFields")).stream()
+                    .map(row -> AssistantWizardJson.object(row).get("path")).toList();
+            assertThat(paths).contains("items", "customer");
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource(delimiter = '|', value = {
+            "snapshot_only | has(after.customer) | true",
+            "snapshot_only | op == 'r' && has(after.customer) | true",
+            "snapshot_and_cdc | op == 'i' && has(after.customer) | true",
+            "snapshot_and_cdc | has(after.customer) | false",
+            "snapshot_only | has(after.customer) == false | false"
+    })
+    void existingSnapshotFilterProtectsCustomerProjectionDuringRefinement(
+            String mode, String predicate, boolean valid) throws Exception {
+        var saved = List.of(
+                Map.of("id", "matched", "type", "filter", "fields", Map.of("expr", predicate)),
+                Map.of("id", "project", "type", "map", "fields", Map.of("customerName", "=after.customer.name")));
+        var change = Map.<String, Object>of("id", "positive", "type", "filter", "enabled", true,
+                "config", Map.of("filter", Map.of("expr", "after.id > 0")));
+        var result = validateOrderChange(mode, saved, change);
+        assertThat(result).containsEntry("valid", valid);
+        if (!valid) {
+            assertThat(result).doesNotContainKey("candidateWizard");
+            return;
+        }
+        var candidate = AssistantWizardJson.object(result.get("candidateWizard"));
+        var steps = AssistantWizardJson.writeTransforms(candidate.get("transforms"));
+        assertThat(steps).hasSize(3);
+        assertThat(steps.subList(0, 2)).isEqualTo(saved);
+    }
+
+    private Map<String, Object> validateOrderChange(
+            String readMode, List<?> saved, Map<String, Object> change) throws Exception {
         var mapper = JsonMapper.builder().build();
         var fixture = AssistantWizardJson.object(mapper.readValue(getClass().getResourceAsStream("/builder-reviewed-draft.json")
                 .readAllBytes(), Map.class));
         var draft = AssistantWizardJson.object(fixture.get("draft"));
+        draft.put("settings", Map.of("readMode", readMode));
+        AssistantWizardJson.object(draft.get("wizard")).put("transforms", saved);
         var base = PipelineDraftJson.read(mapper, draft, "orders-sync", 1, "author");
         var service = org.mockito.Mockito.mock(PipelineDraftService.class);
         var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
@@ -94,21 +142,10 @@ class PipelineAssistantControllerTest {
         Map<String,Object> context = Map.of("proposalEnabled", true,
                 "sources", List.of(Map.of("sourceId", "orders_mysql", "tables", tables)));
         var assistant = controller(service);
-        var rule = Map.of("outputField", target, "ruleType", "compute", "value", "=" + expression);
-        candidate.put("transforms", List.of(Map.of("id", "project", "type", "map", "enabled", true,
-                "config", Map.of("map", Map.of("passthroughUnlisted", true, "fields", List.of(rule))))));
-        var result = assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
-        assertThat(result).containsEntry("valid", valid);
-        if (!valid) {
-            assertThat(result).doesNotContainKey("candidateWizard");
-            var diagnostics = AssistantWizardJson.list(AssistantWizardJson.object(result.get("validation")).get("diagnostics"));
-            assertThat(AssistantWizardJson.object(diagnostics.getFirst()))
-                    .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code());
-        } else if (target.equals("customer")) {
-            var paths = AssistantWizardJson.list(result.get("outputFields")).stream()
-                    .map(row -> AssistantWizardJson.object(row).get("path")).toList();
-            assertThat(paths).contains("items", "customer");
-        }
+        var transforms = new java.util.ArrayList<>(AssistantWizardJson.list(candidate.get("transforms")));
+        transforms.add(change);
+        candidate.put("transforms", transforms);
+        return assistant.validateAuthorized(base, candidate, context, java.util.Locale.ENGLISH);
     }
 
     @org.junit.jupiter.params.ParameterizedTest

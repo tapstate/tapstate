@@ -2,6 +2,7 @@ package io.tapstate.control.restapi;
 
 import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.dsl.RowExpressions;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -84,14 +85,20 @@ final class AssistantModelEvidence {
     }
 
     static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context, PipelineDraft.Wizard saved) {
+        return supports(wizard, context, saved, wizard.readMode());
+    }
+
+    static boolean supports(PipelineDraft.Wizard wizard, Map<String,Object> context,
+            PipelineDraft.Wizard saved, ReadMode mode) {
         Set<String> ambiguous = new HashSet<>();
         var inventory = inventory(context, ambiguous);
-        return validJoins(wizard, context, inventory, ambiguous, saved) && validJoinedReads(wizard);
+        return validJoins(wizard, context, inventory, ambiguous, saved)
+                && validJoinedReads(wizard, mode == ReadMode.SNAPSHOT_ONLY);
     }
 
     // A dynamic expression can compile yet fail on an assembled row. Only follow known
     // shapes through direct moves. Arbitrary transforms may change the row completely.
-    private static boolean validJoinedReads(PipelineDraft.Wizard wizard) {
+    private static boolean validJoinedReads(PipelineDraft.Wizard wizard, boolean snapshotOnly) {
         Set<String> arrays = new HashSet<>();
         Set<String> optional = new HashSet<>();
         for (var child : wizard.related()) {
@@ -100,16 +107,19 @@ final class AssistantModelEvidence {
             if (relation.shape() == PipelineDraft.Shape.ARRAY) arrays.add(relation.path());
             if (relation.shape() == PipelineDraft.Shape.OBJECT) optional.add(relation.path());
         }
-        return validTransformReads(wizard.transforms(), arrays, optional);
+        return validTransformReads(wizard.transforms(), arrays, optional, snapshotOnly);
     }
 
     private static boolean validTransformReads(
-            List<PipelineDraft.Transform> steps, Set<String> arrays, Set<String> optional) {
+            List<PipelineDraft.Transform> steps, Set<String> arrays, Set<String> optional, boolean afterOnly) {
         for (var step : steps) {
             if (arrays.isEmpty() && optional.isEmpty()) break;
             if (FILTER.equals(step.type())) {
-                if (RowExpressions.unsafePredicateMemberRead(
-                        text(step.fields().get("expr")), arrays, optional)) return false;
+                var reads = RowExpressions.filterMemberReads(text(step.fields().get("expr")), arrays, optional);
+                if (reads.unsafe()) return false;
+                // Map runs for both images of an update. Presence in after proves nothing about before.
+                afterOnly |= reads.afterOnly();
+                if (afterOnly) optional.removeAll(reads.presentAfter());
             } else if (MAP.equals(step.type())) {
                 if (!validMapReads(step, arrays, optional)) return false;
                 moveColumns(step, arrays);

@@ -301,7 +301,9 @@ class PipelineAssistantController implements io.tapstate.control.core.Conversati
         var clarification = AssistantModelEvidence.ambiguity(selectedInputScope(normalized).tables(),
                 selectedInputScope(base).tables(), authorizedContext);
         if (!clarification.isEmpty()) return Map.of(VALID, false, "clarification", clarification);
-        if (!AssistantModelEvidence.supports(normalized.wizard(), authorizedContext, base.wizard())) {
+        var settings = normalized.effectiveSettings();
+        if (!AssistantModelEvidence.supports(normalized.wizard(), authorizedContext, base.wizard(),
+                settings == null ? null : settings.readMode())) {
             return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null,
                     base.pipelineId(), locale)));
         }
