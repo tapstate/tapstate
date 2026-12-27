@@ -26,8 +26,12 @@ final class SourceModelSnapshot {
         this.directOverrides = Set.copyOf(directOverrides);
     }
     static SourceModelSnapshot capture(String pipeline,Collection<SourceResource> sources,SchemaStore schemas) {
+        return capture(pipeline, sources, schemas::get);
+    }
+    static SourceModelSnapshot capture(String pipeline, Collection<SourceResource> sources,
+            java.util.function.Function<String, Optional<DiscoveredSourceModel>> schemas) {
         var captured = java.util.List.copyOf(sources); var models = new LinkedHashMap<String,Optional<DiscoveredSourceModel>>();
-        for (var source : captured) if (!models.containsKey(source.id())) models.put(source.id(),schemas.get(source.id()));
+        for (var source : captured) if (!models.containsKey(source.id())) models.put(source.id(),schemas.apply(source.id()));
         return new SourceModelSnapshot(pipeline, models, Map.of(), Set.of());
     }
     SourceModel model(SourceResource source) {

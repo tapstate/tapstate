@@ -2005,10 +2005,37 @@ class PipelineDirectPreparationIT {
     @ParameterizedTest @ValueSource(strings={"not-an-instant","+1000000000-12-31T23:59:59.999999999Z","at:2026-10-19T00:00:00Z"})
     void invalidStartsCannotSpendTheIrreversibleConfigurationGrant(String start) {
         withFixture(f -> {
-            f.configuration.artifacts().save(pipeline("input",false,ReadMode.CDC_ONLY,start,null)); var before = f.cacheSnapshot();
-            assertCode(() -> f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs()),IoError.DOCUMENT_INVALID);
-            assertThat(f.configuration.preparations().read("flow").orElseThrow().phase()).isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
-            assertThat(f.cacheSnapshot()).isEqualTo(before);
+            var valid = f.pipeline();
+            var stored = rawPipeline(f);
+            long version = f.version();
+            var before = rawCache(f);
+            assertStartError(() -> f.configuration.artifacts().save(
+                    pipeline("input",false,ReadMode.CDC_ONLY,start,null)),IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.pipeline()).isEqualTo(valid);
+            assertThat(rawPipeline(f)).isEqualTo(stored);
+            assertThat(f.version()).isEqualTo(version);
+            assertUnassigned(f);
+            assertThat(rawCache(f)).isEqualTo(before);
+
+            var source = f.source();
+            var sources = Map.of(source.id(),source);
+            var models = SourceModelSnapshot.capture(f.scope.pipelineId(),sources.values(),f.cache.schemas(f.business(),ACTIVE));
+            var transientPipeline = pipeline("input",false,ReadMode.CDC_ONLY,start,null);
+            assertStartError(() -> models.preparationInputs(f.scope,transientPipeline,transientPipeline,sources),IoError.DOCUMENT_INVALID);
+            assertThat(f.pipeline()).isEqualTo(valid);
+            assertUnassigned(f);
+            assertThat(rawCache(f)).isEqualTo(before);
+        });
+    }
+    @ParameterizedTest @ValueSource(strings={"latest","2026-10-19T00:00:00Z"})
+    void validStartsCompleteOriginalPreparation(String start) {
+        withFixture(f -> {
+            f.configuration.artifacts().save(pipeline("input",false,ReadMode.CDC_ONLY,start,null));
+            assertUnassigned(f);
+            var inputs = f.inputs();
+            assertThat(inputs.directChannels()).hasSize(1);
+            assertThat(f.preparer(f.configuration,f.cache).prepare(f.scope,inputs).phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
+            assertThat(f.configuration.preparations().read("flow").orElseThrow().phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
         });
     }
     @ParameterizedTest @ValueSource(strings={"capture","channel","missing-direct","selection"})
@@ -2177,6 +2204,40 @@ class PipelineDirectPreparationIT {
                 out.put(table,cacheDatabase.getCollection(table).find().sort(new Document("_id",1)).into(new ArrayList<>()));
             return out;
         }
+    }
+    private static String rawPipeline(Fixture f) {
+        var row = SystemCollections.PIPELINES.on(f.configDatabase).withDocumentClass(org.bson.RawBsonDocument.class)
+                .find(new Document("_id","flow")).first();
+        assertThat(row).isNotNull();
+        var buffer = row.getByteBuffer().asNIO();
+        var bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        return java.util.HexFormat.of().formatHex(bytes);
+    }
+    private static void assertStartError(org.assertj.core.api.ThrowableAssert.ThrowingCallable action,IoError expected) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,failure -> {
+            assertThat(failure.code()).isEqualTo(expected);
+            assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(Map.of("id","flow","field","settings.start_from"));
+            assertThat(failure.getCause()).isNull();
+        });
+    }
+    private static void assertUnassigned(Fixture f) {
+        assertThat(f.configuration.preparations().read("flow").orElseThrow().phase()).isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
+    }
+    private static Map<String,List<String>> rawCache(Fixture f) {
+        var snapshot = new TreeMap<String,List<String>>();
+        for (String collection : f.cacheSnapshot().keySet()) {
+            var rows = f.cacheDatabase.getCollection(collection,org.bson.RawBsonDocument.class)
+                    .find().sort(new Document("_id",1)).into(new ArrayList<>());
+            snapshot.put(collection,rows.stream().map(row -> {
+                var buffer = row.getByteBuffer().asNIO();
+                var bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                return java.util.HexFormat.of().formatHex(bytes);
+            }).toList());
+        }
+        assertThat(snapshot.get("workload_claims")).isNotEmpty();
+        return snapshot;
     }
     @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }
 }

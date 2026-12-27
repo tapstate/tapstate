@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -428,6 +429,7 @@ public final class SnapshotPhase {
         }
         private boolean closed;
         private boolean disposed;
+        private CompletableFuture<Void> closing;
 
         private Load(SnapshotSession session, String miningChainId, List<String> tables,
                 List<String> owed, SourceOrder order, String tailSeam, CaptureBatch open, boolean oneBatch) {
@@ -492,17 +494,36 @@ public final class SnapshotPhase {
         @Override
         public void close() {
             CaptureBatch batch;
+            CompletableFuture<Void> attempt;
             synchronized (this) {
                 if (disposed) return;
+                if (closing != null) throw new SnapshotSession.PendingClose(CaptureError.STILL_ENDING,
+                        Map.of("captureId", Objects.requireNonNullElse(miningChainId, "snapshot-only")), null, closing);
+                attempt = new CompletableFuture<>();
+                closing = attempt;
                 closed = true;
                 batch = open;
             }
             Throwable failure = null;
             if (session != null) failure = closing(failure,session::close);
             if (batch != null) failure = closing(failure, () -> closeReadBatch(batch, null));
+            if (failure instanceof SnapshotSession.PendingClose pending) {
+                // Completion allows a retry. It does not certify disposal of the session or batch.
+                pending.completion().whenComplete((ignored, outcome) -> finishClose(attempt, false, outcome));
+            } else {
+                finishClose(attempt, failure == null, failure);
+            }
             if (failure instanceof RuntimeException runtime) throw runtime;
             if (failure instanceof Error error) throw error;
-            synchronized (this) { disposed = true; }
+        }
+
+        private void finishClose(CompletableFuture<Void> attempt, boolean success, Throwable failure) {
+            synchronized (this) {
+                disposed = success;
+                closing = null;
+            }
+            if (failure == null) attempt.complete(null);
+            else attempt.completeExceptionally(failure);
         }
 
         private long readOpenBatch(Consumer<Envelope> sink) {
