@@ -133,10 +133,10 @@ def remote_files(record):
     return {name: ids for name, ids in origins.items() if name not in installed}
 
 
-def snapshot_lock(repository, target):
+def snapshot_lock(repository, target, *, seed=None):
     # Before tolerating a prefix warning, check the original downloads. The
     # public split drops aliases and filters origins, losing that evidence.
-    verify_downloads = target is None
+    verify_downloads = seed is not None
     references = snapshot_references(repository) if verify_downloads else set()
     allowed = public_origins(include_legacy=True)
     entries = {}
@@ -197,6 +197,9 @@ def snapshot_lock(repository, target):
         if verify_downloads:
             pins = {v for g, a, v in references if (g, a) == (group, artifact)}
             downloads, pinned_aliases = split_snapshots(directory, origins, pins)
+            seed_dir = seed / directory.relative_to(repository)
+            seed_record = seed_dir / "_remote.repositories"
+            seeded = remote_files(seed_record) if seed_record.is_file() else {}
             for name, ids in origins.items():
                 path = directory / name
                 sources = {allowed.get(i) for i in ids}
@@ -206,6 +209,12 @@ def snapshot_lock(repository, target):
                         name not in downloads and not dynamic_artifact(path.relative_to(repository).as_posix())):
                     continue
                 entry = verified.get(name)
+                # Shared caches retain older timestamped files without metadata.
+                # Never exempt an alias, a selected file or a changed download.
+                old = seed_dir / name
+                if (not entry and name in downloads and seeded.get(name) == ids
+                        and old.is_file() and not old.is_symlink() and digest(old) == digest(path)):
+                    continue
                 if not entry or sources != {entry["source"]} or digest(path) != entry["sha256"]:
                     raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")
     if verify_downloads:
@@ -322,8 +331,8 @@ def main():
     elif command == "mirror-settings":
         mirror_settings(*paths)
     elif command == "verify-snapshots":
-        repository, = paths
-        snapshot_lock(repository, None)
+        repository, seed = paths
+        snapshot_lock(repository, None, seed=seed)
     elif command == "snapshot-lock":
         snapshot_lock(*paths)
     elif command == "split":

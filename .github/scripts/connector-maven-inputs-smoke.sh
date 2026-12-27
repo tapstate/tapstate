@@ -174,6 +174,13 @@ case "$*" in
   *" -o "*) exit 0 ;;
 esac
 if [ "$MODE" = metadata ]; then
+  if [ -f "$RUNNER_TEMP/current-origins" ]; then
+    current="$RUNNER_TEMP/connector-maven/resolve/org/example/demo/1-SNAPSHOT"
+    cp "$RUNNER_TEMP/current-origins" "$current/_remote.repositories" || exit 1
+    if [ -f "$RUNNER_TEMP/changed" ]; then
+      echo changed > "$current/demo-1-20261220.011203-1.jar"
+    fi
+  fi
   echo "$WARNING"
   if [ "$FAIL_BUILD" = true ]; then
     echo '[ERROR] Non-resolvable import POM'
@@ -271,7 +278,8 @@ fi
                            "org.example:demo:1-SNAPSHOT/maven-metadata.xml failed to transfer"),
                           ("similar", apache.replace("prefixes.txt", "prefixes.txt.bak")),
                           ("build", ow2), ("missing", apache), ("stale", apache), ("origin", ow2),
-                          ("conflict", apache), ("bytes", ow2), ("absent", apache), ("untracked", ow2)):
+                          ("conflict", apache), ("bytes", ow2), ("absent", apache), ("untracked", ow2),
+                          ("history", apache), ("changed-seed", apache), ("fresh-unlocked", ow2)):
         run = root / name
         work = run / "connector-maven"
         snapshot = work / "resolve/org/example/demo/1-SNAPSHOT"
@@ -289,6 +297,19 @@ fi
                 "<metadata><groupId>org.example</groupId><artifactId>demo</artifactId>"
                 "<versioning><snapshotVersions><snapshotVersion><extension>jar</extension>"
                 f"<value>{selected}</value></snapshotVersion></snapshotVersions></versioning></metadata>")
+        if name in ("history", "changed-seed", "fresh-unlocked"):
+            old = "demo-1-20261220.011203-1.jar"
+            (snapshot / old).write_bytes(b"older")
+            with (snapshot / "_remote.repositories").open("a") as record:
+                record.write(f"{old}>nexus-snapshots=\n")
+            if name == "changed-seed":
+                (run / "changed").touch()
+            if name != "fresh-unlocked":
+                shutil.copyfile(snapshot / "_remote.repositories", run / "current-origins")
+                seed = run / "shared-maven-cache/repository/org/example/demo/1-SNAPSHOT"
+                seed.mkdir(parents=True)
+                (seed / old).write_bytes(b"older")
+                (seed / "_remote.repositories").write_text(f"{old}>nexus-snapshots=\n")
         if name == "untracked":
             (snapshot / "_remote.repositories").unlink()
             release = work / "resolve/org/example/other/1"
@@ -312,7 +333,7 @@ fi
                                 text=True, capture_output=True)
         log = result.stdout + result.stderr
         assert warning in log, log
-        if name in ("apache", "ow2", "ow2-503"):
+        if name in ("apache", "ow2", "ow2-503", "history"):
             assert result.returncode == 0, log
             assert len((run / "calls").read_text().splitlines()) == 2
             lock = json.loads((work / "run/snapshots.json").read_text())

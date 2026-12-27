@@ -252,7 +252,7 @@ if [[ "$1" == prepare-ci ]]; then
     "org.apache.maven.plugins:maven-dependency-plugin:$dependency_plugin:get" \
     "-Dartifact=org.apache.maven.surefire:surefire-junit-platform:$failsafe_plugin"
   if [[ "$prefix_warning" == true ]]; then
-    "${helper[@]}" verify-snapshots "$repo"
+    "${helper[@]}" verify-snapshots "$repo" "$shared_repository"
   fi
   exec bash "$0" seal "$repo"
 fi
