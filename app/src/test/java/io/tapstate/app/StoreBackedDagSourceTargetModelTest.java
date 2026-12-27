@@ -13,6 +13,7 @@ import com.hazelcast.function.SupplierEx;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -1789,6 +1790,95 @@ class StoreBackedDagSourceTargetModelTest {
                     assertThat(refused.code()).isEqualTo(ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED);
                     assertThat(refused.args()).containsEntry("source", "orders_src");
                 });
+    }
+
+    @Test
+    void discoveredTablesCannotCollapseIntoOneReplacementTarget() {
+        assertRefusedBeforeBinding(discoveredCopy(List.of("old_orders", "orders"), stripOld()), DslError.COMPOSITION);
+    }
+
+    @Test
+    void discoveredTablesCannotProduceABlankReplacementTarget() {
+        assertRefusedBeforeBinding(discoveredCopy(List.of("old_"), stripOld()), DslError.ILLEGAL_VALUE);
+    }
+
+    @Test
+    void discoveredReplacementCannotClaimAnotherSyncOnTheSameConnection() {
+        var other = new SyncElement("other", "orders_dest", null,
+                new RenameSpec(Map.of("old_orders", "orders"), null, null, null), null);
+        assertRefusedBeforeBinding(discoveredCopy(List.of("old_orders"), other, stripOld()), DslError.COMPOSITION);
+    }
+
+    @Test
+    void theResolvedWriterRejectsACollisionExceptForAnExplicitUnion() {
+        var sink = stripOld();
+        var models = Map.of("old_orders", new TargetTable("old_orders", List.of()),
+                "orders", new TargetTable("orders", List.of()));
+        var store = discoveredCopy(List.of("old_orders", "orders"), sink);
+        var ordinary = StoredArtifacts.requirePipeline(store.artifacts(), "p");
+        assertThatThrownBy(() -> TargetModelResolver.syncTargets(ordinary, models, models.keySet(), sink, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                    assertThat(error.args()).containsEntry("path", "serve.sync.rename");
+                    assertThat(error.args().get("detail").toString()).contains("orders", "orders_dest");
+                });
+        var union = Step.inline("combined", FromClause.list(FromRef.literal("orders_src.old_orders"),
+                FromRef.literal("orders_src.orders")), new TransformBody.Union(), null);
+        var merged = new PipelineResource("p", null, ordinary.sources(), List.of(union), null,
+                new ServeBlock.Inline(null, FromRef.literal("combined"), List.of(sink), null, null), null, null);
+        store.artifacts().save(merged);
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound).containsOnlyKeys("orders", "old_orders");
+        assertThat(bound.values()).extracting(TargetTable::name).containsExactly("orders", "orders");
+    }
+
+    @Test
+    void explicitOverridesAllowDistinctDiscoveredTargetsAfterReplacement() {
+        var rule = new RenameSpec(Map.of("orders", "archive"), null, null, null,
+                new RenameSpec.Replacement("old_", ""));
+        var store = discoveredCopy(List.of("old_orders", "orders"),
+                new SyncElement("warehouse", "orders_dest", null, rule, null));
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        dag.validateStart("p");
+        dag.dagFor("p");
+        assertThat(bound.get("old_orders").name()).isEqualTo("orders");
+        assertThat(bound.get("orders").name()).isEqualTo("archive");
+    }
+
+    private static SyncElement stripOld() {
+        return new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", "")), null);
+    }
+
+    private static InMemoryStorePort discoveredCopy(List<String> tables, SyncElement... sync) {
+        var store = seededPipeline(sync);
+        store.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of("host", "h"),
+                SourceMode.CDC, List.of(TableRef.regex(".*")), null, null));
+        var models = tables.stream().map(name -> new SourceTable(name,
+                List.of(new SourceField("id", "INT")), List.of("id"), List.of())).toList();
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 0L, new SourceModel(models)));
+        return store;
+    }
+
+    private static void assertRefusedBeforeBinding(InMemoryStorePort store, DslError code) {
+        var bound = new LinkedHashMap<String, TargetTable>();
+        var dag = new StoreBackedDagSource(store, capturingMapBinder(bound));
+        var pipeline = StoredArtifacts.requirePipeline(store.artifacts(), "p");
+        for (Runnable attempt : List.<Runnable>of(() -> dag.dagFor("p"), () -> dag.validateStart("p"),
+                () -> dag.prepareStart("p", "test"), () -> dag.writeTargets(pipeline))) {
+            assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(code);
+                assertThat(failure.args().get("path").toString()).startsWith("serve.sync").endsWith(".rename");
+            });
+            assertThat(bound).isEmpty();
+            for (var table : store.schemas().get("orders_src").orElseThrow().model().tables()) {
+                assertThat(store.derivedSchemas().latest("p", SourceSchemaCopy.nodeId("orders_src", table.name()))).isEmpty();
+            }
+        }
     }
 
     @Test

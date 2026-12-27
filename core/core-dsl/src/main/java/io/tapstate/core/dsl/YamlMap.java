@@ -35,7 +35,7 @@ final class YamlMap {
     static YamlMap of(MappingNode node, String path) {
         YamlMap m = new YamlMap(path, node);
         for (NodeTuple tuple : node.getValue()) {
-            String key = ((ScalarNode) tuple.getKeyNode()).getValue();
+            String key = requireScalar(tuple.getKeyNode(), path);
             m.values.put(key, tuple.getValueNode());
             m.keyNodes.put(key, tuple.getKeyNode());
         }
@@ -101,6 +101,11 @@ final class YamlMap {
      */
     String requireString(String key) {
         return require(key, string(key));
+    }
+
+    /** Read a required text operand without coercing other YAML scalar types. */
+    String requireStringScalar(String key) {
+        return requireStringScalar(require(key, node(key)), childPath(key));
     }
 
     /**

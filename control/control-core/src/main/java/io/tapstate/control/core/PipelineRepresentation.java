@@ -996,7 +996,7 @@ public final class PipelineRepresentation {
         var rules = object(raw, "rename");
         for (String key : rules.keySet()) {
             if (!java.util.Set.of("replace", "case", "prefix", "suffix").contains(key)) {
-                throw malformed("rename." + key + " is not a bulk rename rule");
+                throw malformed("rename contains an unsupported rule");
             }
         }
         if (rules.isEmpty() && mappings.isEmpty()) {
@@ -1008,7 +1008,8 @@ public final class PipelineRepresentation {
     private static RenameSpec rename(Map<String, Object> value, Map<String, String> mappings) {
         return new RenameSpec(
                 mappings,
-                enumValue(value.get("case"), RenameCase.values(), RenameCase::yaml, "rename.case"),
+                enumValue(value.get("case"), RenameCase.values(), RenameCase::yaml, "rename.case",
+                        ignored -> "rename.case has an unsupported value"),
                 textOrNull(value.get("prefix"), "rename.prefix"),
                 textOrNull(value.get("suffix"), "rename.suffix"),
                 replacement(objectOrNull(value.get("replace"), "rename.replace")));
@@ -1278,6 +1279,11 @@ public final class PipelineRepresentation {
     }
 
     private static <E> E enumValue(Object value, E[] candidates, Function<E, String> spelling, String path) {
+        return enumValue(value, candidates, spelling, path, text -> path + " has unsupported value " + text);
+    }
+
+    private static <E> E enumValue(Object value, E[] candidates, Function<E, String> spelling,
+            String path, Function<String, String> unsupported) {
         if (value == null) {
             return null;
         }
@@ -1290,7 +1296,7 @@ public final class PipelineRepresentation {
                 return candidate;
             }
         }
-        throw malformed(path + " has unsupported value " + text);
+        throw malformed(unsupported.apply(text));
     }
 
     private static Map<String, Object> copyJson(Map<String, Object> value) {

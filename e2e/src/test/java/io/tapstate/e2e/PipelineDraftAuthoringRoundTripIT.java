@@ -1,8 +1,10 @@
 package io.tapstate.e2e;
 
+import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.Step;
@@ -79,6 +81,34 @@ class PipelineDraftAuthoringRoundTripIT {
     }
 
     @Test
+    void rejectedRenameRulesKeepTheSavedDraftAndOmitRawValuesFromHttpErrors() {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            for (var example : Map.of(
+                    "bad_case", Map.entry(Map.of("case", "private-case-value"), "rename.case has an unsupported value"),
+                    "bad_field", Map.entry(Map.of("private-key", "ignored"), "rename contains an unsupported rule"))
+                    .entrySet()) {
+                String id = example.getKey();
+                var target = Map.of("id", "target", "type", "target", "sourceId", "output",
+                        "table", "orders", "config", Map.of("rename", example.getValue().getKey()));
+                var saved = control.createPipelineDraft(id, namingDraft(id, List.of("orders"), target));
+                for (String action : List.of("preview", "publish")) {
+                    var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
+                            Map.of("revision", 1), null, 400);
+                    assertThat(response.body()).doesNotContain("private-", "ignored");
+                    var error = (Map<?, ?>) JsonReader.parse(response.body());
+                    assertThat(error.get("code")).isEqualTo(PipelineDraftError.INVALID.code());
+                    assertThat(error.get("params")).isEqualTo(Map.of("id", id,
+                            "reason", "invalid target rename: " + example.getValue().getValue()));
+                    assertThat(control.pipelineDraft(id)).contains(saved);
+                    assertThat(control.artifact(id)).isEmpty();
+                }
+            }
+        }
+    }
+
+    @Test
     void aDraftAppliesTableNamingRulesToNewSelectionsAndKeepsExplicitNames(@TempDir Path directory)
             throws Exception {
         String pipeline = "naming_rules";
@@ -128,6 +158,9 @@ class PipelineDraftAuthoringRoundTripIT {
                 assertThat(Files.readAllLines(output.resolve(landed.get(i) + ".csv"))).contains("1," + (i + 1));
             }
             control.stop(pipeline, false);
+            Await.until("naming pipeline stopped before server shutdown",
+                    () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> String.valueOf(control.pipelineStatus(pipeline)));
         }
     }
 

@@ -718,6 +718,23 @@ final class StoreBackedDagSource implements DagSource {
         }
         targetModelResolver.requireAllDiscovered(sourceIds.stream()
                 .map(binding -> pipeline.sourceReference(binding).id()).distinct().toList());
+        checkDiscoveredRenames(pipeline, sourceVertices);
+    }
+
+    /** Check all affected destinations before recording schemas or binding the first writer. */
+    private void checkDiscoveredRenames(PipelineResource pipeline, Map<String, SourceVertex> vertices) {
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null
+                || serve.sync().stream().noneMatch(TargetModelResolver::replacesNames)) return;
+        var keys = sourceKeyByTable(vertices);
+        var sources = sourceKeysById(vertices);
+        var steps = stepIds(pipeline);
+        var streams = streamsReaching(pipeline, serve.from(), keys, sources, vertices, steps);
+        var names = outputModelsWithoutColumns(pipeline, vertices, streams);
+        var landed = landing(pipeline.id(), streams, names,
+                passedOnStreams(pipeline, keys, sources, vertices, steps));
+        var owners = sourceIdByTable(pipeline, vertices);
+        TargetModelResolver.checkDestinations(pipeline, serve.sync(), landed,
+                (sink, stream) -> TargetModelResolver.renameForStream(stream, names.get(stream), sink.rename(), owners));
     }
 
     StoreBackedDagSource(StorePort storePort, SinkWriterBinder sinkWriterBinder) {
@@ -1752,6 +1769,7 @@ final class StoreBackedDagSource implements DagSource {
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
         Map<String, SourceVertex> sourceVertices = sourceVertices(pipeline);
+        checkDiscoveredRenames(pipeline, sourceVertices);
         if (operators == null) refuseProgressNoSinkCanAnswerFor(pipelineId, pipeline, sourceVertices);
         StartModels staged = null;
         if (operators != null && modelRecords.supportsStartupBatch()) {

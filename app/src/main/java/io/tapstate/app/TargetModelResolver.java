@@ -1,6 +1,8 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.core.dsl.RenameRules;
 import io.tapstate.core.model.PipelineConnectorNodes;
 import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.dsl.NodeModelEvidence;
@@ -336,7 +338,41 @@ final class TargetModelResolver {
         if (rename == null) {
             return target;
         }
-        return new TargetTable(TableRename.apply(target.name(), rename), target.fields(), target.indexes(), target.unwindIdentity());
+        return renamedTable(target, TableRename.apply(target.name(), rename));
+    }
+
+    private static TargetTable renamedTable(TargetTable target, String name) {
+        if (name == null || name.isBlank()) {
+            throw new TapstateException(DslError.ILLEGAL_VALUE, Map.of("path", "serve.sync.rename",
+                    "value", target.name(), "expected", "a non-blank target table name"), null);
+        }
+        return new TargetTable(name, target.fields(), target.indexes(), target.unwindIdentity());
+    }
+
+    static boolean replacesNames(SyncElement sync) {
+        return sync.rename() != null && sync.rename().replace() != null;
+    }
+
+    /** Recheck names that could not be enumerated when the workspace was validated. */
+    static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
+            java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {
+        record Destination(String connection, String table) {}
+        boolean union = RenameRules.servesUnion(pipeline);
+        var claimed = new LinkedHashMap<Destination, Integer>();
+        for (int index = 0; index < sinks.size(); index++) {
+            var sink = sinks.get(index);
+            for (String stream : streams) {
+                var model = resolved.apply(sink, stream);
+                var destination = new Destination(sink.source(), model.name());
+                var previous = claimed.putIfAbsent(destination, index);
+                if (previous != null && (!union || previous != index)) {
+                    throw new TapstateException(DslError.COMPOSITION,
+                            Map.of("path", "serve.sync.rename",
+                                    "detail", "Multiple streams would write target table '" + model.name()
+                                            + "' on '" + sink.source() + "' without a shared Union"), null);
+                }
+            }
+        }
     }
 
     /**
@@ -391,7 +427,13 @@ final class TargetModelResolver {
     static Map<String, TargetTable> syncTargets(PipelineResource pipeline, Map<String, TargetTable> targets,
             Iterable<String> streams, SyncElement sync, Map<String, String> owners) {
         var resolved = syncTargets(targets, streams, sync, owners);
-        if (!io.tapstate.core.dsl.RenameRules.servesUnion(pipeline) || resolved.size() < 2) return resolved;
+        if (resolved.size() < 2) return resolved;
+        if (!RenameRules.servesUnion(pipeline)) {
+            if (replacesNames(sync)) {
+                checkDestinations(pipeline, List.of(sync), resolved.keySet(), (sink, stream) -> resolved.get(stream));
+            }
+            return resolved;
+        }
         var shared = new LinkedHashMap<String, TargetTable>();
         boolean append = sync.writeMode() == io.tapstate.core.model.WriteMode.APPEND;
         for (var target : resolved.values()) {
@@ -660,7 +702,7 @@ final class TargetModelResolver {
         String legacyName = rename == null || rename.map() == null || qualified == null
                 || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
         return legacyName == null ? rename(target, rename)
-                : new TargetTable(legacyName, target.fields(), target.indexes(), target.unwindIdentity());
+                : renamedTable(target, legacyName);
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */

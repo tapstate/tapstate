@@ -1019,12 +1019,12 @@ public final class DslParser {
             return null;
         }
         rule.requireOnly(Set.of("from", "to"));
-        String from = rule.requireString("from");
+        String from = rule.requireStringScalar("from");
         if (from.isEmpty()) {
             throw rule.errorAt("from", DslError.ILLEGAL_VALUE,
                     Map.of(VALUE_TOKEN, from, EXPECTED_TOKEN, "non-empty search text"));
         }
-        return new RenameSpec.Replacement(from, rule.requireString("to"));
+        return new RenameSpec.Replacement(from, rule.requireStringScalar("to"));
     }
 
     private List<QueryElement> queryList(List<Node> items, String pathPrefix) {

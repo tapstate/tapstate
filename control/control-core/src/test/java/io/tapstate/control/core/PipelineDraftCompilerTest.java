@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -1330,11 +1331,17 @@ class PipelineDraftCompilerTest {
 
     @Test
     void rejectsMalformedGraphRenameRulesInsteadOfSilentlyDroppingThem() {
-        for (var rules : List.of(Map.of("case", "unknown"), Map.of("map", Map.of("old_orders", "x")),
+        for (var rules : List.of(Map.of("case", "private-case-value"), Map.of("private-key", "x"),
+                Map.of("map", Map.of("old_orders", "x")),
                 Map.of("replace", Map.of("from", "", "to", "x")), Map.of("replace", Map.of("from", "x")),
                 Map.of("replace", Map.of("from", "x", "to", 5)), Map.of("prefix", 1))) {
             assertThatThrownBy(() -> compiler.compile(renameDraft(Map.of("rename", rules))))
-                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("rename");
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("rename")
+                    .hasMessageNotContaining("private-")
+                    .cause().isInstanceOfSatisfying(TapstateException.class, cause -> {
+                        assertThat(cause.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                        assertThat(cause.args().get("reason").toString()).startsWith("rename").doesNotContain("private-");
+                    });
         }
     }
 

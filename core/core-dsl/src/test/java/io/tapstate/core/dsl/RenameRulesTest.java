@@ -66,6 +66,50 @@ class RenameRulesTest {
     }
 
     @Test
+    void replacementChecksTheYamlTypeOfEachOperandAndPreservesQuotedText() {
+        var parser = new DslParser();
+        for (var token : List.of("null", "13", "true", "false", "1.25")) {
+            for (var field : List.of("from", "to")) {
+                String operands = field.equals("from") ? "from: " + token + ", to: ''" : "from: old_, to: " + token;
+                assertThatThrownBy(() -> parser.parse(replacementPipeline(operands)))
+                        .isInstanceOfSatisfying(DslException.class, error -> {
+                            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                            assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace." + field);
+                            assertThat(error.line()).isEqualTo(7);
+                            assertThat(error.column()).isPositive();
+                        });
+            }
+            var pipeline = parser.parse(replacementPipeline("from: '" + token + "', to: '" + token + "'"));
+            var reopened = (PipelineResource) parser.parse(new CanonicalWriter().write(pipeline));
+            assertThat(((ServeBlock.Inline) reopened.serve()).sync().getFirst().rename().replace())
+                    .isEqualTo(new RenameSpec.Replacement(token, token));
+        }
+    }
+
+    @Test
+    void replacementReportsThePositionOfAComplexKey() {
+        assertThatThrownBy(() -> new DslParser().parse(replacementPipeline("[from]: old_, to: ''")))
+                .isInstanceOfSatisfying(DslException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                    assertThat(error.path()).isEqualTo("serve.sync[0].rename.replace");
+                    assertThat(error.line()).isEqualTo(7);
+                    assertThat(error.column()).isPositive();
+                });
+    }
+
+    private static String replacementPipeline(String operands) {
+        return """
+                version: tapstate/v1
+                kind: pipeline
+                id: mirror
+                source: src
+                serve:
+                  from: src
+                  sync: [{source: dst, rename: {replace: {%s}}}]
+                """.formatted(operands);
+    }
+
+    @Test
     void rejects_a_rename_map_that_names_a_blank_target_table() {
         Throwable thrown = catchThrowable(() -> workspace(
                 rename(Map.of("orders", "  "), null, null, null), "orders"));

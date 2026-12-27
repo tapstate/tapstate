@@ -1391,6 +1391,46 @@ class PipelineOutputNamesTest {
     }
 
     @Test
+    void aBlankDiscoveredReplacementIsIsolatedFromHealthyCatalogEntries() {
+        var store = sources();
+        pipeline(store, """
+                serve:
+                  from: src.orders
+                  sync: [{id: sink, source: target}]
+                """);
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dynamic
+                connector: mongodb
+                tables: ["/old_.*/"]
+                """));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("dynamic", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("old_",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: bad
+                source: dynamic
+                serve:
+                  from: dynamic
+                  sync: [{id: sink, source: target, rename: {replace: {from: old_, to: ''}}}]
+                """));
+        var result = catalog(store).catalog();
+        assertThat(result.items()).singleElement().satisfies(row -> {
+            assertThat(row.pipelineId()).isEqualTo("p");
+            assertThat(row.location().collection()).isEqualTo("orders");
+        });
+        assertThat(result.unresolved()).singleElement().satisfies(problem -> {
+            assertThat(problem.pipelineId()).isEqualTo("bad");
+            assertThat(problem.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE.code());
+            assertThat(problem.params()).containsEntry("expected", "a non-blank target table name");
+        });
+    }
+
+    @Test
     void anUnavailableDisjointBranchDoesNotHideAProvenOutputButPossibleCollisionsDo() {
         var store = sources();
         var parser = new DslParser();
@@ -1420,13 +1460,40 @@ class PipelineOutputNamesTest {
         for (String rule : List.of("{prefix: out_, map: {unknown.customers: out_orders}}",
                 "{prefix: out_, replace: {from: customer_, to: ''}}")) {
             store.artifacts().save(parser.parse(definition.formatted(rule)));
-            assertThat(query.catalog().unresolved()).hasSize(1);
-            assertThat(query.list()).singleElement().satisfies(row -> {
-                assertThat(row.location().collection()).isEqualTo("out_orders");
-                assertThat(row.status().eventAgeSeconds()).isNull();
-                assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-            });
+            assertUncertainOrders(query.catalog(), ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED.code(), "source");
         }
+
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var broken = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(broken).schemas();
+        doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "unknown"), null))
+                .when(schemas).get("unknown");
+        var failed = catalog(broken, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).catalog();
+        assertUncertainOrders(failed, IoError.DOCUMENT_UNREADABLE.code(), "id");
+        verify(schemas).get("unknown");
+
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customer_lines",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
+        var recovered = query.catalog();
+        assertThat(recovered.unresolved()).isEmpty();
+        assertThat(recovered.items()).extracting(row -> row.location().collection())
+                .containsExactlyInAnyOrder("out_orders", "out_lines");
+        assertThat(recovered.items()).filteredOn(row -> row.location().collection().equals("out_orders"))
+                .singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
+    }
+
+    private static void assertUncertainOrders(ViewCatalogService.Catalog report, String code, String argument) {
+        assertThat(report.unresolved()).singleElement().satisfies(problem -> {
+            assertThat(problem.pipelineId()).isEqualTo("p");
+            assertThat(problem.code()).isEqualTo(code);
+            assertThat(problem.params()).containsEntry(argument, "unknown");
+        });
+        assertThat(report.items()).singleElement().satisfies(row -> {
+            assertThat(row.location().collection()).isEqualTo("out_orders");
+            assertThat(row.status().eventAgeSeconds()).isNull();
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+        });
     }
 
     @Test
@@ -1583,7 +1650,7 @@ class PipelineOutputNamesTest {
 
     private static ViewCatalogService catalog(InMemoryStorePort store) { return catalog(store, Clock.systemUTC()); }
 
-    private static ViewCatalogService catalog(InMemoryStorePort store, Clock clock) {
+    private static ViewCatalogService catalog(StorePort store, Clock clock) {
         var artifacts = new ArtifactQueryService(store.artifacts());
         var browser = new DataBrowserService(store.artifacts(), store.schemas(), config -> List.of(),
                 (config, collection) -> new DataBrowserTableInfo(7L, 42L, 6L),
