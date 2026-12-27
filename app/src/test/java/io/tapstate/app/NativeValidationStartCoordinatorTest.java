@@ -204,10 +204,19 @@ class NativeValidationStartCoordinatorTest {
         var now = new AtomicReference<>(reserved ? deadline : deadline.plusSeconds(1));
         var clock = mock(java.time.Clock.class);
         when(clock.instant()).thenAnswer(call -> now.get());
+        var current = new AtomicReference<NativeValidationStartCoordinator>();
+        var reclaimed = new AtomicBoolean();
         var commands = new CopyOnWriteArrayList<ValidationOwnerRouter.Command>();
         try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5), 1);
                 var process = new ValidationMemberResources()) {
-            var member = process.bind("cluster", "a", "boot-a", 2, () -> {});
+            var member = process.bind("cluster", "a", "boot-a", 2, () -> {
+                if (!reserved && !reclaimed.get() && inScheduledControl()) {
+                    // Run maintenance after admission, before the paid control body can claim the memo.
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(current.get(), "dispatchStops");
+                    assertThat(entryCount(current.get())).isZero();
+                    reclaimed.set(true);
+                }
+            });
             for (var node : List.of("a", "b")) {
                 routing.behaviors.put(node, request -> {
                     now.set(deadline.plusSeconds(1));
@@ -222,8 +231,10 @@ class NativeValidationStartCoordinatorTest {
             }
             try (var coordinator = new NativeValidationStartCoordinator(routing.a, configuration(), routing.left,
                     member, process, () -> {}, Duration.ofSeconds(5), clock)) {
+                current.set(coordinator);
                 var op = operation(coordinator.context());
                 try (var response = coordinator.startScheduled(op, deadline)) {
+                    assertThat(reclaimed.get()).isEqualTo(!reserved);
                     assertThat(NativeValidationStartCoordinator.skippedLate(response)).isTrue();
                     assertThat(response.value().reason()).isEqualTo(ValidationError.EXECUTION_CANCELLED.code());
                 }
@@ -240,6 +251,105 @@ class NativeValidationStartCoordinatorTest {
                 }
             }
         }
+    }
+
+    @Test @Timeout(30)
+    void aFencedScheduledStartDoesNotBecomeALateSkipAfterItsDeadline() {
+        var deadline = java.time.Instant.parse("2026-11-19T00:01:30Z");
+        var now = new AtomicReference<>(deadline);
+        var clock = mock(java.time.Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var current = new AtomicReference<NativeValidationStartCoordinator>();
+        var fenced = new AtomicBoolean();
+        try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5), 1);
+                var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "a", "boot-a", 2, () -> {
+                if (!fenced.get() && inScheduledControl()) {
+                    var saved = snapshot("flow", "task");
+                    var closed = new ValidationTaskStore.Snapshot(saved.task(), 1, saved.commandId(), saved.comparison(),
+                            saved.settings(), 1, saved.schedulingCommandId(), true, saved.full(), saved.incremental());
+                    var coordinator = current.get();
+                    Object fence = org.springframework.test.util.ReflectionTestUtils.invokeMethod(coordinator, "fence", closed);
+                    var entries = (Map<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(coordinator, "entries");
+                    synchronized (entries) {
+                        org.springframework.test.util.ReflectionTestUtils.invokeMethod(coordinator, "prune", operation(coordinator.context()), fence);
+                        assertThat(entries).isEmpty();
+                    }
+                    now.set(deadline.plusSeconds(1));
+                    fenced.set(true);
+                }
+            });
+            try (var coordinator = new NativeValidationStartCoordinator(routing.a, configuration(), routing.left,
+                    member, process, () -> {}, Duration.ofSeconds(5), clock)) {
+                current.set(coordinator);
+                try (var response = coordinator.startScheduled(operation(coordinator.context()), deadline)) {
+                    assertThat(fenced).isTrue();
+                    assertThat(NativeValidationStartCoordinator.skippedLate(response)).isFalse();
+                    assertThat(response.value().outcome()).isEqualTo(ValidationOperation.Outcome.REJECTED);
+                    assertThat(response.value().reason()).isNull();
+                }
+                assertThat(routing.manualCounts).hasValue(0);
+            }
+        }
+    }
+
+    @Test @Timeout(30)
+    void maintenanceBeforeScheduledControlPublishesALateSkip() {
+        var due = java.time.Instant.parse("2026-11-19T00:01:00Z");
+        var now = new AtomicReference<>(due.minusSeconds(1));
+        var clock = mock(java.time.Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var config = configuration();
+        var tasks = config.validationTasks(() -> {});
+        when(config.pollingValidationTasks(any())).thenReturn(tasks);
+        when(tasks.pipelines(null, 1)).thenReturn(List.of("flow"));
+        when(tasks.taskIds("flow", null, 1)).thenReturn(List.of("task"));
+        var saved = snapshot("flow", "task");
+        var schedule = new ValidationSchedule.Interval(1, ValidationSchedule.Unit.MINUTES, due.minusSeconds(60), "UTC");
+        var enabled = new ValidationTaskStore.Snapshot(saved.task(), 1, UUID.randomUUID(), saved.comparison(),
+                new ValidationTaskStore.Settings(new ValidationTaskStore.Full(ValidationMethod.COUNT, 1, schedule, true, 10),
+                        saved.settings().incremental()), 1, UUID.randomUUID(), false,
+                new ValidationTaskStore.Mode(1, null, new ValidationTaskStore.ScheduledAdmission(1, null, null, null)),
+                saved.incremental());
+        when(tasks.read("flow", "task")).thenReturn(Optional.of(enabled));
+        var facts = new MemoryValidationSchedules();
+        var current = new AtomicReference<NativeValidationStartCoordinator>();
+        var reclaimed = new AtomicBoolean();
+        try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5), 1);
+                var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "a", "boot-a", 4, () -> {
+                if (inScheduledControl() && now.compareAndSet(due, due.plusSeconds(31))) {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(current.get(), "dispatchStops");
+                    reclaimed.set(entryCount(current.get()) == 0);
+                }
+            });
+            try (var coordinator = new NativeValidationStartCoordinator(routing.a, config, routing.left,
+                    member, process, () -> {}, Duration.ofSeconds(5), clock);
+                    var scheduler = new NativeValidationScheduler(config, member, process, () -> coordinator,
+                            facts, clock, new ValidationScheduleCalculator(), () -> {})) {
+                current.set(coordinator);
+                var ctx = coordinator.context();
+                var view = facts.view(new ValidationScheduleObservations.Origin(ctx.node(), ctx.boot(), ctx.member(), ctx.incarnation()));
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(scheduler, "discover");
+                now.set(due);
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(scheduler, "sendDue");
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() ->
+                        view.read(saved.task(), 1).filter(fact -> due.equals(fact.lastDue())).isPresent());
+                var observed = view.read(saved.task(), 1).orElseThrow();
+                assertThat(reclaimed).isTrue();
+                assertThat(observed.state()).isEqualTo(ValidationScheduleObservations.State.SKIPPED_LATE);
+                assertThat(observed.reason()).isNull();
+                assertThat(observed.run()).isNull();
+                assertThat(observed.sequence()).isZero();
+                assertThat(routing.manualCounts).hasValue(0);
+            }
+        }
+    }
+
+    private static boolean inScheduledControl() {
+        return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                frame.getClassName().equals(NativeValidationStartCoordinator.class.getName())
+                        && frame.getMethodName().equals("scheduled")));
     }
 
     @Test @Timeout(30) void aScheduledAttemptBorrowsItsResponseFrameAndReturnsItsAdmissionResult()throws Exception{
