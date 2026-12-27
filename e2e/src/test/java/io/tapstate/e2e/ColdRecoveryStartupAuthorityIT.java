@@ -106,15 +106,20 @@ class ColdRecoveryStartupAuthorityIT {
         DockerGate.require();
         var lanes = new ArrayList<ColdClusterRecoveryIT.InitialRead>();
         for (String id : List.of("cold_a", "cold_b", "cold_c")) {
-            lanes.add(ColdClusterRecoveryIT.InitialRead.create(directory, directory, id, "cdc_only"));
+            var lane = ColdClusterRecoveryIT.InitialRead.create(directory, directory, id, "cdc_only");
+            // A saved Source can open the same offset before the Direct reader is ready.
+            Files.writeString(lane.reads().resolve("witness-pipeline"), lane.id());
+            lanes.add(lane);
         }
+        Consumer<RealProcessServer> archiveStaleWitnesses =
+                process -> lanes.forEach(lane -> archivePreviousBootWitnesses(lane.reads(), process.pid()));
         try (var files = new FileEndpoints(); var storage = PreparedNativeStore.create();
                 var client = MongoClients.create(storage.cacheUri())) {
             var cache = client.getDatabase(storage.cacheDatabase());
-            var original = prepare(Files.readAllBytes(E2eConnectorJar.buildInto(directory)), files, storage, cache, lanes);
+            var original = prepare(E2eConnectorJar.forColdRecovery(directory), files, storage, cache, lanes);
             var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
             var occupancy = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(cache);
-            try (var trace = new StartupTrace(false); var cluster = trace.start(storage)) {
+            try (var trace = new StartupTrace(false); var cluster = trace.start(storage, archiveStaleWitnesses)) {
                 var first = awaitStarting(queue, lanes);
                 awaitSource(trace, first);
                 trace.holdReceiptExcept = first.id();
