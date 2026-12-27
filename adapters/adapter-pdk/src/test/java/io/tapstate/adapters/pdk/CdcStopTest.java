@@ -300,6 +300,98 @@ class CdcStopTest implements CaptureListener {
         }
     }
 
+    private void awaitHostCleanup(PdkCapturePort.HostShutdown host, Runnable stop) throws Exception {
+        var workers = new LinkedBlockingQueue<Thread>();
+        stopping = () -> {
+            workers.add(Thread.currentThread());
+            stop.run();
+        };
+        host.drain().get(5, TimeUnit.SECONDS);
+        host.stop(System.nanoTime() + TimeUnit.SECONDS.toNanos(7));
+        var worker = workers.poll(7, TimeUnit.SECONDS);
+        assertThat(worker).isNotNull();
+        worker.join(2000);
+        assertThat(worker.isAlive()).isFalse();
+        assertThat(stops).hasValue(1);
+    }
+
+    @Test void firstExplicitCloseReportsTheCompletedHostStopFailureBeforeRetry() throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var config = config(false);
+        try (var port = port()) {
+            host.bind(port);
+            var sub = port.cdc(config, CaptureStart.present(), this);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            awaitHostCleanup(host, () -> { throw refused; });
+            // A retry would now succeed, so it must not hide the completed failure.
+            stopping = () -> {};
+            assertBlocked(port, config);
+            var failure = assertThrows(TapstateException.class, sub::close);
+            assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+            assertThat(failure.getCause()).isSameAs(refused);
+            assertThat(failure.args()).containsOnlyKeys("connector", "detail").containsEntry("connector", "demo");
+            assertThat(failure.args().get("detail").toString()).contains("stop").doesNotContain(refused.getMessage());
+            assertThat(failure.getMessage()).doesNotContain(refused.getMessage());
+            assertBlocked(port, config);
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(1);
+            assertThat(held).hasValue(1);
+            sub.close();
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+            sub.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+            assertThat(signals).isEmpty();
+        }
+    }
+
+    @Test void firstExplicitCloseReportsHostTrustCleanupFailureBeforeRetryingOnlyTrust() throws Exception {
+        var host = new PdkCapturePort.HostShutdown();
+        var material = new LinkedBlockingQueue<String>();
+        String pem;
+        try (var fixture = CdcStopTest.class.getResourceAsStream("/tls/ca.pem")) {
+            pem = new String(java.util.Objects.requireNonNull(fixture).readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        var config = new CaptureConfig("mongodb", Map.of("tlsCaPem", pem, "acquire", acquire,
+                "material", material), List.of("t1"));
+        try (var port = port()) {
+            host.bind(port);
+            var sub = port.cdc(config, CaptureStart.present(), this);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            var ca = Path.of(material.remove()).toRealPath();
+            var directory = ca.getParent();
+            assertThat(directory.getParent()).isEqualTo(Path.of(System.getProperty("java.io.tmpdir")).toRealPath());
+            assertThat(directory.getFileName().toString()).startsWith("tapstate-connector-trust-");
+            assertThat(ca.getFileName().toString()).isEqualTo("ca.pem");
+            var blocker = Files.createFile(directory.resolve("held"));
+            try {
+                awaitHostCleanup(host, () -> {});
+                assertThat(ca).doesNotExist();
+                assertThat(held).hasValue(0);
+                assertBlocked(port, config);
+            } finally {
+                Files.delete(blocker);
+            }
+            var failure = assertThrows(TapstateException.class, sub::close);
+            assertThat(failure.code()).isEqualTo(ConnectorError.TLS_MATERIAL_CLEANUP_FAILED);
+            assertThat(failure.args()).containsOnlyKeys("connector").containsEntry("connector", "mongodb");
+            assertThat(failure.getMessage()).doesNotContain(directory.toString(), "BEGIN CERTIFICATE");
+            assertThat(directory).exists();
+            assertBlocked(port, config);
+            assertThat(stops).hasValue(1);
+            sub.close();
+            assertThat(directory).doesNotExist();
+            assertThat(stops).hasValue(1);
+            sub.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(1);
+            assertThat(held).hasValue(0);
+            assertThat(signals).isEmpty();
+        }
+    }
+
     @Test void retryAfterTrustCleanupFailureDoesNotStopThePluginAgain() throws Exception {
         var material = new LinkedBlockingQueue<String>();
         String pem;

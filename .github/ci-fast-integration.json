@@ -182,6 +182,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheConnectorRegistryIT", "method": "preparesAndRecordsOnePossessionPerNodeAndHash"},
   {"module": "e2e", "class": "io.tapstate.adapters.pdk.AConnectorPoolFinishesBeforeItsLoaderIsRetiredIT"},
   {"module": "e2e", "class": "io.tapstate.e2e.InitialClusterLifecycleIT"},
+  {"module": "e2e", "class": "io.tapstate.e2e.ObservedCdcStopIT", "method": "retiringAnObserverDoesNotProveTheSourceStopped"},
   {"module": "e2e", "class": "io.tapstate.e2e.OversizedConnectorUploadKeepsItsRefusalIT"},
   {"module": "e2e", "class": "io.tapstate.e2e.CloudConfigurationWriteConcernIT", "method": "aReplacementCloudRuntimeResumesTheOriginalAlertPreparation"},
   {"module": "e2e", "class": "io.tapstate.e2e.AHundredTablesShareTheSinksWritersIT"},
