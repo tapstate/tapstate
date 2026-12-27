@@ -360,9 +360,18 @@ class CdcStopTest implements CaptureListener {
             host.bind(port);
             var sub = port.cdc(config, CaptureStart.present(), this);
             assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
-            var ca = Path.of(material.remove()).toRealPath();
+            var supplied = Path.of(material.remove());
+            assertThat(Files.isSymbolicLink(supplied)).isFalse();
+            assertThat(Files.isSymbolicLink(supplied.getParent())).isFalse();
+            var ca = supplied.toRealPath();
             var directory = ca.getParent();
-            assertThat(directory.getParent()).isEqualTo(Path.of(System.getProperty("java.io.tmpdir")).toRealPath());
+            // A fork can override java.io.tmpdir after NIO has selected its default directory.
+            var probe = Files.createTempDirectory("cdc-trust-root-");
+            try {
+                assertThat(directory.getParent()).isEqualTo(probe.toRealPath().getParent());
+            } finally {
+                Files.delete(probe);
+            }
             assertThat(directory.getFileName().toString()).startsWith("tapstate-connector-trust-");
             assertThat(ca.getFileName().toString()).isEqualTo("ca.pem");
             var blocker = Files.createFile(directory.resolve("held"));
