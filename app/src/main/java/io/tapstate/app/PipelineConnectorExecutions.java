@@ -170,21 +170,28 @@ final class PipelineConnectorExecutions {
         });
     }
 
-    private void finishJoins(PipelineIntentScope scope, Handoff handoff, WorkloadClaimFence claim,
+    private void forgetJoins(PipelineIntentScope scope, long revision) {
+        pendingJoins.computeIfPresent(scope.pipelineId(), (id, joins) ->
+                joins.scope().equals(scope) && joins.intent() == revision ? null : joins);
+    }
+
+    private void rollbackJoins(PipelineIntentScope scope, long revision, WorkloadClaimFence claim,
             Runnable guard, boolean keepPins) {
         var pending = pendingJoins.get(scope.pipelineId());
-        if (pending == null || !pending.scope().equals(scope) || pending.intent() != handoff.intentRevision()) return;
-        if (handoff.phase() == Phase.PREPARED) {
-            var consumers = srs.srs(business(scope), guard).consumers();
-            for (var join : pending.members().values()) {
-                var member = join.member();
-                ScopedPipelineCaptureCoordinator.requireNotLater(new ExecutionFence(scope, member.commandFence()), claim);
-                if (consumers.find(member.context().key()).filter(member::equals).isEmpty()) continue;
-                if (keepPins && consumers.retainsUnpublishedSnapshot(member, join.capture(), claim)) continue;
-                if (consumers.detach(member.context(), member.revision(), claim).isEmpty()) throw fenced();
-            }
+        if (pending == null || !pending.scope().equals(scope) || pending.intent() != revision) return;
+        var consumers = srs.srs(business(scope), guard).consumers();
+        for (var join : pending.members().values()) {
+            var member = join.member();
+            ScopedPipelineCaptureCoordinator.requireNotLater(new ExecutionFence(scope, member.commandFence()), claim);
+            if (consumers.find(member.context().key()).filter(member::equals).isEmpty()) continue;
+            if (keepPins && consumers.retainsUnpublishedSnapshot(member, join.capture(), claim)) continue;
+            if (consumers.detach(member.context(), member.revision(), claim).isEmpty()) throw fenced();
         }
         pendingJoins.remove(scope.pipelineId(), pending);
+    }
+
+    private static boolean unboundRetry(ConnectorRunBindings state) {
+        return state != null && state.handoff() == null && state.effectiveIntentRevision() == 0;
     }
 
     private record OriginWait(PipelineIntentSnapshot intent, CapturePreparation preparation, long started) {}
@@ -454,6 +461,9 @@ final class PipelineConnectorExecutions {
         var pending = state.handoff();
         if (pending != null && pending.phase() == Phase.PREPARED && pending.intentRevision() == reading.intentRevision())
             return new Selection(pending.intentRevision(), pending.candidates(), state.effective(), true);
+        // A retried first start still owns its new joins even after the handoff was aborted.
+        if (unboundRetry(state) && !recoveryPinned.test(scope))
+            return new Selection(reading.intentRevision(), List.of(), List.of(), true);
         return new Selection(state.effectiveIntentRevision(), state.effective(), List.of());
     }
 
@@ -528,8 +538,9 @@ final class PipelineConnectorExecutions {
         var scope = intent.scope();
         var state = bindings.load(scope).orElse(null);
         var current = state == null ? null : state.handoff();
+        long joining = current != null ? current.intentRevision() : unboundRetry(state) ? intent.intentRevision() : 0;
         pendingJoins.computeIfPresent(scope.pipelineId(), (id, joins) ->
-                joins.scope().equals(scope) && current != null && joins.intent() == current.intentRevision() ? joins : null);
+                joins.scope().equals(scope) && joins.intent() == joining ? joins : null);
         if (state == null) return;
         if (state.handoff() == null) {
             // A failed start can abort its handoff just before the process loses the failure write.
@@ -586,7 +597,7 @@ final class PipelineConnectorExecutions {
             Map<String, AttachedCapture> attached) {
         var previous = new ArrayList<Binding>();
         for (var node : nodes) {
-            var retained = node.canonicalSharedChain() == null ? legacy(intent.scope(), node, fixed, guard)
+            var retained = node.canonicalSharedChain() == null ? privateBinding(intent.scope(), node, fixed)
                     : attached.containsKey(node.id()) ? attached.get(node.id()).binding() : null;
             if (retained != null) previous.add(retained);
         }
@@ -626,17 +637,25 @@ final class PipelineConnectorExecutions {
             var fixed = notes.guardedBy(guard);
             var observed = new ArrayList<Binding>();
             for (var node : nodes) {
-                var retained = legacy(intent.scope(), node, fixed, guard);
-                if (retained == null) return;
-                observed.add(retained);
+                if (node.canonicalSharedChain() != null) {
+                    var attached = publishedCapture(intent.scope(), node, fixed, guard, false);
+                    if (attached == null || attached.binding() == null && !unboundRetry(state)) return;
+                    // A replacement uses its canonical notes but has no representable CAPTURE binding.
+                    if (attached.binding() != null) observed.add(attached.binding());
+                } else {
+                    var retained = privateBinding(intent.scope(), node, fixed);
+                    if (retained == null) return;
+                    observed.add(retained);
+                }
             }
             if (!observed.isEmpty()) bindings.seed(intent, observed);
+            forgetJoins(intent.scope(), intent.intentRevision());
             return;
         }
         if (state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()) return;
         if (state.handoff().phase() == Phase.PREPARED) state = bindings.publish(intent);
         if (state.handoff().phase() != Phase.PUBLISHED) throw fenced();
-        finishJoins(intent.scope(), state.handoff(), claim, guard, false);
+        forgetJoins(intent.scope(), intent.intentRevision());
         detach(intent.scope(), state.handoff().previous(), state.effective(), claim, guard);
         bindings.complete(intent.scope(), intent.intentRevision());
     }
@@ -646,14 +665,24 @@ final class PipelineConnectorExecutions {
         var scope = intent.scope();
         var joins = pendingJoins.get(scope.pipelineId());
         if (joins == null || !joins.scope().equals(scope) || joins.intent() != intent.intentRevision()) return;
-        store(guard).load(scope).map(ConnectorRunBindings::handoff)
-                .filter(handoff -> handoff.phase() == Phase.PREPARED && handoff.intentRevision() == joins.intent())
-                .ifPresent(handoff -> finishJoins(scope, handoff, claim, guard, true));
+        var state = store(guard).load(scope).orElse(null);
+        var pending = state == null ? null : state.handoff();
+        if (unboundRetry(state) || pending != null && pending.phase() == Phase.PREPARED
+                && pending.intentRevision() == joins.intent())
+            rollbackJoins(scope, joins.intent(), claim, guard, true);
     }
 
     void stopped(PipelineIntentSnapshot intent, WorkloadClaimFence claim, Runnable guard) {
         originWaits.remove(intent.scope().pipelineId());
         var state = store(guard).load(intent.scope()).orElse(null);
+        if (unboundRetry(state)) {
+            var joins = pendingJoins.get(intent.scope().pipelineId());
+            if (joins != null && joins.intent() < intent.intentRevision()) {
+                if (PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) forgetJoins(intent.scope(), joins.intent());
+                else rollbackJoins(intent.scope(), joins.intent(), claim, guard, true);
+            }
+            return;
+        }
         if (state == null || state.handoff() == null) return;
         var pending = state.handoff();
         // Reassembly can close the preceding run after the retry has already taken over its retained roster.
@@ -663,8 +692,7 @@ final class PipelineConnectorExecutions {
         if (handoffRevision > intent.intentRevision()
                 || handoffRevision == intent.intentRevision() && intent.desired().targetState() == PipelineState.RUNNING) return;
         if (pending.phase() == Phase.PREPARED && PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) {
-            pendingJoins.computeIfPresent(intent.scope().pipelineId(), (id, joins) ->
-                    joins.scope().equals(intent.scope()) && joins.intent() == handoffRevision ? null : joins);
+            forgetJoins(intent.scope(), handoffRevision);
             // The clearing rebuild owns retirement of the entire original generation, including its pins.
             return;
         }
@@ -676,7 +704,7 @@ final class PipelineConnectorExecutions {
     private void settleKeepingStop(PipelineIntentSnapshot intent, ConnectorRunBindings state,
             WorkloadClaimFence claim, Runnable guard) {
         var pending = state.handoff();
-        finishJoins(intent.scope(), pending, claim, guard, true);
+        rollbackJoins(intent.scope(), pending.intentRevision(), claim, guard, true);
         var pinned = detach(intent.scope(), pending.candidates(), state.effective(), claim, guard, true);
         if (pinned.isEmpty()) store(guard).abort(intent.scope(), pending.intentRevision());
         else store(guard).retainForRetry(intent, pending, pinned);
@@ -690,11 +718,12 @@ final class PipelineConnectorExecutions {
     private void settle(PipelineIntentScope scope, ConnectorRunBindings state, WorkloadClaimFence claim, Runnable guard) {
         var pending = state.handoff();
         var bindings = store(guard);
-        finishJoins(scope, pending, claim, guard, false);
         if (pending.phase() == Phase.PUBLISHED) {
+            forgetJoins(scope, pending.intentRevision());
             detach(scope, pending.previous(), state.effective(), claim, guard);
             bindings.complete(scope, pending.intentRevision());
         } else {
+            rollbackJoins(scope, pending.intentRevision(), claim, guard, false);
             detach(scope, pending.candidates(), state.effective(), claim, guard);
             bindings.abort(scope, pending.intentRevision());
         }
@@ -705,6 +734,7 @@ final class PipelineConnectorExecutions {
         if (!(connectors instanceof LocalConnectorArtifacts)) return;
         var bindings = store(guard);
         var state = bindings.load(intent.scope()).orElse(null);
+        if (unboundRetry(state)) rollbackJoins(intent.scope(), intent.intentRevision(), claim, guard, true);
         if (state == null || state.handoff() == null || state.handoff().intentRevision() != intent.intentRevision()
                 || state.handoff().phase() == Phase.PUBLISHED) return;
         settle(intent.scope(), state, claim, guard);
@@ -765,17 +795,12 @@ final class PipelineConnectorExecutions {
                 scope.stateGeneration());
     }
 
-    private Binding legacy(PipelineIntentScope scope, Node node, RequiredNoteStore fixed, Runnable guard) {
-        String chain = node.canonicalSharedChain();
-        if (chain == null) {
-            var token = fixed.open(node.privateOwner(scope));
-            return fixed.originIfPresent(token).map(origin -> {
-                connectors.resolveRetained(fixed, token, origin);
-                return binding(node, origin.artifactHash(), token, null, null);
-            }).orElse(null);
-        }
-        var retained = publishedCapture(scope, node, fixed, guard, false);
-        return retained == null ? null : retained.binding();
+    private Binding privateBinding(PipelineIntentScope scope, Node node, RequiredNoteStore fixed) {
+        var token = fixed.open(node.privateOwner(scope));
+        return fixed.originIfPresent(token).map(origin -> {
+            connectors.resolveRetained(fixed, token, origin);
+            return binding(node, origin.artifactHash(), token, null, null);
+        }).orElse(null);
     }
 
     private AttachedCapture publishedCapture(PipelineIntentScope scope, Node requested, RequiredNoteStore fixed,

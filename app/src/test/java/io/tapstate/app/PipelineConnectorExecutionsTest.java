@@ -152,6 +152,52 @@ class PipelineConnectorExecutionsTest {
         verify(f.bindings).abort(SCOPE, 2);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"failure", "refused", "stop", "publish"})
+    void retryAfterFirstAbortOwnsOnlyItsNewReplacementJoin(String outcome) {
+        var f = new Fixture();
+        var first = intent(SCOPE, 1, PipelineState.RUNNING);
+        var aborted = state(0, List.of(), null);
+        when(f.intents.load(SCOPE.pipelineId())).thenReturn(Optional.of(first));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(aborted));
+        var selection = f.executions.selection(SCOPE, ACTIVE);
+        assertThat(selection.intentRevision()).isOne();
+        assertThat(selection.prepared()).isTrue();
+        var capture = SourceCaptureIdentity.sharedCapture(CHAIN);
+        var replacement = new CapturePreparation(PipelineConnectorExecutions.business(SCOPE),
+                CapturePreparation.Mode.SHARED_SRS, "srs-recovery-" + "c".repeat(64), capture,
+                SourceCaptureIdentity.physical(CONNECTOR, SOURCE.settings()), UUID.randomUUID().toString(),
+                CHAIN, UUID.randomUUID().toString());
+        when(f.capture.read(replacement.scope(), capture)).thenReturn(Optional.of(replacement));
+        f.publishedReplacement(SOURCE.id(), replacement);
+        var fresh = f.consumers.forPipeline(SCOPE).getFirst();
+        f.executions.joinedReplacement(SCOPE, 1, capture, null, fresh);
+        f.executions.prepare(first, List.of(), CLAIM, ACTIVE);
+        var pinned = f.member("second", "srs-recovery-pinned");
+        f.executions.joinedReplacement(SCOPE, 1, "second", null, pinned);
+        when(f.consumers.retainsUnpublishedSnapshot(pinned, "second", CLAIM)).thenReturn(true);
+        switch (outcome) {
+            case "stop" -> f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+            case "refused" -> f.executions.refusedBeforeRun(first, CLAIM, ACTIVE);
+            case "publish" -> {
+                var sink = privateBinding(TARGET, OLD_HASH);
+                var token = shared(SOURCE, CHAIN, OLD_HASH).notes();
+                when(f.notes.origin(token)).thenReturn(origin(SOURCE, OLD_HASH));
+                when(f.notes.originIfPresent(token)).thenReturn(Optional.of(origin(SOURCE, OLD_HASH)));
+                when(f.connectors.resolveRetained(f.notes, token, origin(SOURCE, OLD_HASH))).thenReturn(ref(OLD_HASH));
+                when(f.notes.originIfPresent(sink.notes())).thenReturn(Optional.of(origin(TARGET, OLD_HASH)));
+                f.executions.publish(first, List.of(SOURCE, TARGET), CLAIM, ACTIVE);
+                verify(f.bindings).seed(first, List.of(sink));
+                f.executions.abandon(first, CLAIM, ACTIVE);
+                verify(f.consumers, never()).detach(any(), anyLong(), any());
+                return;
+            }
+            default -> f.executions.abandon(first, CLAIM, ACTIVE);
+        }
+        verify(f.consumers).detach(fresh.context(), fresh.revision(), CLAIM);
+        verify(f.consumers, never()).detach(eq(pinned.context()), anyLong(), any());
+    }
+
     @Test
     void stopDuringReplacementWaitReleasesOnlyUnpinnedNewMembersAndForgetsTheCommand() {
         var f = new Fixture();
