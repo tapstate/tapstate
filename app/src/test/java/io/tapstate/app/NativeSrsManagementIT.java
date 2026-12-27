@@ -10,6 +10,7 @@ import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.control.core.Scope;
 import io.tapstate.control.core.TokenService;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.ConnectorArtifactMetadata.Origin;
 import io.tapstate.spi.store.IoError;
@@ -17,6 +18,7 @@ import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.spi.store.SrsManagementViews;
 import io.tapstate.spi.store.SrsReplicaSettingsStore;
 import io.tapstate.testsupport.RequiresDocker;
+import org.awaitility.core.ConditionTimeoutException;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -45,6 +47,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -634,19 +637,61 @@ class NativeSrsManagementIT {
             fixture.command("resume");
             var target = fixture.target().getCollection(TABLE);
             var source = fixture.source(TABLE);
-            await().atMost(BOUND).untilAsserted(() -> {
-                assertThat(target.find().into(new java.util.ArrayList<>()))
-                        .containsExactlyInAnyOrderElementsOf(source.find().into(new java.util.ArrayList<>()));
-                var current = fixture.directChannel();
-                assertThat(current.get("_id")).isEqualTo(previous.get("_id"));
-                assertThat(current.get("current", Document.class).getLong("epoch"))
-                        .isGreaterThan(previous.get("current", Document.class).getLong("epoch"));
-                assertThat(current.get("current", Document.class).getString("anchor")).isNotNull()
-                        .isEqualTo(previous.getEmbedded(List.of("cursor", "sinkAcked", "token"), String.class));
-                assertThat(current.get("cursor", Document.class).get("sinkAcked"))
-                        .isNotNull().isNotEqualTo(previous.get("cursor", Document.class).get("sinkAcked"));
-            });
+            try {
+                await().atMost(BOUND).untilAsserted(() -> {
+                    assertThat(target.find().into(new java.util.ArrayList<>()))
+                            .containsExactlyInAnyOrderElementsOf(source.find().into(new java.util.ArrayList<>()));
+                    var current = fixture.directChannel();
+                    assertThat(current.get("_id")).isEqualTo(previous.get("_id"));
+                    assertThat(current.get("current", Document.class).getLong("epoch"))
+                            .isGreaterThan(previous.get("current", Document.class).getLong("epoch"));
+                    assertThat(current.get("current", Document.class).getString("anchor"))
+                            .withFailMessage("The resume anchor must match the saved ACK").isNotNull()
+                            .isEqualTo(previous.getEmbedded(List.of("cursor", "sinkAcked", "token"), String.class));
+                    assertThat(current.get("cursor", Document.class).get("sinkAcked"))
+                            .withFailMessage("The resumed ACK must differ from the saved ACK")
+                            .isNotNull().isNotEqualTo(previous.get("cursor", Document.class).get("sinkAcked"));
+                });
+            } catch (ConditionTimeoutException timeout) {
+                reportColdResumeTimeout(fixture.cache(), previous);
+                throw timeout;
+            }
         });
+    }
+
+    // Sample only after the failed poll. The two reads can observe different instants during recovery.
+    private static void reportColdResumeTimeout(MongoDatabase cache, Document previous) {
+        String checkpoint = "unavailable";
+        try {
+            var state = SystemCollections.CACHE_PIPELINE_STATE.on(cache).withTimeout(500, TimeUnit.MILLISECONDS)
+                    .find(new Document("_id", PIPELINE)).projection(new Document("stateJson", 1)).first();
+            checkpoint = state == null ? "missing" : StateJson.parse(state.getString("stateJson")).name();
+        } catch (RuntimeException unavailable) {
+            // A failed checkpoint read must not hide channel progress or replace the timeout.
+        }
+        String progress;
+        try {
+            var channel = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache).withTimeout(500, TimeUnit.MILLISECONDS)
+                    .find(new Document("_id", previous.get("_id"))).first();
+            progress = channel == null ? "channel=missing" : coldResumeProgress(previous, channel);
+        } catch (RuntimeException unavailable) {
+            progress = "channel=unavailable";
+        }
+        System.out.println("Cold Direct resume after timeout: checkpoint=" + checkpoint + " " + progress);
+    }
+
+    private static String coldResumeProgress(Document previous, Document channel) {
+        var token = List.of("cursor", "sinkAcked", "token");
+        var saved = previous.getEmbedded(token, String.class);
+        var window = channel.get("current", Document.class);
+        var anchor = window.getString("anchor");
+        var ack = channel.getEmbedded(token, String.class);
+        return "previousEpoch=" + previous.get("current", Document.class).getLong("epoch")
+                + " epoch=" + window.getLong("epoch")
+                + " recorded=" + window.getLong("recordedThrough")
+                + " settled=" + window.getLong("settledThrough")
+                + " anchorMatchesSavedAck=" + (anchor == null ? "missing" : saved.equals(anchor))
+                + " ackMatchesSavedAck=" + (ack == null ? "missing" : saved.equals(ack));
     }
 
     private void withApp(String label, Set<String> tables, Verification verification) throws Exception {
