@@ -11,6 +11,7 @@ workflow=(root/'.github/workflows/real-connectors.yml').read_text()
 workflow=workflow.replace('${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} ', '')
 nightly=(root/'.github/workflows/nightly-test.yml').read_text()
 release=(root/'.github/workflows/release.yml').read_text()
+images=(root/'.github/workflows/release-images.yml').read_text()
 maven=(root/'.github/workflows/nightly-maven.yml').read_text()
 prewarm=(root/'.github/workflows/nightly-maven-prewarm.yml').read_text()
 reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
@@ -242,6 +243,74 @@ else:
 
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
+def check_shared_java_and_budget(maven, publisher, connectors, reactor, images, release):
+    def job(text, name):
+        return re.search(rf'(?ms)^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)', text)[1]
+
+    prepare = job(publisher, 'prepare')
+    releases = job(publisher, 'connector-releases')
+    jars = job(connectors, 'connector-jars')
+    shards = job(reactor, 'test-shards')
+    witnesses = job(connectors, 'connector-witnesses')
+    for block, action, version in (
+        (maven, './.connector-maven-tools/.github/actions/setup-ci-java', '21.0.13+9.0.LTS'),
+        (prepare, './.github/actions/setup-ci-java', '21.0.13+9.0.LTS'),
+        (releases, './.github/actions/setup-ci-java', '17.0.21.1+2'),
+        (jars, './.github/actions/setup-ci-java', '17.0.21.1+2'),
+        (shards, './.nightly-maven-tools/.github/actions/setup-ci-java', '21.0.13+9.0.LTS'),
+    ):
+        assert re.search(rf'uses: {re.escape(action)}\n(?:        if: .*\n)?'
+                         rf"        with:\n          java-version: '{re.escape(version)}'", block)
+        assert 'actions/setup-java@' not in block
+    assert "ref: ${{ github.workflow_sha }}" in maven and "/.github/actions/setup-ci-java/action.yml" in maven
+    assert "ref: ${{ github.workflow_sha }}" in jars and "            .github/actions/setup-ci-java\n" in jars
+    assert "timeout-minutes: 30" in jars
+
+    def check_tool_checkout(block, tool_path):
+        checkouts = [step for step in re.split(r'(?m)(?=^      - )', block)
+                     if f'        path: {tool_path}\n' in step]
+        assert len(checkouts) == 1, f'Expected a single checkout of {tool_path}'
+        checkout = checkouts[0]
+        assert 'ref: ${{ github.workflow_sha }}' in checkout
+        assert 'persist-credentials: false' in checkout
+        assert '/.github/actions/setup-ci-java/action.yml' in checkout
+        assert block.index(checkout) < block.index(f'uses: ./{tool_path}/.github/actions/setup-ci-java')
+
+    check_tool_checkout(shards, '.nightly-maven-tools')
+    check_tool_checkout(witnesses, '.connector-maven-tools')
+    assert 'actions/setup-java@' not in witnesses
+    for path, comparison in (('./.github', '=='), ('./.connector-maven-tools/.github', '!=')):
+        step = (f"uses: {path}/actions/setup-ci-java\n"
+                f"        if: inputs.source-sha {comparison} github.workflow_sha\n"
+                "        timeout-minutes: 3\n"
+                "        with:\n"
+                "          java-version: '21.0.13+9.0.LTS'")
+        assert step in witnesses, f'Connector witnesses lack verified JDK setup for {comparison} source revision'
+
+    feature = (root / '.github/workflows/nightly-feature-test.yml').read_text()
+    assert "maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}" in job(feature, 'release-images')
+    assert 'maven-input-id:' not in release
+    for name in ('server-image', 'cloud-server-jar', 'cloud-image'):
+        image = job(images, name)
+        check_tool_checkout(image, '.release-maven-tools')
+        assert ("uses: ./.release-maven-tools/.github/actions/setup-ci-java\n"
+                "        if: inputs.maven-input-id != ''\n"
+                "        with:\n"
+                "          java-version: '21.0.13+9.0.LTS'") in image
+        assert ("uses: actions/setup-java@v4\n"
+                "        if: inputs.maven-input-id == ''\n"
+                "        with:\n"
+                "          distribution: temurin") in image
+        if name != 'cloud-image':
+            assert 'cache: maven' in image
+    # Direct dispatch of the publisher and dispatch of a different Nightly workflow both keep 30.
+    assert re.search(
+        r"timeout-minutes: >-\n\s+\$\{\{ github.event_name == 'workflow_dispatch' &&\n"
+        r"\s+github.workflow_ref == format\('\{0\}/.github/workflows/nightly-maven-prewarm.yml@\{1\}', "
+        r"github.repository, github.ref\) &&\n\s+90 \|\| 30 \}\}",
+        releases,
+    )
+
 def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "options: [resume, clean]" in prewarm and "default: resume" in prewarm
     assert "github.event.repository.default_branch" in prewarm
@@ -376,6 +445,7 @@ def check(text):
     assert '-Dit.test=' not in text  # No second selector list can drift from source inventory.
 check(workflow)
 check_shared_maven(maven, prewarm, nightly, reactor)
+check_shared_java_and_budget(maven, publisher, workflow, reactor, images, release)
 for guarded in ("github.run_attempt != 1", "github.run_attempt == 1", "cache-mode: read"):
     try:
         check_shared_maven(maven.replace(guarded, "if: always()"), prewarm, nightly, reactor)
