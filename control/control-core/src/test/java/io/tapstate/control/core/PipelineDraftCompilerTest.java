@@ -1403,6 +1403,23 @@ class PipelineDraftCompilerTest {
         assertThat(restored.rename().map()).containsEntry("mysql.old_orders", "removed");
     }
 
+    @Test
+    void reselectingBothFormerOwnersDoesNotPublishAnUnusedPhysicalMatchKey() {
+        var fields = Map.of("old_orders", List.of("id"));
+        Map<String, Object> metadata = Map.of("retainedTableNames", List.of(
+                Map.of("sourceTable", "old_orders", "targetTable", "old_orders"),
+                Map.of("sourceTable", "old_items", "targetTable", "old_orders")));
+        for (var prefix : List.of("live_", "")) {
+            var draft = renameDraft(Map.of("rename", prefix.isEmpty() ? Map.of() : Map.of("prefix", prefix),
+                    "matchFieldsByTable", fields), metadata);
+            var stored = (PipelineResource) new DslParser().parse(new CanonicalWriter().write(compiler.compile(draft)));
+            var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
+            if (prefix.isEmpty()) assertThat(sync.matchFieldsByTable()).isEqualTo(fields);
+            else assertThat(sync.matchFieldsByTable()).isNullOrEmpty();
+            assertThat(draft.graph().nodes().getLast().config().get("matchFieldsByTable")).isEqualTo(fields);
+        }
+    }
+
     private static PipelineDraft renameDraft(Map<String, Object> config) {
         return renameDraft(config, Map.of());
     }

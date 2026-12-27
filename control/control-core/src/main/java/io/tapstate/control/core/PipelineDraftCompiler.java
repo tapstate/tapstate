@@ -1825,7 +1825,9 @@ public final class PipelineDraftCompiler {
             if (!(entry instanceof Map<?, ?> mapping)) continue;
             String source = mapText(mapping, "sourceTable");
             String output = mapText(mapping, "targetTable");
-            if (source != null && output != null && !active.contains(source)) detached.add(output);
+            // Returning sources may now produce different names. Only an active physical
+            // destination can reclaim a retained override, even when all owners return.
+            if (source != null && output != null) detached.add(output);
         }
         for (String table : active) {
             detached.remove(TableRename.apply(table, rename));
