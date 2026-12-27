@@ -2,6 +2,7 @@ package io.tapstate.core.dsl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 import io.tapstate.core.model.FromRef;
@@ -19,6 +20,7 @@ import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.canonical.CanonicalWriter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +33,37 @@ import org.junit.jupiter.api.Test;
  * flowing has already created the wrong table, or merged two of them.
  */
 class RenameRulesTest {
+
+    @Test
+    void literalReplacementRoundTripsAndRequiresExactlyTwoOperands() {
+        var parser = new DslParser();
+        var writer = new CanonicalWriter();
+        String yaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: mirror
+                source: src
+                serve:
+                  from: [src.tmp_orders]
+                  sync:
+                    - source: dst
+                      rename:
+                        replace: %s
+                """;
+        var pipeline = (PipelineResource) parser.parse(yaml.formatted("{from: tmp_, to: ''}"));
+        var rule = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().rename();
+        assertThat(rule.replace().from()).isEqualTo("tmp_");
+        assertThat(rule.replace().to()).isEmpty();
+        String canonical = writer.write(pipeline);
+        assertThat(writer.write(parser.parse(canonical))).isEqualTo(canonical);
+        assertThat(canonical).contains("replace:", "from: tmp_", "to: \"\"");
+        for (String invalid : List.of("{from: '', to: y}", "{to: y}", "{from: x}",
+                "{from: x, to: y, regex: true}", "[x, y]")) {
+            assertThatThrownBy(() -> parser.parse(yaml.formatted(invalid)))
+                    .isInstanceOfSatisfying(DslException.class,
+                            error -> assertThat(error.path()).contains("rename.replace"));
+        }
+    }
 
     @Test
     void rejects_a_rename_map_that_names_a_blank_target_table() {

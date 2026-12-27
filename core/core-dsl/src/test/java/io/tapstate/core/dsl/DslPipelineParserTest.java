@@ -40,35 +40,6 @@ class DslPipelineParserTest {
     private final CanonicalWriter writer = new CanonicalWriter();
 
     @Test
-    void literalReplacementRoundTripsAndRequiresExactlyTwoOperands() {
-        String yaml = """
-                version: tapstate/v1
-                kind: pipeline
-                id: mirror
-                source: src
-                serve:
-                  from: [src.tmp_orders]
-                  sync:
-                    - source: dst
-                      rename:
-                        replace: %s
-                """;
-        var pipeline = (PipelineResource) parser.parse(yaml.formatted("{from: tmp_, to: ''}"));
-        var rule = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst().rename();
-        assertThat(rule.replace().from()).isEqualTo("tmp_");
-        assertThat(rule.replace().to()).isEmpty();
-        String canonical = writer.write(pipeline);
-        assertThat(writer.write(parser.parse(canonical))).isEqualTo(canonical);
-        assertThat(canonical).contains("replace:", "from: tmp_", "to: \"\"");
-        for (String invalid : List.of("{from: '', to: y}", "{to: y}", "{from: x}",
-                "{from: x, to: y, regex: true}", "[x, y]")) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> parser.parse(yaml.formatted(invalid)))
-                    .isInstanceOfSatisfying(DslException.class,
-                            error -> assertThat(error.path()).contains("rename.replace"));
-        }
-    }
-
-    @Test
     void goldenB_wholeSourceMirror_s01() {
         // canonical-form.md §7 sample B: source scalar; serve inline (anonymous -> id: serve,
         // 2026-06-15 coverage; from /.*/, one sync); write_mode: upsert and
