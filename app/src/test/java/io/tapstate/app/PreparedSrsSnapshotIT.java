@@ -376,7 +376,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"WRONG_PRIOR", "NATIVE_PRIOR", "INVALID_INT32", "INVALID_FLOAT32", "INVALID_EXACT", "INVALID_RAW",
-            "ACK_IMAGE", "ACK_OWNER", "INVALID_CLOCK", "INVALID_ZONE", "RAW_ZONE_PAIR", "RAW_OFFSET_PAIR",
+            "ACK_IMAGE", "ACK_OWNER", "ACK_COUNTED_OWNER", "INVALID_CLOCK", "INVALID_ZONE", "RAW_ZONE_PAIR", "RAW_OFFSET_PAIR",
             "NUMBER_CLOCK", "EXACT_CLOCK", "STAGED_TOTAL", "INT_CLOCK", "ZONE_CLOCK",
             "MISSING_KEY", "NULL_KEY", "EXACT_DESCRIPTOR", "RAW_DESCRIPTOR"})
     void damagedResultImagesStopTakeoverBeforeAnyTargetEffect(JoinScenario scenario,
@@ -420,7 +420,7 @@ class PreparedSrsSnapshotIT {
     }
 
     private enum JoinScenario {
-        ACK_IMAGE, ACK_OWNER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
+        ACK_IMAGE, ACK_OWNER, ACK_COUNTED_OWNER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
         ALIAS_KEY_LOST, ALIAS_KEY_CONFIRMED, ALIAS_COUNT_LOST, ALIAS_COUNT_CONFIRMED,
         ALIAS_KEY, ALIAS_KEY_REVERSE, ALIAS_OWNER, ALIAS_OWNER_REVERSE, ALIAS_COUNT, ALIAS_COUNT_REVERSE,
         WRONG_PRIOR, NATIVE_PRIOR, INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
@@ -471,7 +471,7 @@ class PreparedSrsSnapshotIT {
             return this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
                     || this == REPLAY_OWNER || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
                     || this == INVALID_EXACT || this == INVALID_RAW
-                    || this == ACK_IMAGE || this == ACK_OWNER || conflictingMetadata() || this == STAGED_TOTAL || this == INVALID_CLOCK || this == INVALID_ZONE;
+                    || this == ACK_IMAGE || this == ACK_OWNER || this == ACK_COUNTED_OWNER || conflictingMetadata() || this == STAGED_TOTAL || this == INVALID_CLOCK || this == INVALID_ZONE;
         }
         boolean damaged() {
             return this == INVALID_BINARY || this == UNREADABLE || this == MISSING_IMAGE
@@ -493,8 +493,9 @@ class PreparedSrsSnapshotIT {
         boolean selectedInput = scenario == JoinScenario.SELECTED_INPUT;
         boolean alias = scenario.name().startsWith("ALIAS_");
         boolean countedAlias = scenario.name().startsWith("ALIAS_COUNT");
-        boolean stagedTotal = scenario == JoinScenario.STAGED_TOTAL;
-        boolean ackOwner = scenario == JoinScenario.ACK_OWNER;
+        boolean countedOwner = scenario == JoinScenario.ACK_COUNTED_OWNER;
+        boolean countedIntent = scenario == JoinScenario.STAGED_TOTAL || countedOwner;
+        boolean ackOwner = scenario == JoinScenario.ACK_OWNER || countedOwner;
         boolean acknowledged = scenario == JoinScenario.ACK_IMAGE || ackOwner;
         boolean delivery = scenario == JoinScenario.KEYED_DELIVERY || scenario == JoinScenario.INVALID_CLOCK
                 || scenario == JoinScenario.INVALID_ZONE || scenario.conflictingMetadata();
@@ -525,7 +526,7 @@ class PreparedSrsSnapshotIT {
         boolean widthCount = widenDocuments || scenario == JoinScenario.WIDTH_COUNT || scenario == JoinScenario.REVERSE_WIDTH_COUNT;
         boolean orderedKey = widthKey || scenario == JoinScenario.ORDERED_KEY || scenario == JoinScenario.REVERSE_KEY;
         boolean orderedCount = widthCount || scenario == JoinScenario.ORDERED_COUNT || scenario == JoinScenario.REVERSE_COUNT;
-        boolean order = stagedTotal || countedAlias || badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
+        boolean order = countedIntent || countedAlias || badCounted || countedNumbers || mixedArrays || widened || localClock || orderedCount || scenario == JoinScenario.MAP_ORDER || scenario == JoinScenario.ARRAY_ORDER
                 || scenario == JoinScenario.ARRAY_PEERS;
         boolean refusal = scenario == JoinScenario.TARGET_REFUSAL || scenario.lookupFails();
         boolean keyed = scenario == JoinScenario.ZONE;
@@ -1173,7 +1174,7 @@ class PreparedSrsSnapshotIT {
                 }
                 return;
             }
-            if (order && !stagedTotal) {
+            if (order && !countedIntent) {
                 try (load) {
                     var doc = new LinkedHashMap<String, Object>();
                     doc.put("a", 25);
@@ -1616,7 +1617,7 @@ class PreparedSrsSnapshotIT {
                     || collision || full || refusal || scenario.pendingNumber() || scenario == JoinScenario.OVERSIZED) {
                 var legacy = new io.tapstate.core.event.ConvertedValue(7d, null, "TapNumberValue", null, null);
                 var image = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
-                        stagedTotal ? Map.of("id", 41L, "code", 7L, "amount", 7L)
+                        countedIntent ? Map.of("id", 41L, "code", 7L, "amount", 7L)
                                 : selectedInput ? Map.of("id", 41L, "code", 7L, "amount", legacy)
                                 : Map.of("id", 41L, "code", scenario.pendingNumber() || collision || full || refusal || scenario.damagedIntent() ? 7L : legacy));
                 var output = new LinkedHashMap<String, Object>();
@@ -1658,12 +1659,13 @@ class PreparedSrsSnapshotIT {
                     assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(variant, damage)
                             .getModifiedCount()).isOne();
                 }
+                var ownerIdentity = collision || countedIntent ? resultKey + ":" + resultKey : resultKey;
                 if (scenario.changedPrior() || ackOwner) {
                     results.beginFact("41", image);
-                    var priorImage = ackOwner ? io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
+                    var priorImage = ackOwner && !countedOwner ? io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
                             Map.of("code", new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null))) : result;
                     var prior = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
-                            "41", resultKey, priorImage, 1, true));
+                            "41", ownerIdentity, priorImage, 1, !countedOwner));
                     results.committed(prior.operation());
                     results.settle(prior.operation());
                     results.confirmPrivate("41", true);
@@ -1680,12 +1682,12 @@ class PreparedSrsSnapshotIT {
                             new Document("$set", new Document("items", 16_384L)));
                 } else if (!freshInput) {
                     var change = new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
-                            "41", collision || stagedTotal ? resultKey + ":" + resultKey : resultKey, result, 1,
-                            selectedInput || scenario.damagedIntent() && !stagedTotal || refusal || scenario.pendingNumber());
+                            "41", ownerIdentity, result, countedOwner ? 2 : 1,
+                            selectedInput || scenario.damagedIntent() && !countedIntent || refusal || scenario.pendingNumber());
                     results.stage(change);
                     var effect = results.dispatch(change);
                     if (acknowledged) {
-                        targetRows.add(Map.of("code", 7L));
+                        targetRows.addAll(java.util.Collections.nCopies(countedOwner ? 2 : 1, Map.of("code", 7L)));
                         results.committed(effect.operation());
                     }
                 }
@@ -1702,7 +1704,7 @@ class PreparedSrsSnapshotIT {
                 if (scenario != JoinScenario.AMBIGUOUS) {
                     var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
                     if (ackOwner) {
-                        var prior = new Document("value", resultKey).append("active", true);
+                        var prior = new Document("value", ownerIdentity).append("active", true);
                         assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior,
                                 new Document("$unset", new Document("active", 1))).getModifiedCount()).isOne();
                     }
@@ -1819,8 +1821,9 @@ class PreparedSrsSnapshotIT {
                         assertThat(calls).isEmpty();
                     } else if (acknowledged) {
                         if (ackOwner) assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).countDocuments(
-                                new Document("value", resultKey).append("active", new Document("$exists", false)))).isOne();
-                        assertThat(targetRows).containsExactly(Map.of("code", 7L));
+                                new Document("value", ownerIdentity).append("active", new Document("$exists", false)))).isOne();
+                        assertThat(targetRows).containsExactlyElementsOf(
+                                java.util.Collections.nCopies(countedOwner ? 2 : 1, Map.of("code", 7L)));
                         assertThat(calls).isEmpty();
                     } else if (selectedInput || scenario.damaged() || scenario.damagedIntent() || scenario.pendingNumber()) {
                         assertThat(targetRows).isEmpty();

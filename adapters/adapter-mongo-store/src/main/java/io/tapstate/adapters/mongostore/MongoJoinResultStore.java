@@ -785,7 +785,7 @@ public final class MongoJoinResultStore {
     // retained total against that group before clearing any markers on takeover.
     private void checkCountedReplay(ClientSession session, Document head) {
         long remaining = head.getLong("desired") - head.getLong("count");
-        boolean withdrawing = head.getLong("count") == 0L;
+        boolean foundOwner = false;
         var group = new Document("run", run).append("value", head.get("value")).append("active", true);
         try (var rows = results.find(session, group).batchSize(1).iterator()) {
             while (rows.hasNext()) {
@@ -793,14 +793,21 @@ public final class MongoJoinResultStore {
                 if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
                     throw access.unreadable("join-results");
                 if (head.get("fact").equals(row.get("fact"))) {
-                    withdrawing = false;
+                    foundOwner = true;
                 } else {
                     remaining -= row.getLong("count");
                     if (remaining < 0) throw access.unreadable("join-results");
                 }
             }
         }
-        if (withdrawing || remaining != 0) throw access.unreadable("join-results");
+        if (remaining != 0) throw access.unreadable("join-results");
+        if (!foundOwner) {
+            // A prior contribution hidden by a damaged active flag would be overwritten
+            // on settlement. Only an absent immutable id permits a first delivery.
+            var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
+            if (head.getLong("count") == 0L || results.find(session, new Document("_id", id)).first() != null)
+                throw access.unreadable("join-results");
+        }
     }
 
     /** Rebuild the comparison group after retirement. Tagged contributions outlive the operation. */

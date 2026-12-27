@@ -179,7 +179,8 @@ final class PreviewDocumentStorage {
         return switch (value) {
             case Bytes bytes -> Map.of("tag", bytes.tag(), "base64", Base64.getEncoder().encodeToString(bytes.value()));
             case BigInteger integer -> integer.toString();
-            case BigDecimal decimal -> decimal.toPlainString();
+            // Plain text would discard a negative scale and change the logical JSON view.
+            case BigDecimal decimal -> decimal.scale() < 0 ? decimal.toString() : decimal.toPlainString();
             case Date date -> date.getTime();
             case byte[] bytes -> Base64.getEncoder().encodeToString(bytes);
             case Character character -> character.toString();

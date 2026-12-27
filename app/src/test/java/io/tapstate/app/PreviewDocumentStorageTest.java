@@ -75,6 +75,32 @@ class PreviewDocumentStorageTest {
     }
 
     @Test
+    void wrappedExactDecimalsKeepTheSourceExponentAtThePreviewCallback() {
+        var codecs = new io.tapdata.entity.codec.TapCodecsRegistry();
+        for (var decimal : List.of(new BigDecimal("1234567890123456789012345678901234E+1"),
+                new BigDecimal("-1234567890123456789012345678901234E+1"), new BigDecimal("1E+38"),
+                new BigDecimal("7.00"))) {
+            var raw = new io.tapdata.entity.schema.value.TapRawValue(
+                    io.tapdata.entity.schema.value.TapNumberValue.ofNumber(decimal));
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("t1")
+                    .after(Map.of("rows", List.of(raw)));
+            var row = io.tapstate.adapters.pdk.TapEventCodec.decodeSnapshotRow(event, codecs, Map.of()).after();
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, value -> {
+                        calls.incrementAndGet();
+                        return value.getValue();
+                    });
+            var restored = PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row));
+            assertThat(restored).isEqualTo(row);
+            var result = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    io.tapstate.core.event.Envelope.insert(1L, "t1", restored, null), target);
+            assertThat(result.getAfter()).containsEntry("rows", List.of(decimal));
+            assertThat(calls.get()).isOne();
+        }
+    }
+
+    @Test
     void typedPayloadMustAgreeWithTheOuterRawBox() {
         var duplicate = """
                 {"document":{"n":25},"carriers":[
