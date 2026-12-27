@@ -180,6 +180,323 @@ class StateTest(unittest.TestCase):
 
 
 class ConnectorReleaseTest(unittest.TestCase):
+    @staticmethod
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_verified_generation_extends_exact_paths_only(self):
+        from maven_repository_sources import public_origins, PUBLIC_REPOSITORIES
+
+        inputs = self.load('connector-maven-inputs')
+        shared = self.load('shared-maven-repository')
+        helper = self.load('nightly-maven-releases')
+        origin = next(k for k, url in public_origins().items() if url == PUBLIC_REPOSITORIES['central'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'resolve'
+            env = root / 'env'
+            candidate = root / 'candidate'
+            evidence = root / 'evidence'
+            new = 'org/example/first-release/1/first-release-1.jar'
+            mixed = 'org/example/mixed/1/mixed-1.jar'
+            seeded = 'org/example/seed/1/seed-1.jar'
+            def put(name, keys):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'release')
+                with (path.parent / '_remote.repositories').open('a') as marker:
+                    for key in keys:
+                        print(f'{path.name}>{key}=', file=marker)
+
+            put(seeded, [origin])
+            self.assertIsNone(helper.central_fallback(Path(new), 404))
+            with patch.dict(os.environ, {'CONNECTOR_MAVEN_PUBLIC_INPUTS': 'true',
+                                         'RUNNER_TEMP': directory, 'GITHUB_ENV': str(env),
+                                         'MAVEN_CENTRAL_EVIDENCE': str(evidence)}):
+                inputs.record_seed(repo)
+                for item, keys in (
+                    (new, [origin]), (mixed, [origin, 'private']),
+                    (new.replace('.jar', '-private.jar'), [origin]),
+                    ('org/example/other/1/other-1.jar', ['central']),
+                    ('org/example/unknown/1/unknown-1.jar', [origin]),
+                    ('io/tapdata/secret/1/secret-1.jar', [origin]),
+                    ('io/tapstate/secret/1/secret-1.jar', [origin]),
+                    ('org/example/foo/1-SNAPSHOT/foo-1-SNAPSHOT.jar', [origin]),
+                ):
+                    put(item, keys)
+                with patch.object(inputs, 'snapshot_references', return_value=[]):
+                    inputs.split(repo, root / 'stable', root / 'overlay')
+                shared.collect(root / 'stable', candidate / 'repository')
+                self.assertTrue((candidate / 'repository' / mixed).is_file())
+                def run(*args):
+                    with patch('sys.argv', ['shared', *map(str, args)]):
+                        shared.main()
+                run('seal', candidate)
+                def export(store):
+                    digest = shared.verify(store)
+                    state.export_central_paths(*state.verify(store, digest))
+                    index = root / 'verified-central-paths'
+                    lines = index.read_text().splitlines()
+                    index.unlink()
+                    return lines
+                self.assertEqual(export(candidate), [], 'Old generations lack public path evidence')
+                declared = ''.join('<dependency><groupId>org.example</groupId>'
+                                   f'<artifactId>{item}</artifactId><version>${{v}}</version></dependency>'
+                                   for item in ('mixed', 'seed', 'other'))
+                # Only the nested module declares the new plugin. A sibling's property must
+                # not supply a version for the unknown dependency in that module.
+                models = {
+                    'pom.xml': '<modules><module>bom</module><module>apps</module></modules>',
+                    'bom/pom.xml': '<properties><sibling>1</sibling></properties>',
+                    'apps/pom.xml': '<modules><module>worker</module></modules>',
+                    'apps/worker/pom.xml': (
+                        '<properties><v>1</v></properties><build><plugins><plugin>'
+                        '<groupId>org.example</groupId><artifactId>first-release</artifactId>'
+                        '<version>${v}</version><dependencies>'
+                        + declared
+                        + '<dependency><groupId>org.example</groupId><artifactId>unknown</artifactId>'
+                        '<version>${sibling}</version></dependency></dependencies></plugin></plugins></build>'),
+                }
+                def read_model(command):
+                    revision, name = command[-1].split(':')
+                    self.assertEqual(revision, 'a' * 40)
+                    return f'<project>{models[name]}</project>'.encode()
+                with patch.object(subprocess, 'check_output', side_effect=read_model):
+                    run('seal', candidate, '--central-evidence', evidence, '--source-sha', 'a' * 40)
+                    self.assertEqual(export(candidate), [new])
+                    models['apps/worker/pom.xml'] = (
+                        '<dependencies><dependency><groupId>org.example</groupId>'
+                        '<artifactId>first-release</artifactId><version>1</version></dependency></dependencies>')
+                    run('seal', candidate, '--central-evidence', evidence, '--source-sha', 'a' * 40)
+                self.assertEqual(export(candidate), [new])
+                self.assertNotIn(mixed, json.loads(evidence.read_text()))
+                self.assertNotIn(seeded, json.loads(evidence.read_text()))
+                store = root / 'merged'
+                run('merge', candidate, store, '--seal')
+                digest = shared.verify(store)
+                args = ['state.py', 'verify', '--root', str(store), '--digest', digest, '--central-paths']
+                with patch('sys.argv', args):
+                    (store / 'repository' / new).write_bytes(b'corrupt')
+                    with self.assertRaisesRegex(ValueError, 'inventory'):
+                        state.main()
+                    index = root / 'verified-central-paths'
+                    self.assertFalse(index.exists())
+                    (store / 'repository' / new).write_bytes(b'release')
+                    state.main()
+                self.assertEqual(index.read_text().splitlines(), [new])
+                key, value = env.read_text().strip().splitlines()[-1].split('=')
+                with patch.dict(os.environ, {key: value}):
+                    helper.public_paths.cache_clear()
+                    self.assertEqual(helper.central_fallback(Path(new), 404), helper.CENTRAL + new)
+                    self.assertIsNone(helper.central_fallback(Path(new), 403))
+                    for denied in (mixed, seeded, new.replace('.jar', '.pom'), new.replace('.jar', '-private.jar')):
+                        self.assertIsNone(helper.central_fallback(Path(denied), 404))
+                        mirror = helper.URL + denied
+                        with patch.object(helper, 'urlopen', side_effect=HTTPError(
+                                mirror, 404, 'missing', {}, BytesIO())) as request:
+                            with self.assertRaises(HTTPError):
+                                helper.fetch_release(Path(denied), root / 'denied')
+                            request.assert_called_once_with(mirror, timeout=45)
+                    metadata = Path('org/example/first-release/maven-metadata.xml')
+                    self.assertEqual(helper.central_fallback(metadata, 404), helper.CENTRAL + str(metadata))
+                    import shutil
+                    shutil.copytree(store, root / 'shared-maven-cache')
+                    connector = root / 'connectors'
+                    seed = root / 'connector-seed'
+                    for path in helper.releases(store / 'repository', helper.KEY):
+                        helper.copy_release(store / 'repository', seed, path, 'central')
+                    receipt = root / 'receipt'
+                    helper.inventory(seed, receipt)
+                    with patch.object(helper, 'urlopen', side_effect=AssertionError('Unexpected request')):
+                        helper.publish(receipt, connector / 'repository', store / 'repository')
+                    run('seal', connector, '--previous', store / 'repository')
+                    run('merge', candidate, connector, root / 'refreshed', '--seal')
+                    index.unlink()
+                    self.assertEqual(export(root / 'refreshed'), [new])
+                    index.write_text(new + '\n')
+                    (connector / 'repository' / new).write_bytes(b'changed')
+                    run('seal', connector, '--previous', store / 'repository')
+                    self.assertNotIn('centralPaths', json.loads((connector / 'manifest.json').read_text()))
+                    inputs.record_seed(repo)
+                    self.assertNotIn(new, json.loads(evidence.with_suffix('.seed').read_text()))
+                    (repo / new).write_bytes(b'changed')
+                    inputs.record_seed(repo)
+                    self.assertIn(new, json.loads(evidence.with_suffix('.seed').read_text()))
+                    index.write_text('org/example/secret/1/secret-1.jar\n')
+                    helper.public_paths.cache_clear()
+                    with self.assertRaisesRegex(ValueError, 'list changed'):
+                        helper.central_fallback(Path(new), 404)
+                index.unlink()
+                legacy = root / 'legacy'
+                shared.collect(candidate / 'repository', legacy / 'repository')
+                run('seal', legacy)
+                run('merge', candidate, legacy, root / 'conflict', '--seal')
+                self.assertEqual(export(root / 'conflict'), [])
+
+    def test_fresh_platform_approval_survives_matching_connector_receipt(self):
+        import shutil
+
+        shared = self.load('shared-maven-repository')
+        helper = self.load('nightly-maven-releases')
+        item = 'org/example/new/2/new-2.jar'
+        source = 'a' * 40
+        payload = b'new release'
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class Response(BytesIO):
+            headers = {}
+
+            def geturl(self):
+                return helper.URL + item
+
+        for mode in ('clean', 'resume'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                    os.environ, {'RUNNER_TEMP': tmp, 'GITHUB_ENV': tmp + '/env',
+                                 'TAPSTATE_CENTRAL_PATHS_SHA256': ''}):
+                root = Path(tmp)
+                x64, arm, connector = candidates = [
+                    root / ('maven-candidate-' + role) for role in ('X64', 'ARM64', 'connectors')]
+                for candidate in candidates:
+                    candidate.mkdir()
+                    (candidate / 'source').write_text(source)
+                receipt = root / 'receipt'
+                receipt.write_text(json.dumps({item: digest}))
+                previous = root / 'previous' if mode == 'resume' else None
+                if previous:
+                    previous.mkdir()
+                helper.public_paths.cache_clear()
+                self.assertIsNone(helper.central_fallback(Path(item), 404))
+                with patch.object(helper, 'urlopen', return_value=Response(payload)) as get:
+                    helper.publish(receipt, connector / 'repository', previous)
+                    get.assert_called_once_with(helper.URL + item, timeout=45)
+                with patch('sys.argv', ['shared', 'seal', str(connector),
+                                       *(['--previous', str(previous)] if previous else [])]):
+                    shared.main()
+                self.assertNotIn('centralPaths', json.loads((connector / 'manifest.json').read_text()))
+                for platform in (x64, arm):
+                    shutil.copytree(connector / 'repository', platform / 'repository')
+                    shared.seal(platform, {item: digest})
+
+                def eligible(label, sources=candidates):
+                    target = root / label
+                    args = ['shared', 'merge', *map(str, sources), str(target), '--seal',
+                            '--source-sha', source, '--connector-receipt', str(receipt)]
+                    with patch('sys.argv', args):
+                        shared.main()
+                    state.export_central_paths(*state.verify(target, shared.verify(target)))
+                    key, value = (root / 'env').read_text().splitlines()[-1].split('=', 1)
+                    with patch.dict(os.environ, {key: value}):
+                        helper.public_paths.cache_clear()
+                        self.assertIsNone(helper.central_fallback(Path(item), 403))
+                        result = helper.central_fallback(Path(item), 404)
+                    (root / 'verified-central-paths').unlink()
+                    return result
+
+                self.assertEqual(eligible('matching'), helper.CENTRAL + item)
+                self.assertIsNone(eligible('duplicate', [x64, x64, connector]))
+                # Both platform candidates are required, but their build targets differ.
+                absent = []
+                for platform in (x64, arm):
+                    other = root / 'unrelated' / platform.name
+                    folder = other / 'repository/org/example/other/1'
+                    folder.mkdir(parents=True)
+                    (folder / 'other-1.jar').write_bytes(b'other')
+                    (folder / '_remote.repositories').write_text(f'other-1.jar>{helper.KEY}=\n')
+                    (other / 'source').write_text(source)
+                    shared.seal(other, {})
+                    absent.append(other)
+                    self.assertIsNone(eligible('missing-' + platform.name, [platform, connector]))
+                self.assertIsNone(eligible('connector-only', [*absent, connector]))
+                for i, platform in enumerate((x64, arm)):
+                    with self.subTest(carrier=platform.name):
+                        partial = [*absent, connector]
+                        partial[i] = platform
+                        self.assertEqual(eligible('only-' + platform.name, partial), helper.CENTRAL + item)
+                        shared.seal(platform, {})
+                        self.assertIsNone(eligible('unapproved-' + platform.name, partial))
+                        self.assertIsNone(eligible('veto-' + platform.name))
+                        shared.seal(platform, {item: digest})
+                receipt.write_text(json.dumps({item: '0' * 64}))
+                self.assertIsNone(eligible('wrong-receipt'))
+                receipt.write_text(json.dumps({item.replace('new-2.jar', 'new-2-tests.jar'): digest}))
+                self.assertIsNone(eligible('wrong-path'))
+                receipt.write_text(json.dumps({item: digest}))
+                (arm / 'source').write_text('b' * 40)
+                self.assertIsNone(eligible('different-revision'))
+                (arm / 'source').write_text(source)
+                marker = (connector / 'repository' / item).parent / '_remote.repositories'
+                with marker.open('a') as stream:
+                    print('new-2.jar>private=', file=stream)
+                shared.seal(connector, {})
+                self.assertIsNone(eligible('mixed-connector'))
+                (connector / 'repository' / item).write_bytes(b'conflict')
+                shared.seal(connector, {})
+                with self.assertRaisesRegex(ValueError, 'Conflicting Maven artifact'):
+                    eligible('conflict')
+
+    def test_public_release_fallback(self):
+        spec = importlib.util.spec_from_file_location(
+            'releases', Path(__file__).with_name('nightly-maven-releases.py'))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        item = 'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0.pom'
+        mirror = helper.URL + item
+        upstream = 'https://repo.maven.apache.org/maven2/' + item
+
+        class Response(BytesIO):
+            headers = {}
+
+            def geturl(self):
+                return upstream
+
+        def missing(url=mirror, length=0):
+            return HTTPError(url, 404, 'missing', {'Content-Length': str(length)}, BytesIO())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / 'receipt'
+            digest = hashlib.sha256(b'release').hexdigest()
+            receipt.write_text(json.dumps({item: digest}))
+            with patch.object(helper, 'urlopen', side_effect=[missing(), Response(b'release')]) as get:
+                helper.publish(receipt, root / 'valid', None)
+                self.assertEqual([call.args[0] for call in get.call_args_list], [mirror, upstream])
+                self.assertEqual(list(helper.releases(root / 'valid', helper.KEY)), [Path(item)])
+            for index, failures in enumerate((
+                [missing(length=7)], [missing(upstream)], [missing(), missing(upstream)],
+                [missing(), Response(b'corrupt')], [HTTPError(mirror, 302, 'redirect', {}, BytesIO())],
+                [HTTPError(mirror, 403, 'forbidden', {}, BytesIO())],
+                [HTTPError(mirror, 503, 'unavailable', {}, BytesIO()) for _ in range(3)],
+            )):
+                target = root / str(index)
+                with patch.object(helper, 'urlopen', side_effect=failures) as get, patch.object(helper.time, 'sleep'):
+                    with self.assertRaises((ValueError, HTTPError)):
+                        helper.publish(receipt, target, None)
+                    self.assertEqual([call.args[0] for call in get.call_args_list],
+                                     [mirror, upstream] if len(failures) == 2 else [mirror] * len(failures))
+                    self.assertEqual(list(helper.releases(target, helper.KEY)), [])
+            for path in ('io/grpc/company-internal/1/company-internal-1.jar',
+                         'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0-private.jar',
+                         'io/grpc/company-internal/maven-metadata.xml'):
+                self.assertIsNone(helper.central_fallback(Path(path), 404))
+            for path in ('org/apache/camel/camel-core/4.15.0/camel-core-4.15.0.jar',
+                         'joda-time/joda-time/maven-metadata.xml'):
+                self.assertEqual(helper.central_fallback(Path(path), 404), helper.CENTRAL + path)
+            unknown = item.replace('io/grpc/', 'io/grpc/unknown/')
+            receipt.write_text(json.dumps({unknown: digest}))
+            with patch.object(helper, 'urlopen', side_effect=missing(helper.URL + unknown)) as get:
+                with self.assertRaisesRegex(helper.PublicationTransferError,
+                                            r'^Central mirror transfer failed for unverified release \(HTTP 404\)$'):
+                    helper.publish(receipt, root / 'unknown', None)
+                get.assert_called_once_with(helper.URL + unknown, timeout=45)
+            for prefix in ('io/tapdata', 'io/tapstate', '../private', 'io/grpc?key=private'):
+                receipt.write_text(json.dumps({item.replace('io/grpc', prefix): digest}))
+                with patch.object(helper, 'urlopen') as get, self.assertRaises(ValueError):
+                    helper.publish(receipt, root / 'denied', None)
+                get.assert_not_called()
+
     def test_public_release_round_trip(self):
         spec = importlib.util.spec_from_file_location(
             'releases', Path(__file__).with_name('nightly-maven-releases.py'))

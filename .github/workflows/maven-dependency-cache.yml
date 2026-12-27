@@ -15,6 +15,7 @@ on:
       - '**/pom.xml'
       - '.mvn/**'
       - '.github/scripts/*maven*'
+      - '.github/scripts/maven-central/**'
       - '.github/scripts/shared-maven-repository.py'
       - '.github/actions/restore-maven-dependencies/**'
       - '.github/workflows/maven-dependency-cache.yml'
@@ -112,9 +113,11 @@ jobs:
         with:
           java-version: '21.0.13+9.0.LTS'
       - run: bash .github/scripts/setup-ci-maven.sh
+      - run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: ./.github/actions/restore-maven-dependencies
         if: inputs.mode != 'clean'
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Restore interrupted downloads
         if: inputs.mode == 'resume' || inputs.mode == 'pilot'
@@ -182,10 +185,12 @@ jobs:
           echo "$maven_home/bin" >> "$GITHUB_PATH"
           echo "MAVEN_HOME=$maven_home" >> "$GITHUB_ENV"
           python3 -B .github/scripts/nightly-maven-releases.py configure "$maven_home/conf/settings.xml" "$maven_home/conf/settings.xml"
+          bash .github/scripts/maven-central/install.sh "$maven_home" --verify
           "$maven_home/bin/mvn" --version
       - uses: ./.github/actions/restore-maven-dependencies
         if: inputs.mode != 'clean'
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
           seed: connector-m2
       - id: branch
@@ -243,6 +248,7 @@ jobs:
       - uses: ./.github/actions/restore-maven-dependencies
         id: serving
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
@@ -260,7 +266,7 @@ jobs:
           candidate="$RUNNER_TEMP/candidates/maven-candidate-connectors"
           python3 -B .github/scripts/nightly-maven-releases.py publish "$RUNNER_TEMP/release-receipt/connector-releases.json" "$candidate/repository" "${previous[@]}"
           echo "$SOURCE_SHA" > "$candidate/source"
-          python3 -B .github/scripts/shared-maven-repository.py seal "$candidate"
+          python3 -B .github/scripts/shared-maven-repository.py seal "$candidate" "${previous[@]}"
       - name: Merge verified platform inputs and reject conflicts
         id: candidate
         env:
@@ -279,8 +285,8 @@ jobs:
             candidates+=("$candidate")
           done
           rm -rf "$store"
-          python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store"
-          digest=$(python3 .github/scripts/shared-maven-repository.py seal "$store")
+          digest=$(python3 .github/scripts/shared-maven-repository.py merge "${candidates[@]}" "$store" --seal \
+            --source-sha "$SOURCE_SHA" --connector-receipt "$RUNNER_TEMP/release-receipt/connector-releases.json")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           if [[ "$MODE" != clean && "$OLD_HIT" == true && "$OLD_DIGEST" == "$digest" ]]; then
             echo "key=$OLD_KEY" >> "$GITHUB_OUTPUT"

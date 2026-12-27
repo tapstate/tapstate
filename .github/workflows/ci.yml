@@ -161,10 +161,14 @@ jobs:
       - name: Set up pinned Maven
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME" --verify
       - uses: ./.github/actions/restore-maven-dependencies
         id: seed
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
+          central-paths: 'true'
           token: ${{ github.token }}
       - name: Resolve and seal this run's dependencies
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
@@ -218,6 +222,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: actions/download-artifact@v4
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
@@ -444,6 +451,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - name: Check secret availability
         if: needs.shard-plan.outputs.docs-only != 'true'
         id: guard
@@ -1287,6 +1297,9 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Install the Central mirror transport
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash .github/scripts/maven-central/install.sh "$MAVEN_HOME"
       - uses: ./.github/actions/download-maven-inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
