@@ -750,7 +750,20 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         acknowledgements, delivery, recovery, boundary, start, reference, observer),
                 "tapstate-cdc-" + connector.connectorId());
         thread.setDaemon(true);
-        thread.start();
+        try {
+            // Only worker admission and close registration are serialized. Plugin work stays outside.
+            synchronized (closingStreams) {
+                requireAvailable(owner);
+                thread.start();
+            }
+        } catch (RuntimeException | Error failure) {
+            try (connector) {
+                openingFailed(connector, failure);
+                throw failure;
+            } finally {
+                closeObserver(connector);
+            }
+        }
         try{awaitPreflight(preflight,connector,thread,delivery);}
         catch(RuntimeException | Error failure){recovery.close();openingFailed(connector,failure);closeObserver(connector);throw failure;}
         return cdcSubscription(owner, connector, thread, recovery, acknowledgements, delivery);
@@ -901,7 +914,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private final CdcDelivery delivery;
         private CompletableFuture<Void> current;
         // Published to the next caller by completion of the current attempt.
-        private boolean retryStop;
+        private boolean retryable;
+        private boolean stopped;
 
         CdcClose(StreamOwner owner, PdkConnector connector, Thread worker, CdcDelivery delivery) {
             this.owner = owner;
@@ -913,18 +927,29 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         synchronized CompletableFuture<Void> attempt() {
             boolean first = current == null;
             if (first) {
-                closingStreams.add(this);
+                synchronized (closingStreams) { closingStreams.add(this); }
                 delivery.cancel();
-            } else if (!current.isDone() || !retryStop) {
+            } else if (!current.isDone() || !retryable) {
                 return current;
             }
-            retryStop = false;
+            retryable = false;
             var result = new CompletableFuture<Void>();
             current = result;
             var cleanup = new Thread(() -> finish(first, result), "tapstate-cdc-ending-" + connector.connectorId());
             cleanup.setDaemon(true);
             cleanup.start();
             return result;
+        }
+
+        private void stopPlugin() {
+            try {
+                connector.stopForCleanup();
+            } catch (Throwable failure) {
+                if (failure instanceof Error error) throw error;
+                retryable = true;
+                throw new TapstateException(ConnectorError.CAPTURE_FAILED, Map.of(CONNECTOR, connector.connectorId(),
+                        DETAIL, "the original capture failed to stop; retry its close"), failure);
+            }
         }
 
         // Preserve the original grace period once. A failed stop can itself be keeping the worker alive.
@@ -936,22 +961,21 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     joinQuietly(worker, CDC_SHUTDOWN_GRACE_MILLIS);
                     if (worker.isAlive()) worker.interrupt();
                 }
+                if (!stopped) {
+                    stopPlugin();
+                    stopped = true;
+                    while (worker.isAlive()) {
+                        try { worker.join(); }
+                        catch (InterruptedException stopping) { interrupted = true; }
+                    }
+                    delivery.awaitDrained();
+                }
                 try {
-                    connector.stopForCleanup();
-                } catch (Throwable failure) {
-                    if (failure instanceof Error error) throw error;
-                    retryStop = true;
-                    result.completeExceptionally(new TapstateException(ConnectorError.CAPTURE_FAILED,
-                            Map.of(CONNECTOR, connector.connectorId(), DETAIL,
-                                    "the original capture failed to stop; retry its close"), failure));
-                    return;
+                    connector.close();
+                } catch (TapstateException failure) {
+                    retryable = failure.code() == ConnectorError.TLS_MATERIAL_CLEANUP_FAILED;
+                    throw failure;
                 }
-                while (worker.isAlive()) {
-                    try { worker.join(); }
-                    catch (InterruptedException stopping) { interrupted = true; }
-                }
-                delivery.awaitDrained();
-                connector.close();
                 closingStreams.remove(this);
                 result.complete(null);
             } catch (RuntimeException | Error failure) {

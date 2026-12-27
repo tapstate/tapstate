@@ -34,6 +34,11 @@ public final class StopFailureSource implements TapConnector {
 
     @Override
     public void init(TapConnectionContext context) {
+        if (context.getConnectionConfig().getObject("material") instanceof java.util.concurrent.BlockingQueue<?> paths) {
+            @SuppressWarnings("unchecked")
+            var output = (java.util.concurrent.BlockingQueue<String>) paths;
+            output.add((String) context.getConnectionConfig().getObject("sslCA"));
+        }
         release = (Runnable) ((Supplier<?>) context.getConnectionConfig().getObject("acquire")).get();
     }
 

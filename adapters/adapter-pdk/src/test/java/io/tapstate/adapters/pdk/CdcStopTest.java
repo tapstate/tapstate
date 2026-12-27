@@ -11,6 +11,7 @@ import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.capture.Subscription;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -262,6 +263,79 @@ class CdcStopTest implements CaptureListener {
             stopping = () -> {};
             sub.close();
             assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void closingWhileTheReplacementLoadsStillPreventsWorkerAdmission() throws Exception {
+        var type = StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var loads = new AtomicInteger();
+        var entered = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null, null, null, false, paths -> {
+            if (loads.incrementAndGet() == 2) {
+                entered.countDown();
+                await(allow);
+            }
+            return ConnectorClassLoader.acquire(paths);
+        });
+        try (var port = new PdkCapturePort(id -> ref); var callers = Executors.newSingleThreadExecutor()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            var opening = callers.submit(() -> assertBlocked(port, config(false)));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertRefused(sub);
+            } finally {
+                allow.countDown();
+            }
+            try {
+                opening.get(5, TimeUnit.SECONDS);
+                assertThat(opens).hasValue(1);
+                assertThat(signals).isEmpty();
+            } finally {
+                stopping = () -> {};
+                sub.close();
+            }
+        }
+    }
+
+    @Test void retryAfterTrustCleanupFailureDoesNotStopThePluginAgain() throws Exception {
+        var material = new LinkedBlockingQueue<String>();
+        String pem;
+        try (var fixture = CdcStopTest.class.getResourceAsStream("/tls/ca.pem")) {
+            pem = new String(java.util.Objects.requireNonNull(fixture).readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        var config = new CaptureConfig("mongodb", Map.of("tlsCaPem", pem, "acquire", acquire,
+                "material", material), List.of("t1"));
+        stopping = () -> {};
+        try (var port = port()) {
+            var sub = port.cdc(config, CaptureStart.present(), this);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            var ca = Path.of(material.remove());
+            var directory = ca.getParent();
+            assertThat(ca.getFileName().toString()).isEqualTo("ca.pem");
+            assertThat(directory.getFileName().toString()).startsWith("tapstate-connector-trust-");
+            var blocker = Files.createFile(directory.resolve("held"));
+            try {
+                var failure = assertThrows(TapstateException.class, sub::close);
+                assertThat(failure.code()).isEqualTo(ConnectorError.TLS_MATERIAL_CLEANUP_FAILED);
+                assertThat(failure.args()).containsOnlyKeys("connector").containsEntry("connector", "mongodb");
+                assertThat(ca).doesNotExist();
+                assertThat(directory).exists();
+                assertBlocked(port, config);
+                assertThat(stops).hasValue(1);
+            } finally {
+                Files.delete(blocker);
+            }
+            sub.close();
+            sub.close();
+            assertThat(directory).doesNotExist();
+            assertThat(stops).hasValue(1);
+            try (var replacement = port.cdc(config, CaptureStart.present(), this)) {
+                assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            }
+            assertThat(stops).hasValue(2);
         }
     }
 }

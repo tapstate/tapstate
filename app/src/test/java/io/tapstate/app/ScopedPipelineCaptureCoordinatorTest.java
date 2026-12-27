@@ -2635,17 +2635,20 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
-    @Test void hostCloseRetainsTheClaimUntilTheOriginalPluginStops() throws Exception {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void hostCloseRetainsTheClaimUntilTheOriginalPluginStops(boolean timeout) throws Exception {
         var type = io.tapstate.adapters.pdk.fixture.StopFailureSource.class;
         var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
         var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
         var refused = new IllegalStateException("private plugin detail");
         var stops = new AtomicInteger();
         var opened = new AtomicInteger();
-        var delivered = new CountDownLatch(1);
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var rejected = new CompletableFuture<TapstateException>();
         java.util.function.Supplier<Runnable> acquire = () -> {
             opened.incrementAndGet();
-            return () -> { if (stops.incrementAndGet() == 1) throw refused; };
+            return () -> { if (stops.incrementAndGet() == 1 && !timeout) throw refused; };
         };
         var config = new CaptureConfig("fixture", Map.of("acquire", acquire), List.of("t1"));
         var stores = new SrsStores(mock(SrsChainStore.class, RETURNS_SELF),
@@ -2655,25 +2658,59 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var f = new Fixture(List.of("input"), 8, ReadMode.CDC_ONLY, Duration.ofSeconds(10), "fixture", stores)) {
             var held = ownedShared(f, false, ignored -> {}, () -> {}, true);
             var source = mock(CapturePort.class);
-            when(source.cdc(any(), any(), any(), any())).thenAnswer(call ->
-                    port.cdc(config, CaptureStart.present(), (events, position) -> delivered.countDown()));
+            when(source.cdc(any(), any(), any(), any())).thenAnswer(call -> {
+                CaptureListener writer = call.getArgument(2);
+                return port.cdc(config, CaptureStart.present(), (events, position) -> {
+                    assertThat(events).hasSize(1);
+                    assertThat(position).isPresent();
+                    entered.countDown();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+                    while (resume.getCount() != 0) {
+                        try {
+                            if (!resume.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                                throw new AssertionError("the admitted batch was never resumed");
+                            }
+                        } catch (InterruptedException ignored) {
+                            // Keep the admitted callback parked until the close outcome is observable.
+                        }
+                    }
+                    try {
+                        writer.onBatch(events, position);
+                        rejected.completeExceptionally(new AssertionError("late position accepted"));
+                    } catch (TapstateException failure) {
+                        rejected.complete(failure);
+                        throw failure;
+                    }
+                });
+            });
             f.portOverride.set(source);
             held.run().startCapture("flow", f.snapshot(), f.models());
-            assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThatThrownBy(f.coordinator::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
-                assertThat(failure.getCause()).isSameAs(refused);
-                assertThat(failure.getMessage()).contains("stop").doesNotContain(refused.getMessage());
-            });
-            verify(f.ownership, never()).release(held.claim());
-            // No position was forwarded to the writer, even though the plugin delivered a row.
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                long start = System.nanoTime();
+                assertThatThrownBy(f.coordinator::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    if (timeout) {
+                        assertThat(failure.getCause()).isInstanceOf(TimeoutException.class);
+                        assertThat(Duration.ofNanos(System.nanoTime() - start))
+                                .isBetween(Duration.ofSeconds(7), Duration.ofSeconds(9));
+                    } else {
+                        assertThat(failure.getCause()).isSameAs(refused);
+                    }
+                    assertThat(failure.getMessage()).contains("stop").doesNotContain(refused.getMessage());
+                });
+                verify(f.ownership, never()).release(held.claim());
+                assertThat(stops).hasValue(1);
+            } finally {
+                resume.countDown();
+            }
+            assertThat(rejected.get(5, TimeUnit.SECONDS).code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED);
+            f.coordinator.close();
             verify(stores.chains(), never()).checkpoint(anyString(), anyLong(), any(), any());
             verify(stores.chains(), never()).checkpointWithIndex(anyString(), anyLong(), any(), any());
-            assertThat(stops).hasValue(1);
-            f.coordinator.close();
             verify(f.ownership).release(held.claim());
             assertThat(opened).hasValue(1);
-            assertThat(stops).hasValue(2);
+            assertThat(stops).hasValue(timeout ? 1 : 2);
         }
     }
 
