@@ -205,15 +205,20 @@ def snapshot_lock(repository, target, *, seed=None):
                 sources = {allowed.get(i) for i in ids}
                 if not path.is_file() or path.is_symlink() or None in sources or len(sources) != 1:
                     raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")
+                # A timestamped seed is immutable even when pinned or selected
+                # again. Comparing the current alias alone cannot detect both
+                # local copies changing together.
+                old = seed_dir / name
+                if name in seeded and (seeded[name] != ids or not old.is_file()
+                                       or old.is_symlink() or digest(old) != digest(path)):
+                    raise ValueError(f"Changed Maven SNAPSHOT seed: {name}")
                 if name in pinned_aliases or (
                         name not in downloads and not dynamic_artifact(path.relative_to(repository).as_posix())):
                     continue
                 entry = verified.get(name)
                 # Shared caches retain older timestamped files without metadata.
                 # Never exempt an alias, a selected file or a changed download.
-                old = seed_dir / name
-                if (not entry and name in downloads and seeded.get(name) == ids
-                        and old.is_file() and not old.is_symlink() and digest(old) == digest(path)):
+                if not entry and name in downloads and name in seeded:
                     continue
                 if not entry or sources != {entry["source"]} or digest(path) != entry["sha256"]:
                     raise ValueError(f"Unverified Maven SNAPSHOT input: {name}")

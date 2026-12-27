@@ -177,6 +177,10 @@ if [ "$MODE" = metadata ]; then
   if [ -f "$RUNNER_TEMP/current-origins" ]; then
     current="$RUNNER_TEMP/connector-maven/resolve/org/example/demo/1-SNAPSHOT"
     cp "$RUNNER_TEMP/current-origins" "$current/_remote.repositories" || exit 1
+    if [ -f "$RUNNER_TEMP/replace-selected" ]; then
+      echo replaced > "$current/demo-1-20261221.011203-1.jar"
+      echo replaced > "$current/demo-1-SNAPSHOT.jar"
+    fi
     if [ -f "$RUNNER_TEMP/changed" ]; then
       echo changed > "$current/demo-1-20261220.011203-1.jar"
     fi
@@ -279,7 +283,9 @@ fi
                           ("similar", apache.replace("prefixes.txt", "prefixes.txt.bak")),
                           ("build", ow2), ("missing", apache), ("stale", apache), ("origin", ow2),
                           ("conflict", apache), ("bytes", ow2), ("absent", apache), ("untracked", ow2),
-                          ("history", apache), ("changed-seed", apache), ("fresh-unlocked", ow2)):
+                          ("history", apache), ("changed-seed", apache), ("fresh-unlocked", ow2),
+                          ("selected-seed", apache), ("pinned-seed", ow2),
+                          ("selected-drift", apache), ("pinned-drift", ow2)):
         run = root / name
         work = run / "connector-maven"
         snapshot = work / "resolve/org/example/demo/1-SNAPSHOT"
@@ -310,6 +316,20 @@ fi
                 seed.mkdir(parents=True)
                 (seed / old).write_bytes(b"older")
                 (seed / "_remote.repositories").write_text(f"{old}>nexus-snapshots=\n")
+        if name.startswith(("pinned-", "selected-")):
+            seed = run / "shared-maven-cache/repository/org/example/demo/1-SNAPSHOT"
+            seed.mkdir(parents=True)
+            shutil.copyfile(snapshot / jar, seed / jar)
+            (seed / "_remote.repositories").write_text(f"{jar}>nexus-snapshots=\n")
+            shutil.copyfile(snapshot / "_remote.repositories", run / "current-origins")
+            if name.startswith("pinned-"):
+                (snapshot / "maven-metadata-nexus-snapshots.xml").unlink()
+                (work / "resolve/pin.pom").write_text(
+                    "<project><dependencies><dependency><groupId>org.example</groupId>"
+                    f"<artifactId>demo</artifactId><version>{version}</version>"
+                    "</dependency></dependencies></project>")
+            if name.endswith("-drift"):
+                (run / "replace-selected").touch()
         if name == "untracked":
             (snapshot / "_remote.repositories").unlink()
             release = work / "resolve/org/example/other/1"
@@ -333,16 +353,24 @@ fi
                                 text=True, capture_output=True)
         log = result.stdout + result.stderr
         assert warning in log, log
-        if name in ("apache", "ow2", "ow2-503", "history"):
+        if name in ("apache", "ow2", "ow2-503", "history", "selected-seed", "pinned-seed"):
             assert result.returncode == 0, log
             assert len((run / "calls").read_text().splitlines()) == 2
             lock = json.loads((work / "run/snapshots.json").read_text())
-            assert lock["org.example:demo:1-SNAPSHOT:jar:"]["version"] == version
+            if name == "pinned-seed":
+                assert lock == {}
+                assert (work / "stable/org/example/demo/1-SNAPSHOT" / jar).read_bytes() == b"resolved"
+            else:
+                assert lock["org.example:demo:1-SNAPSHOT:jar:"]["version"] == version
             subprocess.run(["bash", sys.argv[1], "verify"], cwd=checkout, env=env, check=True)
         else:
             assert result.returncode != 0 and not list(run.rglob("*.tar.gz")), (name, log)
             if name == "build":
                 assert "Non-resolvable import POM" in log
+            elif name == "changed-seed":
+                assert f"Changed Maven SNAPSHOT seed: {old}" in log, log
+            elif name.endswith("-drift"):
+                assert f"Changed Maven SNAPSHOT seed: {jar}" in log, log
             elif name in ("mixed", "cached", "similar"):
                 assert "Could not establish current Maven SNAPSHOT metadata" in log
             else:
