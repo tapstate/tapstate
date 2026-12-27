@@ -550,7 +550,9 @@ class MongoCacheSrsStoresIT {
         });
     }
 
-    @Test void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms(boolean inconsistent) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         withFixture(f -> {
             var pipeline = f.pipeline();
@@ -583,6 +585,21 @@ class MongoCacheSrsStoresIT {
             assertThat(leader.checkpoint().prefix()).isZero();
             assertThat(other.checkpoint()).isEqualTo(leader.checkpoint());
             var resumed = acquire.apply("orders");
+            if (inconsistent) {
+                var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+                var peer = new Document("_id.destination", "copy").append("pending", pending.operation());
+                assertThat(progress.updateOne(peer, new Document("$set", new Document("input.fact", "42")))
+                        .getModifiedCount()).isOne();
+                var retained = progress.find(peer).first();
+                assertThatThrownBy(() -> acquire.apply("copy")).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                            Map.entry("field", "join-recovery-input"));
+                });
+                assertThat(progress.find(peer).first()).isEqualTo(retained);
+                assertThat(resumed.checkpoint().prefix()).isZero();
+                return;
+            }
             var copy = acquire.apply("copy");
             resumed.coordinate(List.of(copy));
             assertThat(copy.pending().orElseThrow().operation()).isEqualTo(pending.operation());

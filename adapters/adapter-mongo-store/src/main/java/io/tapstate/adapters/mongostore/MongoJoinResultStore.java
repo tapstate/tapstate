@@ -42,6 +42,7 @@ public final class MongoJoinResultStore {
     private volatile String writer;
     private java.util.List<MongoJoinResultStore> destinations = java.util.List.of(this);
     private Function<byte[], byte[]> countedIdentity;
+    private BiConsumer<String, byte[]> checkPeer;
     private BiConsumer<byte[], byte[]> checkReplacement;
 
     /** Verify changed images against the active contribution before creating any target intent. */
@@ -50,8 +51,9 @@ public final class MongoJoinResultStore {
     }
 
     /** The writer owns the row codec. Only unequal delivery images need a full identity comparison. */
-    public void useCountedIdentity(Function<byte[], byte[]> identity) {
+    public void useCountedIdentity(Function<byte[], byte[]> identity, BiConsumer<String, byte[]> checkPeer) {
         countedIdentity = Objects.requireNonNull(identity);
+        this.checkPeer = Objects.requireNonNull(checkPeer);
     }
 
     private static boolean sameCountedRow(Binary image, Document previous) {
@@ -348,6 +350,9 @@ public final class MongoJoinResultStore {
                 || !Objects.equals(old.get("pending"), state.get("pending"))) {
             throw refused();
         }
+        // A coordinated scan reads its input from the primary. Check each destination's
+        // own retained owner while the admission transaction still holds its progress.
+        if (state.containsKey("input")) recoveryInput(state, state.get("fact"));
         old.remove("application");
         old.put("writer", expected.writer());
         old.put("allocation", receipt.allocation());
@@ -483,12 +488,15 @@ public final class MongoJoinResultStore {
     public byte[] recoveryInput(String fact) {
         return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
             requireWriter(session);
-            var state = state(session);
-            if (!fact.equals(state.get("fact")) || !(state.get("input") instanceof Document head)
-                    || !fact.equals(head.get("fact")) || !(head.get("image") instanceof Binary image))
-                throw access.unreadable("join-recovery-input");
-            return image.getData();
+            return recoveryInput(state(session), fact).getData();
         });
+    }
+
+    private Binary recoveryInput(Document state, Object fact) {
+        if (!(fact instanceof String) || !fact.equals(state.get("fact")) || !(state.get("input") instanceof Document head)
+                || !fact.equals(head.get("fact")) || !(head.get("image") instanceof Binary image))
+            throw access.unreadable("join-recovery-input");
+        return image;
     }
 
     public enum Stage { ACCEPTED, FULL }
@@ -527,11 +535,16 @@ public final class MongoJoinResultStore {
         });
     }
 
+    private long addCount(long total, long count) {
+        if (Long.MAX_VALUE - total < count) throw access.unreadable("join-results");
+        return total + count;
+    }
+
     private long combinedCount(Change change, Binary row, Document previous) {
         boolean keyed = checkedContribution(previous).getBoolean("keyed");
         if (change.keyed() && keyed) throw keyConflict();
         if (change.keyed() || keyed || !sameCountedRow(row, previous)) throw refused();
-        return Math.addExact(previous.getLong("count"), change.count());
+        return addCount(previous.getLong("count"), change.count());
     }
 
     private int encodedSize(Document row) {
@@ -609,7 +622,7 @@ public final class MongoJoinResultStore {
                         continue;
                     }
                     if (change.keyed()) throw keyConflict();
-                    desired = Math.addExact(desired, contribution.getLong("count"));
+                    desired = addCount(desired, contribution.getLong("count"));
                 }
             }
             var operation = UUID.randomUUID().toString();
@@ -654,17 +667,20 @@ public final class MongoJoinResultStore {
         }
     }
 
-    /** Number this identity can account for through active contributions or a durable receipt. */
-    public long confirmedCount(String operation) {
+    /** Only an exclusive owner can repair a partial group without guessing which fact lost a row. */
+    public record ConfirmedCount(long total, boolean shared) {}
+
+    public ConfirmedCount confirmedCount(String operation) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
             var head = intent(session, state(session), operation);
             long desired = head.getLong("desired");
-            if (head.getBoolean("target")) return desired;
+            long others = desired - head.getLong("count");
+            if (head.getBoolean("target")) return new ConfirmedCount(desired, others > 0);
             var id = new Document("run", run).append("fact", head.get("fact")).append("value", head.get("value"));
             var prior = results.find(session, new Document("_id", id)).first();
-            long others = desired - head.getLong("count");
-            return prior == null ? others : Math.addExact(others, checkedContribution(prior).getLong("count"));
+            long total = prior == null ? others : addCount(others, checkedOwner(prior, head).getLong("count"));
+            return new ConfirmedCount(total, others > 0);
         });
     }
 
@@ -693,7 +709,7 @@ public final class MongoJoinResultStore {
                 while (rows.hasNext()) {
                     var row = checkedContribution(rows.next());
                     if (row.getBoolean("keyed") || !sameCountedRow(image, row)) throw refused();
-                    count = Math.addExact(count, row.getLong("count"));
+                    count = addCount(count, row.getLong("count"));
                 }
             }
             return Optional.of(new Peer(key, image.getData(), count));
@@ -755,7 +771,7 @@ public final class MongoJoinResultStore {
                 previous = results.find(session, new Document("_id", id)).first();
             }
             // A target receipt confirms the new delivery, not the previous owner's identity.
-            if (previous != null && !checkedContribution(previous).getBoolean("keyed"))
+            if (previous != null && !checkedOwner(previous, head).getBoolean("keyed"))
                 throw access.unreadable("join-results");
             if (head.getLong("count") == 0L) {
                 // A withdrawal cannot change the native predicate of the frozen contribution.
@@ -797,7 +813,7 @@ public final class MongoJoinResultStore {
         var group = new Document("run", run).append("value", head.get("value")).append("active", true);
         try (var rows = results.find(session, group).batchSize(1).iterator()) {
             while (rows.hasNext()) {
-                var row = checkedContribution(rows.next());
+                var row = checkedOwner(rows.next(), head);
                 if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
                     throw access.unreadable("join-results");
                 if (head.get("fact").equals(row.get("fact"))) {
@@ -835,33 +851,39 @@ public final class MongoJoinResultStore {
                     checkCountedReplay(session, head);
                 }
                 var group = new Document("run", run).append("peerOf", operation);
-                // Verify the same count and binary shape without loading a page of delivery images.
+                // Stream only this operation's tagged images. Keep the page of identifiers
+                // for the atomic update, but discard each binary immediately after checking it.
                 var fields = new Document("size", 1).append("active", 1).append("value", 1)
                         .append("fact", 1).append("keyed", 1).append("version", 1)
-                        .append("count", 1).append("rowType", new Document("$type", "$row"));
-                var rows = results.find(session, group).projection(fields)
-                        .limit(256).into(new java.util.ArrayList<>());
+                        .append("peerCount", 1).append("peerTotal", 1)
+                        .append("count", 1).append("row", 1);
                 var live = new java.util.ArrayList<Object>();
                 var temporary = new java.util.ArrayList<Object>();
                 long bytes = 0;
-                for (var row : rows) {
-                    // Only a temporary copy owns a replay reservation. A missing flag cannot
-                    // turn a settled contribution into a copy eligible for deletion.
-                    if (!(checked(row).get("value") instanceof String value)
-                            || !(row.get("count") instanceof Long count) || count < 1
-                            || !"binData".equals(row.get("rowType"))) throw access.unreadable("join-results");
-                    var id = row.get("_id");
-                    if (new Document("operation", operation).append("peer", value).equals(id)) {
-                        if (row.containsKey("active") || !(row.get("size") instanceof Long size) || size <= 0)
-                            throw access.unreadable("join-results");
-                        temporary.add(id);
-                        bytes += size;
-                    } else {
-                        if (!Boolean.TRUE.equals(row.get("active")) || !Boolean.FALSE.equals(row.get("keyed"))
-                                || !(row.get("fact") instanceof String fact)
-                                || !new Document("run", run).append("fact", fact).append("value", value).equals(id))
-                            throw access.unreadable("join-results");
-                        live.add(id);
+                try (var rows = results.find(session, group).projection(fields).limit(256).batchSize(4).iterator()) {
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        // Only a temporary copy owns a replay reservation. A missing flag cannot
+                        // turn a settled contribution into a copy eligible for deletion.
+                        if (!(checked(row).get("value") instanceof String value)
+                                || !(row.get("count") instanceof Long count) || count < 1
+                                || !(row.get("row") instanceof Binary image)) throw access.unreadable("join-results");
+                        if (checkPeer != null) checkPeer.accept(value, image.getData());
+                        var id = row.get("_id");
+                        if (new Document("operation", operation).append("peer", value).equals(id)) {
+                            if (row.containsKey("active") || !(row.get("size") instanceof Long size) || size <= 0)
+                                throw access.unreadable("join-results");
+                            temporary.add(id);
+                            bytes += size;
+                        } else {
+                            if (!Boolean.TRUE.equals(row.get("active")) || !Boolean.FALSE.equals(row.get("keyed"))
+                                    || !(row.get("peerTotal") instanceof Long total) || total < count
+                                    || !(row.get("peerCount") instanceof Long seen) || seen < 1 || seen > total
+                                    || !(row.get("fact") instanceof String fact)
+                                    || !new Document("run", run).append("fact", fact).append("value", value).equals(id))
+                                throw access.unreadable("join-results");
+                            live.add(id);
+                        }
                     }
                 }
                 if (!live.isEmpty()) {
@@ -874,7 +896,7 @@ public final class MongoJoinResultStore {
                     if (results.deleteMany(session, copies).getDeletedCount() != temporary.size()) throw refused();
                     release(state, temporary.size(), bytes);
                 }
-                return rows.size() == 256;
+                return live.size() + temporary.size() == 256;
             });
         } while (more);
     }
@@ -933,7 +955,7 @@ public final class MongoJoinResultStore {
                 var row = checkedContribution(rows.next());
                 if (!sameCountedRow(image, row) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
                 if (first == null) first = row.get("_id");
-                total = Math.addExact(total, row.getLong("count"));
+                total = addCount(total, row.getLong("count"));
             }
         }
         if (first == null) return false;
@@ -1287,6 +1309,13 @@ public final class MongoJoinResultStore {
 
     private Document state(ClientSession session) {
         return checked(progress.find(session, new Document("_id", run)).first());
+    }
+
+    private Document checkedOwner(Document row, Document intent) {
+        // Earlier fragments of the current batch may already have settled.
+        if (!(checkedContribution(row).get("revision") instanceof Long revision)
+                || revision < 1 || revision > intent.getLong("batch")) throw access.unreadable("join-results");
+        return row;
     }
 
     private Document checkedContribution(Document row) {

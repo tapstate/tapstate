@@ -386,6 +386,21 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"TAGGED_BINARY", "TAGGED_TOTAL", "ACK_REVISION"})
+    void retainedOwnersCannotContradictTheFrozenOperation(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = JoinScenario.class, names = {"SHARED_REFRESH", "SHARED_REPLAY", "SHARED_LOST",
+            "SHARED_BEFORE", "SHARED_REPAIR", "SHARED_OVERFLOW", "SHARED_PRIOR_OVERFLOW", "SHARED_VARIANT_OVERFLOW", "SHARED_SUM_OVERFLOW"})
+    void sharedRowsRespectTheFrozenCountsAcrossAReplay(JoinScenario scenario,
+            @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+        replicaJoin(scenario, dir);
+    }
+
+    @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"BAD_WITHDRAWAL", "BAD_COUNTED", "BAD_FROZEN", "BAD_TOTAL", "BAD_OWNER",
             "DELETED_COUNT", "SHARED_COUNT", "SHARED_IDENTICAL", "SHARED_REWRITE", "EXCESS_COUNT", "WITHDRAW_OWNER", "REPLACED_COUNT",
             "MISSING_ACTIVE", "FALSE_ACTIVE", "KEYED_REPLACED_COUNT", "LIVE_PRIOR"})
@@ -421,6 +436,9 @@ class PreparedSrsSnapshotIT {
     }
 
     private enum JoinScenario {
+        SHARED_REFRESH, SHARED_REPLAY, SHARED_LOST, SHARED_BEFORE, SHARED_REPAIR, SHARED_OVERFLOW,
+        SHARED_PRIOR_OVERFLOW, SHARED_VARIANT_OVERFLOW, SHARED_SUM_OVERFLOW,
+        TAGGED_BINARY, TAGGED_TOTAL, ACK_REVISION,
         TAGGED_COUNT, TAGGED_ROW, KEYED_REVISION, COUNTED_REVISION, SHARED_IDENTICAL, COUNT_IDENTICAL,
         ACK_IMAGE, ACK_OWNER, ACK_COUNTED_OWNER, ACK_WRONG_PRIOR, TAGGED_PEER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
         ALIAS_KEY_LOST, ALIAS_KEY_CONFIRMED, ALIAS_COUNT_LOST, ALIAS_COUNT_CONFIRMED,
@@ -449,8 +467,9 @@ class PreparedSrsSnapshotIT {
         List<Number> numericPair() {
             var decimal = new java.math.BigDecimal("7.00");
             return switch (this) {
-                case SHARED_COUNT, EXCESS_COUNT -> List.of(25L, 25);
-                case SHARED_IDENTICAL, COUNT_IDENTICAL -> List.of(25L, 25L);
+                case SHARED_COUNT, EXCESS_COUNT, SHARED_OVERFLOW, SHARED_VARIANT_OVERFLOW -> List.of(25L, 25);
+                case SHARED_IDENTICAL, COUNT_IDENTICAL, SHARED_REFRESH, SHARED_REPLAY, SHARED_LOST,
+                        SHARED_BEFORE, SHARED_REPAIR, SHARED_PRIOR_OVERFLOW, SHARED_SUM_OVERFLOW -> List.of(25L, 25L);
                 case SHARED_REWRITE -> List.of(25, 25L);
                 case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
                 case KEY_DOUBLE_LONG, COUNT_DOUBLE_LONG -> List.of(7.0d, 7L);
@@ -470,13 +489,14 @@ class PreparedSrsSnapshotIT {
             return this == RAW_ZONE_PAIR || this == RAW_OFFSET_PAIR || this == NUMBER_CLOCK || this == EXACT_CLOCK
                     || this == INT_CLOCK || this == ZONE_CLOCK || this == RAW_DESCRIPTOR || this == EXACT_DESCRIPTOR;
         }
-        boolean taggedPeer() { return this == TAGGED_PEER || this == TAGGED_COUNT || this == TAGGED_ROW; }
+        boolean taggedPeer() { return this == TAGGED_PEER || this == TAGGED_COUNT || this == TAGGED_ROW
+                || this == TAGGED_BINARY || this == TAGGED_TOTAL; }
         boolean wrongRevision() { return this == KEYED_REVISION || this == COUNTED_REVISION; }
         boolean damagedIntent() {
             return this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
                     || this == REPLAY_OWNER || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
                     || this == INVALID_EXACT || this == INVALID_RAW
-                    || taggedPeer() || wrongRevision() || this == ACK_IMAGE || this == ACK_OWNER || this == ACK_COUNTED_OWNER
+                    || taggedPeer() || wrongRevision() || this == ACK_IMAGE || this == ACK_OWNER || this == ACK_REVISION || this == ACK_COUNTED_OWNER
                     || conflictingMetadata() || this == STAGED_TOTAL || this == INVALID_CLOCK || this == INVALID_ZONE;
         }
         boolean damaged() {
@@ -503,7 +523,7 @@ class PreparedSrsSnapshotIT {
         boolean taggedPeer = scenario.taggedPeer();
         boolean countedIntent = scenario == JoinScenario.STAGED_TOTAL || scenario == JoinScenario.COUNTED_REVISION
                 || countedOwner || taggedPeer;
-        boolean ackOwner = scenario == JoinScenario.ACK_OWNER || countedOwner;
+        boolean ackOwner = scenario == JoinScenario.ACK_OWNER || scenario == JoinScenario.ACK_REVISION || countedOwner;
         boolean acknowledged = scenario == JoinScenario.ACK_IMAGE || ackOwner || scenario == JoinScenario.ACK_WRONG_PRIOR;
         boolean delivery = scenario == JoinScenario.KEYED_DELIVERY || scenario == JoinScenario.INVALID_CLOCK
                 || scenario == JoinScenario.INVALID_ZONE || scenario.conflictingMetadata();
@@ -1111,6 +1131,18 @@ class PreparedSrsSnapshotIT {
                     expected.add(Map.of("code", numericPair.getFirst()));
                     expected.add(Map.of("code", numericPair.getLast()));
                     var dimensions = f.database.getCollection(reserved.collection());
+                    if (scenario == JoinScenario.SHARED_REPAIR) {
+                        dimensions.insertOne(new Document("_id", 3).append("code", 7));
+                        assertThat(load.fact("41", first)).isTrue();
+                        assertThat(targetRows).containsExactlyElementsOf(expected);
+                        targetRows.removeFirst();
+                        assertThat(load.fact("41", first)).isTrue();
+                        assertThat(targetRows).containsExactlyElementsOf(expected);
+                        targetRows.clear();
+                        assertThat(load.fact("41", first)).isTrue();
+                        assertThat(targetRows).containsExactlyElementsOf(expected);
+                        return;
+                    }
                     boolean duplicate = scenario == JoinScenario.SHARED_REWRITE;
                     if (duplicate) {
                         dimensions.insertOne(new Document("_id", 3).append("code", 7));
@@ -1123,7 +1155,93 @@ class PreparedSrsSnapshotIT {
                     calls.clear();
                     assertThat(load.fact("42", second)).isTrue();
                     assertThat(calls).containsOnly("lookup");
+                    if (scenario == JoinScenario.SHARED_BEFORE || scenario == JoinScenario.SHARED_LOST
+                            || scenario == JoinScenario.SHARED_REPLAY) {
+                        boolean countConflict = scenario == JoinScenario.SHARED_REPLAY;
+                        if (countConflict) {
+                            // Only the injected state has four retained occurrences and three proposed.
+                            var owner = new Document("fact", "42").append("active", true);
+                            assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database)
+                                    .updateOne(owner, new Document("$set", new Document("count", 3L)))
+                                    .getModifiedCount()).isOne();
+                            calls.clear();
+                            assertThatThrownBy(() -> load.fact("41", null)).isInstanceOfSatisfying(
+                                    TapstateException.class, failure -> assertThat(failure.code().code()).isEqualTo("TS0060003"));
+                            assertThat(calls).containsExactly("lookup");
+                        } else {
+                            results.beginFact("41", new byte[0]);
+                            results.dispatch(results.stale().orElseThrow());
+                            // Simulate the target commit immediately before saving its receipt.
+                            if (scenario == JoinScenario.SHARED_LOST) targetRows.removeFirst();
+                        }
+                        var frozen = results.pending().orElseThrow();
+                        var retained = results.checkpoint();
+                        var next = open.get().orElseThrow().results();
+                        signer.initSign(issuer.getPrivate());
+                        signer.update(next.prepare(destination.contract(), "allocation", expires));
+                        next.submit(destination.contract(), signer.sign());
+                        var takeover = submitted.get();
+                        var saved = takeover.prepared().results();
+                        try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
+                            calls.clear();
+                            if (countConflict) {
+                                var error = catchThrowable(resumed::beginScan);
+                                assertThat(calls).as("rows %s", targetRows).containsExactly("lookup");
+                                assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                    assertThat(failure.code().code()).isEqualTo("TS0060003");
+                                    assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                            Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                                });
+                                assertThat(saved.pending()).contains(frozen);
+                                assertThat(saved.checkpoint()).isEqualTo(retained);
+                                assertThat(targetRows).containsExactlyElementsOf(expected);
+                            } else {
+                                resumed.beginScan();
+                                if (scenario == JoinScenario.SHARED_LOST) assertThat(calls).containsOnly("lookup");
+                                assertThat(saved.pending()).isEmpty();
+                                assertThat(targetRows).containsExactly(Map.of("code", 25L));
+                                assertThat(resumed.fact("42", null)).isTrue();
+                                assertThat(targetRows).isEmpty();
+                            }
+                        }
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        return;
+                    }
+                    if (scenario.name().endsWith("_OVERFLOW")) {
+                        boolean variant = scenario == JoinScenario.SHARED_VARIANT_OVERFLOW;
+                        boolean dispatch = scenario == JoinScenario.SHARED_SUM_OVERFLOW;
+                        if (variant) {
+                            assertThat(load.fact("43", second)).isTrue();
+                            expected.add(Map.of("code", numericPair.getLast()));
+                        }
+                        var owner = new Document("fact", "42").append("active", true);
+                        assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database)
+                                .updateOne(owner, new Document("$set", new Document("count", Long.MAX_VALUE)))
+                                .getModifiedCount()).isOne();
+                        var prefix = results.checkpoint().prefix();
+                        calls.clear();
+                        var error = catchThrowable(() -> load.fact("41",
+                                scenario == JoinScenario.SHARED_PRIOR_OVERFLOW ? null : first));
+                        assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            if (scenario == JoinScenario.SHARED_OVERFLOW) {
+                                assertThat(failure.code().code()).isEqualTo("TS0060003");
+                                assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                        Map.entry("table", "physical"), Map.entry("detail", "Join result count overflow"));
+                            } else {
+                                assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                                assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
+                                        Map.entry("field", "join-results"));
+                            }
+                        });
+                        if (variant || dispatch) assertThat(calls).isEmpty();
+                        else assertThat(calls).containsExactly("lookup");
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                        assertThat(targetRows).containsExactlyInAnyOrderElementsOf(expected);
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        return;
+                    }
                     if (duplicate || scenario == JoinScenario.SHARED_COUNT || scenario == JoinScenario.SHARED_IDENTICAL
+                            || scenario == JoinScenario.SHARED_REFRESH
                             || scenario == JoinScenario.EXCESS_COUNT) {
                         var collection = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
                         var owner = new Document("fact", "42").append("active", true);
@@ -1132,8 +1250,8 @@ class PreparedSrsSnapshotIT {
                                 .getModifiedCount()).isOne();
                         var prefix = results.checkpoint().prefix();
                         calls.clear();
-                        var error = catchThrowable(() -> load.fact("41", null));
-                        assertThat(calls).containsExactly("lookup");
+                        var error = catchThrowable(() -> load.fact("41", scenario == JoinScenario.SHARED_REFRESH ? first : null));
+                        assertThat(calls).as("rows %s", targetRows).containsExactly("lookup");
                         assertThat(targetRows).containsExactlyInAnyOrderElementsOf(expected);
                         assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
                         assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
@@ -1731,13 +1849,17 @@ class PreparedSrsSnapshotIT {
                     if (ackOwner || taggedPeer) {
                         var prior = new Document("value", taggedPeer ? peerKey : ownerIdentity).append("active", true);
                         if (taggedPeer) prior.append("peerOf", beforeEffect.orElseThrow().operation());
-                        String missing = switch (scenario) {
-                            case TAGGED_COUNT -> "count";
-                            case TAGGED_ROW -> "row";
-                            default -> "active";
+                        var edit = switch (scenario) {
+                            case TAGGED_TOTAL -> new Document("$set", new Document("count", 2L));
+                            case TAGGED_BINARY -> new Document("$set", new Document("row",
+                                    new org.bson.types.Binary("{}".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+                            case ACK_REVISION -> new Document("$set", new Document("revision", beforeTakeover.prefix() + 2));
+                            case TAGGED_COUNT -> new Document("$unset", new Document("count", 1));
+                            case TAGGED_ROW -> new Document("$unset", new Document("row", 1));
+                            default -> new Document("$unset", new Document("active", 1));
                         };
-                        assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior,
-                                new Document("$unset", new Document(missing, 1))).getModifiedCount()).isOne();
+                        assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior, edit)
+                                .getModifiedCount()).isOne();
                     }
                     if (scenario.wrongRevision()) {
                         var stage = new Document("value", ownerIdentity).append("active", false);
@@ -1866,8 +1988,13 @@ class PreparedSrsSnapshotIT {
                                 scenario == JoinScenario.NATIVE_PRIOR ? Map.of("code", 7.0f) : Map.of("code", 8L));
                         assertThat(calls).isEmpty();
                     } else if (acknowledged) {
-                        if (ackOwner) assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).countDocuments(
-                                new Document("value", ownerIdentity).append("active", new Document("$exists", false)))).isOne();
+                        if (ackOwner) {
+                            var owner = new Document("value", ownerIdentity);
+                            if (scenario == JoinScenario.ACK_REVISION)
+                                owner.append("active", true).append("revision", beforeTakeover.prefix() + 2);
+                            else owner.append("active", new Document("$exists", false));
+                            assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).countDocuments(owner)).isOne();
+                        }
                         assertThat(targetRows).containsExactlyElementsOf(
                                 java.util.Collections.nCopies(countedOwner ? 2 : 1, Map.of("code", 7L)));
                         assertThat(calls).isEmpty();

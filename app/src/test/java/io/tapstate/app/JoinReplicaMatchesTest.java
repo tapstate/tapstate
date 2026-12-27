@@ -686,7 +686,8 @@ class JoinReplicaMatchesTest {
         var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
         var key = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(row));
         when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", key, row, 1, true)));
-        when(store.confirmedCount("op")).thenReturn(1L, 0L);
+        when(store.confirmedCount("op")).thenReturn(
+                new MongoJoinResultStore.ConfirmedCount(1, false), new MongoJoinResultStore.ConfirmedCount(0, false));
         var other = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "other"));
         var alias = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", "alias"));
         when(store.countedImages("op", null)).thenReturn(List.of(new MongoJoinResultStore.Peer("a", other, 1)));

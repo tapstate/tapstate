@@ -52,7 +52,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         this.store = store;
         this.keys = List.copyOf(keys);
         this.selectedFactInputs = keys.isEmpty() ? List.of() : matches.selectedFactInputs(keys);
-        if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(resultRow(bytes), bytes));
+        if (keys.isEmpty()) store.useCountedIdentity(bytes -> identityImage(resultRow(bytes), bytes),
+                (identity, bytes) -> requireIdentity(identity, countedKey(resultRow(bytes), bytes)));
         else store.checkKeyedReplacements((prior, next) -> {
             var previous = resultRow(prior);
             var proposed = resultRow(next);
@@ -257,12 +258,12 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     private void drainCandidates() {
         for (var next = store.staged(); next.isPresent(); next = store.staged())
-            apply(store.dispatch(next.get()), Delivery.CANDIDATE);
+            apply(store.dispatch(next.get()), Delivery.FRESH);
     }
 
     private void retractStale() {
         for (var old = store.stale(); old.isPresent(); old = store.stale())
-            apply(store.dispatch(old.get()), Delivery.WITHDRAWAL);
+            apply(store.dispatch(old.get()), Delivery.FRESH);
     }
 
     private Map<String, Object> resultRow(byte[] bytes) {
@@ -286,7 +287,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     Map.of("id", pipeline, "field", "join-results"), null);
     }
 
-    private enum Delivery { CANDIDATE, WITHDRAWAL, REPLAY }
+    private enum Delivery { FRESH, REPLAY }
 
     private void apply(Effect effect, Delivery delivery) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
@@ -335,19 +336,21 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 store.peer(operation, countedKey(image, bytes), bytes, verify);
             }
 
-            private Long confirmed;
+            private MongoJoinResultStore.ConfirmedCount confirmed;
 
-            private long confirmed() {
+            private MongoJoinResultStore.ConfirmedCount confirmed() {
                 if (confirmed == null) confirmed = store.confirmedCount(operation);
                 return confirmed;
             }
 
             @Override public boolean owns(long observed, java.util.function.Predicate<Map<String, Object>> samePredicate) {
-                // Other facts with byte-identical images share this identity. Before the first
-                // withdrawal the lookup must still include the withdrawing fact's occurrences.
-                if (delivery == Delivery.WITHDRAWAL && !effect.keyed() && effect.desired() > 0)
-                    return observed == confirmed();
-                if (observed <= confirmed()) return true;
+                var prior = confirmed();
+                if (observed <= prior.total()) {
+                    // Identical images share a predicate. A replay may also observe the
+                    // proposed total if the transaction committed just before a crash.
+                    return !prior.shared() || observed == prior.total()
+                            || delivery == Delivery.REPLAY && observed == effect.desired();
+                }
                 if (delivery != Delivery.REPLAY || observed != effect.desired()) return false;
                 // A commit may have succeeded before the receipt was recorded. Only this
                 // ambiguous case needs to rule out other owners under the target codec.
@@ -366,7 +369,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             }
 
             @Override public java.util.OptionalLong confirmedCount(long min, long max) {
-                long prior = confirmed();
+                long prior = confirmed().total();
                 // An interrupted transaction can commit without a receipt. If the observed
                 // range admits both counts, the predicates may address disjoint rows.
                 if (delivery == Delivery.REPLAY && prior != effect.desired() && min <= effect.desired() && effect.desired() <= max) {

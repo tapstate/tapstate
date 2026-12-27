@@ -112,7 +112,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                 long siblings = variants(encoded, peers, current, false);
                 read(projection, encoded, peers, false, current);
                 if (current.sample != null) siblings = variants(encoded, peers, current, false);
-                long required = Math.addExact(desired, siblings);
+                long required = addCount(desired, siblings);
                 if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
                     throw refused("another row occupies the selected key");
@@ -231,12 +231,12 @@ public final class PdkJoinWriter implements AutoCloseable {
                 if (overlap != Overlap.NONE) {
                     partial |= overlap == Overlap.PARTIAL;
                     possible.set(position);
-                    candidates = Math.addExact(candidates, variant.count());
+                    candidates = addCount(candidates, variant.count());
                 }
                 continue;
             }
             current.covered.set(position);
-            count = Math.addExact(count, variant.count());
+            count = addCount(count, variant.count());
         }
         if (candidates == 0) return count;
         // Strict predicates can find disjoint groups with indistinguishable readback.
@@ -248,7 +248,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         if (own == max) return count;
         if (partial || own != min) throw refused("target key equivalence conflict");
         current.covered.or(possible);
-        return Math.addExact(count, candidates);
+        return addCount(count, candidates);
     }
 
     // The admitted scalar equality contract covers signed integers. Decimal scale,
@@ -600,6 +600,11 @@ public final class PdkJoinWriter implements AutoCloseable {
                     acknowledged[0] = true;
                 });
         if (!acknowledged[0]) throw refused("missing target write receipt");
+    }
+
+    private long addCount(long total, long count) {
+        if (Long.MAX_VALUE - total < count) throw refused("Join result count overflow");
+        return total + count;
     }
 
     private TapstateException refused(String detail) {
