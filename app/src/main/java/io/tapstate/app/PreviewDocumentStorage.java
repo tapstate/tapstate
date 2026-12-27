@@ -56,19 +56,12 @@ final class PreviewDocumentStorage {
             if (!(path instanceof String pointer) || !(kind instanceof String type)) {
                 throw new IllegalStateException("preview materializer stored incomplete type metadata");
             }
+            Carrier outer = carriers.get(pointer);
             Carrier carrier = new Carrier(type, raw.get("originType"), raw.get("value"),
                     optionalString(raw.get("valueKind")), optionalString(raw.get("typeDescription")),
-                    optionalString(raw.get("temporalDescription")));
-            Carrier outer = carriers.get(pointer);
-            if (outer != null) {
-                // Only a numeric wrapper and its physical box legitimately share a pointer.
-                var number = carrier.wrap(readWireValue(carrier.kind(), carrier.value()));
-                if (!"json".equals(outer.kind()) || outer.value() instanceof ConvertedValue
-                        || !("RawNumber".equals(outer.valueKind()) || "ExactNumber".equals(outer.valueKind()))
-                        || !SourceNumbers.marked(number)) {
-                    throw new IllegalStateException("preview materializer stored duplicate type metadata");
-                }
-                carrier = outer.withPayload(number);
+                    optionalString(raw.get("temporalDescription")), outer);
+            if (outer != null && !outer.accepts(carrier)) {
+                throw new IllegalStateException("preview materializer stored duplicate type metadata");
             }
             carriers.put(pointer, carrier);
         }
@@ -122,8 +115,14 @@ final class PreviewDocumentStorage {
     private static Object restore(Object value, String pointer, Map<String, Carrier> carriers) {
         Carrier carrier = carriers.get(pointer);
         if (carrier != null) {
-            Object restoredValue = readWireValue(carrier.kind(), carrier.value());
-            return carrier.wrap(restoreMembers(restoredValue, pointer, carriers));
+            // The encoder records boxes outside-in. Restore child paths once at
+            // the innermost value, then rebuild the recorded stack in reverse.
+            Object payload = readWireValue(carrier.kind(), carrier.value());
+            payload = restoreMembers(payload, pointer, carriers);
+            for (; carrier != null; carrier = carrier.outer()) {
+                payload = carrier.wrap(payload);
+            }
+            return payload;
         }
         return restoreMembers(value, pointer, carriers);
     }
@@ -281,9 +280,16 @@ final class PreviewDocumentStorage {
     }
 
     private record Carrier(String kind, Object originType, Object value,
-            String valueKind, String typeDescription, String temporalDescription) {
-        Carrier withPayload(Object payload) {
-            return new Carrier(kind, originType, payload, valueKind, typeDescription, temporalDescription);
+            String valueKind, String typeDescription, String temporalDescription, Carrier outer) {
+        boolean accepts(Carrier inner) {
+            if (!"json".equals(kind) || temporalDescription != null) return false;
+            // Adjacent JSON boxes share one logical value. The innermost wire
+            // value may instead use a typed representation such as decimal text.
+            if ("json".equals(inner.kind()) && !java.util.Objects.equals(value, inner.value())) return false;
+            if ("TapRawValue".equals(valueKind)) return true;
+            if (!"RawNumber".equals(valueKind) && !"ExactNumber".equals(valueKind)) return false;
+            var number = inner.wrap(readWireValue(inner.kind(), inner.value()));
+            return SourceNumbers.marked(number) && java.util.Objects.equals(value, number.value());
         }
 
         ConvertedValue wrap(Object payload) {

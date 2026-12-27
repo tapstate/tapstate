@@ -66,6 +66,7 @@ final class PdkConversionManager extends TapCodecsFilterManager {
         if (value instanceof TapMapValue || value instanceof TapArrayValue || value instanceof TapRawValue) {
             var raw = (TapValue<?, ?>) value;
             var converted = switch (raw.getValue()) {
+                case TapValue<?, ?> inner -> children(inner, path, filter, false, originals);
                 case Object[] array -> PdkContainerValues.array(array, child);
                 case Map<?, ?> map -> PdkContainerValues.map(map, child);
                 case Collection<?> items -> PdkContainerValues.collection(items, child);

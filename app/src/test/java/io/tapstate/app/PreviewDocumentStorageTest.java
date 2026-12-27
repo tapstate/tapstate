@@ -32,11 +32,33 @@ class PreviewDocumentStorageTest {
     }
 
     @Test
+    void nestedRawBoxesKeepTheirOrderAndChildPaths() {
+        var child = new ConvertedValue(7L, null, "Int16", null, null);
+        var inner = new ConvertedValue(child, "driver", "RawNumber", null, null);
+        var raw = new ConvertedValue(inner, "parent", "TapRawValue", "{}", null);
+        var items = new ConvertedValue(List.of(Map.of("i/d~", raw)), "items", "TapArrayValue", null, null);
+        Map<String, Object> row = Map.of("box", new ConvertedValue(items, "outer", "TapRawValue", null, null));
+        assertThat(PreviewDocumentStorage.decode(PreviewDocumentStorage.encode(row))).isEqualTo(row);
+    }
+
+    @Test
     void stillRejectsAmbiguousDuplicateMetadata() {
         var duplicate = """
                 {"document":{"n":25},"carriers":[
                   {"path":"/n","kind":"long","value":25,"valueKind":"Int16"},
                   {"path":"/n","kind":"long","value":25,"valueKind":"Int32"}]}
+                """;
+        assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");
+    }
+
+    @Test
+    void rawAndNumericBoxesCannotDisagreeOnTheLogicalValue() {
+        var duplicate = """
+                {"document":{"n":25},"carriers":[
+                  {"path":"/n","kind":"json","value":25,"valueKind":"TapRawValue"},
+                  {"path":"/n","kind":"json","value":26,"valueKind":"RawNumber"},
+                  {"path":"/n","kind":"long","value":26,"valueKind":"Int16"}]}
                 """;
         assertThatThrownBy(() -> PreviewDocumentStorage.decode(duplicate))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("duplicate type metadata");

@@ -548,6 +548,52 @@ class CopySourceValueWriterTest {
     }
 
     @Test
+    void nestedContainerBoxesVisitRegisteredNumbersOnce(@TempDir Path directory) throws Exception {
+        var calls = new ArrayList<Number>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (value, type) -> {
+            var n = ((DriverNumber) value).value();
+            calls.add(n);
+            return TapNumberValue.ofNumber(n);
+        });
+        var wide = BigInteger.TEN.pow(38);
+        var bad = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        try (var writer = writer(directory)) {
+            for (boolean snapshot : List.of(true, false)) {
+                for (Number number : List.of(wide, bad, new BigDecimal(bad))) {
+                    var inner = new TapRawValue(List.of(new DriverNumber(number)));
+                    inner.setOriginType("inner");
+                    var outer = new TapRawValue(inner);
+                    outer.setOriginType("outer");
+                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("n", outer));
+                    java.util.function.Supplier<Envelope> decode = () -> snapshot
+                            ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                            : TapEventCodec.decodeChange(input, source, Map.of());
+                    calls.clear();
+                    if (number.equals(wide)) {
+                        var event = decode.get();
+                        var box = (io.tapstate.core.event.ConvertedValue) event.after().get("n");
+                        assertThat(box.originType()).isEqualTo("outer");
+                        assertThat(((io.tapstate.core.event.ConvertedValue) box.value()).originType()).isEqualTo("inner");
+                        writer.write(List.of(event)).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                        assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                                .containsOnly(Map.entry("n", List.of(new BigDecimal(wide))));
+                    } else {
+                        assertThatThrownBy(decode::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
+                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+                            assertThat(failure.args()).containsExactly(Map.entry("targetType", "Decimal128"));
+                            assertThat(failure.getMessage()).doesNotContain(number.toString());
+                        });
+                    }
+                    assertThat(calls).containsExactly(number);
+                    assertThat(inner.getValue()).isEqualTo(List.of(new DriverNumber(number)));
+                }
+            }
+        }
+        assertThat(writes).hasSize(2);
+    }
+
+    @Test
     void registeredNumbersInRawContainersReachTheWriter(@TempDir Path directory) throws Exception {
         var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class,
                 (value, type) -> TapNumberValue.ofNumber(((DriverNumber) value).value()));

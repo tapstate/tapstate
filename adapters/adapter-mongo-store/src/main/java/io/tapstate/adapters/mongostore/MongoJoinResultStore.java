@@ -574,7 +574,12 @@ public final class MongoJoinResultStore {
                 if (!fact.equals(state.get("fact")) || state.containsKey("pending")) throw refused();
                 var pending = new Document("run", run).append("fact", fact).append("active", false);
                 var ids = results.find(session, pending).projection(new Document("_id", 1)).limit(256)
-                        .map(doc -> doc.get("_id")).into(new java.util.ArrayList<>());
+                        .map(doc -> {
+                            if (!(doc.get("_id") instanceof Document id) || !run.equals(id.get("run"))
+                                    || !fact.equals(id.get("fact")) || !Boolean.TRUE.equals(id.get("staged")))
+                                throw access.unreadable("join-results");
+                            return id;
+                        }).into(new java.util.ArrayList<>());
                 if (!ids.isEmpty()) results.deleteMany(session, pending.append("_id", new Document("$in", ids)));
                 if (ids.size() < 256) {
                     clearCandidateBudget(state);
@@ -1155,7 +1160,8 @@ public final class MongoJoinResultStore {
         if (!operation.equals(state.get("pending"))) throw refused();
         var row = checked(replay.find(session, new Document("_id", operation).append("run", run)).first());
         if (!(row.get("target") instanceof Boolean) || !(row.get("settled") instanceof Boolean)
-                || !(row.get("fact") instanceof String) || !(row.get("value") instanceof String)
+                || !(row.get("fact") instanceof String fact) || !fact.equals(state.get("fact"))
+                || !(row.get("value") instanceof String)
                 || !(row.get("batch") instanceof Long) || !(row.get("fragment") instanceof Long)
                 || !(row.get("row") instanceof Binary) || !(row.get("keyed") instanceof Boolean keyed)
                 || !(row.get("count") instanceof Long count) || count < 0
@@ -1165,7 +1171,7 @@ public final class MongoJoinResultStore {
         if (count > 0 && state.get("input") instanceof Document input
                 && input.get("image") instanceof Binary image && image.length() == 0)
             throw access.unreadable("join-results");
-        if (row.getBoolean("settled") || !row.getString("fact").equals(state.get("fact"))
+        if (row.getBoolean("settled")
                 || row.getLong("batch") != state.getLong("prefix") + 1
                 || row.getLong("fragment") != state.getLong("fragment") + 1) throw refused();
         return row;
