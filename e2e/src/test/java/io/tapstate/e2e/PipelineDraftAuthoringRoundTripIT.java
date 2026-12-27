@@ -97,10 +97,10 @@ class PipelineDraftAuthoringRoundTripIT {
                     var response = control.sourceRequest("POST", "/api/pipelines/" + id + "/draft:" + action,
                             Map.of("revision", 1), null, 400);
                     assertThat(response.body()).doesNotContain("private-", "ignored");
-                    var error = (Map<?, ?>) JsonReader.parse(response.body());
-                    assertThat(error.get("code")).isEqualTo(PipelineDraftError.INVALID.code());
-                    assertThat(error.get("params")).isEqualTo(Map.of("id", id,
-                            "reason", "invalid target rename: " + example.getValue().getValue()));
+                    Map<Object, Object> error = new HashMap<>((Map<?, ?>) JsonReader.parse(response.body()));
+                    assertThat(error).containsEntry("code", PipelineDraftError.INVALID.code())
+                            .containsEntry("params", Map.of("id", id,
+                                    "reason", "invalid target rename: " + example.getValue().getValue()));
                     assertThat(control.pipelineDraft(id)).contains(saved);
                     assertThat(control.artifact(id)).isEmpty();
                 }
@@ -135,8 +135,8 @@ class PipelineDraftAuthoringRoundTripIT {
                     "table", "live_ORDERS_v1", "config", config);
             var saved = control.createPipelineDraft(pipeline, namingDraft(pipeline, tables.subList(0, 2), target));
             var savedNodes = (List<?>) ((Map<?, ?>) saved.get("graph")).get("nodes");
-            Map<?, ?> persisted = (Map<?, ?>) savedNodes.getLast();
-            assertThat(persisted.get("config")).isEqualTo(config);
+            Map<Object, Object> persisted = new HashMap<>((Map<?, ?>) savedNodes.getLast());
+            assertThat(persisted).containsEntry("config", config);
 
             String endpoint = "/api/pipelines/" + pipeline + "/draft";
             control.sourceRequest("PUT", endpoint, namingDraft(pipeline, tables, persisted), "\"1\"", 200);

@@ -353,6 +353,11 @@ final class TargetModelResolver {
         return sync.rename() != null && sync.rename().replace() != null;
     }
 
+    /** Unlike affixes, case conversion and replacement can collapse distinct source names. */
+    static boolean canCollapseNames(RenameSpec rename) {
+        return rename != null && (rename.caseMode() != null || rename.replace() != null);
+    }
+
     /** Recheck names that could not be enumerated when the workspace was validated. */
     static void checkDestinations(PipelineResource pipeline, List<SyncElement> sinks, Set<String> streams,
             java.util.function.BiFunction<SyncElement, String, TargetTable> resolved) {

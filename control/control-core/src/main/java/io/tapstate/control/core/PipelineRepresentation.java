@@ -51,6 +51,10 @@ import java.util.function.Function;
 public final class PipelineRepresentation {
 
     private static final String FIELDS_KEY = "fields";
+    private static final String RENAME_KEY = "rename";
+    private static final String PREFIX_KEY = "prefix";
+    private static final String SUFFIX_KEY = "suffix";
+    private static final String REPLACE_KEY = "replace";
     private static final String SOFT_DELETE_KEY = "soft_delete";
 
     private final PipelineDagProjection dagProjection = new PipelineDagProjection();
@@ -652,7 +656,7 @@ public final class PipelineRepresentation {
             value.put("id", element.id());
             value.put("source", element.source());
             value.put("writeMode", element.writeMode() == null ? null : element.writeMode().name());
-            value.put("rename", renameValue(element.rename()));
+            value.put(RENAME_KEY, renameValue(element.rename()));
             value.put("ddl", element.ddl() == null ? null : element.ddl().name());
             value.put("onFullLoad", element.onFullLoad() == null ? null : element.onFullLoad().name());
             value.put("execution", executionValue(element.execution()));
@@ -676,10 +680,10 @@ public final class PipelineRepresentation {
         Map<String, Object> value = new LinkedHashMap<>();
         value.put("map", rename.map());
         value.put("case", rename.caseMode() == null ? null : rename.caseMode().name());
-        value.put("prefix", rename.prefix());
-        value.put("suffix", rename.suffix());
+        value.put(PREFIX_KEY, rename.prefix());
+        value.put(SUFFIX_KEY, rename.suffix());
         if (rename.replace() != null) {
-            value.put("replace", Map.of("from", rename.replace().from(), "to", rename.replace().to()));
+            value.put(REPLACE_KEY, Map.of("from", rename.replace().from(), "to", rename.replace().to()));
         }
         return Collections.unmodifiableMap(value);
     }
@@ -926,7 +930,7 @@ public final class PipelineRepresentation {
                     requiredText(value, "source", path),
                     enumValue(value(value, "write_mode", "writeMode"), WriteMode.values(), WriteMode::yaml,
                             path + ".writeMode"),
-                    rename(objectOrNull(value.get("rename"), path + ".rename")),
+                    rename(objectOrNull(value.get(RENAME_KEY), path + ".rename")),
                     enumValue(value.get("ddl"), DdlPolicy.values(), DdlPolicy::yaml, path + ".ddl"),
                     enumValue(value(value, "on_full_load", "onFullLoad"), OnFullLoad.values(), OnFullLoad::yaml,
                             path + ".onFullLoad"),
@@ -993,9 +997,9 @@ public final class PipelineRepresentation {
     // The graph already stores explicit exceptions in tableMappings. Never fold the display
     // name of its first table back into the rule, even when the last rule has been cleared.
     static RenameSpec graphRename(Object raw, Map<String, String> mappings) {
-        var rules = object(raw, "rename");
+        var rules = object(raw, RENAME_KEY);
         for (String key : rules.keySet()) {
-            if (!java.util.Set.of("replace", "case", "prefix", "suffix").contains(key)) {
+            if (!java.util.Set.of(REPLACE_KEY, "case", PREFIX_KEY, SUFFIX_KEY).contains(key)) {
                 throw malformed("rename contains an unsupported rule");
             }
         }
@@ -1008,11 +1012,20 @@ public final class PipelineRepresentation {
     private static RenameSpec rename(Map<String, Object> value, Map<String, String> mappings) {
         return new RenameSpec(
                 mappings,
-                enumValue(value.get("case"), RenameCase.values(), RenameCase::yaml, "rename.case",
-                        ignored -> "rename.case has an unsupported value"),
-                textOrNull(value.get("prefix"), "rename.prefix"),
-                textOrNull(value.get("suffix"), "rename.suffix"),
-                replacement(objectOrNull(value.get("replace"), "rename.replace")));
+                renameCase(value.get("case")),
+                textOrNull(value.get(PREFIX_KEY), "rename.prefix"),
+                textOrNull(value.get(SUFFIX_KEY), "rename.suffix"),
+                replacement(objectOrNull(value.get(REPLACE_KEY), "rename.replace")));
+    }
+
+    // An invalid draft value must not be echoed in preview and publication errors.
+    private static RenameCase renameCase(Object raw) {
+        String text = textOrNull(raw, "rename.case");
+        if (text == null) return null;
+        for (RenameCase mode : RenameCase.values()) {
+            if (mode.yaml().equals(text) || mode.name().equalsIgnoreCase(text)) return mode;
+        }
+        throw malformed("rename.case has an unsupported value");
     }
 
     private static RenameSpec.Replacement replacement(Map<String, Object> value) {
@@ -1279,11 +1292,6 @@ public final class PipelineRepresentation {
     }
 
     private static <E> E enumValue(Object value, E[] candidates, Function<E, String> spelling, String path) {
-        return enumValue(value, candidates, spelling, path, text -> path + " has unsupported value " + text);
-    }
-
-    private static <E> E enumValue(Object value, E[] candidates, Function<E, String> spelling,
-            String path, Function<String, String> unsupported) {
         if (value == null) {
             return null;
         }
@@ -1296,7 +1304,7 @@ public final class PipelineRepresentation {
                 return candidate;
             }
         }
-        throw malformed(unsupported.apply(text));
+        throw malformed(path + " has unsupported value " + text);
     }
 
     private static Map<String, Object> copyJson(Map<String, Object> value) {

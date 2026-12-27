@@ -47,6 +47,7 @@ public final class PipelineDraftCompiler {
     private static final String TRANSFORM_UNION = "union";
     private static final String TRANSFORM_AGGREGATE = "aggregate";
     private static final String FIELD_SOURCE_ID = "sourceId";
+    private static final String FIELD_REASON = "reason";
     private static final String FIELD_DESTINATION_ID = "destinationId";
     private static final String FIELD_SOURCE = "source";
     private static final String NODE_TYPE_TARGET = "target";
@@ -1321,7 +1322,7 @@ public final class PipelineDraftCompiler {
             return PipelineRepresentation.body(transform.type(), transform.fields(),
                     "wizard.transform.fields");
         } catch (TapstateException error) {
-            Object reason = error.args().get("reason");
+            Object reason = error.args().get(FIELD_REASON);
             throw new IllegalArgumentException(reason instanceof String text
                     ? text : "invalid wizard " + transform.type() + " transform", error);
         }
@@ -1346,7 +1347,7 @@ public final class PipelineDraftCompiler {
             });
             return projection;
         } catch (TapstateException error) {
-            Object reason = error.args().get("reason");
+            Object reason = error.args().get(FIELD_REASON);
             throw new IllegalArgumentException(reason instanceof String text
                     ? text : "invalid wizard map transform", error);
         }
@@ -1766,7 +1767,7 @@ public final class PipelineDraftCompiler {
             try {
                 return PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
             } catch (TapstateException error) {
-                throw new IllegalArgumentException("invalid target rename: " + error.args().get("reason"), error);
+                throw new IllegalArgumentException("invalid target rename: " + error.args().get(FIELD_REASON), error);
             }
         }
         if (!tableMappings.isEmpty()) {
@@ -2183,7 +2184,7 @@ public final class PipelineDraftCompiler {
         try {
             return PipelineRepresentation.body(node.type(), payload, "graph.nodes." + node.id());
         } catch (TapstateException error) {
-            Object reason = error.args().get("reason");
+            Object reason = error.args().get(FIELD_REASON);
             throw new IllegalArgumentException(reason instanceof String text
                     ? text : "invalid graph transform: " + node.id(), error);
         }

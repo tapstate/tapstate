@@ -1335,7 +1335,8 @@ class PipelineDraftCompilerTest {
                 Map.of("map", Map.of("old_orders", "x")),
                 Map.of("replace", Map.of("from", "", "to", "x")), Map.of("replace", Map.of("from", "x")),
                 Map.of("replace", Map.of("from", "x", "to", 5)), Map.of("prefix", 1))) {
-            assertThatThrownBy(() -> compiler.compile(renameDraft(Map.of("rename", rules))))
+            var invalid = renameDraft(Map.of("rename", rules));
+            assertThatThrownBy(() -> compiler.compile(invalid))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("rename")
                     .hasMessageNotContaining("private-")
                     .cause().isInstanceOfSatisfying(TapstateException.class, cause -> {
