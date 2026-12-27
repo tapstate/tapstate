@@ -508,7 +508,8 @@ jobs:
           {
             printf '## Blocked connector witnesses\n%s\n' "$reason"
             jq -er --arg source "$SOURCE_SHA" --arg lane "$NIGHTLY_LANE" --arg mode "$CONNECTOR_INPUT_MODE" '
-              if .source_sha != $source or (.nightly_lane // "") != $lane or .connector_input_mode != $mode
+              (if has("connector_input_mode") then .connector_input_mode else "upstream" end) as $plan_mode |
+              if .source_sha != $source or .nightly_lane != (if $lane == "" then null else $lane end) or $plan_mode != $mode
               then error("Connector shard plan does not match the tested source, lane and input mode")
               else .expected[] |
                 "- Not covered: " + .module + "/" + ([.class, .example, .method] | map(select(. != null)) | join("#"))
