@@ -432,7 +432,12 @@ final class PipelineConnectorExecutions {
         var privateScope = fixed.open(source.privateOwner(scope));
         var required = fixed.origin(privateScope);
         var retained = retainedCapture(scope, source, required, fixed, guard);
-        if (retained != null) return retained.binding();
+        if (retained != null) {
+            // Recovery notes identify the artifact, but only a unique membership identifies the checkpoint.
+            var member = LegacySharedCapture.published(scope, source.id(), srs.srs(business(scope), guard).consumers());
+            if (member.filter(reader -> reader.context().equals(retained.context())).isEmpty()) throw rebuildRequired(scope);
+            return retained.binding();
+        }
         source = source.subscription();
         var original = captures.guardedBy(guard).inspectSharedOrigin(business(scope), source.id(), sourceHash, scope.pipelineId(), pipelineHash);
         if (original.isEmpty() && source.sourceSharedChain() != null

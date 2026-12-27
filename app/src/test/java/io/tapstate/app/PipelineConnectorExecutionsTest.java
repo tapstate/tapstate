@@ -592,7 +592,8 @@ class PipelineConnectorExecutionsTest {
         when(f.notes.origin(privateNotes)).thenReturn(previous);
         when(f.notes.origin(token)).thenReturn(source);
         when(f.connectors.resolveRetained(f.notes, token, source)).thenReturn(preImageRef());
-        f.member(CHAIN);
+        var member = f.member(CHAIN);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
         assertThat(f.executions.recoveryBinding(SCOPE, node, "source", "pipeline", ACTIVE).chainId()).isEqualTo(CHAIN);
         var conflict = ConnectorNoteOrigin.capturePipeline(CONNECTOR, preImageRef(), node.settings(), Map.of("preImage", false));
         when(f.notes.origin(privateNotes)).thenReturn(conflict);
@@ -1543,7 +1544,8 @@ class PipelineConnectorExecutionsTest {
         when(f.notes.origin(retained.notes())).thenReturn(required);
         when(f.connectors.resolveRetained(f.notes, privateNotes, required)).thenReturn(preImageRef());
         when(f.connectors.resolveRetained(f.notes, retained.notes(), required)).thenReturn(preImageRef());
-        f.member(node.id(), chain);
+        var member = f.member(node.id(), chain);
+        when(f.consumers.forPipeline(SCOPE)).thenReturn(List.of(member));
         assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isEqualTo(retained);
         when(f.notes.origin(privateNotes)).thenReturn(inherited);
         assertThat(f.executions.recoveryBinding(SCOPE, node, "source-hash", "pipeline-hash", ACTIVE)).isEqualTo(retained);

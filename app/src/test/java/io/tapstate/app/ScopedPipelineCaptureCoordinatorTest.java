@@ -2920,8 +2920,35 @@ class ScopedPipelineCaptureCoordinatorTest {
             var executions = new PipelineConnectorExecutions(intents, f.configuration, f.notes, f.sources,
                     local, ignored -> true, Duration.ofSeconds(30));
             f.coordinator.withConnectorExecutions(executions);
-            var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
-                    () -> {}, false, legacy ? null : PIPELINE, null, chain);
+            var held = ownedShared(f, false, run -> {
+                if (!legacy) {
+                    var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+                    var original = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), SCOPE.stateGeneration());
+                    var other = new SrsConsumerContext(new SrsConsumerKey(PipelineSourceConfig.chain(ref, f.source),
+                            "flow", "input"), SCOPE.stateGeneration());
+                    assertThat(other).isNotEqualTo(original);
+                    var retained = consumers.findMembership(original.key()).orElseThrow();
+                    var duplicate = new SrsConsumerMembership(other, 1, false, Set.of("orders"), PIPELINE);
+                    var offset = new ConsumerOffset(other.key().consumerId(), Map.of("orders", 3L), null, List.of(),
+                            null, 0, Map.of(), ConsumerProgressKind.SRS);
+                    when(consumers.progress(other)).thenReturn(Optional.of(
+                            new SrsConsumerProgress(other, 1, 1, offset, null, null, Map.of("orders", 3L))));
+                    when(consumers.findMembership(other.key())).thenReturn(Optional.of(duplicate));
+                    when(consumers.find(other.key())).thenReturn(Optional.of(duplicate));
+                    when(consumers.forPipeline(SCOPE)).thenReturn(List.of(retained, duplicate));
+                    assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+                    verify(consumers, never()).attach(any(), anyLong(), anySet(), any(), nullable(SourceBindingIdentity.class));
+                    verify(consumers, never()).detach(any(), anyLong(), any());
+                    assertThat(consumers.progress(original).orElseThrow().ringDoneThrough()).containsEntry("orders", 9L);
+                    assertThat(consumers.progress(other).orElseThrow().ringDoneThrough()).containsEntry("orders", 3L);
+                    when(consumers.findMembership(other.key())).thenReturn(Optional.empty());
+                    when(consumers.find(other.key())).thenReturn(Optional.empty());
+                    when(consumers.forPipeline(SCOPE)).thenReturn(List.of(retained));
+                }
+                run.startCapture("flow", f.snapshot(), f.models());
+            }, () -> {}, false, legacy ? null : PIPELINE, null, chain);
             var logged = held.run().captureBindings().logged().get("input");
             assertThat(logged.run().miningChainId()).isEqualTo(chain);
             assertThat(logged.run().context().stateGeneration()).isEqualTo(SCOPE.stateGeneration());
