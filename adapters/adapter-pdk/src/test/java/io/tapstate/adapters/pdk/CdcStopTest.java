@@ -1,0 +1,341 @@
+package io.tapstate.adapters.pdk;
+
+import io.tapstate.adapters.pdk.fixture.StopFailureSource;
+import io.tapstate.core.common.FailureFact;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.spi.capture.CaptureConfig;
+import io.tapstate.spi.capture.CaptureListener;
+import io.tapstate.spi.capture.CaptureStart;
+import io.tapstate.spi.capture.SourcePosition;
+import io.tapstate.spi.capture.Subscription;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class CdcStopTest implements CaptureListener {
+    private final AtomicInteger opens = new AtomicInteger();
+    private final AtomicInteger stops = new AtomicInteger();
+    private final AtomicInteger held = new AtomicInteger();
+    private final LinkedBlockingQueue<Object> signals = new LinkedBlockingQueue<>();
+    private final IllegalStateException refused = new IllegalStateException("private plugin detail");
+    private final Supplier<Runnable> acquire = this::acquire;
+    private volatile Runnable stopping = () -> { throw refused; };
+
+    private Runnable acquire() {
+        opens.incrementAndGet();
+        held.incrementAndGet();
+        return () -> {
+            stops.incrementAndGet();
+            stopping.run();
+            held.decrementAndGet();
+        };
+    }
+
+    private volatile Runnable provisioning = () -> {};
+
+    private PdkCapturePort port() throws Exception {
+        var type = StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        return new PdkCapturePort(id -> {
+            provisioning.run();
+            return ref;
+        });
+    }
+
+    private CaptureConfig config(boolean failRead) {
+        return new CaptureConfig("demo", Map.of("acquire", acquire, "failRead", failRead), List.of("t1"));
+    }
+
+    private Subscription open(PdkCapturePort port, boolean failRead) {
+        return port.cdc(config(failRead), CaptureStart.present(), this);
+    }
+
+    @Override public void onBatch(List<Envelope> events, java.util.Optional<SourcePosition> position) {
+        signals.add(events.size());
+    }
+
+    @Override public void onFailure(FailureFact failure) {
+        signals.add(failure);
+    }
+
+    private void assertRefused(Subscription subscription) {
+        var failure = assertThrows(TapstateException.class, subscription::close);
+        assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+        assertThat(failure.getCause()).isSameAs(refused);
+        assertThat(failure.args().toString()).contains("stop").doesNotContain(refused.getMessage());
+        assertThat(held).hasValue(1);
+    }
+
+    @Test void onlyExplicitCloseCanRetryTheOriginalStop() throws Exception {
+        try (var port = port()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertRefused(sub);
+            stopping = () -> {};
+            assertThrows(TapstateException.class, () -> open(port, false));
+            assertThat(stops).hasValue(1);
+            sub.close();
+            sub.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+            try (var replacement = open(port, false)) {
+                assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            }
+            assertThat(opens).hasValue(2);
+            assertThat(stops).hasValue(3);
+            assertThat(held).hasValue(0);
+            assertThat(signals).isEmpty();
+        }
+    }
+
+    @Test void repeatedStopFailureDoesNotReplaceOrRepeatTheReadFailure() throws Exception {
+        try (var port = port()) {
+            var sub = open(port, true);
+            var read = (FailureFact) signals.poll(5, TimeUnit.SECONDS);
+            assertThat(read.publicFailure().code()).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+            assertRefused(sub);
+            assertRefused(sub);
+            assertThat(read.cause()).hasCauseInstanceOf(IllegalArgumentException.class)
+                    .hasRootCauseMessage("original read");
+            assertThat(signals).isEmpty();
+            assertThat(stops).hasValue(2);
+            assertThat(opens).hasValue(1);
+            stopping = () -> {};
+            sub.close();
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void anInterruptedWaiterCannotRestartAnInFlightStop() throws Exception {
+        var entered = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        stopping = () -> {
+            entered.countDown();
+            await(allow);
+            throw refused;
+        };
+        try (var port = port(); var callers = Executors.newSingleThreadExecutor()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            var first = callers.submit(() -> assertRefused(sub));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                Thread.currentThread().interrupt();
+                try {
+                    var interrupted = assertThrows(TapstateException.class, sub::close);
+                    assertThat(Thread.currentThread().isInterrupted()).isTrue();
+                    assertThat(interrupted.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(interrupted.getCause()).isInstanceOf(InterruptedException.class);
+                } finally {
+                    Thread.interrupted();
+                }
+                assertBlocked(port, config(false));
+                assertThat(stops).hasValue(1);
+            } finally {
+                allow.countDown();
+            }
+            first.get(5, TimeUnit.SECONDS);
+            stopping = () -> {};
+            sub.close();
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void retryCannotFinishBeforeAnAdmittedCallbackAndWorkerExit() throws Exception {
+        var entered = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        var stopped = new CountDownLatch(1);
+        try (var port = port(); var callers = Executors.newSingleThreadExecutor()) {
+            var sub = port.cdc(config(false), CaptureStart.present(), (events, pos) -> {
+                entered.countDown();
+                await(allow);
+            });
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertRefused(sub);
+                stopping = stopped::countDown;
+                var retry = callers.submit(sub::close);
+                assertThat(stopped.await(3, TimeUnit.SECONDS)).isTrue();
+                assertBlocked(port, config(false));
+                assertThat(retry).isNotDone();
+                assertThat(stops).hasValue(2);
+                allow.countDown();
+                retry.get(5, TimeUnit.SECONDS);
+            } finally {
+                allow.countDown();
+            }
+            sub.close();
+            assertThat(stops).hasValue(2);
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    private static void await(CountDownLatch gate) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (gate.getCount() != 0) {
+            try {
+                if (!gate.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                    throw new AssertionError("fixture was not released");
+                }
+            } catch (InterruptedException ignored) {
+                // Model a callback that remains admitted despite cancellation.
+            }
+        }
+    }
+
+    private void assertBlocked(PdkCapturePort port, CaptureConfig config) {
+        var blocked = assertThrows(TapstateException.class, () -> port.cdc(config, CaptureStart.present(), this));
+        assertThat(blocked.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+        assertThat(blocked.args().toString()).contains("stop").doesNotContain(refused.getMessage());
+    }
+
+    @Test void closingOneSourceLeavesIndependentSourcesAvailable() throws Exception {
+        try (var port = port()) {
+            var first = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertRefused(first);
+            stopping = () -> {};
+            var other = new CaptureConfig("demo", Map.of("acquire", acquire, "database", "other"), List.of("t1"));
+            try (var independent = port.cdc(other, CaptureStart.present(), this)) {
+                assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            }
+            assertBlocked(port.withSnapshotPreparation((request, seam, tables) -> {}), config(false));
+            assertThat(held).hasValue(1);
+            first.close();
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void sharedNotesFenceTheSameOwnerAcrossPipelineChanges() throws Exception {
+        var shared = new io.tapstate.spi.capture.SharedNotes("original", List.of());
+        var config = config(false).sharing(shared);
+        try (var port = port()) {
+            var sub = port.cdc(config, CaptureStart.present(), this);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            assertRefused(sub);
+            stopping = () -> {};
+            assertBlocked(port, config.at(new io.tapstate.core.model.PipelineNode("other", "input")));
+            var other = config.sharing(new io.tapstate.spi.capture.SharedNotes("other", List.of()));
+            try (var independent = port.cdc(other, CaptureStart.present(), this)) {
+                assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            }
+            assertThat(held).hasValue(1);
+            sub.close();
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void aCloseDuringProvisioningPreventsAReplacementFromStarting() throws Exception {
+        var entered = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        try (var port = port(); var callers = Executors.newSingleThreadExecutor()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            provisioning = () -> {
+                entered.countDown();
+                await(allow);
+            };
+            var opening = callers.submit(() -> assertBlocked(port, config(false)));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertRefused(sub);
+            } finally {
+                allow.countDown();
+            }
+            opening.get(5, TimeUnit.SECONDS);
+            assertThat(opens).hasValue(1);
+            stopping = () -> {};
+            sub.close();
+            assertThat(held).hasValue(0);
+        }
+    }
+
+    @Test void closingWhileTheReplacementLoadsStillPreventsWorkerAdmission() throws Exception {
+        var type = StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var loads = new AtomicInteger();
+        var entered = new CountDownLatch(1);
+        var allow = new CountDownLatch(1);
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null, null, null, false, paths -> {
+            if (loads.incrementAndGet() == 2) {
+                entered.countDown();
+                await(allow);
+            }
+            return ConnectorClassLoader.acquire(paths);
+        });
+        try (var port = new PdkCapturePort(id -> ref); var callers = Executors.newSingleThreadExecutor()) {
+            var sub = open(port, false);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            var opening = callers.submit(() -> assertBlocked(port, config(false)));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertRefused(sub);
+            } finally {
+                allow.countDown();
+            }
+            try {
+                opening.get(5, TimeUnit.SECONDS);
+                assertThat(opens).hasValue(1);
+                assertThat(signals).isEmpty();
+            } finally {
+                stopping = () -> {};
+                sub.close();
+            }
+        }
+    }
+
+    @Test void retryAfterTrustCleanupFailureDoesNotStopThePluginAgain() throws Exception {
+        var material = new LinkedBlockingQueue<String>();
+        String pem;
+        try (var fixture = CdcStopTest.class.getResourceAsStream("/tls/ca.pem")) {
+            pem = new String(java.util.Objects.requireNonNull(fixture).readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        var config = new CaptureConfig("mongodb", Map.of("tlsCaPem", pem, "acquire", acquire,
+                "material", material), List.of("t1"));
+        stopping = () -> {};
+        try (var port = port()) {
+            var sub = port.cdc(config, CaptureStart.present(), this);
+            assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            var ca = Path.of(material.remove());
+            var directory = ca.getParent();
+            assertThat(ca.getFileName().toString()).isEqualTo("ca.pem");
+            assertThat(directory.getFileName().toString()).startsWith("tapstate-connector-trust-");
+            var blocker = Files.createFile(directory.resolve("held"));
+            try {
+                var failure = assertThrows(TapstateException.class, sub::close);
+                assertThat(failure.code()).isEqualTo(ConnectorError.TLS_MATERIAL_CLEANUP_FAILED);
+                assertThat(failure.args()).containsOnlyKeys("connector").containsEntry("connector", "mongodb");
+                assertThat(ca).doesNotExist();
+                assertThat(directory).exists();
+                assertBlocked(port, config);
+                assertThat(stops).hasValue(1);
+            } finally {
+                Files.delete(blocker);
+            }
+            sub.close();
+            sub.close();
+            assertThat(directory).doesNotExist();
+            assertThat(stops).hasValue(1);
+            try (var replacement = port.cdc(config, CaptureStart.present(), this)) {
+                assertThat(signals.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+            }
+            assertThat(stops).hasValue(2);
+        }
+    }
+}
