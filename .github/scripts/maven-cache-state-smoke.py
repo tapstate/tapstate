@@ -281,6 +281,22 @@ class ConnectorReleaseTest(unittest.TestCase):
                     self.assertEqual(helper.central_fallback(metadata, 404), helper.CENTRAL + str(metadata))
                     import shutil
                     shutil.copytree(store, root / 'shared-maven-cache')
+                    connector = root / 'connectors'
+                    seed = root / 'connector-seed'
+                    for path in helper.releases(store / 'repository', helper.KEY):
+                        helper.copy_release(store / 'repository', seed, path, 'central')
+                    receipt = root / 'receipt'
+                    helper.inventory(seed, receipt)
+                    with patch.object(helper, 'urlopen', side_effect=AssertionError('Unexpected request')):
+                        helper.publish(receipt, connector / 'repository', store / 'repository')
+                    run('seal', connector, '--previous', store / 'repository')
+                    run('merge', candidate, connector, root / 'refreshed', '--seal')
+                    index.unlink()
+                    self.assertEqual(export(root / 'refreshed'), [new])
+                    index.write_text(new + '\n')
+                    (connector / 'repository' / new).write_bytes(b'changed')
+                    run('seal', connector, '--previous', store / 'repository')
+                    self.assertNotIn('centralPaths', json.loads((connector / 'manifest.json').read_text()))
                     inputs.record_seed(repo)
                     self.assertNotIn(new, json.loads(evidence.with_suffix('.seed').read_text()))
                     (repo / new).write_bytes(b'changed')

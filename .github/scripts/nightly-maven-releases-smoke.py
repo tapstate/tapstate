@@ -81,6 +81,19 @@ def run_cli_fixture(mode, source, target):
         runpy.run_path(str(script), run_name='__main__')
 
 
+if sys.argv[1:2] == ['--publication-fixture']:
+    from urllib.error import HTTPError
+    from io import BytesIO
+    def transfer(url, timeout):
+        code = 404 if url.startswith(releases.URL) else int(sys.argv[-1].split('-')[-1])
+        raise HTTPError(url, code, 'fixture-reason', {}, BytesIO(b'fixture-secret'))
+    with patch('urllib.request.build_opener') as opener:
+        opener.return_value.open.side_effect = transfer
+        sys.argv = [str(script), 'publish', *sys.argv[2:]]
+        runpy.run_path(str(script), run_name='__main__')
+    raise SystemExit(0)
+
+
 if sys.argv[1:2] == ['--cli-fixture']:
     run_cli_fixture(*sys.argv[2:])
     raise SystemExit(0)
@@ -294,3 +307,18 @@ with (
     patch.object(releases, 'ORACLE_PROTOC_FILES', pinned),
 ):
     check_grpc(Path(temporary))
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    import json
+    root = Path(temporary)
+    item = 'io/grpc/protoc-gen-grpc-java/1.43.0/protoc-gen-grpc-java-1.43.0.pom'
+    receipt = root / 'receipt'
+    receipt.write_text(json.dumps({item: '0' * 64}))
+    for status in (404, 503):
+        target = root / f'candidate-{status}'
+        result = subprocess.run([sys.executable, '-B', __file__, '--publication-fixture', str(receipt), str(target)],
+                                capture_output=True, text=True)
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr == f'Maven Central transfer failed for {item} (HTTP {status}) after mirror HTTP 404\n'
+        assert not list(target.rglob('_remote.repositories'))

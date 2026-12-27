@@ -264,7 +264,7 @@ jobs:
           candidate="$RUNNER_TEMP/candidates/maven-candidate-connectors"
           python3 -B .github/scripts/nightly-maven-releases.py publish "$RUNNER_TEMP/release-receipt/connector-releases.json" "$candidate/repository" "${previous[@]}"
           echo "$SOURCE_SHA" > "$candidate/source"
-          python3 -B .github/scripts/shared-maven-repository.py seal "$candidate"
+          python3 -B .github/scripts/shared-maven-repository.py seal "$candidate" "${previous[@]}"
       - name: Merge verified platform inputs and reject conflicts
         id: candidate
         env:

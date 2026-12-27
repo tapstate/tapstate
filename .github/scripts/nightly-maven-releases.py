@@ -3,10 +3,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from hashlib import sha256
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 import json
-import os
 import platform
 import re
 import subprocess
@@ -17,7 +16,7 @@ from urllib.error import HTTPError, URLError
 import shutil
 from urllib.request import HTTPRedirectHandler, build_opener
 
-from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins
+from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins, verified_central_paths
 
 URL = PUBLIC_REPOSITORIES['central']
 KEY = next(key for key, value in public_origins().items() if value == URL)
@@ -37,12 +36,7 @@ urlopen = build_opener(NoRedirect).open
 def public_paths():
     baseline = Path(__file__).with_name('maven-central') / 'public-paths.txt'
     paths = {line for line in baseline.read_text().splitlines() if line and not line.startswith('#')}
-    expected = os.environ.get('TAPSTATE_CENTRAL_PATHS_SHA256')
-    if expected:
-        extra = (Path(os.environ['RUNNER_TEMP']) / 'verified-central-paths').read_bytes()
-        if sha256(extra).hexdigest() != expected:
-            raise ValueError('Verified Central list changed')
-        paths.update(extra.decode('ascii').splitlines())
+    paths.update(verified_central_paths())
     paths.update({path.rsplit('/', 2)[0] + '/maven-metadata.xml' for path in paths})
     return paths
 
@@ -119,6 +113,10 @@ def inventory(source, target):
     target.write_text(json.dumps(files, sort_keys=True))
 
 
+class PublicationTransferError(ValueError):
+    """Safe transfer context for an approved public release."""
+
+
 def fetch_release(relative, destination):
     mirror = URL + relative.as_posix()
     url = mirror
@@ -133,8 +131,13 @@ def fetch_release(relative, destination):
                 if length is not None and output.tell() != int(length):
                     raise IncompleteRead(b'')
             return url != mirror
-        except (URLError, TimeoutError, IncompleteRead, ConnectionError) as error:
+        except (OSError, HTTPException, ValueError) as error:
             if url != mirror:
+                detail = f'HTTP {error.code}' if isinstance(error, HTTPError) else type(error).__name__
+                raise PublicationTransferError(
+                    f'Maven Central transfer failed for {relative.as_posix()} ({detail}) after mirror HTTP 404'
+                ) from None
+            if not isinstance(error, (URLError, TimeoutError, IncompleteRead, ConnectionError)):
                 raise
             if isinstance(error, HTTPError):
                 if error.code == 404 and error.filename == mirror:
@@ -340,7 +343,10 @@ if __name__ == '__main__':
         raise SystemExit(0)
     args.target.mkdir(parents=True, exist_ok=True)
     if args.mode == 'publish':
-        publish(args.source, args.target, args.previous)
+        try:
+            publish(args.source, args.target, args.previous)
+        except PublicationTransferError as error:
+            raise SystemExit(str(error)) from None
     else:
         for item in releases(args.source, KEY):
             copy_release(args.source, args.target, item, KEY if args.hashed else 'central')

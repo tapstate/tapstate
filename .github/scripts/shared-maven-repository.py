@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 
-from maven_repository_sources import public_origins
+from maven_repository_sources import public_origins, verified_central_paths
 
 
 def digest(path):
@@ -136,6 +136,7 @@ def main():
     parser.add_argument('paths', nargs='+', type=Path)
     parser.add_argument('--central-evidence', type=Path)
     parser.add_argument('--source-sha')
+    parser.add_argument('--previous', type=Path)
     parser.add_argument('--seal', action='store_true')
     args = parser.parse_args()
     if args.command == 'collect':
@@ -165,6 +166,13 @@ def main():
             declarations = public_declarations(args.source_sha)
             evidence = {name: value for name, value in json.loads(args.central_evidence.read_text()).items()
                         if name in declarations}
+        if args.previous:
+            # The connector receipt cannot introduce paths. Retain only already approved
+            # bytes copied from the verified serving generation. seal checks the new digest.
+            for name in verified_central_paths():
+                prior = args.previous / name
+                if prior.is_file() and not prior.is_symlink():
+                    evidence[name] = digest(prior)
         seal(root, evidence)
     else:
         root, = args.paths

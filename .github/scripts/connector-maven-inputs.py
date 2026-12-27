@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins
+from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins, verified_central_paths
 
 
 def digest(path):
@@ -183,16 +183,10 @@ def record_seed(repository):
     # A restored marker may have lost an origin in an older public-only split.
     evidence = Path(os.environ["MAVEN_CENTRAL_EVIDENCE"])
     seeded = {p.relative_to(repository).as_posix() for p in repository.rglob("*") if p.is_file()}
-    expected = os.environ.get("TAPSTATE_CENTRAL_PATHS_SHA256")
-    if expected:
-        root = Path(os.environ["RUNNER_TEMP"])
-        previous = (root / "verified-central-paths").read_bytes()
-        if hashlib.sha256(previous).hexdigest() != expected:
-            raise ValueError("Verified Central list changed")
-        for name in seeded.intersection(previous.decode("ascii").splitlines()):
-            old = root / "shared-maven-cache" / "repository" / name
-            if old.is_file() and not old.is_symlink() and digest(old) == digest(repository / name):
-                seeded.remove(name)
+    for name in seeded.intersection(verified_central_paths()):
+        old = Path(os.environ["RUNNER_TEMP"]) / "shared-maven-cache" / "repository" / name
+        if old.is_file() and not old.is_symlink() and digest(old) == digest(repository / name):
+            seeded.remove(name)
     evidence.with_suffix(".seed").write_text(json.dumps(sorted(seeded)))
 
 
