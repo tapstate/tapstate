@@ -1222,6 +1222,84 @@ class PdkCapturePortTest {
         assertThatCode(sub::close).doesNotThrowAnyException();
     }
 
+    @Test void hostExitWaitKeepsTheOriginalReaderThroughInterruptAndTimeout() throws Exception {
+        var type = io.tapstate.adapters.pdk.fixture.StopFailureSource.class;
+        var classes = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        var opens = new AtomicInteger();
+        var stops = new AtomicInteger();
+        java.util.function.Supplier<Runnable> acquire = () -> {
+            opens.incrementAndGet();
+            return stops::incrementAndGet;
+        };
+        var source = new CaptureConfig("demo", Map.of("acquire", acquire), List.of("t1"));
+        var entered = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var host = new PdkCapturePort.HostShutdown();
+        try (var port = new PdkCapturePort(id -> ref)) {
+            host.bind(port);
+            var original = port.cdc(source, CaptureStart.present(), (events, position) -> {
+                entered.countDown();
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (release.getCount() != 0) {
+                    try {
+                        if (!release.await(limit - System.nanoTime(), TimeUnit.NANOSECONDS))
+                            throw new AssertionError("callback was never released");
+                    } catch (InterruptedException stopping) {
+                        cancelled.countDown();
+                    }
+                }
+            });
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var drain = host.drain();
+                assertThat(drain).isNotDone();
+                var waiter = new java.util.concurrent.FutureTask<Boolean>(() -> {
+                    assertThatThrownBy(original::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                        assertThat(failure.getCause()).isInstanceOf(InterruptedException.class);
+                        assertThat(failure.args()).containsOnlyKeys("connector", "detail")
+                                .containsEntry("connector", "demo")
+                                .containsEntry("detail", "waiting for the original capture to stop was interrupted");
+                    });
+                    return Thread.currentThread().isInterrupted();
+                });
+                var thread = new Thread(waiter);
+                thread.start();
+                try {
+                    assertThat(cancelled.await(3, TimeUnit.SECONDS)).isTrue();
+                    thread.interrupt();
+                    assertThat(waiter.get(3, TimeUnit.SECONDS)).isTrue();
+                } finally {
+                    thread.interrupt();
+                    thread.join(3000);
+                }
+                assertThat(thread.isAlive()).isFalse();
+                host.stop(System.nanoTime());
+                assertThatThrownBy(original::close).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+                    assertThat(failure.getCause()).isInstanceOf(java.util.concurrent.TimeoutException.class);
+                    assertThat(failure.args()).containsOnlyKeys("connector", "detail")
+                            .containsEntry("connector", "demo")
+                            .containsEntry("detail", "the original capture is still ending; retry its stop");
+                });
+                assertThat(drain).isNotDone();
+                assertThatThrownBy(() -> port.cdc(source, CaptureStart.present(), (events, position) -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED));
+                assertThat(opens).hasValue(1);
+            } finally {
+                release.countDown();
+                host.stop(System.nanoTime() + TimeUnit.SECONDS.toNanos(7));
+                original.close();
+            }
+            original.close();
+            assertThat(opens).hasValue(1);
+            assertThat(stops).hasValue(1);
+        }
+    }
+
     @Test
     void cdcSubscriptionCloseIsIdempotent(@TempDir Path dir) throws Exception {
         // The Subscription contract promises idempotent close; a second close must be a no-op, not a

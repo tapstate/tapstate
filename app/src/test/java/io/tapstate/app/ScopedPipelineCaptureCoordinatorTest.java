@@ -256,6 +256,150 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void drainWaitExpiryPreservesTheTimeoutAndTheOriginalDeadline() {
+        try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            var drain = new CompletableFuture<Void>();
+            when(readers.drain()).thenReturn(drain);
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350);
+            assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(deadline))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+                        assertThat(failure.getSuppressed()).singleElement().isInstanceOf(TimeoutException.class);
+                    });
+            verify(readers).stop(deadline);
+            verify(held.tail(), never()).finishCheckpointing();
+            verify(f.ownership, never()).release(held.claim());
+            drain.complete(null);
+            f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+            verify(held.tail()).finishCheckpointing();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "false,true", "true,true"})
+    void parentClosePreservesBothFailuresAndRedactsBothDestinations(
+            boolean failCheckpoint, boolean registerSecrets, @org.junit.jupiter.api.io.TempDir java.nio.file.Path logs)
+            throws Exception {
+        // Boot replaces the process-wide logging configuration. Keep both real appenders in a private JVM.
+        var console = logs.resolve("console.log");
+        var mockito = java.nio.file.Path.of(org.mockito.Mockito.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var process = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx256m", "-Duser.home=" + logs, "-Djava.io.tmpdir=" + logs, "-javaagent:" + mockito,
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                ShutdownLogging.class.getName(), Boolean.toString(failCheckpoint), Boolean.toString(registerSecrets))
+                .directory(logs.toFile()).redirectOutput(console.toFile()).redirectError(ProcessBuilder.Redirect.INHERIT)
+                .start();
+        try {
+            assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("shutdown fixture exited").isTrue();
+            assertThat(process.exitValue()).as("shutdown assertions succeeded").isZero();
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                assertThat(process.waitFor(5, TimeUnit.SECONDS)).as("shutdown fixture terminated").isTrue();
+            }
+        }
+        var output = java.nio.file.Files.readString(console);
+        assertThat(output.lines()).containsOnlyOnce("Shutdown verified " + failCheckpoint + " " + registerSecrets);
+        var code = io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE;
+        for (var text : List.of(output, java.nio.file.Files.readString(logs.resolve("tapstate-server.log")))) {
+            assertThat(text).contains("Shutdown stage failed [OP capture drain]",
+                    "Orderly business shutdown could not be confirmed [" + code.code() + "]",
+                    "Suppressed:", "IOException: primary", "IOException: secondary")
+                    .doesNotContain("testUser", "uriMarker");
+            if (registerSecrets) {
+                assertThat(text).contains("primary ********", "secondary ********")
+                        .doesNotContain("markerOne", "markerTwo");
+            } else {
+                assertThat(text).contains("primary markerOne", "secondary markerTwo");
+            }
+        }
+    }
+
+    @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods = false)
+    static class ShutdownLogging {
+        public static void main(String[] args) {
+            boolean failCheckpoint = Boolean.parseBoolean(args[0]);
+            boolean registerSecrets = Boolean.parseBoolean(args[1]);
+            verifyParentClose(failCheckpoint, registerSecrets);
+            System.out.println("Shutdown verified " + failCheckpoint + " " + registerSecrets);
+        }
+    }
+
+    private static void verifyParentClose(boolean failCheckpoint, boolean registerSecrets) {
+        var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
+        when(root.mode()).thenReturn(StorageBinding.Mode.OP);
+        try (var parent = new org.springframework.boot.builder.SpringApplicationBuilder(ShutdownLogging.class)
+                    .web(org.springframework.boot.WebApplicationType.NONE).registerShutdownHook(false)
+                    .run("--tapstate.log.dir=.");
+                var child = new org.springframework.context.support.GenericApplicationContext();
+                var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
+            var owner = new NativeBusinessContext(root, null, parent);
+            child.getBeanFactory().registerSingleton("pipelineCaptureCoordinator", f.coordinator);
+            child.refresh();
+            org.springframework.test.util.ReflectionTestUtils.setField(owner, "context", child);
+            when(root.runtime().businessForLiveness()).thenReturn(Optional.of(owner));
+            var listener = new StorageRootConfiguration().alertNodeOrderlyStop(root, parent);
+            var readers = mock(PdkCapturePort.HostShutdown.class);
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var held = ownedShared(f, true);
+            var cause = new java.io.IOException("primary markerOne mongodb://testUser:uriMarker@db.example/db");
+            var stopCause = new java.io.IOException("secondary markerTwo");
+            var code = io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE;
+            var first = new TapstateException(code, Map.of(), cause);
+            var second = new TapstateException(code, Map.of(), stopCause);
+            if (failCheckpoint) {
+                when(readers.drain()).thenReturn(CompletableFuture.completedFuture(null));
+                doThrow(first).when(held.tail()).finishCheckpointing();
+            } else {
+                when(readers.drain()).thenReturn(CompletableFuture.failedFuture(first))
+                        .thenReturn(CompletableFuture.completedFuture(null));
+            }
+            doThrow(second).doNothing().when(readers).stop(anyLong());
+
+            var errors = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(ShutdownAwait.class);
+            var warnings = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(StorageRootConfiguration.class);
+            var events = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+            var redactor = RedactingLogConverter.redactor(errors.getLoggerContext());
+            events.start();
+            errors.addAppender(events);
+            warnings.addAppender(events);
+            try {
+                if (registerSecrets) redactor.replace("shutdown-test", List.of("markerOne", "markerTwo"));
+                listener.onApplicationEvent(new org.springframework.context.event.ContextClosedEvent(parent));
+            } finally {
+                redactor.remove("shutdown-test");
+                errors.detachAppender(events);
+                warnings.detachAppender(events);
+                events.stop();
+            }
+            assertThat(events.list).hasSize(2);
+            var error = events.list.get(0);
+            var warning = events.list.get(1);
+            assertThat(error.getLevel()).isEqualTo(ch.qos.logback.classic.Level.ERROR);
+            assertThat(error.getFormattedMessage()).isEqualTo("Shutdown stage failed [OP capture drain]");
+            var logged = ((ch.qos.logback.classic.spi.ThrowableProxy) error.getThrowableProxy()).getThrowable();
+            assertThat(logged).isSameAs(first);
+            assertThat(logged.getCause()).isSameAs(cause);
+            assertThat(logged.getSuppressed()).containsExactly(second);
+            assertThat(logged.getSuppressed()[0].getCause()).isSameAs(stopCause);
+            assertThat(warning.getLevel()).isEqualTo(ch.qos.logback.classic.Level.WARN);
+            assertThat(warning.getFormattedMessage())
+                    .isEqualTo("Orderly business shutdown could not be confirmed [" + code.code() + "]");
+            assertThat(warning.getThrowableProxy()).isNull();
+            verify(held.tail(), times(failCheckpoint ? 1 : 0)).finishCheckpointing();
+            verify(held.tail(), times(failCheckpoint ? 1 : 0)).close();
+            verify(f.ownership, times(failCheckpoint ? 1 : 0)).release(held.claim());
+            f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+            verify(held.tail()).finishCheckpointing();
+            verify(held.tail()).close();
+            verify(f.ownership).release(held.claim());
+        }
+    }
+
     private static final String BOUNDED_CHAIN = "mck-key";
     private static final String SHARED_CHAIN = SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "key", Map.of());
 
