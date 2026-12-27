@@ -332,11 +332,8 @@ class IndependentCdcRecoveryIT {
             cluster.processCarrying(driver).kill();
             Files.delete(marker);
 
-            Await.until("the surviving member to take over the failed run", TIMEOUT,
-                    () -> survivor.pipelineControllerOf(ROOT_PIPELINE).filter(owner -> !owner.equals(driver)).isPresent()
-                            && survivor.observedAgeMillis(ROOT_PIPELINE).filter(age -> age < 1_000).isPresent(),
-                    () -> "controller=" + survivor.pipelineControllerOf(ROOT_PIPELINE)
-                            + ", state=" + survivor.state(ROOT_PIPELINE));
+            String successor = TwoMemberCluster.NODE_A.equals(driver) ? TwoMemberCluster.NODE_B : TwoMemberCluster.NODE_A;
+            survivor.awaitPipelineControllerHandover(ROOT_PIPELINE, successor, TIMEOUT);
             assertThat(survivor.executionGenerationOf(ROOT_PIPELINE))
                     .as("the surviving holder must not replace an execution that failed its receipt check")
                     .contains(execution);
