@@ -324,6 +324,90 @@ class CopySourceValueWriterTest {
     private static final class DriverMap extends java.util.LinkedHashMap<String, Object> {}
     private static final class DriverList extends ArrayList<Object> {}
 
+    @Test
+    void registeredContainersCannotRoundBoxedChildrenBeforeTheyAreChecked() {
+        var calls = new ArrayList<Class<?>>();
+        var source = new TapCodecsRegistry().registerToTapValue(DriverNumber.class, (raw, field) ->
+                TapNumberValue.ofNumber(((DriverNumber) raw).value()));
+        for (var type : List.of(DriverMap.class, DriverList.class)) {
+            source.registerToTapValue(type, (raw, field) -> {
+                calls.add(raw.getClass());
+                Object child = raw instanceof DriverMap map ? map.get("n") : ((DriverList) raw).getFirst();
+                return new TapRawValue(((TapNumberValue) child).getValue());
+            });
+        }
+        var bad = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        for (Number number : List.of(bad, new BigDecimal(bad))) {
+            for (Object box : List.of(TapNumberValue.ofNumber(number), new DriverNumber(number))) {
+                var map = new DriverMap();
+                map.put("n", box);
+                var list = new DriverList();
+                list.add(box);
+                for (Object container : List.of(map, list)) {
+                    var event = TapInsertRecordEvent.create().table("orders").after(Map.of("v", container));
+                    for (boolean snapshot : List.of(true, false)) {
+                        assertThatThrownBy(() -> {
+                            if (snapshot) TapEventCodec.decodeSnapshotRow(event, source, Map.of());
+                            else TapEventCodec.decodeChange(event, source, Map.of());
+                        }).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
+                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+                            assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
+                            assertThat(failure.getMessage()).doesNotContain(number.toString());
+                        });
+                    }
+                }
+            }
+        }
+        assertThat(calls).isEmpty();
+    }
+
+    @Test
+    void parentCodecMayAppendToAnAlreadyConvertedChild(@TempDir Path directory) throws Exception {
+        var bad = BigInteger.TEN.pow(34).add(BigInteger.ONE);
+        var exact = BigInteger.TEN.pow(38);
+        try (var writer = writer(directory)) {
+            for (Number number : List.of(exact, bad, new BigDecimal(bad))) {
+                for (boolean snapshot : List.of(true, false)) {
+                    var children = new ArrayList<Object>();
+                    var calls = new ArrayList<Object>();
+                    var source = new TapCodecsRegistry().registerToTapValue(DriverGroup.class, (raw, field) -> {
+                        calls.add("group");
+                        return new TapRawValue(children);
+                    }).registerToTapValue(DriverMap.class, (raw, field) -> {
+                        calls.add("parent");
+                        assertThat(((TapRawValue) ((DriverMap) raw).get("child")).getValue()).isSameAs(children);
+                        children.add(new DriverNumber(number));
+                        return new TapMapValue((DriverMap) raw);
+                    }).registerToTapValue(DriverNumber.class, (raw, field) -> {
+                        calls.add(((DriverNumber) raw).value());
+                        return TapNumberValue.ofNumber(((DriverNumber) raw).value());
+                    });
+                    var map = new DriverMap();
+                    map.put("child", new DriverGroup(number));
+                    var input = TapInsertRecordEvent.create().table("orders").after(Map.of("v", map));
+                    java.util.function.Supplier<Envelope> read = () -> snapshot
+                            ? TapEventCodec.decodeSnapshotRow(input, source, Map.of())
+                            : TapEventCodec.decodeChange(input, source, Map.of());
+                    if (number.equals(exact)) {
+                        writer.write(List.of(read.get())).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                        assertThat(((TapInsertRecordEvent) writes.getLast()).getAfter())
+                                .containsEntry("v", Map.of("child", List.of(new BigDecimal(exact))));
+                    } else {
+                        assertThatThrownBy(read::get).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(number instanceof BigInteger
+                                    ? RowValueError.INTEGER_NOT_EXACT : RowValueError.DECIMAL_NOT_EXACT);
+                            assertThat(failure.args()).containsOnly(Map.entry("targetType", "Decimal128"));
+                        });
+                    }
+                    assertThat(calls).containsExactly("group", "parent", number);
+                    assertThat(children).containsExactly(new DriverNumber(number));
+                }
+            }
+        }
+        assertThat(writes).hasSize(2);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void codecsCanAddAndReplaceNumbersInTheirOwnContainers(boolean reuse, boolean nested, @TempDir Path directory)

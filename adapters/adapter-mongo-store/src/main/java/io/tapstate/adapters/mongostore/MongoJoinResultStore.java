@@ -784,7 +784,8 @@ public final class MongoJoinResultStore {
 
     private void checkStagedImage(Document head, Document candidate) {
         checkedContribution(candidate);
-        if (!head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
+        if (!head.get("batch").equals(candidate.get("revision"))
+                || !head.get("keyed").equals(candidate.get("keyed")) || !head.get("count").equals(candidate.get("count"))
                 || !head.get("row").equals(candidate.get("row"))) throw access.unreadable("join-results");
     }
 
@@ -834,8 +835,10 @@ public final class MongoJoinResultStore {
                     checkCountedReplay(session, head);
                 }
                 var group = new Document("run", run).append("peerOf", operation);
+                // Verify the same count and binary shape without loading a page of delivery images.
                 var fields = new Document("size", 1).append("active", 1).append("value", 1)
-                        .append("fact", 1).append("keyed", 1).append("version", 1);
+                        .append("fact", 1).append("keyed", 1).append("version", 1)
+                        .append("count", 1).append("rowType", new Document("$type", "$row"));
                 var rows = results.find(session, group).projection(fields)
                         .limit(256).into(new java.util.ArrayList<>());
                 var live = new java.util.ArrayList<Object>();
@@ -844,7 +847,9 @@ public final class MongoJoinResultStore {
                 for (var row : rows) {
                     // Only a temporary copy owns a replay reservation. A missing flag cannot
                     // turn a settled contribution into a copy eligible for deletion.
-                    if (!(checked(row).get("value") instanceof String value)) throw access.unreadable("join-results");
+                    if (!(checked(row).get("value") instanceof String value)
+                            || !(row.get("count") instanceof Long count) || count < 1
+                            || !"binData".equals(row.get("rowType"))) throw access.unreadable("join-results");
                     var id = row.get("_id");
                     if (new Document("operation", operation).append("peer", value).equals(id)) {
                         if (row.containsKey("active") || !(row.get("size") instanceof Long size) || size <= 0)

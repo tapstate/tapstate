@@ -33,19 +33,28 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
-        // A container codec can retain converted children in both reused and copied containers.
-        if (value instanceof TapValue<?, ?> tap && originals != null && originals.wasConverted(tap)) return tap;
-        // Check deferred children before an array codec can round them, preserving its component type.
-        boolean deferred = value instanceof Object[] && codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
-        if (deferred || value instanceof Number) checkPrecision(value);
+        // A parent codec can mutate a retained child. Visit its current contents without
+        // invoking the child's codec again or replacing its original source provenance.
+        if (value instanceof TapValue<?, ?> tap && originals != null && originals.wasConverted(tap)) {
+            var result = (TapValue<?, ?>) children(tap, path, filter, false, originals);
+            if (result != tap) originals.converted(result, originals.original(tap, tap));
+            return result;
+        }
+        if (value instanceof Number) checkPrecision(value);
         if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
                 && codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
-        Object traversed = deferred ? value : children(value, path, filter, retainContainerClass(value), originals);
+        // The array codec requires its original component type. Other registered containers
+        // receive converted children, including exact numbers behind a floating PDK view.
+        boolean deferred = value instanceof Object[] && codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
+        boolean custom = retainContainerClass(value);
+        Object traversed = deferred ? value : children(value, path, filter, custom, originals);
+        boolean registered = deferred || custom || traversed != value && retainContainerClass(traversed);
+        if (registered) checkPrecision(traversed);
         Object converted = filter.filter(path, traversed, nested);
         // A driver codec can introduce children even when it returns the original container.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && (box instanceof TapRawValue || box instanceof TapArrayValue || box instanceof TapMapValue)
-                && (deferred || box.getValue() != traversed || retainContainerClass(traversed))) {
+                && (registered || box.getValue() != traversed)) {
             converted = children(box, path, filter, false, originals);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {

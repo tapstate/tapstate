@@ -73,7 +73,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     boolean resume(String instance, Map<String, Object> image) {
         requireSelectedFact(image);
         for (var target : targets) {
-            target.store.pending().ifPresent(effect -> target.apply(effect, true));
+            target.store.pending().ifPresent(effect -> target.apply(effect, Delivery.REPLAY));
             target.store.restartFact(instance);
         }
         return replace(instance, image);
@@ -256,11 +256,13 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private void drainCandidates() {
-        for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()), false);
+        for (var next = store.staged(); next.isPresent(); next = store.staged())
+            apply(store.dispatch(next.get()), Delivery.CANDIDATE);
     }
 
     private void retractStale() {
-        for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()), false);
+        for (var old = store.stale(); old.isPresent(); old = store.stale())
+            apply(store.dispatch(old.get()), Delivery.WITHDRAWAL);
     }
 
     private Map<String, Object> resultRow(byte[] bytes) {
@@ -284,7 +286,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     Map.of("id", pipeline, "field", "join-results"), null);
     }
 
-    private void apply(Effect effect, boolean replaying) {
+    private enum Delivery { CANDIDATE, WITHDRAWAL, REPLAY }
+
+    private void apply(Effect effect, Delivery delivery) {
         if (effect.keyed() != !keys.isEmpty()) throw refused();
         var row = resultRow(effect.row());
         // Both live withdrawals and interrupted effects load an image from storage.
@@ -294,10 +298,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 ? store.keyedBeforeImage(effect.operation()).map(this::resultRow).orElse(null) : null;
         requireIdentity(effect.identity(), identity);
         if (previous != null) requireIdentity(effect.identity(), selectedIdentity(previous));
-        if (replaying && previous != null) writer.requireSameKey(previous, row);
+        if (delivery == Delivery.REPLAY && previous != null) writer.requireSameKey(previous, row);
         // Only a resumed operation can have surviving comparison markers.
-        if (replaying && !effect.keyed()) store.clearPeers(effect.operation());
-        writer.reconcile(row, effect.desired(), peers(effect, replaying), () -> {
+        if (delivery == Delivery.REPLAY && !effect.keyed()) store.clearPeers(effect.operation());
+        writer.reconcile(row, effect.desired(), peers(effect, delivery), () -> {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
         }, previous);
@@ -322,7 +326,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         });
     }
 
-    private PdkJoinWriter.Peers peers(Effect effect, boolean replaying) {
+    private PdkJoinWriter.Peers peers(Effect effect, Delivery delivery) {
         var operation = effect.operation();
         return new PdkJoinWriter.CountedPeers() {
             @Override public void record(Map<String, Object> peer, boolean verify) {
@@ -339,8 +343,12 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             }
 
             @Override public boolean owns(long observed, java.util.function.Predicate<Map<String, Object>> samePredicate) {
+                // Other facts with byte-identical images share this identity. Before the first
+                // withdrawal the lookup must still include the withdrawing fact's occurrences.
+                if (delivery == Delivery.WITHDRAWAL && !effect.keyed() && effect.desired() > 0)
+                    return observed == confirmed();
                 if (observed <= confirmed()) return true;
-                if (!replaying || observed != effect.desired()) return false;
+                if (delivery != Delivery.REPLAY || observed != effect.desired()) return false;
                 // A commit may have succeeded before the receipt was recorded. Only this
                 // ambiguous case needs to rule out other owners under the target codec.
                 var identity = effect.identity();
@@ -361,7 +369,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 long prior = confirmed();
                 // An interrupted transaction can commit without a receipt. If the observed
                 // range admits both counts, the predicates may address disjoint rows.
-                if (replaying && prior != effect.desired() && min <= effect.desired() && effect.desired() <= max) {
+                if (delivery == Delivery.REPLAY && prior != effect.desired() && min <= effect.desired() && effect.desired() <= max) {
                     if (min <= prior && prior <= max) return java.util.OptionalLong.empty();
                     return java.util.OptionalLong.of(effect.desired());
                 }
