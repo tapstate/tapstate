@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Archive original Actions evidence and record actual pre-test build inputs."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -95,6 +96,34 @@ def safe_files(root):
     for path in sorted(root.rglob('*')):
         require(not path.is_symlink(), 'symlink evidence: ' + str(path))
         if path.is_file():
+            yield path
+
+
+@contextmanager
+def runtime_capture_io(operation):
+    try:
+        yield
+    except OSError as error:
+        message = f'runtime capture {operation} failed: '
+        if isinstance(error, FileNotFoundError):
+            raise FileNotFoundError(message + 'missing') from error
+        if isinstance(error, PermissionError):
+            raise PermissionError(message + 'permission-denied') from error
+        raise OSError(message + 'io-error') from error
+
+
+def runtime_dump_files(directory):
+    # Globbing and is_file() can silently omit inaccessible or vanished inputs.
+    with runtime_capture_io('enumerate'):
+        with os.scandir(directory) as entries:
+            paths = sorted(directory / entry.name for entry in entries)
+    for path in paths:
+        with runtime_capture_io('metadata'):
+            mode = path.lstat().st_mode
+        require(not stat.S_ISLNK(mode), 'symlink evidence in runtime capture')
+        if stat.S_ISDIR(mode):
+            yield from runtime_dump_files(path)
+        elif stat.S_ISREG(mode):
             yield path
 
 
@@ -273,10 +302,12 @@ def runtime_class_metadata(args, value):
     require(directory.is_absolute() and directory.name == 'ci-runtime-bytecode' and '..' not in directory.parts
             and directory.absolute() == Path(os.environ['RUNNER_TEMP']).absolute() / 'ci-runtime-bytecode'
             and Path(args.output).resolve().parent.parent == worker, 'runtime bytecode must stay outside input artifacts in the worker sibling')
-    require(directory.is_dir() and not directory.is_symlink() and not directory.resolve().is_relative_to(Path(args.root).resolve()), 'unsafe runtime dump root')
     origin_path = directory / 'capture-origin.json'
-    require(origin_path.is_file() and not origin_path.is_symlink(), 'missing runtime dump origin')
-    origin = json.loads(origin_path.read_text())
+    with runtime_capture_io('metadata'):
+        require(stat.S_ISDIR(directory.lstat().st_mode) and not directory.resolve().is_relative_to(Path(args.root).resolve()), 'unsafe runtime dump root')
+        require(stat.S_ISREG(origin_path.lstat().st_mode), 'missing runtime dump origin')
+    with runtime_capture_io('read'):
+        origin = json.loads(origin_path.read_text())
     require(isinstance(origin, dict), 'invalid runtime origin object')
     execution = origin.get('execution')
     require(execution in ['github-actions','local'], 'invalid runtime execution origin')
@@ -327,14 +358,17 @@ def runtime_class_metadata(args, value):
                 known.setdefault(name, []).append(dict(name=name,class_id=record['class_id'],sha256=record['sha256'],origin='resolved-classpath'))
     candidates = []
     dump_count, dump_bytes, own_count, known_count = 0, 0, 0, 0
-    for path in safe_files(directory):
+    for path in runtime_dump_files(directory):
         if path == origin_path: continue
         require(path.suffix == '.class', 'unexpected private runtime dump file')
-        dump_count += 1; dump_bytes += path.stat().st_size
+        with runtime_capture_io('metadata'):
+            dump_count += 1; dump_bytes += path.stat().st_size
         relative = path.relative_to(directory).as_posix()
         if not relative.startswith('io/tapstate/'): continue
         own_count += 1
-        data = path.read_bytes(); structure = class_structure(data); identity = crc64(data); checksum = hashlib.sha256(data).hexdigest()
+        with runtime_capture_io('read'):
+            data = path.read_bytes()
+        structure = class_structure(data); identity = crc64(data); checksum = hashlib.sha256(data).hexdigest()
         require(relative == structure['name'] + '.' + identity + '.class', 'runtime dump filename/name/CRC differs')
         if structure['name'] in known:
             require(any(record['class_id']==identity and record['sha256']==checksum for record in known[structure['name']]),
@@ -380,10 +414,12 @@ def runtime_class_metadata(args, value):
         candidate['runtime_references'] = [dict(name=ref,class_ids=sorted(set(ids_by_name[ref]))) for ref in sorted(normalized) if ref in ids_by_name and ref!=candidate['name']]
     agent = 'org/jacoco/org.jacoco.agent/0.8.13/org.jacoco.agent-0.8.13-runtime.jar'
     require(agent in value['dependency_repository_files'] and digest(Path(args.repo_local).resolve()/agent)==value['dependency_repository_files'][agent], 'runtime JaCoCo agent byte binding missing or changed')
+    with runtime_capture_io('read'):
+        origin_hash = digest(origin_path)
     capture = dict(enabled=True,jacoco_version='0.8.13',agent_sha256=value['dependency_repository_files'][agent],
                    source_sha=origin['source_sha'],run_id=str(run_id),run_attempt=int(attempt),shard_id=origin['shard_id'],
                    invocation_id=origin['invocation_id'],status='success',reset=reset,verify=verify,cohort_hash=origin['cohort_hash'],
-                   build_inputs_sha256=build_hash,capture_origin_sha256=digest(origin_path),raw_bytes_uploaded=False,
+                   build_inputs_sha256=build_hash,capture_origin_sha256=origin_hash,raw_bytes_uploaded=False,
                    dump_class_count=dump_count,dump_byte_count=dump_bytes,own_dump_class_count=own_count,known_dump_class_count=known_count,candidate_class_count=len(candidates))
     return capture, sorted(candidates,key=lambda r:(r['name'],r['class_id']))
 
