@@ -285,7 +285,16 @@ fi
     ow2 = ("[WARNING] Could not transfer metadata /.meta/prefixes.txt from/to ow2-snapshot "
            "(https://repository.ow2.org/nexus/content/repositories/snapshots): HTTP Status: 403")
     required = apache.replace("/.meta/prefixes.txt", "org.example:demo:1-SNAPSHOT/maven-metadata.xml")
-    for name, warning in (("apache", apache), ("ow2", ow2), ("ow2-503", ow2.replace("403", "503")),
+    timeout = apache.replace("HTTP Status: 503", "Connect to repository.apache.org:443 "
+                             "[repository.apache.org/37.27.138.133] failed: Connect timed out")
+    required_timeout = timeout.replace("/.meta/prefixes.txt", "org.example:demo:1-SNAPSHOT/maven-metadata.xml")
+    for name, warning in (("apache-timeout", timeout), ("timeout-missing", timeout), ("timeout-build", timeout),
+                          ("reject-required", required_timeout), ("reject-mixed", timeout + "\n" + required_timeout),
+                          ("reject-host", timeout.replace("repository.apache.org", "other.example")),
+                          ("reject-id", timeout.replace("apache.snapshots", "other")),
+                          ("reject-reason", timeout.replace("Connect timed out", "Read timed out")),
+                          ("reject-path", timeout.replace("prefixes.txt", "prefixes.txt.bak")),
+                          ("apache", apache), ("ow2", ow2), ("ow2-503", ow2.replace("403", "503")),
                           ("mixed", apache + "\n" + required), ("cached", ow2 + "\n[WARNING] metadata "
                            "org.example:demo:1-SNAPSHOT/maven-metadata.xml failed to transfer"),
                           ("similar", apache.replace("prefixes.txt", "prefixes.txt.bak")),
@@ -308,7 +317,7 @@ fi
         origin = "unknown" if name == "origin" else "nexus-snapshots"
         (snapshot / "_remote.repositories").write_text(
             f"{jar}>{origin}=\n{artifact}-1-SNAPSHOT.jar>{origin}=\n")
-        if name not in ("missing", "retry-missing"):
+        if name not in ("missing", "retry-missing", "timeout-missing"):
             selected = version.replace("1221", "1220") if name == "stale" else version
             (snapshot / "maven-metadata-nexus-snapshots.xml").write_text(
                 f"<metadata><groupId>org.example</groupId><artifactId>{artifact}</artifactId>"
@@ -359,7 +368,7 @@ fi
         env = dict(os.environ, RUNNER_TEMP=str(run), CONNECTOR_MAVEN_PUBLIC_INPUTS="true",
                    GITHUB_RUN_ID=name, SOURCE_SHA="candidate", TEST_LOG=str(run / "calls"),
                    PATH=f"{bin_dir}:{os.environ['PATH']}", MODE="metadata", WARNING=warning,
-                   RETRY_PREFIX=str(name.startswith("retry-")).lower(), FAIL_BUILD=str(name == "build").lower())
+                   RETRY_PREFIX=str(name.startswith("retry-")).lower(), FAIL_BUILD=str(name in ("build", "timeout-build")).lower())
         result = subprocess.run(["bash", sys.argv[1], "prepare-ci"], cwd=checkout, env=env,
                                 text=True, capture_output=True)
         log = result.stdout + result.stderr
@@ -367,7 +376,8 @@ fi
         if name.startswith("retry-"):
             assert "Transient Central transfer failure" in log and log.count(warning) == 1, log
             assert len((run / "calls").read_text().splitlines()) == 3
-        if name in ("apache", "ow2", "ow2-503", "history", "selected-seed", "pinned-seed", "maven", "retry-valid"):
+        if name in ("apache", "apache-timeout", "ow2", "ow2-503", "history", "selected-seed",
+                    "pinned-seed", "maven", "retry-valid"):
             assert result.returncode == 0, log
             assert len((run / "calls").read_text().splitlines()) == (3 if name == "retry-valid" else 2)
             lock = json.loads((work / "run/snapshots.json").read_text())
@@ -379,13 +389,13 @@ fi
             subprocess.run(["bash", sys.argv[1], "verify"], cwd=checkout, env=env, check=True)
         else:
             assert result.returncode != 0 and not list(run.rglob("*.tar.gz")), (name, log)
-            if name == "build":
+            if name in ("build", "timeout-build"):
                 assert "Non-resolvable import POM" in log
             elif name == "changed-seed":
                 assert f"Changed Maven SNAPSHOT seed: {old}" in log, log
             elif name.endswith("-drift"):
                 assert f"Changed Maven SNAPSHOT seed: {jar}" in log, log
-            elif name in ("mixed", "cached", "similar"):
+            elif name in ("mixed", "cached", "similar") or name.startswith("reject-"):
                 assert "Could not establish current Maven SNAPSHOT metadata" in log
             else:
                 diagnostic = {"maven-untracked": "Untracked Maven SNAPSHOT input: maven-1-",

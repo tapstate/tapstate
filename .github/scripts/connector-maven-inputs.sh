@@ -150,7 +150,13 @@ run_maven() {
     # Retry attempts share the repository. Remember a prefix warning even
     # when a later successful attempt does not repeat it.
     metadata=$(awk '
+      BEGIN {
+        apache = "[WARNING] Could not transfer metadata /.meta/prefixes.txt from/to apache.snapshots " \
+                 "(https://repository.apache.org/snapshots): Connect to repository.apache.org:443 "
+      }
       /^\[WARNING\] Could not transfer metadata \/\.meta\/prefixes\.txt from\/to [^ ]+ \(https:\/\/[^ )]+\): HTTP Status: (403|503)$/ { prefix=1; next }
+      index($0, apache) == 1 &&
+        substr($0, length(apache) + 1) ~ /^\[repository\.apache\.org\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\] failed: Connect timed out$/ { prefix=1; next }
       tolower($0) ~ /could not transfer metadata|metadata .*failed to transfer/ { other=1 }
       END { if (prefix) print "prefix"; if (other) print "other" }
     ' "$work/maven.log") || {
