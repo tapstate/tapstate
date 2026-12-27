@@ -683,7 +683,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             } finally {
                 var original = sessions.get(run.original);
                 if (original == null) startingOrActiveCaptures.remove(run.original);
-                else if (!alreadyPresent && pending == null) original.starting = false;
+                else if (!alreadyPresent && pending == null) original.finishStarting();
             }
         }
         // A quiet MySQL reader can take the entire proof timeout. Do not block unrelated pipelines,
@@ -696,7 +696,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             } finally {
                 synchronized (this) {
                     var original = sessions.get(run.original);
-                    original.starting = false;
+                    original.finishStarting();
                     original.waitingForNestReplicas = false;
                     if (failure != null) {
                         failed = original;
@@ -1990,10 +1990,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private static CapturePort snapshotReplay(Session session, Source source, CapturePort port) {
         if (session.replaysKeyedCopies && source.expectedModels != null
                 && port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk) {
-            pdk.withReplayableSnapshotTables(table -> {
-                var model = source.expectedModels.get(table);
-                return model != null && !model.primaryKey().isEmpty();
-            });
+            var keyed = source.expectedModels.values().stream()
+                    .filter(model -> !model.primaryKey().isEmpty())
+                    .map(SourceTable::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            pdk.withReplayableSnapshotTables(keyed::contains);
         }
         return port;
     }
@@ -2171,6 +2171,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     // Covered tables still have a snapshot boundary. Record zero connector rows for
                     // this load, but never replace the saved count of a previously completed table.
                     source.readTables = Set.copyOf(preparation.stillOwed());
+                    source.snapshotCheckPending = !source.readTables.isEmpty();
                     CapturePort port = snapshotReplay(session, source, observedPort(
                             source.identity,notes,
                             fixedConfig,
@@ -2182,6 +2183,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                         : startupComparison;
                                 requireSnapshotModels(source, actual, comparison);
                                 preparation.prepare(request, seam, actual, comparison);
+                                source.snapshotCheckPending = false;
+                                if (!session.starting) source.releaseOpeningModels();
                             },
                             null, session.openingFailure::set));
                     if (covered.isEmpty()) return port;
@@ -2419,7 +2422,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final String sourceId;
         final SourceCaptureResolution selected;final boolean shared;boolean positionEditsRestricted; final Map<String,Long> rows=new ConcurrentHashMap<>();
         final Set<String> completed=ConcurrentHashMap.newKeySet();
-        final Map<String,SourceTable> expectedModels;
+        volatile Map<String,SourceTable> expectedModels;
+        volatile boolean snapshotCheckPending;
+        void releaseOpeningModels() {
+            if (!snapshotCheckPending && expectedModels != null) expectedModels = Map.of();
+        }
         final Map<String,Long> estimates = new LinkedHashMap<>();
         Owner owner;CapturePreparation prepared;WorkloadClaimFence foreign;SrsStores srs;SrsConsumerRun consumer;SrsFreshFullPreparation freshFull; CaptureRun run; DirectChannelStore channels; DirectChannelProgress direct; CaptureStart start; long snapshotEpoch; Set<String> readTables=Set.of();
         Physical replacing;
@@ -2468,7 +2475,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final Set<BooleanSupplier> replayCleanup = ConcurrentHashMap.newKeySet();
         RetainedDirectCaptures readers;
         CompletableFuture<Void> handoffFinished;
-        boolean starting = true;
+        volatile boolean starting = true;
         boolean waitingForNestReplicas;
         boolean stopping;
         PipelineConnectorExecutions.Selection selection = PipelineConnectorExecutions.Selection.EMPTY;
@@ -2476,6 +2483,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final AtomicReference<io.tapstate.core.common.FailureFact> openingFailure;
         Set<String> changedRoutes = Set.of();
         Session(ExecutionFence original,PipelinePreparationInputs inputs,Instant began,ReadMode mode,AtomicReference<io.tapstate.core.common.FailureFact> openingFailure) { this.openingFailure=openingFailure; this.original=original;this.inputs=inputs;this.began=began;this.mode=mode;this.bounded=mode==ReadMode.SNAPSHOT_ONLY;this.snapshot=mode!=ReadMode.CDC_ONLY; }
+        void finishStarting() {
+            starting = false;
+            sources.values().forEach(Source::releaseOpeningModels);
+        }
+
         String label(String source,String table) {
             return PipelineTableSelection.label(source, table, sources.values().stream().map(item -> item.selected.tables()));
         }

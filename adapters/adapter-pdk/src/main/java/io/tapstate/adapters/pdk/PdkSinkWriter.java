@@ -239,9 +239,7 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
 
     private TableDescriptors tableModel(String stream, TargetTable target) {
         bindModels();
-        var model = tableModels.get(stream);
-        if (model.descriptors == null) model.descriptors = descriptors(target);
-        return model.descriptors;
+        return tableModels.descriptors(stream, () -> descriptors(target));
     }
 
     private TableDescriptors descriptors(TargetTable target) {

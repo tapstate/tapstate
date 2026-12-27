@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.ehcache.Cache;
@@ -35,6 +36,7 @@ final class PdkRuntimeModels implements AutoCloseable {
     private Path file;
     private long size;
 
+    private final List<Entry<?>> pending = new ArrayList<>(2);
     private final List<Long> keys = new ArrayList<>();
     private Pool pool;
     private boolean closed;
@@ -201,26 +203,23 @@ final class PdkRuntimeModels implements AutoCloseable {
     }
 
     /** A capability private to this reader or writer. Its digest is never recovered from the cache. */
-    final class Entry<T> implements Supplier<T> {
+    final class Entry<T> {
         private final long key = nextKey();
         private final String digest;
-        private final Supplier<byte[]> original;
-        private final Function<byte[], T> decode;
+        private Runnable warm;
         private final Cache<Long, Object> hot;
 
-        Entry(byte[] body, Supplier<byte[]> original, Function<byte[], T> decode) {
+        Entry(byte[] body) {
             digest = PreparedTargetModel.hash(body);
-            this.original = original;
-            this.decode = decode;
             hot = body.length <= SMALL ? pool.small : pool.large;
             keys.add(key);
         }
 
-        @Override
         @SuppressWarnings("unchecked") // Each key is allocated once and populated only through this entry.
-        public T get() {
+        T get(Supplier<byte[]> original, Function<byte[], T> decode) {
             synchronized (PdkRuntimeModels.this) {
                 if (closed) throw new IllegalStateException("connector model session closed");
+                warm();
                 byte[] bytes = null;
                 try {
                     var value = hot.get(key);
@@ -241,6 +240,34 @@ final class PdkRuntimeModels implements AutoCloseable {
             }
         }
 
+        // The first demand can take over a queued warm without waiting for the executor.
+        private void warm() {
+            synchronized (PdkRuntimeModels.this) {
+                if (warm == null) return;
+                pending.remove(this);
+                if (!closed) warm.run();
+                warm = null;
+            }
+        }
+
+        private void seed(byte[] body, T initial, Executor prefetch) {
+            if (prefetch != null && body.length <= SMALL && WARMS.tryAcquire()) {
+                pending.add(this);
+                warm = () -> save(body, initial, true);
+                try {
+                    prefetch.execute(() -> {
+                        try { warm(); } finally { WARMS.release(); }
+                    });
+                    return;
+                } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                    WARMS.release();
+                    pending.remove(this);
+                    warm = null;
+                }
+            }
+            save(body, initial, true);
+        }
+
         private void save(byte[] bytes, T value, boolean disk) {
             try {
                 if (disk && pool.disk != null) pool.disk.put(key, bytes);
@@ -251,17 +278,25 @@ final class PdkRuntimeModels implements AutoCloseable {
         }
     }
 
+    private static final java.util.concurrent.Semaphore WARMS = new java.util.concurrent.Semaphore(2);
+
     synchronized <T> Supplier<T> bind(byte[] body, T initial, Supplier<byte[]> original, Function<byte[], T> decode) {
         if (closed) throw new IllegalStateException("connector model session closed");
         if (body.length > LARGE) return () -> initial;
+        var entry = seed(body, initial, null);
+        return entry == null ? () -> decode.apply(original.get()) : () -> entry.get(original, decode);
+    }
+
+    synchronized <T> Entry<T> seed(byte[] body, T initial, Executor prefetch) {
+        if (closed || body.length > LARGE) return null;
         try {
             if (pool == null) pool = acquire();
         } catch (RuntimeException failure) {
             unavailable(failure);
-            return () -> decode.apply(original.get());
+            return null;
         }
-        var entry = new Entry<>(body, original, decode);
-        entry.save(body, initial, true);
+        var entry = new Entry<T>(body);
+        entry.seed(body, initial, prefetch);
         return entry;
     }
 
@@ -287,6 +322,8 @@ final class PdkRuntimeModels implements AutoCloseable {
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
+        pending.forEach(entry -> entry.warm = null);
+        pending.clear();
         if (pool == null) return;
         try {
             invalidate();

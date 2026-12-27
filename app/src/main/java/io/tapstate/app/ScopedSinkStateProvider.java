@@ -28,6 +28,27 @@ final class ScopedSinkStateProvider {
     PdkSinkPort open(HazelcastInstance member,ConfiguredSinkRun run,SinkConfig config,ConnectorProvisioner provisioner,SharedSinkConnectors sharing,String slot) {
         return open(member, run, config, provisioner, sharing, slot, new WriterStartup());
     }
+    private final Map<ConfiguredSinkRun, PdkSinkPreparations.RunModels> models = new java.util.concurrent.ConcurrentHashMap<>();
+
+    PdkSinkPreparations.RunModels runModels(HazelcastInstance member, ConfiguredSinkRun run, String slot) {
+        if (!slot.startsWith("writer:") || run.purpose() != io.tapstate.core.model.PipelineNode.Purpose.SYNC) return null;
+        var existing = models.get(run);
+        if (existing != null) return existing;
+        if (!member.getConfig().getJetConfig().isEnabled()) return null;
+        var job = member.getJet().getJob(run.original().pipelineId());
+        if (job == null || !run.original().equals(job.getConfig().getArgument(
+                io.tapstate.runtime.engine.Engine.RUN_IDENTITY_ARGUMENT))) return null;
+        var terminal = job.getFuture();
+        var created = new PdkSinkPreparations.RunModels();
+        existing = models.putIfAbsent(run, created);
+        if (existing != null) return existing;
+        // Jet disposes the writers on suspend. Only completion terminates this original run.
+        terminal.whenComplete((ignored, failure) -> {
+            if (models.remove(run, created)) created.close();
+        });
+        return created;
+    }
+
     static final class WriterStartup {
         private ConnectorRef artifact;
         private java.util.Optional<SourceBindingSnapshot> monitoredSource = java.util.Optional.empty();
@@ -41,7 +62,11 @@ final class ScopedSinkStateProvider {
             return monitoredSource;
         }
         boolean independentArtifact() { return artifact != null && !artifact.shareSafe(); }
-        private final PdkSinkPreparations.OpeningFacts ready = new PdkSinkPreparations.OpeningFacts();
+        private PdkSinkPreparations.OpeningFacts ready;
+        private synchronized PdkSinkPreparations.OpeningFacts facts(java.util.function.Supplier<PdkSinkPreparations.RunModels> models) {
+            if (ready == null) ready = new PdkSinkPreparations.OpeningFacts(models.get());
+            return ready;
+        }
     }
     PdkSinkPort open(HazelcastInstance member,ConfiguredSinkRun run,SinkConfig config,ConnectorProvisioner provisioner,
             SharedSinkConnectors sharing,String slot,WriterStartup startup) {
@@ -57,7 +82,7 @@ final class ScopedSinkStateProvider {
             active.run();
             return startup.artifact;
         };
-        var receipts=new PdkSinkPreparations(cache.sinkPreparations(run.original().scope(),original,active),run.original().scope(),run.node(),run.purpose(),config.onFullLoad(),config.fullLoad(),startup.ready);
+        var receipts=new PdkSinkPreparations(cache.sinkPreparations(run.original().scope(),original,active),run.original().scope(),run.node(),run.purpose(),config.onFullLoad(),config.fullLoad(),startup.facts(() -> runModels(member, run, slot)));
         Runnable local=()->{if(!original.equals(authorization.requireLocal(run.original())))throw fenced();};
         return PdkSinkPort.withScopedState(exact,sharing,run.purpose(),scopes,original,receipts)
                 .withCatalogFallback(MongoTargetCatalogProbe::read)

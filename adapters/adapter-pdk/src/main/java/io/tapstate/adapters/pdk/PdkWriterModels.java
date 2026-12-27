@@ -14,10 +14,14 @@ final class PdkWriterModels implements AutoCloseable {
     private final PdkRuntimeModels cache = new PdkRuntimeModels();
     private final Map<String, Supplier<Model>> entries = new LinkedHashMap<>();
 
+    private final Object writer = new Object();
+    private final Map<String, java.lang.ref.WeakReference<Model>> touched = new LinkedHashMap<>();
+    record Version(String stream, String digest, Shape shape, TargetIdentityPlan plan, Shape input, String logicalDigest) {}
+
     static final class Model {
         final TargetTable logical;
         final TargetIdentityPlan identity;
-        PdkSinkWriter.TableDescriptors descriptors;
+        private final Map<Object, PdkSinkWriter.TableDescriptors> descriptors = new java.util.concurrent.ConcurrentHashMap<>();
 
         Model(TargetTable logical, TargetIdentityPlan identity) {
             this.logical = logical;
@@ -90,15 +94,42 @@ final class PdkWriterModels implements AutoCloseable {
         Supplier<FrozenModel> fallback = () -> cache.freeze(body, connector, ConnectorError.WRITE_FAILED);
         var reload = receipts == null ? fallback.get() : receipts.reload(physical, fallback);
         var plan = project(identity, null);
-        var restore = logicalView(logical, identity).orElseGet(() -> {
+        var inverse = logicalView(logical, identity);
+        var restore = inverse.orElseGet(() -> {
             var original = cache.freeze(PdkSinkPreparations.model(logical).canonical(), connector, ConnectorError.WRITE_FAILED);
             var input = new Shape(logical);
             return ignored -> input.restore(original.get());
         });
-        entries.put(stream, cache.bind(body, new Model(logical, identity), reload, bytes -> {
+        var initial = new Model(logical, identity);
+        java.util.function.Function<byte[], Model> decode = bytes -> {
             var target = shape.restore(bytes);
             return new Model(restore.apply(target), project(plan, target));
-        }));
+        };
+        if (receipts != null && receipts.runModels() != null) {
+            var version = new Version(stream, io.tapstate.core.common.PreparedTargetModel.hash(body), shape, plan,
+                    new Shape(logical), inverse.isPresent() ? null : PdkSinkPreparations.modelHash(logical));
+            var shared = receipts.runModels().bind(version, body, initial);
+            if (shared != null) {
+                entries.put(stream, () -> shared.get(reload, decode));
+                return;
+            }
+        }
+        entries.put(stream, cache.bind(body, initial, reload, decode));
+    }
+
+    PdkSinkWriter.TableDescriptors descriptors(String stream, Supplier<PdkSinkWriter.TableDescriptors> create) {
+        var model = get(stream);
+        var previous = touched.get(stream);
+        if (previous == null || previous.get() != model) {
+            detach(previous);
+            touched.put(stream, new java.lang.ref.WeakReference<>(model));
+        }
+        return model.descriptors.computeIfAbsent(writer, ignored -> create.get());
+    }
+
+    private void detach(java.lang.ref.WeakReference<Model> reference) {
+        var model = reference == null ? null : reference.get();
+        if (model != null) model.descriptors.remove(writer);
     }
 
     Map<String, TargetTable> targets() { return new ModelView<>(entries, model -> model.logical); }
@@ -106,6 +137,8 @@ final class PdkWriterModels implements AutoCloseable {
     Model get(String stream) { return entries.get(stream).get(); }
 
     @Override public void close() {
+        touched.values().forEach(this::detach);
+        touched.clear();
         cache.close();
     }
 }

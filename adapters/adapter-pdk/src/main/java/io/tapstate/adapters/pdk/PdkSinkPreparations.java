@@ -11,6 +11,10 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.core.common.TapstateException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /** One sink's immutable target inputs over the coordinator's already frozen complete roster. */
 public final class PdkSinkPreparations {
@@ -27,8 +31,55 @@ public final class PdkSinkPreparations {
         }
     }
 
+    /** Member-local immutable projections for a single sink and original execution. */
+    public static final class RunModels implements AutoCloseable {
+        final PdkRuntimeModels cache = new PdkRuntimeModels();
+        private final Map<PdkWriterModels.Version, PdkRuntimeModels.Entry<PdkWriterModels.Model>> models =
+                new java.util.HashMap<>();
+        private boolean closed;
+
+        synchronized PdkRuntimeModels.Entry<PdkWriterModels.Model> bind(PdkWriterModels.Version key,
+                byte[] body, PdkWriterModels.Model initial) {
+            if (closed) return null;
+            return models.computeIfAbsent(key, ignored -> cache.seed(body, initial,
+                    models.size() < 2 ? java.util.concurrent.ForkJoinPool.commonPool() : null));
+        }
+
+        @Override public synchronized void close() {
+            closed = true;
+            models.clear();
+            cache.close();
+        }
+    }
+
+    RunModels runModels() { return opening.models; }
+
     public static final class OpeningFacts {
-        private final Map<SinkPreparationStore.Input, Boolean> ready = new java.util.concurrent.ConcurrentHashMap<>();
+        private final RunModels models;
+        public OpeningFacts() { this(null); }
+        public OpeningFacts(RunModels models) { this.models = models; }
+
+        private record Read(SinkPreparationStore.Input input, WorkloadClaimFence execution) {}
+        private final Map<SinkPreparationStore.Input, Boolean> ready = new ConcurrentHashMap<>();
+        private final Map<Read, CompletableFuture<byte[]>> reading = new ConcurrentHashMap<>();
+
+        // Share only overlapping misses in this writer group. Later misses must verify the receipt again.
+        CompletableFuture<byte[]> load(SinkPreparationStore.Input input, WorkloadClaimFence execution, Supplier<byte[]> read) {
+            var key = new Read(input, execution);
+            var current = new CompletableFuture<byte[]>();
+            var pending = reading.putIfAbsent(key, current);
+            if (pending != null) return pending;
+            try {
+                current.complete(read.get());
+            } catch (RuntimeException | Error failure) {
+                current.completeExceptionally(failure);
+                throw failure;
+            } finally {
+                reading.remove(key, current);
+            }
+            return current;
+        }
+
         private final java.util.concurrent.atomic.AtomicReference<SharedSinkConnectors.NoteIdentity> notes =
                 new java.util.concurrent.atomic.AtomicReference<>();
     }
@@ -106,8 +157,16 @@ public final class PdkSinkPreparations {
         if (!(store instanceof PreparedTargetReader reader) || target.hasDeferredDecimal()) return fallback.get();
         var expected = input(target);
         if (!Boolean.TRUE.equals(opening.ready.get(expected))) return fallback.get();
-        return () -> host(() -> reader.readPreparedTarget(expected).orElseThrow(() ->
-                new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", scope.pipelineId()), null)));
+        return () -> {
+            try {
+                return opening.load(expected, execution, () -> host(() -> reader.readPreparedTarget(expected).orElseThrow(() ->
+                        new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", scope.pipelineId()), null)))).join();
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException cause) throw cause;
+                if (failure.getCause() instanceof Error cause) throw cause;
+                throw failure;
+            }
+        };
     }
 
     private SinkPreparationStore.Input input(TargetTable target){return input(scope,node,purpose,policy,fullLoad,target);}

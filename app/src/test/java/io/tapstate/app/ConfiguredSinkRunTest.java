@@ -26,6 +26,37 @@ class ConfiguredSinkRunTest {
     private static final TargetTable TARGET=new TargetTable("target",List.of(new TargetField("id","int",true)));
     private static PdkSinkWriterFactory factory(){return new PdkSinkWriterFactory("demo",Map.of(),WriteMode.UPSERT,DdlPolicy.FAIL,Map.of("orders",TARGET),NODE,OnFullLoad.CLEAR,true);}
 
+    @Test void onlyTheOriginalJobMayShareModelsAcrossWriterGroups() {
+        var notes = notes();
+        var ref = new ConnectorRef(List.of(), "not.loaded", "2.0.8", null, null, HASH, false);
+        var run = ConfiguredSinkRun.prepare(FENCE, factory().config(), PipelineNode.Purpose.SYNC, notes, id -> ref, () -> {});
+        var provider = new ScopedSinkStateProvider(mock(PipelineStoreViews.class), notes);
+        var member = mock(com.hazelcast.core.HazelcastInstance.class);
+        var jet = mock(com.hazelcast.jet.JetService.class);
+        var job = mock(com.hazelcast.jet.Job.class);
+        var config = config();
+        config.getJetConfig().setEnabled(true);
+        when(member.getConfig()).thenReturn(config);
+        when(member.getJet()).thenReturn(jet);
+        when(jet.getJob("p1")).thenReturn(job);
+        var identity = io.tapstate.runtime.engine.Engine.RUN_IDENTITY_ARGUMENT;
+        var jobConfig = new com.hazelcast.jet.config.JobConfig().setArgument(identity, "other");
+        when(job.getConfig()).thenReturn(jobConfig);
+        assertThat(provider.runModels(member, run, "writer:0:0")).isNull();
+        jobConfig.setArgument(identity, FENCE);
+        var terminal = new java.util.concurrent.CompletableFuture<Void>();
+        when(job.getFuture()).thenReturn(terminal);
+        assertThat(provider.runModels(member, run, "assessment")).isNull();
+        var first = provider.runModels(member, run, "writer:0:0");
+        assertThat(first).isNotNull();
+        assertThat(provider.runModels(member, run, "writer:0:1")).isSameAs(first);
+        verify(job).getFuture();
+        terminal.cancel(false);
+        when(jet.getJob("p1")).thenReturn(null);
+        assertThat(provider.runModels(member, run, "writer:0:0")).isNull();
+        assertThat(terminal.cancel(false)).isTrue();
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void serializedFactoryUsesOnlyCapturedTokensExactArtifactAndIndependentCacheReceipts(boolean certified, @TempDir Path directory)throws Exception {

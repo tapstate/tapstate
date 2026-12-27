@@ -95,6 +95,31 @@ class PdkRuntimeModelsTest {
         assertThat(directory).doesNotExist();
     }
 
+    @Test void pendingWarmYieldsToDemandAndCannotRefillAfterStop() {
+        var queued = new java.util.ArrayDeque<Runnable>();
+        var body = new byte[] {1};
+        try (var next = new PdkRuntimeModels(); var run = new PdkRuntimeModels()) {
+            var first = run.seed(body, "first", queued::add);
+            var late = run.seed(body, "late", queued::add);
+            assertThat(queued).hasSize(2);
+            assertThat(first.get(() -> { throw new AssertionError("duplicate read"); }, ignored -> "decoded"))
+                    .isEqualTo("first");
+            run.invalidate();
+            queued.remove().run();
+            assertThat(first.get(() -> body, ignored -> "refilled")).isEqualTo("refilled");
+            var directory = run.directory();
+            var current = next.bind(body, "current", () -> body, ignored -> "lost");
+            run.close();
+            run.close();
+            queued.remove().run();
+            assertThatThrownBy(() -> late.get(() -> body, ignored -> "stale")).isInstanceOf(IllegalStateException.class);
+            assertThat(current.get()).isEqualTo("current");
+            assertThat(directory).isDirectory();
+        } finally {
+            queued.forEach(Runnable::run);
+        }
+    }
+
     @Test void closeDuringRefillCannotPublishIntoAnotherOpen() throws Exception {
         var entered = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
@@ -172,6 +197,104 @@ class PdkRuntimeModelsTest {
     }
 
     private interface Store extends SinkPreparationStore, PreparedTargetReader {}
+
+    @Test void concurrentTargetMissesShareOnlyTheSameReceiptAndExecution() throws Exception {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 7);
+        var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sink", "orders");
+        var input = new SinkPreparationStore.Input(key, "a".repeat(64), io.tapstate.core.model.OnFullLoad.APPEND, true);
+        var changed = new SinkPreparationStore.Input(key, "b".repeat(64), input.policy(), true);
+        var owner = new WorkloadOwner("node", "boot");
+        var claim = new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "pipeline");
+        var first = new WorkloadClaimFence(claim, owner, 3, 4, 1);
+        var next = new WorkloadClaimFence(claim, owner, 3, 4, 2);
+        var group = new PdkSinkPreparations.OpeningFacts();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        try (var workers = Executors.newSingleThreadExecutor()) {
+            var original = workers.submit(() -> group.load(input, first, () -> {
+                entered.countDown();
+                try {
+                    if (!resume.await(10, TimeUnit.SECONDS)) throw new AssertionError("read stalled");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return new byte[]{1};
+            }));
+            try {
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var joined = group.load(input, first, () -> { throw new AssertionError("duplicate read"); });
+                assertThat(joined).isNotDone();
+                assertThat(group.load(input, next, () -> new byte[]{2}).join()).containsExactly(2);
+                assertThat(group.load(changed, first, () -> new byte[]{3}).join()).containsExactly(3);
+                resume.countDown();
+                assertThat(original.get(10, TimeUnit.SECONDS)).isSameAs(joined);
+                assertThat(joined.join()).containsExactly(1);
+            } finally {
+                resume.countDown();
+            }
+        }
+        var fenced = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        assertThatThrownBy(() -> group.load(input, first, () -> { throw fenced; })).isSameAs(fenced);
+        assertThat(group.load(input, first, () -> new byte[]{4}).join()).containsExactly(4);
+    }
+
+    @Test void resumedWritersKeepVerifiedModelsButReopenDescriptorsAndUseCurrentReceipts() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 7);
+        var node = new PipelineNode("pipeline", "sink");
+        var claim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION,
+                "pipeline"), new WorkloadOwner("node", "boot"), 3, 4, 1);
+        var target = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)));
+        var prepared = PdkSinkPreparations.prepared(scope, node, PipelineNode.Purpose.SYNC, OnFullLoad.APPEND, true, target);
+        var ready = new SinkPreparationStore.Snapshot(prepared.input(), java.util.UUID.randomUUID().toString(), 2,
+                SinkPreparationStore.Phase.READY, claim, new SinkPreparationStore.Result(false));
+        var batch = new PreparedTargetReader.Batch(List.of(ready), java.util.Set.of(prepared.input()));
+        var original = mock(Store.class);
+        var resumed = mock(Store.class);
+        when(original.readReceipts(List.of(prepared.input()))).thenReturn(batch);
+        when(resumed.readReceipts(List.of(prepared.input()))).thenReturn(batch);
+        when(resumed.readPreparedTarget(prepared.input())).thenReturn(Optional.of(prepared.canonical()));
+        Path directory;
+        try (var run = new PdkSinkPreparations.RunModels(); var other = new PdkSinkPreparations.RunModels()) {
+            PdkWriterModels.Model retained;
+            var descriptors = new PdkSinkWriter.TableDescriptors(new TapTable(), new TapTable(), false);
+            try (var writer = new PdkWriterModels()) {
+                var receipts = new PdkSinkPreparations(original, scope, node, PipelineNode.Purpose.SYNC,
+                        OnFullLoad.APPEND, true, new PdkSinkPreparations.OpeningFacts(run));
+                receipts.requireReady(List.of(target));
+                writer.bind("orders", target, null, receipts, "mongodb");
+                retained = writer.get("orders");
+                assertThat(writer.descriptors("orders", () -> descriptors)).isSameAs(descriptors);
+                directory = run.cache.directory();
+            }
+            assertThat(directory).isDirectory();
+            try (var writer = new PdkWriterModels(); var peer = new PdkWriterModels()) {
+                var receipts = new PdkSinkPreparations(resumed, scope, node, PipelineNode.Purpose.SYNC,
+                        OnFullLoad.APPEND, true, new PdkSinkPreparations.OpeningFacts(run));
+                receipts.requireReady(List.of(target));
+                writer.bind("orders", target, null, receipts, "mongodb");
+                assertThat(writer.get("orders")).isSameAs(retained);
+                assertThat(writer.descriptors("orders", () -> new PdkSinkWriter.TableDescriptors(
+                        new TapTable(), new TapTable(), false))).isNotSameAs(descriptors);
+                verify(resumed, never()).readPreparedTarget(any());
+                run.cache.invalidate();
+                assertThat(writer.get("orders").logical).isEqualTo(target);
+                assertThat(writer.get("orders").logical).isEqualTo(target);
+                verify(resumed).readPreparedTarget(prepared.input());
+                verify(original, never()).readPreparedTarget(any());
+                var separate = new PdkSinkPreparations(original, scope, node, PipelineNode.Purpose.SYNC,
+                        OnFullLoad.APPEND, true, new PdkSinkPreparations.OpeningFacts(other));
+                separate.requireReady(List.of(target));
+                peer.bind("orders", target, null, separate, "mongodb");
+                var independent = peer.get("orders");
+                assertThat(independent).isNotSameAs(writer.get("orders"));
+                run.close();
+                assertThatThrownBy(() -> writer.get("orders")).isInstanceOf(IllegalStateException.class);
+                assertThat(peer.get("orders")).isSameAs(independent);
+            }
+        }
+        assertThat(directory).doesNotExist();
+    }
 
     @Test void aColdPhysicalTargetRequiresTheOriginalReadyReceiptAndReusesItsBody() {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 7);

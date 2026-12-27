@@ -6096,14 +6096,14 @@
     {
       "id": "temporary.connector-model-cache",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "TEMPORARY_FILES",
       "layer": "TEMPORARY",
       "database": "LOCAL",
       "physicalNames": [
         "${java.io.tmpdir}/tapstate-pdk-models-*/"
       ],
-      "responsibility": "Private source observations, row decoding schemas and writer-specific logical and physical target descriptors. Only the original connector discovery and execution-scoped plan or verified original target receipt may refill a miss. Never a checkpoint or receipt proof.",
+      "responsibility": "Private source observations, row decoding schemas and run-scoped logical and physical target models. Mutable target descriptors remain writer-specific. Only the original connector discovery and execution-scoped plan or verified original target receipt may refill a miss. Never a checkpoint or receipt proof.",
       "writers": [
         "io.tapstate.adapters.pdk.PdkRuntimeModels"
       ],
@@ -6112,7 +6112,7 @@
       ],
       "recovery": "temporary-files",
       "consistency": "file-cache",
-      "growth": "One process pool. Cache 32 small entries up to 64 KiB each and one larger entry through 8 MiB by encoded size. The nonpersistent body tier has 64 MiB. Compressed original observations without a durable equivalent can spill into at most 256 MiB of disposable private session storage shared across opens. Never reopen a directory. Retire each owner on close and remove the pool after the last user.",
+      "growth": "One process pool. Cache 32 small entries up to 64 KiB each and one larger entry through 8 MiB by encoded size. The nonpersistent body tier has 64 MiB. Compressed original observations without a durable equivalent can spill into at most 256 MiB of disposable private session storage shared across opens. Never reopen a directory. Retire writer descriptors on close. Retain verified sync models across suspension until the original job terminates. Remove the pool after the last user.",
       "evidence": [
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkRuntimeModelsTest.java",
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkCapturePortTest.java",
