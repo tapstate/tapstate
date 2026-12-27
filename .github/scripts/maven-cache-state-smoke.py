@@ -220,6 +220,12 @@ class ConnectorReleaseTest(unittest.TestCase):
                     self.assertEqual([call.args[0] for call in get.call_args_list],
                                      [mirror, upstream] if len(failures) == 2 else [mirror] * len(failures))
                     self.assertEqual(list(helper.releases(target, helper.KEY)), [])
+            unknown = item.replace('io/grpc/', 'io/grpc/unknown/')
+            receipt.write_text(json.dumps({unknown: digest}))
+            with patch.object(helper, 'urlopen', side_effect=missing(helper.URL + unknown)) as get:
+                with self.assertRaises(HTTPError):
+                    helper.publish(receipt, root / 'unknown', None)
+                get.assert_called_once_with(helper.URL + unknown, timeout=45)
             for prefix in ('io/tapdata', 'io/tapstate', '../private', 'io/grpc?key=private'):
                 receipt.write_text(json.dumps({item.replace('io/grpc', prefix): digest}))
                 with patch.object(helper, 'urlopen') as get, self.assertRaises(ValueError):

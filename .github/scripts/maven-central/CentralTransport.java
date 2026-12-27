@@ -87,7 +87,7 @@ public final class CentralTransport implements TransporterFactory {
         if (!file.startsWith(prefix) || !file.substring(prefix.length()).matches(
                 "(-[a-zA-Z0-9_+.-]+)?[.](jar|pom|zip|war)([.](sha1|sha256|sha512|md5))?")) return false;
         String group = path.substring(0, path.length() - file.length() - prefix.length() - 1);
-        return Groups.VALUES.stream().anyMatch(group::startsWith);
+        return Groups.VALUES.contains(group);
     }
 
     private static class Groups {

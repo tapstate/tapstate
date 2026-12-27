@@ -35,8 +35,8 @@ urlopen = build_opener(NoRedirect).open
 def central_fallback(relative, status):
     groups = Path(__file__).with_name('maven-central') / 'public-groups.txt'
     group = relative.parents[2].as_posix() + '/'
-    prefixes = tuple(line for line in groups.read_text().splitlines() if re.fullmatch(r'(?:[A-Za-z0-9_-]+/)+', line))
-    if str(status) == '404' and group.startswith(prefixes):
+    allowed = groups.read_text().splitlines()
+    if str(status) == '404' and group in allowed:
         return CENTRAL + relative.as_posix()
     return None
 

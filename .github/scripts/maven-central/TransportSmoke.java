@@ -48,12 +48,14 @@ public final class TransportSmoke implements Transporter {
         for (String path : List.of(jar, jar + ".sha1", "commons-io/commons-io/2.18.0/commons-io-2.18.0.jar", "org/apache/apache/33/apache-33.pom",
                 "org/junit/junit-bom/5.11.0/junit-bom-5.11.0.pom",
                 "org/apache/maven/plugins/maven-clean-plugin/3.4.0/maven-clean-plugin-3.4.0.jar",
+                "org/sonarsource/scanner/maven/sonar-maven-plugin/3.11.0.3922/sonar-maven-plugin-3.11.0.3922.jar",
+                "io/micrometer/micrometer-core/1.14.0/micrometer-core-1.14.0.jar",
                 "io/grpc/grpc-stub/1.43.0/grpc-stub-1.43.0.jar")) {
             smoke.check(path, null, false);
             smoke.check(path, missing, true);
         }
         for (String path : List.of("io/tapdata/a/1/a-1.jar", "io/tapstate/a/1/a-1.jar",
-                "org/apachex/a/1/a-1.jar", "org/apache/a/1-SNAPSHOT/a-1-SNAPSHOT.jar",
+                "org/apache/unknown/a/1/a-1.jar", "org/apachex/a/1/a-1.jar", "org/apache/a/1-SNAPSHOT/a-1-SNAPSHOT.jar",
                 "org/apache/a/maven-metadata.xml", jar + "?secret=1", "org/apache/../a/1/a-1.jar",
                 "io/grpc/a/1/a-1-linux-x86_64.exe")) smoke.check(path, missing, false);
         for (int code : new int[]{302, 401, 403, 408, 429, 500, 503}) {
