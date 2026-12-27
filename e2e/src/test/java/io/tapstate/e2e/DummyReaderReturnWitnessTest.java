@@ -40,6 +40,22 @@ class DummyReaderReturnWitnessTest {
     }
 
     @Test
+    void acceptsASourceReaderReturningExactlyAtTheDeadline() throws IOException {
+        Path witness = writeWitness("TAIL_END\t10101\treader-1\n");
+
+        assertThat(RealDummyPipelineIT.sourceReaderReturnedAfter(witness, 101)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {10001, 11000})
+    void rejectsALateSourceReaderEvenWhenTheSourceCanStillConverge(long elapsedMillis) throws IOException {
+        Path witness = writeWitness("TAIL_END\t" + (101 + elapsedMillis) + "\treader-1\n");
+
+        assertThatThrownBy(() -> RealDummyPipelineIT.sourceReaderReturnedAfter(witness, 101))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("within 10 seconds of Source disable");
+    }
+
+    @Test
     void aHeldReaderHasNoReturn() throws IOException {
         assertThat(RealDummyPipelineIT.readerReturnedAfter(writeWitness(""), 101)).isFalse();
     }

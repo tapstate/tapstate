@@ -35,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -235,12 +236,11 @@ class RealDummyPipelineIT {
         disableDummySourceLog(control);
         long disableAuditedAt = auditTime(audit, "source.update", "src_dummy", priorUpdates);
         assertThat(control.srsDetails("src_dummy", "")).containsEntry("logsEnabled", false);
-        // Match the Source shutdown integration budget. It includes asynchronous demand reconciliation.
-        // The adapter owns its separate, shorter wait for physical reader close.
-        Await.until("the disabled Source and its real reader to stop", Duration.ofSeconds(75), () -> {
+        // Source state may converge later. The reader's deadline starts at the audited disable request.
+        Await.until("the disabled Source to reach STOPPED", Duration.ofSeconds(75), () -> {
             assertStoppedTarget(witness, stable, writesAtStop);
             var log = control.srsDetails("src_dummy", "");
-            boolean returned = readerReturnedAfter(witness, disableAuditedAt);
+            boolean returned = sourceReaderReturnedAfter(witness, disableAuditedAt);
             if ("STOPPED".equals(log.get("logState"))) {
                 assertThat(returned).as("the stopped Source's reader returned").isTrue();
                 return true;
@@ -255,17 +255,31 @@ class RealDummyPipelineIT {
         return records.getLast().getLong("ts");
     }
 
+    static boolean sourceReaderReturnedAfter(Path witness, long disableAuditedAt) {
+        var returnedAt = readerReturnTimeAfter(witness, disableAuditedAt);
+        if (returnedAt.isEmpty()) return false;
+        assertThat(returnedAt.getAsLong() - disableAuditedAt)
+                .as("reader return within 10 seconds of Source disable (elapsed ms)")
+                .isLessThanOrEqualTo(Duration.ofSeconds(10).toMillis());
+        return true;
+    }
+
     static boolean readerReturnedAfter(Path witness, long requestAuditedAt) {
+        return readerReturnTimeAfter(witness, requestAuditedAt).isPresent();
+    }
+
+    private static OptionalLong readerReturnTimeAfter(Path witness, long requestAuditedAt) {
         var returns = rows(witness, "TAIL_END");
-        if (returns.isEmpty()) return false;
+        if (returns.isEmpty()) return OptionalLong.empty();
         assertThat(returns).hasSize(1);
         String[] returned = returns.getFirst();
         assertThat(rows(witness, "TAIL_START")).singleElement().satisfies(started ->
                 assertThat(returned[2]).as("the same Dummy reader returned").isEqualTo(started[2]));
         // Both epoch timestamps are written by the server JVM. The audit precedes the requested change.
-        assertThat(Long.parseLong(returned[1])).as("reader return time after the audited request")
+        long returnedAt = Long.parseLong(returned[1]);
+        assertThat(returnedAt).as("reader return time after the audited request")
                 .isGreaterThan(requestAuditedAt);
-        return true;
+        return OptionalLong.of(returnedAt);
     }
 
     private static void awaitStableTarget(ControlPlane control, String id, Path witness, long[] stable, int writesAtStop) {
