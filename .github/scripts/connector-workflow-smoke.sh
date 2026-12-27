@@ -256,6 +256,11 @@ def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "artifact-ids: ${{ inputs.maven-input-id }}" in reactor
     assert 'connector-maven-inputs.sh restore' in reactor and 'mvn -B -T 2 -o' in reactor
     assert 'MAVEN_ARGS="-o ' in reactor and 'cache: maven' not in reactor
+    push = publisher.split('\n  push:\n', 1)[1].split('\n  schedule:', 1)[0]
+    paths = re.findall(r"^      - '([^']+)'$", push.split('    paths:', 1)[1], re.M)
+    for source in (root / '.github/scripts/maven-central').iterdir():
+        if source.is_file():
+            assert any(source.relative_to(root).match(pattern) for pattern in paths), source.name
     assert "group: shared-maven-dependency-publisher" in publisher and "queue: max" in publisher
     assert "fail-on-cache-miss: true" in publisher and "maven-cache-state.py promote" in publisher
     assert publisher.index("id: readback") < publisher.index("maven-cache-state.py promote")

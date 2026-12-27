@@ -3,6 +3,7 @@ package io.tapstate.ci;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -18,11 +19,19 @@ import javax.inject.Inject;
 import javax.inject.Named;
 import javax.inject.Provider;
 
-import org.apache.http.client.methods.HttpGet;
-import org.apache.http.impl.client.HttpClients;
+import org.apache.http.HttpHost;
+import org.apache.http.auth.AuthScope;
+import org.apache.http.auth.UsernamePasswordCredentials;
 import org.apache.http.client.config.RequestConfig;
+import org.apache.http.client.methods.HttpGet;
+import org.apache.http.conn.routing.HttpRoutePlanner;
+import org.apache.http.impl.client.BasicCredentialsProvider;
+import org.apache.http.impl.client.HttpClients;
+import org.apache.http.impl.conn.DefaultProxyRoutePlanner;
+import org.apache.http.impl.conn.SystemDefaultRoutePlanner;
 import org.eclipse.aether.DefaultRepositorySystemSession;
 import org.eclipse.aether.RepositorySystemSession;
+import org.eclipse.aether.repository.AuthenticationContext;
 import org.eclipse.aether.repository.RemoteRepository;
 import org.eclipse.aether.spi.connector.transport.GetTask;
 import org.eclipse.aether.spi.connector.transport.PeekTask;
@@ -56,7 +65,7 @@ public final class CentralTransport implements TransporterFactory {
                 .setConfigProperty("aether.transport.apache.followRedirects.central", false)
                 .setConfigProperty("aether.connector.http.followRedirects.central", false);
         var delegate = nativeFactory.get().newInstance(scoped, repository);
-        return wrap(delegate, CentralTransport::fetch);
+        return wrap(delegate, (path, task) -> fetch(scoped, path, task));
     }
 
     interface Fetch {
@@ -120,10 +129,31 @@ public final class CentralTransport implements TransporterFactory {
         }
     }
 
-    static void fetch(String path, GetTask task) throws Exception {
+    static HttpRoutePlanner route(RepositorySystemSession session, BasicCredentialsProvider credentials) {
+        // Resolve exclusions against the destination. Never copy mirror authentication or headers.
+        var central = new RemoteRepository.Builder("central-upstream", "default", CENTRAL).build();
+        var proxy = session.getProxySelector().getProxy(central);
+        if (proxy == null) return new SystemDefaultRoutePlanner(ProxySelector.getDefault());
+        var host = new HttpHost(proxy.getHost(), proxy.getPort(), proxy.getType());
+        var proxied = new RemoteRepository.Builder(central).setProxy(proxy).build();
+        try (var auth = AuthenticationContext.forProxy(session, proxied)) {
+            if (auth != null && !host.getHostName().equalsIgnoreCase(central.getHost())) {
+                String username = auth.get(AuthenticationContext.USERNAME);
+                if (username != null) {
+                    credentials.setCredentials(new AuthScope(host),
+                            new UsernamePasswordCredentials(username, auth.get(AuthenticationContext.PASSWORD)));
+                }
+            }
+        }
+        return new DefaultProxyRoutePlanner(host);
+    }
+
+    static void fetch(RepositorySystemSession session, String path, GetTask task) throws Exception {
+        var credentials = new BasicCredentialsProvider();
         var config = RequestConfig.custom().setConnectTimeout(10000).setSocketTimeout(60000).build();
         try (var client = HttpClients.custom().disableRedirectHandling().disableAutomaticRetries()
-                .disableCookieManagement().setDefaultRequestConfig(config).build();
+                .disableCookieManagement().setDefaultRequestConfig(config)
+                .setRoutePlanner(route(session, credentials)).setDefaultCredentialsProvider(credentials).build();
              var response = client.execute(new HttpGet(URI.create(CENTRAL + path)))) {
             int status = response.getStatusLine().getStatusCode();
             if (status != 200) throw ResolverHttp.failure(status);

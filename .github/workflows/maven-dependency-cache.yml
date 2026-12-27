@@ -15,6 +15,7 @@ on:
       - '**/pom.xml'
       - '.mvn/**'
       - '.github/scripts/*maven*'
+      - '.github/scripts/maven-central/**'
       - '.github/scripts/shared-maven-repository.py'
       - '.github/actions/restore-maven-dependencies/**'
       - '.github/workflows/maven-dependency-cache.yml'

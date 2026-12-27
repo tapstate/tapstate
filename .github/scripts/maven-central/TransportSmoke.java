@@ -4,13 +4,21 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import org.apache.http.HttpHost;
+import org.apache.http.auth.AuthScope;
+import org.apache.http.client.methods.HttpGet;
+import org.apache.http.impl.client.BasicCredentialsProvider;
+import org.apache.http.protocol.BasicHttpContext;
 import org.eclipse.aether.DefaultRepositorySystemSession;
+import org.eclipse.aether.repository.Proxy;
 import org.eclipse.aether.repository.RemoteRepository;
 import org.eclipse.aether.spi.connector.transport.GetTask;
 import org.eclipse.aether.spi.connector.transport.PeekTask;
 import org.eclipse.aether.spi.connector.transport.PutTask;
 import org.eclipse.aether.spi.connector.transport.Transporter;
 import org.eclipse.aether.transfer.NoTransporterException;
+import org.eclipse.aether.util.repository.AuthenticationBuilder;
+import org.eclipse.aether.util.repository.DefaultProxySelector;
 
 /** Offline transport contract against the exact Resolver on the job classpath. */
 public final class TransportSmoke implements Transporter {
@@ -41,7 +49,31 @@ public final class TransportSmoke implements Transporter {
         if (calls != (fallback ? 1 : 0)) throw new AssertionError(path);
     }
 
+    private static void checkProxyRoutes() throws Exception {
+        var target = HttpHost.create("https://repo.maven.apache.org:443");
+        var request = new HttpGet(CentralTransport.CENTRAL);
+        var auth = new AuthenticationBuilder().addUsername("fixture").addPassword("fixture").build();
+        var proxy = new Proxy("http", "settings.invalid", 8123, auth);
+        var session = new DefaultRepositorySystemSession();
+        session.setProxySelector(new DefaultProxySelector().add(proxy, "nexus.tapdata.net"));
+        var credentials = new BasicCredentialsProvider();
+        var route = CentralTransport.route(session, credentials).determineRoute(target, request, new BasicHttpContext());
+        if (!new HttpHost("settings.invalid", 8123).equals(route.getProxyHost())
+                || credentials.getCredentials(new AuthScope(route.getProxyHost())) == null
+                || credentials.getCredentials(new AuthScope(target)) != null) {
+            throw new AssertionError("Expected only proxy-scoped credentials");
+        }
+        session.setProxySelector(new DefaultProxySelector().add(proxy, "repo.maven.apache.org"));
+        credentials = new BasicCredentialsProvider();
+        route = CentralTransport.route(session, credentials).determineRoute(target, request, new BasicHttpContext());
+        if (!new HttpHost("system.invalid", 8124).equals(route.getProxyHost())
+                || credentials.getCredentials(AuthScope.ANY) != null) {
+            throw new AssertionError("Expected the system route without Maven credentials");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        checkProxyRoutes();
         var smoke = new TransportSmoke();
         var missing = ResolverHttp.failure(404);
         String jar = "org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.jar";
