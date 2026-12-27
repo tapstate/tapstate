@@ -352,7 +352,10 @@ public final class MongoJoinResultStore {
         }
         // A coordinated scan reads its input from the primary. Check each destination's
         // own retained owner while the admission transaction still holds its progress.
-        if (state.containsKey("input")) recoveryInput(state, state.get("fact"));
+        // Both writer modes retain an input for every open fact, including a zero-byte deletion.
+        boolean writerBound = countedIdentity != null || checkReplacement != null;
+        if (state.containsKey("input") || writerBound && state.containsKey("fact"))
+            recoveryInput(state, state.get("fact"));
         old.remove("application");
         old.put("writer", expected.writer());
         old.put("allocation", receipt.allocation());
@@ -700,14 +703,14 @@ public final class MongoJoinResultStore {
             var group = new Document("run", run).append("active", true).append("value", range);
             var first = results.find(session, group).sort(new Document("value", 1)).first();
             if (first == null) return Optional.empty();
-            var key = checkedContribution(first).getString("value");
+            var key = checkedOwner(first, head).getString("value");
             var image = first.get("row", Binary.class);
             if (!Arrays.equals(countedIdentity.apply(image.getData()),
                     countedIdentity.apply(head.get("row", Binary.class).getData()))) throw refused();
             long count = 0;
             try (var rows = results.find(session, group.append("value", key)).batchSize(1).iterator()) {
                 while (rows.hasNext()) {
-                    var row = checkedContribution(rows.next());
+                    var row = checkedOwner(rows.next(), head);
                     if (row.getBoolean("keyed") || !sameCountedRow(image, row)) throw refused();
                     count = addCount(count, row.getLong("count"));
                 }
@@ -721,7 +724,8 @@ public final class MongoJoinResultStore {
     public java.util.List<Peer> countedImages(String operation, String after) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);
-            boolean keyed = intent(session, state(session), operation).getBoolean("keyed");
+            var head = intent(session, state(session), operation);
+            boolean keyed = head.getBoolean("keyed");
             var filter = new Document("run", run).append("active", true).append("keyed", keyed);
             if (after != null) filter.append("value", new Document("$gt", after));
             var page = new java.util.ArrayList<Peer>();
@@ -729,7 +733,7 @@ public final class MongoJoinResultStore {
             try (var rows = results.find(session, filter).sort(new Document("value", 1))
                     .limit(256).batchSize(1).iterator()) {
                 while (rows.hasNext()) {
-                    var row = checkedContribution(rows.next());
+                    var row = checkedOwner(rows.next(), head);
                     var identity = row.getString("value");
                     if (!page.isEmpty() && identity.equals(page.getLast().identity())) continue;
                     var image = row.get("row", Binary.class).getData();
@@ -808,7 +812,8 @@ public final class MongoJoinResultStore {
     // The serialized writer freezes the active group until settlement. Check the
     // retained total against that group before clearing any markers on takeover.
     private void checkCountedReplay(ClientSession session, Document head) {
-        long remaining = head.getLong("desired") - head.getLong("count");
+        long others = head.getLong("desired") - head.getLong("count");
+        long remaining = others;
         boolean foundOwner = false;
         var group = new Document("run", run).append("value", head.get("value")).append("active", true);
         try (var rows = results.find(session, group).batchSize(1).iterator()) {
@@ -817,6 +822,8 @@ public final class MongoJoinResultStore {
                 if (row.getBoolean("keyed") || !sameCountedRow(head.get("row", Binary.class), row))
                     throw access.unreadable("join-results");
                 if (head.get("fact").equals(row.get("fact"))) {
+                    // A receipt confirms the proposed total. The prior total must still fit.
+                    addCount(others, row.getLong("count"));
                     foundOwner = true;
                 } else {
                     remaining -= row.getLong("count");
@@ -855,7 +862,8 @@ public final class MongoJoinResultStore {
                 // for the atomic update, but discard each binary immediately after checking it.
                 var fields = new Document("size", 1).append("active", 1).append("value", 1)
                         .append("fact", 1).append("keyed", 1).append("version", 1)
-                        .append("peerCount", 1).append("peerTotal", 1)
+                        .append("peerCount", 1).append("peerTotal", 1).append("revision", 1)
+                        .append("run", 1).append("peerOf", 1)
                         .append("count", 1).append("row", 1);
                 var live = new java.util.ArrayList<Object>();
                 var temporary = new java.util.ArrayList<Object>();
@@ -871,21 +879,25 @@ public final class MongoJoinResultStore {
                         if (checkPeer != null) checkPeer.accept(value, image.getData());
                         var id = row.get("_id");
                         if (new Document("operation", operation).append("peer", value).equals(id)) {
-                            if (row.containsKey("active") || !(row.get("size") instanceof Long size) || size <= 0)
+                            // Project every field used by reserve. The counter is always an Int64.
+                            if (row.containsKey("active") || !(row.get("size") instanceof Long size)
+                                    || size > PAGE_BYTES || size != encodedSize(row))
                                 throw access.unreadable("join-results");
                             temporary.add(id);
-                            bytes += size;
+                            bytes = addCount(bytes, size);
                         } else {
-                            if (!Boolean.TRUE.equals(row.get("active")) || !Boolean.FALSE.equals(row.get("keyed"))
+                            if (!checkedOwner(row, head).getBoolean("active") || row.getBoolean("keyed")
                                     || !(row.get("peerTotal") instanceof Long total) || total < count
                                     || !(row.get("peerCount") instanceof Long seen) || seen < 1 || seen > total
-                                    || !(row.get("fact") instanceof String fact)
-                                    || !new Document("run", run).append("fact", fact).append("value", value).equals(id))
+                                    || !new Document("run", run).append("fact", row.get("fact")).append("value", value).equals(id))
                                 throw access.unreadable("join-results");
                             live.add(id);
                         }
                     }
                 }
+                if (!temporary.isEmpty() && (!(state.get("bytes") instanceof Long budget) || bytes > budget
+                        || !(state.get("items") instanceof Long items) || temporary.size() > items))
+                    throw access.unreadable("join-results");
                 if (!live.isEmpty()) {
                     var marked = new Document(group).append("active", true).append("_id", new Document("$in", live));
                     if (results.updateMany(session, marked, removePeerMarker()).getMatchedCount() != live.size()) throw refused();
@@ -913,13 +925,13 @@ public final class MongoJoinResultStore {
 
     private boolean recordPeer(String operation, String identity, byte[] before, boolean verify, boolean confirmed) {
         return update((session, state) -> {
-            intent(session, state, operation);
+            var head = intent(session, state, operation);
             var group = new Document("run", run).append("value", identity);
             var previous = results.find(session, new Document(group).append("peerOf", operation)).first();
             var bytes = new Binary(before);
             if (previous == null) {
                 if (verify) return false;
-                if (markContribution(session, group, bytes, operation)) return true;
+                if (markContribution(session, group, bytes, head)) return true;
                 if (confirmed) throw refused();
                 var id = new Document("operation", operation).append("peer", identity);
                 var peer = new Document("_id", id).append("run", run).append("version", 1).append("peerOf", operation)
@@ -947,19 +959,19 @@ public final class MongoJoinResultStore {
 
     // The exclusive writer cannot settle any other projection while this intent is outstanding.
     // One live row therefore suffices to represent every fact contributing this exact image.
-    private boolean markContribution(ClientSession session, Document group, Binary image, String operation) {
+    private boolean markContribution(ClientSession session, Document group, Binary image, Document head) {
         Object first = null;
         long total = 0;
         try (var rows = results.find(session, group.append("active", true)).batchSize(1).iterator()) {
             while (rows.hasNext()) {
-                var row = checkedContribution(rows.next());
+                var row = checkedOwner(rows.next(), head);
                 if (!sameCountedRow(image, row) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
                 if (first == null) first = row.get("_id");
                 total = addCount(total, row.getLong("count"));
             }
         }
         if (first == null) return false;
-        var marker = new Document("peerOf", operation).append("peerCount", 1L).append("peerTotal", total);
+        var marker = new Document("peerOf", head.get("_id")).append("peerCount", 1L).append("peerTotal", total);
         results.updateOne(session, new Document("_id", first), new Document("$set", marker));
         return true;
     }

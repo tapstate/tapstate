@@ -386,7 +386,8 @@ class PreparedSrsSnapshotIT {
     }
 
     @ParameterizedTest
-    @EnumSource(value = JoinScenario.class, names = {"TAGGED_BINARY", "TAGGED_TOTAL", "ACK_REVISION"})
+    @EnumSource(value = JoinScenario.class, names = {"TAGGED_BINARY", "TAGGED_TOTAL", "TAGGED_REVISION", "ACK_REVISION",
+            "SHARED_REVISION", "SHARED_ACK_OVERFLOW"})
     void retainedOwnersCannotContradictTheFrozenOperation(JoinScenario scenario,
             @org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
         replicaJoin(scenario, dir);
@@ -438,7 +439,7 @@ class PreparedSrsSnapshotIT {
     private enum JoinScenario {
         SHARED_REFRESH, SHARED_REPLAY, SHARED_LOST, SHARED_BEFORE, SHARED_REPAIR, SHARED_OVERFLOW,
         SHARED_PRIOR_OVERFLOW, SHARED_VARIANT_OVERFLOW, SHARED_SUM_OVERFLOW,
-        TAGGED_BINARY, TAGGED_TOTAL, ACK_REVISION,
+        TAGGED_BINARY, TAGGED_TOTAL, TAGGED_REVISION, ACK_REVISION, SHARED_REVISION, SHARED_ACK_OVERFLOW,
         TAGGED_COUNT, TAGGED_ROW, KEYED_REVISION, COUNTED_REVISION, SHARED_IDENTICAL, COUNT_IDENTICAL,
         ACK_IMAGE, ACK_OWNER, ACK_COUNTED_OWNER, ACK_WRONG_PRIOR, TAGGED_PEER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
         ALIAS_KEY_LOST, ALIAS_KEY_CONFIRMED, ALIAS_COUNT_LOST, ALIAS_COUNT_CONFIRMED,
@@ -467,8 +468,8 @@ class PreparedSrsSnapshotIT {
         List<Number> numericPair() {
             var decimal = new java.math.BigDecimal("7.00");
             return switch (this) {
-                case SHARED_COUNT, EXCESS_COUNT, SHARED_OVERFLOW, SHARED_VARIANT_OVERFLOW -> List.of(25L, 25);
-                case SHARED_IDENTICAL, COUNT_IDENTICAL, SHARED_REFRESH, SHARED_REPLAY, SHARED_LOST,
+                case SHARED_COUNT, SHARED_REVISION, EXCESS_COUNT, SHARED_OVERFLOW, SHARED_VARIANT_OVERFLOW -> List.of(25L, 25);
+                case SHARED_IDENTICAL, SHARED_ACK_OVERFLOW, COUNT_IDENTICAL, SHARED_REFRESH, SHARED_REPLAY, SHARED_LOST,
                         SHARED_BEFORE, SHARED_REPAIR, SHARED_PRIOR_OVERFLOW, SHARED_SUM_OVERFLOW -> List.of(25L, 25L);
                 case SHARED_REWRITE -> List.of(25, 25L);
                 case KEY_LONG_DOUBLE, COUNT_LONG_DOUBLE, SHARED_LONG_DOUBLE -> List.of(7L, 7.0d);
@@ -490,7 +491,7 @@ class PreparedSrsSnapshotIT {
                     || this == INT_CLOCK || this == ZONE_CLOCK || this == RAW_DESCRIPTOR || this == EXACT_DESCRIPTOR;
         }
         boolean taggedPeer() { return this == TAGGED_PEER || this == TAGGED_COUNT || this == TAGGED_ROW
-                || this == TAGGED_BINARY || this == TAGGED_TOTAL; }
+                || this == TAGGED_BINARY || this == TAGGED_TOTAL || this == TAGGED_REVISION; }
         boolean wrongRevision() { return this == KEYED_REVISION || this == COUNTED_REVISION; }
         boolean damagedIntent() {
             return this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
@@ -1155,9 +1156,32 @@ class PreparedSrsSnapshotIT {
                     calls.clear();
                     assertThat(load.fact("42", second)).isTrue();
                     assertThat(calls).containsOnly("lookup");
+                    if (scenario == JoinScenario.SHARED_REVISION) {
+                        var prefix = results.checkpoint().prefix();
+                        var owner = new Document("fact", "42").append("active", true);
+                        var rows = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+                        assertThat(rows.updateOne(owner, new Document("$set", new Document("revision", prefix + 2)))
+                                .getModifiedCount()).isOne();
+                        var retained = rows.find(owner).first();
+                        calls.clear();
+                        var failure = catchThrowable(() -> load.fact("41", null));
+                        assertThat(calls).as("target rows %s", targetRows).isEmpty();
+                        assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                            assertThat(error.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
+                                    Map.entry("field", "join-results"));
+                        });
+                        assertThat(rows.find(owner).first()).isEqualTo(retained);
+                        assertThat(targetRows).containsExactlyInAnyOrderElementsOf(expected);
+                        assertThat(results.checkpoint().prefix()).isEqualTo(prefix);
+                        assertThat(consumers.progress(run.context())).contains(pinned);
+                        return;
+                    }
                     if (scenario == JoinScenario.SHARED_BEFORE || scenario == JoinScenario.SHARED_LOST
+                            || scenario == JoinScenario.SHARED_ACK_OVERFLOW
                             || scenario == JoinScenario.SHARED_REPLAY) {
                         boolean countConflict = scenario == JoinScenario.SHARED_REPLAY;
+                        boolean overflow = scenario == JoinScenario.SHARED_ACK_OVERFLOW;
                         if (countConflict) {
                             // Only the injected state has four retained occurrences and three proposed.
                             var owner = new Document("fact", "42").append("active", true);
@@ -1172,7 +1196,14 @@ class PreparedSrsSnapshotIT {
                             results.beginFact("41", new byte[0]);
                             results.dispatch(results.stale().orElseThrow());
                             // Simulate the target commit immediately before saving its receipt.
-                            if (scenario == JoinScenario.SHARED_LOST) targetRows.removeFirst();
+                            if (scenario == JoinScenario.SHARED_LOST || overflow) targetRows.removeFirst();
+                            if (overflow) {
+                                results.committed(results.pending().orElseThrow().operation());
+                                expected.removeFirst();
+                                var prior = new Document("fact", "41").append("active", true);
+                                assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior,
+                                        new Document("$set", new Document("count", Long.MAX_VALUE))).getModifiedCount()).isOne();
+                            }
                         }
                         var frozen = results.pending().orElseThrow();
                         var retained = results.checkpoint();
@@ -1184,14 +1215,23 @@ class PreparedSrsSnapshotIT {
                         var saved = takeover.prepared().results();
                         try (var resumed = takeover.open(sinks, cleanup::add, privateState)) {
                             calls.clear();
-                            if (countConflict) {
+                            if (countConflict || overflow) {
                                 var error = catchThrowable(resumed::beginScan);
-                                assertThat(calls).as("rows %s", targetRows).containsExactly("lookup");
-                                assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
-                                    assertThat(failure.code().code()).isEqualTo("TS0060003");
-                                    assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
-                                            Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
-                                });
+                                if (overflow) {
+                                    assertThat(calls).as("pending %s, failure %s", saved.pending().isPresent(), error).isEmpty();
+                                    assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                                        assertThat(failure.args()).containsOnly(Map.entry("id", run.scope().pipelineId()),
+                                                Map.entry("field", "join-results"));
+                                    });
+                                } else {
+                                    assertThat(calls).as("rows %s", targetRows).containsExactly("lookup");
+                                    assertThat(error).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                        assertThat(failure.code().code()).isEqualTo("TS0060003");
+                                        assertThat(failure.args()).containsOnly(Map.entry("connector", "demo"),
+                                                Map.entry("table", "physical"), Map.entry("detail", "target key equivalence conflict"));
+                                    });
+                                }
                                 assertThat(saved.pending()).contains(frozen);
                                 assertThat(saved.checkpoint()).isEqualTo(retained);
                                 assertThat(targetRows).containsExactlyElementsOf(expected);
@@ -1853,7 +1893,7 @@ class PreparedSrsSnapshotIT {
                             case TAGGED_TOTAL -> new Document("$set", new Document("count", 2L));
                             case TAGGED_BINARY -> new Document("$set", new Document("row",
                                     new org.bson.types.Binary("{}".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
-                            case ACK_REVISION -> new Document("$set", new Document("revision", beforeTakeover.prefix() + 2));
+                            case TAGGED_REVISION, ACK_REVISION -> new Document("$set", new Document("revision", beforeTakeover.prefix() + 2));
                             case TAGGED_COUNT -> new Document("$unset", new Document("count", 1));
                             case TAGGED_ROW -> new Document("$unset", new Document("row", 1));
                             default -> new Document("$unset", new Document("active", 1));
@@ -2163,8 +2203,11 @@ class PreparedSrsSnapshotIT {
             dag.edge(com.hazelcast.jet.core.Edge.between(gather, writer));
             var engine = new io.tapstate.runtime.engine.Engine(member);
             engine.submit(pipeline, dag);
-            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).until(() ->
-                    member.getJet().getJob(pipeline).getStatus() == com.hazelcast.jet.core.JobStatus.FAILED);
+            var end = org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).until(
+                    () -> member.getJet().getJob(pipeline).getStatus(),
+                    status -> status == com.hazelcast.jet.core.JobStatus.FAILED
+                            || status == com.hazelcast.jet.core.JobStatus.COMPLETED);
+            assertThat(end).isEqualTo(com.hazelcast.jet.core.JobStatus.FAILED);
             var fact = engine.failureFactOf(pipeline).orElseThrow();
             var failure = PipelineFailures.of(pipeline, fact.cause(), fact.diagnostic(), fact.publicFailure());
             var states = f.domain.pipelineStates(run.scope(), run.originalClaim(), () -> {});

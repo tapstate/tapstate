@@ -40,7 +40,7 @@ public final class NumericCarriers {
             case "Int16" -> valid = value.value() instanceof Long n && n == n.shortValue();
             case "Int32" -> valid = value.value() instanceof Long n && n == n.intValue();
             case "BigInteger" -> valid = value.value() instanceof Long;
-            case "WideInteger" -> valid = value.value() instanceof BigInteger;
+            case "WideInteger" -> valid = value.value() instanceof BigInteger n && n.bitLength() >= Long.SIZE;
             case "Float32" -> valid = value.value() instanceof Double n && Double.compare(n, n.floatValue()) == 0;
             case null, default -> { return unknown; }
         }

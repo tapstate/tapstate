@@ -550,9 +550,11 @@ class MongoCacheSrsStoresIT {
         });
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms(boolean inconsistent) throws Exception {
+    @Test void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms() throws Exception {
+        for (String input : List.of("valid", "conflict", "missing")) checkCoordinatedInput(input);
+    }
+
+    private void checkCoordinatedInput(String input) throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         withFixture(f -> {
             var pipeline = f.pipeline();
@@ -560,6 +562,7 @@ class MongoCacheSrsStoresIT {
             java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
                 var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
                 var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
+                store.checkKeyedReplacements((previous, next) -> { throw new AssertionError(); });
                 try {
                     var signer = java.security.Signature.getInstance("Ed25519");
                     signer.initSign(issuer.getPrivate());
@@ -585,10 +588,12 @@ class MongoCacheSrsStoresIT {
             assertThat(leader.checkpoint().prefix()).isZero();
             assertThat(other.checkpoint()).isEqualTo(leader.checkpoint());
             var resumed = acquire.apply("orders");
-            if (inconsistent) {
+            if (!input.equals("valid")) {
                 var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
                 var peer = new Document("_id.destination", "copy").append("pending", pending.operation());
-                assertThat(progress.updateOne(peer, new Document("$set", new Document("input.fact", "42")))
+                var edit = input.equals("missing") ? new Document("$unset", new Document("input", 1))
+                        : new Document("$set", new Document("input.fact", "42"));
+                assertThat(progress.updateOne(peer, edit)
                         .getModifiedCount()).isOne();
                 var retained = progress.find(peer).first();
                 assertThatThrownBy(() -> acquire.apply("copy")).isInstanceOfSatisfying(TapstateException.class, failure -> {
@@ -726,6 +731,54 @@ class MongoCacheSrsStoresIT {
             assertThat(store.staged()).isEmpty();
             assertThat(store.confirmPrivate("order", true).prefix()).isOne();
             assertThat(store.reclaim()).isZero();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"valid", "size", "budget"})
+    void temporaryPeerReleasesOnlyItsReservation(String edit) throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var acquire = joinAcquisition(f, pipeline, issuer, authority);
+            var first = acquire.get();
+            first.startScan();
+            first.beginFact("order", new byte[]{1});
+            var change = new MongoJoinResultStore.Change("order", "result", new byte[]{1}, 1, false);
+            first.stage(change);
+            var op = first.dispatch(change).operation();
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var initial = progress.find().first();
+            first.peer(op, "temporary", new byte[]{2}, false);
+            var tag = new Document("peerOf", op);
+            if (edit.equals("size")) {
+                assertThat(results.updateOne(tag, new Document("$set", new Document("size", Long.MAX_VALUE)))
+                        .getModifiedCount()).isOne();
+            } else if (edit.equals("budget")) {
+                assertThat(progress.updateOne(new Document("pending", op), new Document("$set", new Document("bytes", 1L)))
+                        .getModifiedCount()).isOne();
+            }
+            var next = acquire.get();
+            if (edit.equals("valid")) {
+                next.clearPeers(op);
+                assertThat(progress.find().first()).isEqualTo(initial);
+                assertThat(results.find(tag).first()).isNull();
+                return;
+            }
+            var retained = progress.find().first();
+            var peer = results.find(tag).first();
+            var fault = org.assertj.core.api.Assertions.catchThrowable(() -> next.clearPeers(op));
+            assertThat(fault).as("remaining bytes %s", progress.find().first().get("bytes"))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", pipeline.scope().pipelineId()),
+                                Map.entry("field", "join-results"));
+                    });
+            assertThat(progress.find().first()).isEqualTo(retained);
+            assertThat(results.find(tag).first()).isEqualTo(peer);
         });
     }
 

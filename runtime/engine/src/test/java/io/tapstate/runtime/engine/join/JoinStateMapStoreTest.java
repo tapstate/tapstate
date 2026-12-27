@@ -119,11 +119,15 @@ class JoinStateMapStoreTest {
     }
 
     @Test void knownWidthsMustMatchTheirPayloadsButUnknownKindsRemainReadable() {
+        var min = java.math.BigInteger.valueOf(Long.MIN_VALUE);
+        var max = java.math.BigInteger.valueOf(Long.MAX_VALUE);
         for (var broken : List.of(new ConvertedValue(128L, null, "Int8", null, null),
                 new ConvertedValue(-32769L, null, "Int16", null, null),
                 new ConvertedValue(2147483648L, null, "Int32", null, null),
                 new ConvertedValue(1.0d, null, "BigInteger", null, null),
                 new ConvertedValue("private-value", null, "WideInteger", null, null),
+                new ConvertedValue(min, null, "WideInteger", null, null),
+                new ConvertedValue(max, null, "WideInteger", null, null),
                 new ConvertedValue(0.1d, null, "Float32", null, null))) {
             var outer = new ConvertedValue(broken, null, "RawNumber", null, null);
             var bytes = JoinStateEncoding.encodeRow(Map.of("items", List.of(Map.of("value", outer))));
@@ -135,6 +139,8 @@ class JoinStateMapStoreTest {
                     });
         }
         var values = List.of(new ConvertedValue(2147483648L, null, "FutureNumber", "opaque", null),
+                new ConvertedValue(min.subtract(java.math.BigInteger.ONE), null, "WideInteger", null, null),
+                new ConvertedValue(max.add(java.math.BigInteger.ONE), null, "WideInteger", null, null),
                 new ConvertedValue(7L, null, "ExactNumber", "{\"precision\":17}", null),
                 new ConvertedValue(7L, null, "RawNumber", "{}", null),
                 new ConvertedValue(2147483647L, null, "Int32", null, null),

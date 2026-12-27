@@ -97,7 +97,14 @@ class MongoSplitSrsLogStoreIT {
             var store = f.log();
             var unknown = new ConvertedValue(25L, null, "FutureInteger", null, null);
             var time = "{\"seconds\":0,\"nano\":0,\"origin\":0,\"fraction\":0}";
-            var kinds = List.of(unknown, new ConvertedValue(2147483648L, null, "Int32", null, null),
+            var min = java.math.BigInteger.valueOf(Long.MIN_VALUE);
+            var max = java.math.BigInteger.valueOf(Long.MAX_VALUE);
+            var below = new ConvertedValue(min.subtract(java.math.BigInteger.ONE), null, "WideInteger", null, null);
+            var above = new ConvertedValue(max.add(java.math.BigInteger.ONE), null, "WideInteger", null, null);
+            var kinds = List.of(unknown, below, above,
+                    new ConvertedValue(min, null, "WideInteger", null, null),
+                    new ConvertedValue(max, null, "WideInteger", null, null),
+                    new ConvertedValue(2147483648L, null, "Int32", null, null),
                     new ConvertedValue(0.1d, null, "Float32", null, null),
                     new ConvertedValue("private-row", null, "ExactNumber", null, null),
                     new ConvertedValue("private-row", null, "RawNumber", null, null),
@@ -122,7 +129,7 @@ class MongoSplitSrsLogStoreIT {
                 var row = Map.<String, Object>of("items", List.of(Map.of("amount", kinds.get(index))));
                 var record = new SrsLogRecord("position", Op.INSERT, 1, null, row, 3, f.fence(), 7);
                 store.storeAll(RING, seq, List.of(record));
-                if (index == 0) {
+                if (index == 0 || kinds.get(index) == below || kinds.get(index) == above) {
                     assertThat(store.load(RING, seq)).contains(record);
                     continue;
                 }
