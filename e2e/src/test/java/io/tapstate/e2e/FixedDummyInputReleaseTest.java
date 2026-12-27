@@ -167,6 +167,21 @@ class FixedDummyInputReleaseTest {
                 .isInstanceOf(AssertionError.class).hasMessageContaining("deadline");
     }
 
+    @Test
+    void rejectsFreshOutputDeliveredAfterTheDeadline() throws Exception {
+        Path release = Files.writeString(directory.resolve("release"), "7");
+        long deadline = System.nanoTime() + Duration.ofMillis(200).toNanos();
+        assertThatThrownBy(() -> RealDummyPipelineIT.assertFixedInputMetrics(release, deadline,
+                () -> 7L, () -> {
+                    var reading = new FixedMetrics(0, Optional.of(Instant.now()));
+                    assertThat(deadline - System.nanoTime()).isPositive();
+                    Await.until("the response deadline", Duration.ofSeconds(2),
+                            () -> System.nanoTime() - deadline >= 0, () -> "response held");
+                    return Optional.of(reading);
+                }))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("metrics response before");
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void expiredDeadlineDoesNotPoll(boolean present) throws Exception {

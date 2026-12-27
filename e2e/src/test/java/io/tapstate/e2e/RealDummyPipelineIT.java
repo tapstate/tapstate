@@ -323,10 +323,12 @@ class RealDummyPipelineIT {
                 + " before deadline " + cutoff, Duration.ofNanos(remaining), () -> {
             var reading = metrics.get();
             assertFixedGeneration(generation, execution.getAsLong());
+            long completed = System.nanoTime();
             System.out.printf("Fixed Dummy execution %d, after ACKs %s, deadline %s, metrics %s%n",
                     generation, afterAcks, cutoff, reading);
             return reading.flatMap(sample -> {
                 assertThat(sample.errors()).as("fixed input error count").isZero();
+                assertThat(completed - deadline).as("fixed input metrics response before deadline %s", cutoff).isNegative();
                 return sample.outputAt().filter(afterAcks::isBefore).filter(cutoff::isAfter);
             });
         });
