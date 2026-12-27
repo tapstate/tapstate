@@ -50,6 +50,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * deterministically without any real connector jar.
  */
 class PdkCapturePortTest {
+    @Test void shutdownDuringReaderRegistrationCannotMissTheFirstBatch() throws Exception {
+        var host = org.mockito.Mockito.spy(new PdkCapturePort.HostShutdown());
+        var first = new CountDownLatch(1);
+        var registered = new AtomicBoolean();
+        var prepared = new AtomicBoolean();
+        org.mockito.Mockito.doAnswer(call -> {
+            // Hold the opener after metadata preparation while the CDC worker can run independently.
+            assertThat(prepared).isTrue();
+            boolean deliveredBeforeRegistration = first.await(500, TimeUnit.MILLISECONDS);
+            host.drain().get(2, TimeUnit.SECONDS);
+            registered.set(!deliveredBeforeRegistration);
+            return call.callRealMethod();
+        }).when(host).register(org.mockito.Mockito.any(), org.mockito.Mockito.any());
+        try (var port = startBoundaryPort().withStreamPreparation(tables -> prepared.set(true))) {
+            host.bind(port);
+            var subscription = port.cdc(config("t1"), CaptureStart.present(), (events, position) -> first.countDown());
+            subscription.close();
+            assertThat(registered).as("registered before delivery").isTrue();
+            assertThat(first.getCount()).as("no delivery before registration or after shutdown").isOne();
+        }
+    }
+
     @Test void hostDrainRejectsLaterCallbacksBeforePositionAndPreservesTheActiveBatch() throws Exception {
         var host = new PdkCapturePort.HostShutdown();
         var delivery = new PdkCapturePort.CdcDelivery();

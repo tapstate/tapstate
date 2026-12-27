@@ -2001,6 +2001,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private CapturePort directPort(Session session, Source source, CapturePort port) {
         snapshotReplay(session, source, port);
         if (session.bounded || !(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk)) return port;
+        if (hostShutdownReaders != null) hostShutdownReaders.bind(pdk);
         var key = new DirectRetryKey(session.original.scope(), source.id);
         pdk.withStreamRecovery(failure -> {
             if (session.ended.get()) return;

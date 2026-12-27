@@ -256,6 +256,142 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"complete", "timeout", "fenced"})
+    void orderlyShutdownDrainsThePrivateCdcWriterUnderItsOriginalFence(
+            String outcome, @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var type = io.tapstate.app.fixture.DirectDrainSource.class;
+        var classes = java.nio.file.Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var ref = new ConnectorRef(List.of(classes), type.getName(), "2.0.8", null);
+        try (var port = new PdkCapturePort(id -> ref); var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var source = new SourceResource("input", null, "fixture", Map.of("directory", directory.toString()),
+                    SourceMode.CDC, f.source.tables(), new Srs("key", null, null, null, false), null);
+            var pipeline = new PipelineResource("flow", null, List.of(SourceRef.spec("input", false)), null, null, null,
+                    new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null);
+            f.memory.artifacts().save(source);
+            f.memory.artifacts().save(pipeline);
+            var prepared = DirectChannelPreparation.of(SCOPE, source, pipeline, ReadMode.CDC_ONLY, "latest", Set.of("orders"));
+            var context = prepared.context();
+            var capture = new CapturePreparation(BUSINESS, CapturePreparation.Mode.DIRECT, context.channelId(),
+                    context.captureId(), prepared.sourceIdentity(), UUID.randomUUID().toString());
+            var claim = new WorkloadClaim(new WorkloadClaimKey("cluster", WorkloadClaimType.CAPTURE, context.captureId()),
+                    OWNER, 4, 0, 1, Instant.now().plusSeconds(60));
+            var fence = WorkloadClaimFence.from(claim);
+            when(f.configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.AlreadyIssued(capture));
+            when(f.cache.load(capture)).thenReturn(new CaptureCacheState(capture, fence, Optional.empty()));
+            when(f.ownership.acquire(any())).thenReturn(new CaptureOwnership.Permit(true, claim));
+            f.portOverride.set(port);
+
+            var channels = mock(DirectChannelStore.class, RETURNS_SELF);
+            var guard = new AtomicReference<Runnable>();
+            when(f.sources.directChannels(eq(BUSINESS), any())).thenAnswer(call -> {
+                guard.set(call.getArgument(1));
+                return channels;
+            });
+            var cursor = new ConsumerOffset(context.consumerId(), Map.of(), null, List.of(), null, 0, Map.of(),
+                    ConsumerProgressKind.DIRECT_SOURCE);
+            var before = new DirectChannelProgress(context, prepared.tables(), 0, null, null, cursor, null);
+            var opened = new DirectChannelProgress(context, prepared.tables(), 1,
+                    new DirectCaptureWindow(1, fence, PIPELINE, null, 0, 0, null, null), null, cursor, null);
+            when(channels.load(context)).thenReturn(before, opened);
+            when(channels.beginCapture(context, 0, 0, fence, PIPELINE)).thenReturn(OptionalLong.of(1));
+            when(channels.confirmAnchor(eq(context), eq(1L), anyString(), isNull(), eq(fence), eq(PIPELINE))).thenReturn(true);
+            var entered = new CountDownLatch(1);
+            var proceed = new CountDownLatch(1);
+            var worker = new AtomicReference<Thread>();
+            var refusal = new AtomicReference<TapstateException>();
+            var committed = new AtomicInteger();
+            var revoked = new AtomicBoolean();
+            when(f.authorization.requireCapture(BUSINESS, fence)).thenAnswer(call -> revoked.get() ? null : fence);
+            when(channels.recordBatch(any(), eq(0L), eq(fence), eq(PIPELINE))).thenAnswer(call -> {
+                worker.set(Thread.currentThread());
+                entered.countDown();
+                try {
+                    if (!proceed.await(5, TimeUnit.SECONDS)) throw new AssertionError("direct writer stayed blocked");
+                    guard.get().run();
+                } catch (InterruptedException cancelled) {
+                    throw new CancellationException();
+                } catch (TapstateException fenced) {
+                    refusal.set(fenced);
+                    throw fenced;
+                }
+                committed.incrementAndGet();
+                return true;
+            });
+
+            var readers = spy(new PdkCapturePort.HostShutdown());
+            var pendingAtDrain = new AtomicBoolean();
+            doAnswer(call -> {
+                var drained = (CompletableFuture<?>) call.callRealMethod();
+                if (!drained.isDone()) pendingAtDrain.set(true);
+                if (outcome.equals("fenced")) revoked.set(true);
+                if (!outcome.equals("timeout")) proceed.countDown();
+                return drained;
+            }).when(readers).drain();
+            f.coordinator.withOrderlyCaptureShutdown(readers);
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            try {
+                run.startCapture("flow", f.snapshot(), SourceModelSnapshot.capture("flow", List.of(source), f.memory.schemas()));
+                assertThat(run.captureBindings().direct().get("input").context()).isEqualTo(context);
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var bufferKey = run.captureBindings().bufferKey("input");
+                var delivered = new AtomicReference<List<Envelope>>();
+                doAnswer(call -> {
+                    if (!outcome.equals("timeout") && pendingAtDrain.get()) {
+                        // Let the connector try the next batch before physical cancellation can mask a missing drain.
+                        worker.get().join(3000);
+                        assertThat(worker.get().isAlive()).isFalse();
+                        delivered.set(f.buffer.drain(bufferKey, SrsRingbuffer.ringName(context.channelId(), "orders")));
+                    }
+                    return call.callRealMethod();
+                }).when(readers).stop(anyLong());
+                if (outcome.equals("timeout")) {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350);
+                    assertThatThrownBy(() -> f.coordinator.closeForOrderlyStop(deadline))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE);
+                                assertThat(failure.getSuppressed()).singleElement().isInstanceOf(TimeoutException.class);
+                            });
+                    verify(readers).stop(deadline);
+                    verify(f.ownership, never()).release(claim);
+                    worker.get().join(3000);
+                    assertThat(worker.get().isAlive()).isFalse();
+                    f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                } else {
+                    f.coordinator.closeForOrderlyStop(ShutdownAwait.deadline());
+                }
+                assertThat(pendingAtDrain).as("the admitted private batch participates in host drain").isTrue();
+                verify(f.ownership).release(claim);
+                var batch = org.mockito.ArgumentCaptor.forClass(DirectBatch.class);
+                verify(channels).recordBatch(batch.capture(), anyLong(), eq(fence), eq(PIPELINE));
+                assertThat(batch.getValue().context()).isEqualTo(context);
+                assertThat(batch.getValue().ordinal()).isOne();
+                assertThat(directory.resolve("late-returned")).doesNotExist();
+                assertThat(directory.resolve("flush")).doesNotExist();
+                if (outcome.equals("complete")) {
+                    assertThat(committed).hasValue(1);
+                    assertThat(delivered.get()).singleElement().satisfies(row -> {
+                        assertThat(row.src()).isEqualTo("orders");
+                        assertThat(row.after()).containsEntry("id", 1L);
+                        assertThat(row.position().token()).isNotBlank().isEqualTo(batch.getValue().boundary().token());
+                        assertThat(batch.getValue().targets()).containsExactlyEntriesOf(Map.of("orders", row.position().order().seq()));
+                    });
+                    assertThat(directory.resolve("first-returned")).exists();
+                    assertThat(directory.resolve("late-cancelled")).exists();
+                } else {
+                    assertThat(committed).hasValue(0);
+                    assertThat(directory.resolve("first-returned")).doesNotExist();
+                    if (outcome.equals("fenced")) {
+                        assertThat(refusal.get().code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED);
+                        assertThat(delivered.get()).isEmpty();
+                    }
+                }
+            } finally {
+                proceed.countDown();
+            }
+        }
+    }
+
     @Test void drainWaitExpiryPreservesTheTimeoutAndTheOriginalDeadline() {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var readers = mock(PdkCapturePort.HostShutdown.class);

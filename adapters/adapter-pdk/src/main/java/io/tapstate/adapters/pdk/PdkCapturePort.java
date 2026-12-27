@@ -741,7 +741,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         // refuses the start instead of letting the pipeline report RUNNING before its tail fails.
         CompletableFuture<Void> preflight = OracleLogMinerIdentifiers.appliesTo(config) || streamPreparer != null
                 ? new CompletableFuture<>() : null;
-        CdcDelivery delivery = new CdcDelivery(boundedDeliveries);
+        CdcDelivery delivery = new CdcDelivery(boundedDeliveries, hostShutdown != null);
         Instant cutoff = cutoff(start);
         var boundary = cutoff == null ? null : new InitialCdcBoundary(cutoff);
         var recovery = new StreamRecovery();
@@ -822,7 +822,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     private Subscription cdcSubscription(StreamOwner owner, PdkConnector connector, Thread thread, StreamRecovery recovery,
             Acknowledgements acknowledgements, CdcDelivery delivery) {
         var closing = new CdcClose(owner, connector, thread, delivery);
-        if (hostShutdown != null) hostShutdown.register(delivery, () -> closing.attempt(false));
+        if (hostShutdown != null) {
+            hostShutdown.register(delivery, () -> closing.attempt(false));
+            delivery.registered.complete(null);
+        }
         return new Subscription() {
             @Override
             public void acknowledge(SourcePosition durable) {
@@ -1050,6 +1053,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     /** Cancels at the consumer boundary without interrupting the source cursor's cleanup. */
     static final class CdcDelivery {
         private final Set<Thread> active = new HashSet<>();
+        private final CompletableFuture<Void> registered;
         private final ReentrantLock staging;
         private volatile boolean closed;
 
@@ -1073,13 +1077,19 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
 
         CdcDelivery() { this(false); }
 
-        CdcDelivery(boolean bounded) { staging = bounded ? new ReentrantLock(true) : null; }
+        CdcDelivery(boolean bounded) { this(bounded, false); }
+
+        private CdcDelivery(boolean bounded, boolean waitForHost) {
+            staging = bounded ? new ReentrantLock(true) : null;
+            registered = waitForHost ? new CompletableFuture<>() : CompletableFuture.completedFuture(null);
+        }
 
         synchronized boolean cancel() {
             if (closed) {
                 return false;
             }
             closed = true;
+            registered.complete(null);
             // Wake a listener blocked on downstream capacity, including connector-owned delivery threads.
             active.forEach(Thread::interrupt);
             return true;
@@ -1756,6 +1766,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
             if (!completeStreamPreflight(config, tables, delivery, preflight)) return;
+            // The opener waits for preflight. Only then may the worker wait for host registration.
+            // A failed preflight or an already draining host cancels the delivery and releases this wait.
+            delivery.registered.join();
+            if (delivery.closed) return;
             Object replay = verifiedReplay(connector, resumeAt, verification, interrupted, captured);
             if (!verification.canContinue()) return;
             Throwable downstreamFailure = connector.underLoader(() -> {
