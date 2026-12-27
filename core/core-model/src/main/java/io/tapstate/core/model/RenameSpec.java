@@ -6,9 +6,9 @@ import java.util.Map;
 
 /**
  * Sink-side table rename (§8, X4): explicit per-table map (highest priority)
- * plus bulk rules; application order = case first, then literal prefix/suffix.
+ * plus bulk rules applied in order: literal replacement, case, then prefix and suffix.
  */
-@Doc("Sink-side table rename rules: an explicit per-table name map plus bulk case and prefix/suffix transforms.")
+@Doc("Explicit map entries take precedence. Otherwise replace literal text, convert case, then add the prefix and suffix.")
 public record RenameSpec(
         @Doc("Explicit per-table rename map from source name to target name; takes highest priority.")
         Map<String, String> map,
@@ -17,7 +17,26 @@ public record RenameSpec(
         @Doc("Prefix prepended to each target table name.")
         String prefix,
         @Doc("Suffix appended to each target table name.")
-        String suffix) {
+        String suffix,
+        @Doc("Replace every literal, case-sensitive match in the source name before converting case.")
+        Replacement replace) {
+
+    public RenameSpec(Map<String, String> map, RenameCase caseMode, String prefix, String suffix) {
+        this(map, caseMode, prefix, suffix, null);
+    }
+
+    @Doc("One literal substitution in the source table name.")
+    public record Replacement(
+            @Doc(value = "Non-empty text to find.", required = true, pattern = "[\\s\\S]")
+            String from,
+            @Doc(value = "Literal replacement text. Use an empty string to delete matches.", required = true)
+            String to) {
+        public Replacement {
+            if (from == null || from.isEmpty() || to == null) {
+                throw new IllegalArgumentException("A replacement requires non-empty search text and replacement text");
+            }
+        }
+    }
 
     public RenameSpec {
         map = map == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(map));

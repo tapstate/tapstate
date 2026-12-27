@@ -1304,6 +1304,51 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void graphRulesSurvivePreviewAndPublicationWithoutPinningTheFirstTable() {
+        var rules = Map.of("prefix", "ODS_", "suffix", "_V1", "case", "camel",
+                "replace", Map.of("from", "old_", "to", ""));
+        var draft = renameDraft(Map.of("rename", rules, "tableMappings", List.of(
+                Map.of("sourceTable", "old_items", "targetTable", "Keep_AS_IS"))));
+        var preview = compiler.compileGraphModelBranch(draft, "target").rename();
+        var published = compiler.compile(draft);
+        var canonical = new CanonicalWriter().write(published);
+        var stored = (PipelineResource) new DslParser().parse(canonical);
+        var rename = ((ServeBlock.Inline) stored.serve()).sync().getFirst().rename();
+
+        assertThat(rename).isEqualTo(preview);
+        assertThat(rename.map()).containsExactlyEntriesOf(Map.of("old_items", "Keep_AS_IS"));
+        assertThat(TableRename.apply("old_orders", rename)).isEqualTo("ODS_orders_V1");
+        assertThat(TableRename.apply("old_items", rename)).isEqualTo("Keep_AS_IS");
+        assertThat(TableRename.apply("old_line_items", rename)).isEqualTo("ODS_lineItems_V1");
+        var plain = compiler.compile(renameDraft(Map.of("rename", Map.of("case", "upper"))));
+        var bulk = ((ServeBlock.Inline) plain.serve()).sync().getFirst().rename();
+        assertThat(bulk.map()).isNull();
+        assertThat(TableRename.apply("old_orders", bulk)).isEqualTo("OLD_ORDERS");
+        var cleared = compiler.compile(renameDraft(Map.of("rename", Map.of())));
+        assertThat(((ServeBlock.Inline) cleared.serve()).sync().getFirst().rename()).isNull();
+    }
+
+    @Test
+    void rejectsMalformedGraphRenameRulesInsteadOfSilentlyDroppingThem() {
+        for (var rules : List.of(Map.of("case", "unknown"), Map.of("map", Map.of("old_orders", "x")),
+                Map.of("replace", Map.of("from", "", "to", "x")), Map.of("replace", Map.of("from", "x")),
+                Map.of("replace", Map.of("from", "x", "to", 5)), Map.of("prefix", 1))) {
+            assertThatThrownBy(() -> compiler.compile(renameDraft(Map.of("rename", rules))))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("rename");
+        }
+    }
+
+    private static PipelineDraft renameDraft(Map<String, Object> config) {
+        return dagDraft(new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "old_orders",
+                        Map.of("tables", List.of(Map.of("table", "old_orders"), Map.of("table", "old_items"))),
+                        Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", "display_only", config, Map.of())),
+                List.of(new PipelineDraft.Edge("source-to-target", "source", "target")),
+                new PipelineDraft.Viewport(0, 0, 1)));
+    }
+
+    @Test
     void compilesMultipleDagSourceTablesAndExplicitTargetMappings() {
         PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "orders",

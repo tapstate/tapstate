@@ -5,8 +5,8 @@ import java.util.Map;
 
 /**
  * The target name a {@link RenameSpec} gives one source table. Priority is explicit map, then the bulk
- * rules, then the source name unchanged; the bulk rules apply the case transform to the source name first
- * and append the literal prefix and suffix after, so neither affix is itself case-folded.
+ * rules, then the source name unchanged. Replacement and case conversion apply only to the source name.
+ * The prefix and suffix are always literal.
  *
  * <p>This lives beside the spec rather than at either use site because both sides must agree exactly: the
  * validate layer rejects a workspace by the names it computes here, and the write side creates tables by
@@ -31,12 +31,14 @@ public final class TableRename {
         if (explicit != null && explicit.containsKey(sourceName)) {
             return explicit.get(sourceName);
         }
+        RenameSpec.Replacement replace = rename.replace();
+        String name = replace == null ? sourceName : sourceName.replace(replace.from(), replace.to());
         RenameCase caseMode = rename.caseMode();
-        String transformed = caseMode == null ? sourceName : switch (caseMode) {
-            case UPPER -> sourceName.toUpperCase(Locale.ROOT);
-            case LOWER -> sourceName.toLowerCase(Locale.ROOT);
-            case CAMEL -> compoundCase(sourceName, false);
-            case PASCAL -> compoundCase(sourceName, true);
+        String transformed = caseMode == null ? name : switch (caseMode) {
+            case UPPER -> name.toUpperCase(Locale.ROOT);
+            case LOWER -> name.toLowerCase(Locale.ROOT);
+            case CAMEL -> compoundCase(name, false);
+            case PASCAL -> compoundCase(name, true);
         };
         return (rename.prefix() == null ? "" : rename.prefix())
                 + transformed

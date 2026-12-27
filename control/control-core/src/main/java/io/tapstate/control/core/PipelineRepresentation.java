@@ -678,6 +678,9 @@ public final class PipelineRepresentation {
         value.put("case", rename.caseMode() == null ? null : rename.caseMode().name());
         value.put("prefix", rename.prefix());
         value.put("suffix", rename.suffix());
+        if (rename.replace() != null) {
+            value.put("replace", Map.of("from", rename.replace().from(), "to", rename.replace().to()));
+        }
         return Collections.unmodifiableMap(value);
     }
 
@@ -984,11 +987,46 @@ public final class PipelineRepresentation {
         if (value == null) {
             return null;
         }
+        return rename(value, stringMap(objectOrNull(value.get("map"), "rename.map"), "rename.map"));
+    }
+
+    // The graph already stores explicit exceptions in tableMappings. Never fold the display
+    // name of its first table back into the rule, even when the last rule has been cleared.
+    static RenameSpec graphRename(Object raw, Map<String, String> mappings) {
+        var rules = object(raw, "rename");
+        for (String key : rules.keySet()) {
+            if (!java.util.Set.of("replace", "case", "prefix", "suffix").contains(key)) {
+                throw malformed("rename." + key + " is not a bulk rename rule");
+            }
+        }
+        if (rules.isEmpty() && mappings.isEmpty()) {
+            return null;
+        }
+        return rename(rules, mappings.isEmpty() ? null : mappings);
+    }
+
+    private static RenameSpec rename(Map<String, Object> value, Map<String, String> mappings) {
         return new RenameSpec(
-                stringMap(objectOrNull(value.get("map"), "rename.map"), "rename.map"),
+                mappings,
                 enumValue(value.get("case"), RenameCase.values(), RenameCase::yaml, "rename.case"),
                 textOrNull(value.get("prefix"), "rename.prefix"),
-                textOrNull(value.get("suffix"), "rename.suffix"));
+                textOrNull(value.get("suffix"), "rename.suffix"),
+                replacement(objectOrNull(value.get("replace"), "rename.replace")));
+    }
+
+    private static RenameSpec.Replacement replacement(Map<String, Object> value) {
+        if (value == null) {
+            return null;
+        }
+        String from = textOrNull(value.get("from"), "rename.replace.from");
+        String to = textOrNull(value.get("to"), "rename.replace.to");
+        if (from == null || from.isEmpty()) {
+            throw malformed("rename.replace.from must be non-empty");
+        }
+        if (to == null || value.size() != 2) {
+            throw malformed("rename.replace requires exactly from and to");
+        }
+        return new RenameSpec.Replacement(from, to);
     }
 
     private static Storage storage(Map<String, Object> value) {

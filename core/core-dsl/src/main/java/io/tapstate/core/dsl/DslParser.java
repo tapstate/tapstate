@@ -151,7 +151,7 @@ public final class DslParser {
     static final Set<String> BATCH_KEYS = Set.of("max_records", "max_wait");
     private static final String SOFT_DELETE_TOKEN = "soft_delete";
     private static final String FIELDS_TOKEN = "fields";
-    private static final Set<String> RENAME_KEYS = Set.of("map", "case", "prefix", "suffix");
+    private static final Set<String> RENAME_KEYS = Set.of("map", "case", "prefix", "suffix", "replace");
     private static final Set<String> QUERY_KEYS = Set.of("type", "backend");
     static final Set<String> PUSH_KEYS = Set.of("id", SOURCE_TOKEN, "topic", FORMAT_FIELD, OPTIONS_FIELD);
     private static final Set<String> SETTINGS_KEYS = Set.of(
@@ -1010,7 +1010,21 @@ public final class DslParser {
                 stringMap(r, "map"),
                 enumByYaml(RenameCase.values(), RenameCase::yaml, r, "case"),
                 r.string("prefix"),
-                r.string("suffix"));
+                r.string("suffix"),
+                replacement(r.mapping("replace")));
+    }
+
+    private RenameSpec.Replacement replacement(YamlMap rule) {
+        if (rule == null) {
+            return null;
+        }
+        rule.requireOnly(Set.of("from", "to"));
+        String from = rule.requireString("from");
+        if (from.isEmpty()) {
+            throw rule.errorAt("from", DslError.ILLEGAL_VALUE,
+                    Map.of(VALUE_TOKEN, from, EXPECTED_TOKEN, "non-empty search text"));
+        }
+        return new RenameSpec.Replacement(from, rule.requireString("to"));
     }
 
     private List<QueryElement> queryList(List<Node> items, String pathPrefix) {

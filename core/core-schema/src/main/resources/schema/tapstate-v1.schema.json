@@ -581,7 +581,7 @@
     },
     "RenameSpec": {
       "type": "object",
-      "description": "Sink-side table rename rules: an explicit per-table name map plus bulk case and prefix/suffix transforms.",
+      "description": "Explicit map entries take precedence. Otherwise replace literal text, convert case, then add the prefix and suffix.",
       "properties": {
         "map": {
           "description": "Explicit per-table rename map from source name to target name; takes highest priority.",
@@ -601,8 +601,32 @@
         "suffix": {
           "description": "Suffix appended to each target table name.",
           "type": "string"
+        },
+        "replace": {
+          "description": "Replace every literal, case-sensitive match in the source name before converting case.",
+          "$ref": "#/$defs/RenameSpec.Replacement"
         }
       },
+      "additionalProperties": false
+    },
+    "RenameSpec.Replacement": {
+      "type": "object",
+      "description": "One literal substitution in the source table name.",
+      "properties": {
+        "from": {
+          "description": "Non-empty text to find.",
+          "type": "string",
+          "pattern": "[\\s\\S]"
+        },
+        "to": {
+          "description": "Literal replacement text. Use an empty string to delete matches.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
       "additionalProperties": false
     },
     "Resource": {

@@ -44,6 +44,15 @@ class RenameRulesTest {
     }
 
     @Test
+    void deletingAKeywordCannotEmptyANameOrMergeTwoTables() {
+        var strip = new RenameSpec(null, null, null, null, new RenameSpec.Replacement("old_", ""));
+        assertThat(catchThrowable(() -> workspace(strip, "old_"))).isInstanceOfSatisfying(
+                DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE));
+        assertThat(catchThrowable(() -> workspace(strip, "old_orders", "orders"))).isInstanceOfSatisfying(
+                DslException.class, error -> assertThat(error.code()).isEqualTo(DslError.COMPOSITION));
+    }
+
+    @Test
     void rejects_a_case_transform_that_leaves_no_target_table_name() {
         Throwable thrown = catchThrowable(() -> workspace(
                 rename(null, RenameCase.CAMEL, null, null), "___"));

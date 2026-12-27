@@ -642,6 +642,12 @@ public final class CanonicalWriter {
         if (r.map() != null && !r.map().isEmpty()) {
             b.freeMap("map", new TreeMap<>(r.map()));
         }
+        if (r.replace() != null) {
+            B replacement = new B();
+            replacement.scalar("from", r.replace().from());
+            replacement.scalar("to", r.replace().to());
+            b.put("replace", replacement.build());
+        }
         if (r.caseMode() != null) {
             b.scalar("case", r.caseMode().yaml());
         }

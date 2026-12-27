@@ -6826,8 +6826,8 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> unavailableSources = unresolvedSyncSources();
             if (unavailableSources.isEmpty()) return false;
             var rename = sync.rename();
-            // Case folding is many-to-one; an incomplete source universe cannot prove its inverse.
-            if (rename != null && rename.caseMode() != null) return true;
+            // Case folding and replacement can both map multiple undiscovered names to one target.
+            if (rename != null && (rename.caseMode() != null || rename.replace() != null)) return true;
             Set<String> candidates = new LinkedHashSet<>();
             if (rename != null && rename.map() != null) rename.map().forEach((table, output) -> {
                 if (target.equals(output)) candidates.add(table);

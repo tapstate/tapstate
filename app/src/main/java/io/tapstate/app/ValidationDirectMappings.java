@@ -107,7 +107,8 @@ final class ValidationDirectMappings {
                     if (!route.source().equals(source.id()))
                         throw unsupported(mapping.outputId(), "from", "direct.table-scope-unknown");
                     var rename = selected.sync().rename();
-                    if (rename != null && (rename.caseMode() != null || rename.map() != null && !rename.map().isEmpty())) {
+                    if (rename != null && (rename.caseMode() != null || rename.replace() != null
+                            || rename.map() != null && !rename.map().isEmpty())) {
                         if (source.tables() == null || source.tables().stream().anyMatch(TableRef.Regex.class::isInstance))
                             throw unsupported(mapping.outputId(), "from", "direct.table-scope-unknown");
                         for (var selector : source.tables()) {

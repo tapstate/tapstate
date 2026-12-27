@@ -1417,11 +1417,16 @@ class PipelineOutputNamesTest {
         assertThat(query.list()).singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
         store.artifacts().save(parser.parse(definition.formatted("{prefix: out_, map: {customers: distinct, unknown.customers: out_orders}}")));
         assertThat(query.list()).singleElement().satisfies(row -> assertThat(row.status().eventAgeSeconds()).isEqualTo(8));
-        store.artifacts().save(parser.parse(definition.formatted("{prefix: out_, map: {unknown.customers: out_orders}}")));
-        assertThat(query.list()).singleElement().satisfies(row -> {
-            assertThat(row.status().eventAgeSeconds()).isNull();
-            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
-        });
+        for (String rule : List.of("{prefix: out_, map: {unknown.customers: out_orders}}",
+                "{prefix: out_, replace: {from: customer_, to: ''}}")) {
+            store.artifacts().save(parser.parse(definition.formatted(rule)));
+            assertThat(query.catalog().unresolved()).hasSize(1);
+            assertThat(query.list()).singleElement().satisfies(row -> {
+                assertThat(row.location().collection()).isEqualTo("out_orders");
+                assertThat(row.status().eventAgeSeconds()).isNull();
+                assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            });
+        }
     }
 
     @Test

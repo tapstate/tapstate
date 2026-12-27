@@ -296,6 +296,38 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void malformedTargetRenameKeepsTheDraftAndTheCodedCauseWithoutPublishing() {
+        var rules = Map.of("replace", Map.of("from", "", "to", "live_"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("input", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("output", "target", "warehouse", "orders",
+                        Map.of("rename", rules), Map.of())),
+                List.of(new PipelineDraft.Edge("copy", "input", "output")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG, "Orders", "", graph, null,
+                null, null, null, NOW, NOW, "alice");
+        store.seed(draft);
+
+        for (Runnable compile : List.<Runnable>of(
+                () -> service.preview("orders", 3),
+                () -> service.previewCandidate("orders", draft),
+                () -> service.publish("orders", 3, null, "alice"))) {
+            assertThatThrownBy(compile::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(PipelineDraftError.INVALID);
+                assertThat(failure.args()).containsEntry("id", "orders")
+                        .containsEntry("reason", "invalid target rename: rename.replace.from must be non-empty");
+                assertThat(failure.getCause()).isInstanceOf(IllegalArgumentException.class)
+                        .cause().isInstanceOfSatisfying(TapstateException.class, cause -> {
+                            assertThat(cause.code()).isEqualTo(ControlError.MALFORMED_REQUEST);
+                            assertThat(cause.args()).containsEntry("reason", "rename.replace.from must be non-empty");
+                        });
+            });
+            assertThat(store.lastPublication).isNull();
+            assertThat(store.get("orders")).contains(draft);
+        }
+    }
+
+    @Test
     void previewWrapsCompilerFailuresAsInvalidDrafts() {
         PipelineDraft incomplete = new PipelineDraft("orders", 1, 2, PipelineDraft.Mode.WIZARD,
                 "Orders", "", null,

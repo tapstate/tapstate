@@ -122,6 +122,17 @@ class ValidationDirectMappingsTest {
         assertThatThrownBy(()->ValidationDirectMappings.compile(excluded,ValidationDirectMappingsTest::metadata))
                 .isInstanceOf(TapstateException.class).hasMessageContaining("sourceTableScope");
     }
+    @Test void keywordDeletionMayHideAnotherSourceInADynamicSelection() {
+        var saved = saved("serve: { from: input, sync: [{ id: out, source: target, rename: "
+                        + "{ replace: {from: old_, to: ''} } }] }",
+                List.of("orders"), List.of("orders"), true);
+        assertThatThrownBy(() -> ValidationDirectMappings.declare(saved))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(failure.args()).containsEntry("rule", "direct.table-scope-unknown")
+                            .containsEntry("field", "from");
+                });
+    }
     @Test void dynamicRenamesMustProveOneToOneScopeWithoutProbing() {
         var saved = saved("serve: { from: input, sync: [{ id: out, source: target, rename: { case: lower } }] }",
                 List.of("orders"), List.of("orders"), true);

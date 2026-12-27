@@ -1792,6 +1792,20 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void bindsTheTargetAfterLiteralReplacementCaseAndAffixes() {
+        var rule = new RenameSpec(null, RenameCase.UPPER, "ods_", "_v1",
+                new RenameSpec.Replacement("order", "invoice"));
+        var store = seededPipeline(new SyncElement("warehouse", "orders_dest", null, rule, null));
+        store.schemas().save(discovered("orders_src", "mysql", new SourceTable(
+                "orders", List.of(new SourceField("id", "INT")), List.of("id"), List.of())));
+        List<TargetTable> bound = new ArrayList<>();
+
+        new StoreBackedDagSource(store, capturingBinder(bound)).dagFor("p");
+
+        assertThat(bound).extracting(TargetTable::name).containsExactly("ods_INVOICES_v1");
+    }
+
+    @Test
     void gives_each_sync_its_own_renamed_target_model() {
         InMemoryStorePort store = seededPipeline(
                 new SyncElement("mongo", "orders_dest", null,

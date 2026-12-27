@@ -1762,6 +1762,13 @@ public final class PipelineDraftCompiler {
     private static RenameSpec graphTargetRename(PipelineDraft.Node target, Map<String, PipelineDraft.Node> nodes,
             Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps) {
         Map<String, String> tableMappings = graphTargetMappings(target);
+        if (target.config().containsKey("rename")) {
+            try {
+                return PipelineRepresentation.graphRename(target.config().get("rename"), tableMappings);
+            } catch (TapstateException error) {
+                throw new IllegalArgumentException("invalid target rename: " + error.args().get("reason"), error);
+            }
+        }
         if (!tableMappings.isEmpty()) {
             return new RenameSpec(tableMappings, null, null, null);
         }
