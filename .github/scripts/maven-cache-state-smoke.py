@@ -244,9 +244,31 @@ class ConnectorReleaseTest(unittest.TestCase):
                 self.assertEqual(export(candidate), [], 'Old generations lack public path evidence')
                 declared = ''.join('<dependency><groupId>org.example</groupId>'
                                    f'<artifactId>{item}</artifactId><version>${{v}}</version></dependency>'
-                                   for item in ('first-release', 'mixed', 'seed', 'other'))
-                pom = f'<project><properties><v>1</v></properties><dependencies>{declared}</dependencies></project>'
-                with patch.object(subprocess, 'check_output', return_value=pom.encode()):
+                                   for item in ('mixed', 'seed', 'other'))
+                # Only the nested module declares the new plugin. A sibling's property must
+                # not supply a version for the unknown dependency in that module.
+                models = {
+                    'pom.xml': '<modules><module>bom</module><module>apps</module></modules>',
+                    'bom/pom.xml': '<properties><sibling>1</sibling></properties>',
+                    'apps/pom.xml': '<modules><module>worker</module></modules>',
+                    'apps/worker/pom.xml': (
+                        '<properties><v>1</v></properties><build><plugins><plugin>'
+                        '<groupId>org.example</groupId><artifactId>first-release</artifactId>'
+                        '<version>${v}</version><dependencies>'
+                        + declared
+                        + '<dependency><groupId>org.example</groupId><artifactId>unknown</artifactId>'
+                        '<version>${sibling}</version></dependency></dependencies></plugin></plugins></build>'),
+                }
+                def read_model(command):
+                    revision, name = command[-1].split(':')
+                    self.assertEqual(revision, 'a' * 40)
+                    return f'<project>{models[name]}</project>'.encode()
+                with patch.object(subprocess, 'check_output', side_effect=read_model):
+                    run('seal', candidate, '--central-evidence', evidence, '--source-sha', 'a' * 40)
+                    self.assertEqual(export(candidate), [new])
+                    models['apps/worker/pom.xml'] = (
+                        '<dependencies><dependency><groupId>org.example</groupId>'
+                        '<artifactId>first-release</artifactId><version>1</version></dependency></dependencies>')
                     run('seal', candidate, '--central-evidence', evidence, '--source-sha', 'a' * 40)
                 self.assertEqual(export(candidate), [new])
                 self.assertNotIn(mixed, json.loads(evidence.read_text()))

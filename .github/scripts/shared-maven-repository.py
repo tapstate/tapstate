@@ -96,14 +96,34 @@ def public_declarations(source_sha):
     if not re.fullmatch('[a-f0-9]{40}', source_sha):
         raise ValueError('Missing immutable Maven source revision')
     paths = set()
-    properties = {}
-    for name in ('pom.xml', 'bom/pom.xml'):
+    root_properties = {}
+    modules = [PurePosixPath('.')]
+    seen = set()
+    while modules:
+        directory = modules.pop()
+        if directory in seen:
+            continue
+        seen.add(directory)
+        name = directory / 'pom.xml'
         project = ET.fromstring(subprocess.check_output(['git', 'show', f'{source_sha}:{name}']))
         for element in project.iter():
             element.tag = element.tag.rsplit('}', 1)[-1]
-        for prop in project.findall('./properties/*'):
-            properties[prop.tag] = (prop.text or '').strip()
-        for entry in project.findall('.//dependencies/dependency') + project.findall('.//plugins/plugin'):
+        # Do not import arbitrary tracked examples, profile modules or downloaded POMs.
+        for child in project.findall('./modules/module'):
+            relative = (child.text or '').strip()
+            if re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*', relative):
+                modules.append(directory / relative)
+        properties = {prop.tag: (prop.text or '').strip() for prop in project.findall('./properties/*')}
+        if directory == PurePosixPath('.'):
+            root_properties = properties
+        elif (project.findtext('parent/groupId') == 'io.tapstate'
+              and project.findtext('parent/artifactId') == 'tapstate'):
+            properties = {**root_properties, **properties}
+        entries = project.findall('dependencies/dependency') + project.findall('dependencyManagement/dependencies/dependency')
+        for plugin in project.findall('build/plugins/plugin') + project.findall('build/pluginManagement/plugins/plugin'):
+            entries.append(plugin)
+            entries.extend(plugin.findall('dependencies/dependency'))
+        for entry in entries:
             group = entry.findtext('groupId', 'org.apache.maven.plugins' if entry.tag == 'plugin' else '')
             artifact = entry.findtext('artifactId', '')
             version = entry.findtext('version', '')
