@@ -604,8 +604,7 @@ public final class MongoJoinResultStore {
                     if (!change.keyed() && !sameCountedRow(row, contribution)) throw refused();
                     if (change.fact().equals(contribution.get("fact"))) {
                         if (change.keyed() && change.count() != 0 && !row.equals(contribution.get("row"))) {
-                            if (checkReplacement == null) throw keyConflict();
-                            checkReplacement.accept(contribution.get("row", Binary.class).getData(), change.row());
+                            verifyReplacement(contribution, change.row());
                         }
                         continue;
                     }
@@ -727,6 +726,11 @@ public final class MongoJoinResultStore {
         });
     }
 
+    private void verifyReplacement(Document prior, byte[] replacement) {
+        if (checkReplacement == null) throw keyConflict();
+        checkReplacement.accept(prior.get("row", Binary.class).getData(), replacement);
+    }
+
     /** Until settlement the active keyed image is the previous delivery. A durable target
      * receipt already covers the replacement even if the contribution has not advanced. */
     public Optional<byte[]> keyedBeforeImage(String operation) {
@@ -753,7 +757,6 @@ public final class MongoJoinResultStore {
             // A target receipt confirms the new delivery, not the previous owner's identity.
             if (previous != null && !checkedContribution(previous).getBoolean("keyed"))
                 throw access.unreadable("join-results");
-            if (head.getBoolean("target") && head.getLong("count") != 0L) return Optional.empty();
             if (head.getLong("count") == 0L) {
                 // A withdrawal cannot change the native predicate of the frozen contribution.
                 if (previous == null || !head.get("row").equals(previous.get("row")))
@@ -761,6 +764,10 @@ public final class MongoJoinResultStore {
                 return Optional.empty();
             }
             if (previous == null || head.get("row").equals(previous.get("row"))) return Optional.empty();
+            if (head.getBoolean("target")) {
+                verifyReplacement(previous, head.get("row", Binary.class).getData());
+                return Optional.empty();
+            }
             return Optional.of(previous.get("row", Binary.class).getData());
         });
     }
@@ -827,16 +834,29 @@ public final class MongoJoinResultStore {
                     checkCountedReplay(session, head);
                 }
                 var group = new Document("run", run).append("peerOf", operation);
-                var rows = results.find(session, group).projection(new Document("size", 1).append("active", 1))
+                var fields = new Document("size", 1).append("active", 1).append("value", 1)
+                        .append("fact", 1).append("keyed", 1).append("version", 1);
+                var rows = results.find(session, group).projection(fields)
                         .limit(256).into(new java.util.ArrayList<>());
                 var live = new java.util.ArrayList<Object>();
                 var temporary = new java.util.ArrayList<Object>();
                 long bytes = 0;
                 for (var row : rows) {
-                    if (row.getBoolean("active", false)) live.add(row.get("_id"));
-                    else {
-                        temporary.add(row.get("_id"));
-                        bytes += row.getLong("size");
+                    // Only a temporary copy owns a replay reservation. A missing flag cannot
+                    // turn a settled contribution into a copy eligible for deletion.
+                    if (!(checked(row).get("value") instanceof String value)) throw access.unreadable("join-results");
+                    var id = row.get("_id");
+                    if (new Document("operation", operation).append("peer", value).equals(id)) {
+                        if (row.containsKey("active") || !(row.get("size") instanceof Long size) || size <= 0)
+                            throw access.unreadable("join-results");
+                        temporary.add(id);
+                        bytes += size;
+                    } else {
+                        if (!Boolean.TRUE.equals(row.get("active")) || !Boolean.FALSE.equals(row.get("keyed"))
+                                || !(row.get("fact") instanceof String fact)
+                                || !new Document("run", run).append("fact", fact).append("value", value).equals(id))
+                            throw access.unreadable("join-results");
+                        live.add(id);
                     }
                 }
                 if (!live.isEmpty()) {

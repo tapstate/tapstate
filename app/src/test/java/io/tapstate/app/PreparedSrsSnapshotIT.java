@@ -376,7 +376,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest
     @EnumSource(value = JoinScenario.class, names = {"WRONG_PRIOR", "NATIVE_PRIOR", "INVALID_INT32", "INVALID_FLOAT32", "INVALID_EXACT", "INVALID_RAW",
-            "ACK_IMAGE", "ACK_OWNER", "ACK_COUNTED_OWNER", "INVALID_CLOCK", "INVALID_ZONE", "RAW_ZONE_PAIR", "RAW_OFFSET_PAIR",
+            "ACK_IMAGE", "ACK_OWNER", "ACK_COUNTED_OWNER", "ACK_WRONG_PRIOR", "TAGGED_PEER", "INVALID_CLOCK", "INVALID_ZONE", "RAW_ZONE_PAIR", "RAW_OFFSET_PAIR",
             "NUMBER_CLOCK", "EXACT_CLOCK", "STAGED_TOTAL", "INT_CLOCK", "ZONE_CLOCK",
             "MISSING_KEY", "NULL_KEY", "EXACT_DESCRIPTOR", "RAW_DESCRIPTOR"})
     void damagedResultImagesStopTakeoverBeforeAnyTargetEffect(JoinScenario scenario,
@@ -420,7 +420,7 @@ class PreparedSrsSnapshotIT {
     }
 
     private enum JoinScenario {
-        ACK_IMAGE, ACK_OWNER, ACK_COUNTED_OWNER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
+        ACK_IMAGE, ACK_OWNER, ACK_COUNTED_OWNER, ACK_WRONG_PRIOR, TAGGED_PEER, INVALID_CLOCK, INVALID_ZONE, RAW_ZONE_PAIR, RAW_OFFSET_PAIR, NUMBER_CLOCK, EXACT_CLOCK, STAGED_TOTAL, INT_CLOCK, ZONE_CLOCK,
         ALIAS_KEY_LOST, ALIAS_KEY_CONFIRMED, ALIAS_COUNT_LOST, ALIAS_COUNT_CONFIRMED,
         ALIAS_KEY, ALIAS_KEY_REVERSE, ALIAS_OWNER, ALIAS_OWNER_REVERSE, ALIAS_COUNT, ALIAS_COUNT_REVERSE,
         WRONG_PRIOR, NATIVE_PRIOR, INVALID_INT32, INVALID_FLOAT32, INVALID_EXACT, INVALID_RAW,
@@ -462,7 +462,7 @@ class PreparedSrsSnapshotIT {
             };
         }
 
-        boolean changedPrior() { return this == WRONG_PRIOR || this == NATIVE_PRIOR; }
+        boolean changedPrior() { return this == WRONG_PRIOR || this == NATIVE_PRIOR || this == ACK_WRONG_PRIOR; }
         boolean conflictingMetadata() {
             return this == RAW_ZONE_PAIR || this == RAW_OFFSET_PAIR || this == NUMBER_CLOCK || this == EXACT_CLOCK
                     || this == INT_CLOCK || this == ZONE_CLOCK || this == RAW_DESCRIPTOR || this == EXACT_DESCRIPTOR;
@@ -471,7 +471,7 @@ class PreparedSrsSnapshotIT {
             return this == MISSING_KEY || this == NULL_KEY || this == NO_RECEIPT || this == INVALID_RECEIPT || this == INVALID_COUNT
                     || this == REPLAY_OWNER || changedPrior() || this == INVALID_INT32 || this == INVALID_FLOAT32
                     || this == INVALID_EXACT || this == INVALID_RAW
-                    || this == ACK_IMAGE || this == ACK_OWNER || this == ACK_COUNTED_OWNER || conflictingMetadata() || this == STAGED_TOTAL || this == INVALID_CLOCK || this == INVALID_ZONE;
+                    || this == TAGGED_PEER || this == ACK_IMAGE || this == ACK_OWNER || this == ACK_COUNTED_OWNER || conflictingMetadata() || this == STAGED_TOTAL || this == INVALID_CLOCK || this == INVALID_ZONE;
         }
         boolean damaged() {
             return this == INVALID_BINARY || this == UNREADABLE || this == MISSING_IMAGE
@@ -494,9 +494,10 @@ class PreparedSrsSnapshotIT {
         boolean alias = scenario.name().startsWith("ALIAS_");
         boolean countedAlias = scenario.name().startsWith("ALIAS_COUNT");
         boolean countedOwner = scenario == JoinScenario.ACK_COUNTED_OWNER;
-        boolean countedIntent = scenario == JoinScenario.STAGED_TOTAL || countedOwner;
+        boolean taggedPeer = scenario == JoinScenario.TAGGED_PEER;
+        boolean countedIntent = scenario == JoinScenario.STAGED_TOTAL || countedOwner || taggedPeer;
         boolean ackOwner = scenario == JoinScenario.ACK_OWNER || countedOwner;
-        boolean acknowledged = scenario == JoinScenario.ACK_IMAGE || ackOwner;
+        boolean acknowledged = scenario == JoinScenario.ACK_IMAGE || ackOwner || scenario == JoinScenario.ACK_WRONG_PRIOR;
         boolean delivery = scenario == JoinScenario.KEYED_DELIVERY || scenario == JoinScenario.INVALID_CLOCK
                 || scenario == JoinScenario.INVALID_ZONE || scenario.conflictingMetadata();
         boolean wideMatch = scenario == JoinScenario.WIDE_MATCH;
@@ -1662,17 +1663,32 @@ class PreparedSrsSnapshotIT {
                 var ownerIdentity = collision || countedIntent ? resultKey + ":" + resultKey : resultKey;
                 if (scenario.changedPrior() || ackOwner) {
                     results.beginFact("41", image);
-                    var priorImage = ackOwner && !countedOwner ? io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
+                    var priorImage = acknowledged && !countedOwner ? io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(
                             Map.of("code", new io.tapstate.core.event.ConvertedValue(7L, null, "Int32", null, null))) : result;
                     var prior = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
                             "41", ownerIdentity, priorImage, 1, !countedOwner));
                     results.committed(prior.operation());
                     results.settle(prior.operation());
                     results.confirmPrivate("41", true);
-                    if (!ackOwner) {
+                    if (!acknowledged) {
                         targetRows.add(Map.of("code", 7L));
                         targetRows.add(scenario == JoinScenario.NATIVE_PRIOR ? Map.of("code", 7.0f) : Map.of("code", 8L));
                     }
+                }
+                byte[] peerImage = null;
+                String peerKey = null;
+                if (taggedPeer) {
+                    var array = Map.<String, Object>of("code", List.of(7L));
+                    peerImage = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(array);
+                    var digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(peerImage));
+                    peerKey = digest + ":" + digest;
+                    results.beginFact("40", image);
+                    var prior = results.dispatch(new io.tapstate.adapters.mongostore.MongoJoinResultStore.Change(
+                            "40", peerKey, peerImage, 1, false));
+                    results.committed(prior.operation());
+                    results.settle(prior.operation());
+                    results.confirmPrivate("40", true);
+                    targetRows.add(array);
                 }
                 boolean freshInput = offsetKey || scenario == JoinScenario.OVERSIZED;
                 if (!freshInput) results.beginFact("41", image);
@@ -1686,6 +1702,7 @@ class PreparedSrsSnapshotIT {
                             selectedInput || scenario.damagedIntent() && !countedIntent || refusal || scenario.pendingNumber());
                     results.stage(change);
                     var effect = results.dispatch(change);
+                    if (taggedPeer) results.peer(effect.operation(), peerKey, peerImage, false);
                     if (acknowledged) {
                         targetRows.addAll(java.util.Collections.nCopies(countedOwner ? 2 : 1, Map.of("code", 7L)));
                         results.committed(effect.operation());
@@ -1703,8 +1720,9 @@ class PreparedSrsSnapshotIT {
                 var takeover = submitted.get();
                 if (scenario != JoinScenario.AMBIGUOUS) {
                     var receipts = SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
-                    if (ackOwner) {
-                        var prior = new Document("value", ownerIdentity).append("active", true);
+                    if (ackOwner || taggedPeer) {
+                        var prior = new Document("value", taggedPeer ? peerKey : ownerIdentity).append("active", true);
+                        if (taggedPeer) prior.append("peerOf", beforeEffect.orElseThrow().operation());
                         assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).updateOne(prior,
                                 new Document("$unset", new Document("active", 1))).getModifiedCount()).isOne();
                     }
@@ -1815,7 +1833,12 @@ class PreparedSrsSnapshotIT {
                         assertThat(calls).containsExactly("lookup");
                         assertThat(targetRows).containsExactly(Map.of("code", "private-target-record"));
                     }
-                    if (scenario.changedPrior()) {
+                    if (taggedPeer) {
+                        var tag = new Document("peerOf", beforeEffect.orElseThrow().operation()).append("value", peerKey);
+                        assertThat(SystemCollections.CACHE_JOIN_RESULTS.on(f.database).countDocuments(tag)).isOne();
+                        assertThat(targetRows).containsExactly(Map.of("code", List.of(7L)));
+                        assertThat(calls).isEmpty();
+                    } else if (scenario.changedPrior() && !acknowledged) {
                         assertThat(targetRows).containsExactly(Map.of("code", 7L),
                                 scenario == JoinScenario.NATIVE_PRIOR ? Map.of("code", 7.0f) : Map.of("code", 8L));
                         assertThat(calls).isEmpty();

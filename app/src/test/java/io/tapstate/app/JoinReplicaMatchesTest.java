@@ -392,6 +392,46 @@ class JoinReplicaMatchesTest {
         assertThat(rows).hasSize(2).extracting(r -> r.projection().get("state_name")).containsOnly("both");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void directJsonRetainsTheOuterRawCodecOnBoxedMapsAndLists(boolean nested) {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("payload", TapstateType.JSON, true));
+        var plan = SqlFrontEnd.derive("SELECT o.payload FROM orders o JOIN customers c ON o.code=c.code",
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        for (Object payload : List.of(Map.of("qty", 25), List.of(25))) {
+            var outer = new io.tapdata.entity.schema.value.TapRawValue(
+                    nested ? new io.tapdata.entity.schema.value.TapRawValue(payload) : payload);
+            var type = new io.tapdata.entity.schema.type.TapRaw();
+            type.setCannotWrite(true);
+            outer.setTapType(type);
+            outer.setOriginType("source");
+            var event = io.tapdata.entity.event.dml.TapInsertRecordEvent.create().table("orders")
+                    .after(Map.of("code", "C8", "payload", outer));
+            var source = io.tapstate.adapters.pdk.TapEventCodec.decodeChange(event,
+                    new io.tapdata.entity.codec.TapCodecsRegistry(), Map.of()).after();
+            var rows = new ArrayList<JoinReplicaMatches.Result>();
+            assertThat(matches.enumerate(source, rows::add)).isTrue();
+            var observed = new ArrayList<Object>();
+            var target = new io.tapdata.entity.codec.TapCodecsRegistry()
+                    .registerFromTapValue(io.tapdata.entity.schema.value.TapRawValue.class, raw -> {
+                        assertThat(raw.getOriginType()).isEqualTo("source");
+                        assertThat(raw.getTapType().getCannotWrite()).isTrue();
+                        observed.add(raw.getValue());
+                        return raw.getValue();
+                    });
+            var write = (io.tapdata.entity.event.dml.TapInsertRecordEvent) io.tapstate.adapters.pdk.TapEventCodec.encode(
+                    Envelope.insert(1, "orders", rows.getFirst().projection(), null), target);
+            assertThat(write.getAfter()).containsEntry("payload", payload);
+            assertThat(observed).containsExactly(payload);
+            var carried = source.get("payload");
+            assertGroupedPayloads(matches, List.of(carried, ConvertedValue.unwrap(carried)));
+        }
+    }
+
     @Test void aDirectDocumentKeepsNestedOriginsWhileExpressionsUseLogicalValues() {
         var fields = new ArrayList<>(COLUMNS);
         fields.add(new SourceColumn("payload", TapstateType.MAP, true));
@@ -448,12 +488,16 @@ class JoinReplicaMatchesTest {
     }
 
     private static String assertOneCountedGroup(JoinReplicaMatches matches, List<?> values) {
+        return assertGroupedPayloads(matches, values.stream().map(value -> Map.of("qty", value)).toList());
+    }
+
+    private static String assertGroupedPayloads(JoinReplicaMatches matches, List<?> values) {
         var store = mock(MongoJoinResultStore.class);
         var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
                 mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
                 new io.tapstate.runtime.engine.join.MapJoinStores());
         for (int i = 0; i < values.size(); i++) {
-            assertThat(load.fact("order" + i, Map.of("code", "C8", "payload", Map.of("qty", values.get(i))))).isTrue();
+            assertThat(load.fact("order" + i, Map.of("code", "C8", "payload", values.get(i)))).isTrue();
         }
         var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store, times(values.size())).stage(changes.capture());
@@ -463,7 +507,7 @@ class JoinReplicaMatchesTest {
         assertThat(staged).extracting(MongoJoinResultStore.Change::identity).doesNotHaveDuplicates();
         for (int i = 0; i < staged.size(); i++) {
             assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(staged.get(i).row()))
-                    .containsEntry("payload", Map.of("qty", values.get(i)));
+                    .containsEntry("payload", values.get(i));
         }
         return staged.getFirst().identity().split(":")[0];
     }

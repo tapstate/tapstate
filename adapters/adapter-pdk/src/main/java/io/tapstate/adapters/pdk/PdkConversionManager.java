@@ -33,27 +33,36 @@ final class PdkConversionManager extends TapCodecsFilterManager {
     }
 
     private Object to(Object value, String path, boolean nested, EntryFilter filter, PdkSourceRow originals) {
-        if (value instanceof java.math.BigDecimal decimal) io.tapstate.core.event.RowDecimals.requireExact(decimal);
-        // A floating schema must not round a large integer before its exactness can be checked.
-        if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE) {
-            io.tapstate.spi.sink.internal.SourceNumbers.exactDecimal(n);
-            if (codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
-        }
-        // Registered arrays reach their codec with the original component type.
+        // A container codec can retain converted children in both reused and copied containers.
+        if (value instanceof TapValue<?, ?> tap && originals != null && originals.wasConverted(tap)) return tap;
+        // Check deferred children before an array codec can round them, preserving its component type.
         boolean deferred = value instanceof Object[] && codecsRegistry.getCustomToTapValueCodec(value.getClass()) != null;
+        if (deferred || value instanceof Number) checkPrecision(value);
+        if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE
+                && codecsRegistry.getCustomToTapValueCodec(n.getClass()) == null) return n;
         Object traversed = deferred ? value : children(value, path, filter, retainContainerClass(value), originals);
         Object converted = filter.filter(path, traversed, nested);
-        // A codec may introduce a new container after the input children were visited.
-        // A reused array still needs its first visit if its codec ran before its children.
+        // A driver codec can introduce children even when it returns the original container.
         if (converted != traversed && converted instanceof TapValue<?, ?> box
                 && (box instanceof TapRawValue || box instanceof TapArrayValue || box instanceof TapMapValue)
-                && (deferred || box.getValue() != traversed)) {
+                && (deferred || box.getValue() != traversed || retainContainerClass(traversed))) {
             converted = children(box, path, filter, false, originals);
         }
         if (originals != null && converted instanceof TapValue<?, ?> tap) {
             originals.converted(tap, value);
         }
         return converted == null ? traversed : converted;
+    }
+
+    private static void checkPrecision(Object value) {
+        if (value instanceof java.math.BigDecimal decimal) io.tapstate.core.event.RowDecimals.requireExact(decimal);
+        else if (value instanceof java.math.BigInteger n && n.bitLength() >= Long.SIZE)
+            io.tapstate.spi.sink.internal.SourceNumbers.exactDecimal(n);
+        else if (value instanceof TapValue<?, ?> tap) checkPrecision(PdkValueConversions.payloadValue(tap));
+        else if (value instanceof Object[] array) {
+            for (Object item : array) checkPrecision(item);
+        } else if (value instanceof Map<?, ?> map) checkPrecision(map.values());
+        else if (value instanceof Collection<?> items) items.forEach(PdkConversionManager::checkPrecision);
     }
 
     private Object children(Object value, String path, EntryFilter filter, boolean customContainer,

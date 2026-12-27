@@ -451,10 +451,9 @@ final class JoinReplicaMatches {
         if (type == TapstateType.INT64 && SourceNumbers.preserveInteger(raw)) return value;
         if (!(value instanceof ConvertedValue carrier)) return Expressions.coerce(value, type);
         var projected = Expressions.coerce(raw, type);
-        // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
-        if (raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))
-            return projected;
-        return carrier;
+        // Legacy documents only carry leaf origins. Typed containers also need their outer reverse codec.
+        if (carrier.valueKind() == null && (raw instanceof Map<?, ?> || raw instanceof List<?>)) return projected;
+        return raw.equals(projected) ? carrier : projected;
     }
 
     private static boolean nonFinite(Number value) {
