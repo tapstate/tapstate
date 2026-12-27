@@ -384,13 +384,12 @@ final class TargetModelResolver {
         }
     }
 
-    // Existing published syncs may explicitly map both sources to one keyed table. Preserve their
-    // preparation and restart checks without allowing a generated name to capture that destination.
+    // Older published syncs can explicitly route several tables to a single keyed or keyless writer.
+    // Never extend that exception to a newly introduced replacement rule or a generated destination.
     private static boolean explicitSharedTable(SyncElement sync, String table, String first, String next) {
         var rule = sync.rename();
-        return rule != null && rule.map() != null && !first.equals(next)
-                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next))
-                && sync.matchFieldsForTable(table).isPresent();
+        return rule != null && rule.replace() == null && rule.map() != null && !first.equals(next)
+                && table.equals(rule.map().get(first)) && table.equals(rule.map().get(next));
     }
 
     /**

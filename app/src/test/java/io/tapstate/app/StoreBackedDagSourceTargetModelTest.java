@@ -1825,6 +1825,16 @@ class StoreBackedDagSourceTargetModelTest {
         var keyed = new SyncElement("warehouse", "orders_dest", null, sink.rename(), null, null, null,
                 List.of("id"), null);
         assertRefusedBeforeBinding(discoveredCopy(List.of("orders", "archive"), keyed), DslError.COMPOSITION);
+        var shared = Map.of("orders_eu", "orders", "orders_us", "orders");
+        var legacy = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(shared, null, null, null), null);
+        assertRefusedBeforeBinding(discoveredCopy(List.of("orders_eu", "orders_us", "orders"), legacy),
+                DslError.COMPOSITION);
+        var replaced = new SyncElement("warehouse", "orders_dest", null,
+                new RenameSpec(shared, null, null, null, new RenameSpec.Replacement("old_", "")),
+                null, null, null, List.of("id"), null);
+        assertRefusedBeforeBinding(discoveredCopy(List.of("orders_eu", "orders_us"), replaced),
+                DslError.COMPOSITION);
     }
 
     @Test
