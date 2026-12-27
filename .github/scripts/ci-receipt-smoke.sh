@@ -300,6 +300,31 @@ with tempfile.TemporaryDirectory(prefix='ci-receipt-', dir='/var/tmp') as tmp:
             raise AssertionError('receipt command did not exit')
 
     first.with_name('GeneratedFixture.'+'0'*16+'.class').rename(first)
+    output = Path(args.output)
+    bad_index = dumps / ('io/tapstate/PrivateFixture.' + m.crc64(malformed) + '.class')
+    bad_index.write_bytes(malformed)
+    check(run_capture() == (1, '', 'ci-receipt: invalid runtime this_class index\n')
+          and not output.exists(), 'reject zero this_class without a traceback or receipt')
+    bad_index.unlink()
+
+    def check_identity(path, name, parent, count):
+        status, _, stderr = run_capture()
+        check(status == 0 and not stderr, 'valid class capture must succeed quietly on stderr')
+        receipt = json.loads(output.read_text())
+        check(receipt['runtime_class_capture']['dump_class_count'] == count
+              and any(row['name'] == name and row['super_class'] == parent
+                      and row['class_id'] == m.crc64(path.read_bytes()) and row['sha256'] == m.digest(path)
+                      for row in receipt['runtime_generated_classes']), 'receipt must retain the exact class identity')
+        output.unlink()
+
+    check_identity(first, 'io/tapstate/GeneratedFixture', 'java/lang/Object', 2)
+    # Object is counted but only application classes have identity rows.
+    object_dump = put_dump(bytecode('java/lang/Object', parent=0))
+    parentless = put_dump(bytecode('io/tapstate/ParentlessFixture', parent=0))
+    check_identity(parentless, 'io/tapstate/ParentlessFixture', None, 4)
+    parentless.unlink()
+    object_dump.unlink()
+
     private = first.with_name('private-file\n::warning::hidden.class')
     private.symlink_to(first)
     check(run_capture() == (1, '', 'ci-receipt: symlink evidence in runtime capture\n')
