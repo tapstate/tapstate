@@ -658,6 +658,76 @@ class JoinReplicaMatchesTest {
         }
     }
 
+    @Test void keyedReplayVerifiesTheFrozenProjectionBeforeReplacingItsWidth() throws Exception {
+        var plan = SqlFrontEnd.derive("SELECT o.id, o.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var store = mock(MongoJoinResultStore.class);
+        var load = new JoinReplicaFullLoad("pipeline", matches, store, List.of("id"), writer, Runnable::run,
+                new io.tapstate.runtime.engine.join.MapJoinStores());
+        var selected = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var key = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(selected));
+        var before = Map.<String, Object>of("id", 41L, "label", "old");
+        var after = Map.<String, Object>of("id", new ConvertedValue(41L, null, "Int32", null, null), "label", "new");
+        var encoded = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(after);
+        when(store.pending()).thenReturn(Optional.of(new MongoJoinResultStore.Effect("op", "41", key, encoded, 1, true)));
+        var nullKey = new LinkedHashMap<>(before);
+        nullKey.put("id", null);
+        for (var invalid : List.of(selected, new byte[]{-1},
+                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 42L, "label", "old")),
+                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(nullKey))) {
+            when(store.keyedBeforeImage("op")).thenReturn(Optional.of(invalid));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.args()).containsOnly(Map.entry("id", "pipeline"), Map.entry("field", "join-results"));
+                    });
+        }
+        verifyNoInteractions(writer);
+        verify(store, never()).committed(any());
+        verify(store, never()).settle(any());
+        when(store.keyedBeforeImage("op")).thenReturn(Optional.of(
+                io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(before)));
+        assertThat(load.resume("41", null)).isTrue();
+        var order = inOrder(writer, store);
+        order.verify(writer).requireSameKey(before, after);
+        order.verify(writer).reconcile(eq(after), eq(1L), any(), any(), eq(before));
+        order.verify(store).committed("op");
+        order.verify(store).settle("op");
+    }
+
+    @Test void countedReplayKeepsTheSharedFloorAcrossAnUnacknowledgedWithdrawal() throws Exception {
+        var store = mock(MongoJoinResultStore.class);
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41L));
+        var digest = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(row));
+        var pending = new MongoJoinResultStore.Effect("op", "41", digest + ":" + digest, row, 1, false);
+        when(store.pending()).thenReturn(Optional.of(pending));
+        when(store.requirePendingAndCheckShared("op")).thenReturn(true);
+        when(store.confirmedCount("op")).thenReturn(new MongoJoinResultStore.ConfirmedCount(2, true));
+        doAnswer(call -> {
+            call.getArgument(3, Runnable.class).run();
+            var owners = call.getArgument(2, io.tapstate.adapters.pdk.PdkJoinWriter.CountedPeers.class);
+            assertThat(owners.owns(0, ignored -> false)).isFalse();
+            verify(store, never()).confirmedCount(any());
+            // Two rows precede the commit, one follows it. An interval covering both proves neither.
+            assertThat(owners.owns(2, ignored -> false)).isTrue();
+            assertThat(owners.owns(1, ignored -> false)).isTrue();
+            assertThat(owners.owns(3, ignored -> false)).isFalse();
+            assertThat(owners.confirmedCount(1, 2)).isEmpty();
+            assertThat(owners.confirmedCount(1, 1)).hasValue(1);
+            assertThat(owners.confirmedCount(2, 2)).hasValue(2);
+            return null;
+        }).when(writer).reconcile(any(), eq(1L), any(), any(), isNull());
+        var load = new JoinReplicaFullLoad("pipeline", mock(JoinReplicaMatches.class), store,
+                List.of(), writer, Runnable::run, null);
+        assertThat(load.resume("41", null)).isTrue();
+        verify(store).confirmedCount("op");
+        verify(store, never()).countedImages(any(), any());
+        verify(store).settle("op");
+    }
+
     @Test void interruptedUpsertReplaysBeforeTheCurrentResultCanSettle() throws Exception {
         var store = mock(MongoJoinResultStore.class);
         var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);

@@ -307,6 +307,63 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void joinKeyReplacementChecksConvertedPredicatesBeforeLookup(@TempDir Path dir) throws Exception {
+        var original = Map.<String, Object>of("id", 25L, "value", "previous");
+        var codecs = new TapCodecsRegistry();
+        java.util.function.Function<Object, Map<String, Object>> row = id -> TapEventCodec.decodeChange(
+                TapInsertRecordEvent.create().table("orders").after(Map.of("id", id, "value", "replacement")),
+                codecs, Map.of()).after();
+        try (var target = new JoinTransactionTarget(describedCountingSink(dir), List.of(original));
+                var writer = target.writer(List.of("id"))) {
+            var failures = new java.util.ArrayList<io.tapstate.core.common.FailureFact>();
+            writer.onFailure(failures::add);
+            var integer = row.apply(25);
+            writer.requireSameKey(integer, row.apply(25));
+            writer.requireSameKey(integer, row.apply((short) 25));
+            writer.requireSameKey(original, integer);
+            writer.requireSameKey(integer, original);
+            var document = row.apply(Map.of("part", List.of(25)));
+            writer.requireSameKey(document, row.apply(Map.of("part", List.of(25))));
+            assertThat(failures).isEmpty();
+            // The scalar integer guarantee does not extend to nested document predicates.
+            var widened = row.apply(Map.of("part", List.of(25L)));
+            assertThatThrownBy(() -> writer.requireSameKey(document, widened))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failures).singleElement().satisfies(fact -> {
+                            assertThat(fact.cause()).isSameAs(failure);
+                            assertThat(fact.publicFailure().params()).containsOnly(Map.entry("connector", "demo"),
+                                    Map.entry("table", "orders"), Map.entry("detail", "target key equivalence conflict"));
+                        });
+                    });
+            assertThat(target.calls).isEmpty();
+            assertThat(target.rows).containsExactly(original);
+        }
+    }
+
+    @Test
+    void failedJoinReadbackKeepsTheCausePrivateAndDoesNotBeginAWrite(@TempDir Path dir) throws Exception {
+        var original = Map.<String, Object>of("id", 25L, "value", "previous");
+        try (var target = new JoinTransactionTarget(describedCountingSink(dir), List.of(original));
+                var writer = target.writer(List.of("id"))) {
+            var failure = new IllegalStateException("private-row");
+            target.readback = row -> { throw failure; };
+            var observed = new AtomicReference<io.tapstate.core.common.FailureFact>();
+            writer.onFailure(observed::set);
+            assertThatThrownBy(() -> writer.reconcile(original, 1, new RetainedJoinPeers(), () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                        assertThat(error).hasRootCause(failure);
+                        assertThat(observed.get().cause()).isSameAs(error);
+                    });
+            assertThat(observed.get().publicFailure().params()).containsOnly(Map.entry("connector", "demo"),
+                    Map.entry("detail", "Join target operation failed"));
+            assertThat(target.calls).containsExactly("lookup");
+            assertThat(target.rows).containsExactly(original);
+        }
+    }
+
+    @Test
     void joinRecognizesAnExistingIntegerAcrossWidthsWithoutRewritingIt(@TempDir Path dir) throws Exception {
         var projection = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
                 .after(Map.of("id", 7, "value", 25)), new TapCodecsRegistry(), Map.of()).after();
@@ -478,7 +535,9 @@ class PdkSinkPortTest {
         private boolean missingReceipt;
         private boolean corruptCommit;
         JoinTransactionTarget(Path dir, List<Map<String, Object>> initial) throws Exception {
-            var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+            this(provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo"), initial);
+        }
+        JoinTransactionTarget(ConnectorRef ref, List<Map<String, Object>> initial) {
             connector = PdkConnector.open("demo", ref, Map.of());
             rows.addAll(initial);
             connector.functions().supportTransactionBeginFunction(ctx -> {
@@ -515,14 +574,18 @@ class PdkSinkPortTest {
         @Override public void close() { connector.close(); }
     }
 
-    @Test
-    void aWriterOpenedWithoutALogicalNodeStillFreezesItsSecretContext(@TempDir Path dir) throws Throwable {
+    private static ConnectorRef describedCountingSink(Path dir) throws Exception {
         Path jar = Synthetic.countingSink(dir);
         String spec = """
                 {"properties":{"id":"demo","name":"demo"},"configOptions":{"connection":{"properties":{
                 "credential":{"type":"string","x-component":"Password"}}}}}
                 """;
-        var ref = new ConnectorRef(List.of(jar), "synthetic.CountingSink", "2.0.8", null, spec);
+        return new ConnectorRef(List.of(jar), "synthetic.CountingSink", "2.0.8", null, spec);
+    }
+
+    @Test
+    void aWriterOpenedWithoutALogicalNodeStillFreezesItsSecretContext(@TempDir Path dir) throws Throwable {
+        var ref = describedCountingSink(dir);
         var port = new PdkSinkPort(id -> ref);
         var config = new SinkConfig("demo", Map.of("credential", "node-less-secret"), WriteMode.UPSERT, DdlPolicy.FAIL);
         try (var writer = port.open(config)) {
