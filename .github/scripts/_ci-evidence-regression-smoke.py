@@ -77,7 +77,9 @@ class SourceIdentityTests(unittest.TestCase):
                         Arguments.of(new RenameSpec(Map.of("ACC_COMPOSITE", "chosen"), RenameCase.UPPER,
                             "ignored_", "_ignored"), "chosen"),
                         Arguments.of(new RenameSpec(Map.of(), null, null, "_archive"), "ACC_COMPOSITE_archive"),
-                        Arguments.of(new RenameSpec(null, RenameCase.PASCAL, null, null), "AccComposite"));
+                        Arguments.of(new RenameSpec(null, RenameCase.PASCAL, null, null), "AccComposite"),
+                        Arguments.of(new RenameSpec(null, RenameCase.LOWER, "Raw_", "_v1",
+                            new RenameSpec.Replacement("ACC_", "")), "Raw_composite_v1"));
                 }
             '''
             preamble = 'import io.tapstate.core.model.RenameSpec; import io.tapstate.core.model.RenameCase;'
@@ -85,24 +87,38 @@ class SourceIdentityTests(unittest.TestCase):
             self.assertTrue(inv['complete'], inv['unresolved'])
             string = lambda value: ['null'] if value is None else ['java.lang.String', value]
             enum = lambda value: ['null'] if value is None else ['enum', 'io.tapstate.core.model.RenameCase', value]
-            record = lambda mapping, case, prefix, suffix: ['record', 'io.tapstate.core.model.RenameSpec', [
-                ['map', mapping], ['caseMode', enum(case)], ['prefix', string(prefix)], ['suffix', string(suffix)]]]
+            record = lambda mapping, case, prefix, suffix, rule=None: ['record', 'io.tapstate.core.model.RenameSpec', [
+                ['map', mapping], ['caseMode', enum(case)], ['prefix', string(prefix)], ['suffix', string(suffix)],
+                ['replace', rule if rule is not None else ['null']]]]
+            deletion = ['record', 'io.tapstate.core.model.RenameSpec$Replacement',
+                        [['from', string('ACC_')], ['to', string('')]]]
             arguments = [
                 [['null'], string('ACC_COMPOSITE')],
                 [record(['null'], 'LOWER', 'Raw_', '_v1'), string('Raw_acc_composite_v1')],
                 [record(['map', [[string('ACC_COMPOSITE'), string('chosen')]]], 'UPPER', 'ignored_', '_ignored'), string('chosen')],
                 [record(['map', []], None, None, '_archive'), string('ACC_COMPOSITE_archive')],
-                [record(['null'], 'PASCAL', None, None), string('AccComposite')]]
+                [record(['null'], 'PASCAL', None, None), string('AccComposite')],
+                [record(['null'], 'LOWER', 'Raw_', '_v1', deletion), string('Raw_composite_v1')]]
             self.assertEqual(inv['methods'][0]['argument_digests'], list(map(evidence.argument_digest, arguments)))
-            self.assertEqual(len(set(inv['methods'][0]['argument_digests'])), 5)
+            self.assertEqual(len(set(inv['methods'][0]['argument_digests'])), 6)
             self.assertIn('core/src/main/java/io/tapstate/core/model/RenameSpec.java', inv['sources'])
 
             # A changed constructor or a foreign same-named record has no approved identity contract.
             definition = model / 'RenameSpec.java'
-            definition.write_text(definition.read_text().replace('new LinkedHashMap<>(map)', 'map'))
-            _, changed = self.inventory(root, declaration, preamble=preamble)
-            self.assertFalse(changed['complete'])
-            self.assertIn('RenameSpec source constructor contract changed', str(changed['unresolved']))
+            original = definition.read_text()
+            for before, after in [('new LinkedHashMap<>(map)', 'map'),
+                                  ('prefix, suffix, null', 'suffix, prefix, null'),
+                                  ('from.isEmpty()', 'from.isBlank()')]:
+                with self.subTest(before=before):
+                    definition.write_text(original.replace(before, after))
+                    _, changed = self.inventory(root, declaration, preamble=preamble)
+                    self.assertFalse(changed['complete'])
+                    self.assertIn('RenameSpec source constructor contract changed', str(changed['unresolved']))
+            definition.write_text(original)
+            _, invalid = self.inventory(root, declaration.replace('Replacement("ACC_", "")', 'Replacement("", "")'),
+                                        preamble=preamble)
+            self.assertFalse(invalid['complete'])
+            self.assertIn('invalid RenameSpec replacement arguments', str(invalid['unresolved']))
             _, foreign = self.inventory(root, declaration + '\nrecord RenameSpec(Object map, Object mode, String prefix, String suffix) {}',
                                         preamble='import io.tapstate.core.model.RenameCase;')
             self.assertFalse(foreign['complete'])

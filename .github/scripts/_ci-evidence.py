@@ -667,6 +667,42 @@ def provider_body(root, source, declaration, name, sources, enum_context):
     return result
 
 
+def rename_record(definition, declaration, values):
+    # The observer reads record fields in declaration order, including nulls.
+    # Only project constructors whose validation, forwarding and map copy are known.
+    header = ('package io.tapstate.core.model;'
+              'import java.util.Collections;import java.util.LinkedHashMap;import java.util.Map;'
+              'public record RenameSpec(Map<String,String> map,RenameCase caseMode,String prefix,String suffix')
+    copy_map = 'public RenameSpec {map = map == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(map));}}'
+    legacy = header + ') {' + copy_map
+    current = (header + ',Replacement replace) {'
+               'public RenameSpec(Map<String,String> map,RenameCase caseMode,String prefix,String suffix) {'
+               'this(map,caseMode,prefix,suffix,null);}'
+               'public record Replacement(String from,String to) { public Replacement {'
+               'if (from == null || from.isEmpty() || to == null) {throw new IllegalArgumentException();}}}'
+               + copy_map)
+    actual = re.sub(r'\s+', '', without_annotations(definition.read_text()))
+    old = actual == re.sub(r'\s+', '', legacy)
+    require(declaration['kind'] == 'record' and (old or actual == re.sub(r'\s+', '', current)),
+            'RenameSpec source constructor contract changed')
+    binary = declaration['name']
+    replacement = 'io.tapstate.core.model.RenameSpec$Replacement'
+    if binary == replacement:
+        require(not old and len(values) == 2 and all(v[0] == 'java.lang.String' for v in values) and values[0][1],
+                'invalid RenameSpec replacement arguments')
+        return ['record', binary, list(zip(('from', 'to'), values))]
+    fields = ('map', 'caseMode', 'prefix', 'suffix')
+    if not old:
+        fields += ('replace',)
+        if len(values) == 4:
+            values = [*values, ['null']]
+        elif len(values) == 5:
+            require(values[4] == ['null'] or values[4][:2] == ['record', replacement],
+                    'invalid RenameSpec replacement argument')
+    require(len(values) == len(fields), 'invalid RenameSpec source constructor arity')
+    return ['record', binary, list(zip(fields, values))]
+
+
 def canonical_expression(expression, root, source, sources, body, enum_context=None):
     expression = uncomment(expression).strip()
     expression = re.sub(r'^\(Object\)\s*', '', expression)
@@ -696,25 +732,14 @@ def canonical_expression(expression, root, source, sources, body, enum_context=N
     array = re.fullmatch(r'new\s+String\s*\[\s*\]\s*\{([\s\S]*)\}', expression)
     if array:
         return ['array', 'java.lang.String', [canonical_expression(v, root, source, sources, body, enum_context) for v in split_values(array.group(1))]]
-    constructor = re.fullmatch(r'new\s+((?:[\w.]+\.)?RenameSpec)\s*\(([\s\S]*)\)', expression)
+    constructor = re.fullmatch(r'new\s+((?:[\w.]+\.)?(?:RenameSpec|Replacement))\s*\(([\s\S]*)\)', expression)
     if constructor:
         lookup, offset = enum_context or (DisabledLookup(root, sources), 0)
         name, target = lookup.resolve(source, constructor.group(1), offset)
-        if name == 'io.tapstate.core.model.RenameSpec' and target is not None:
-            definition, declaration = target
-            # This constructor only copies the map; it does not compute new component values.
-            # Bind both its shape and body before projecting source arguments as record fields.
-            contract = ('package io.tapstate.core.model;'
-                        'import java.util.Collections;import java.util.LinkedHashMap;import java.util.Map;'
-                        'public record RenameSpec(Map<String,String> map,RenameCase caseMode,String prefix,String suffix) {'
-                        'public RenameSpec {map = map == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(map));}}')
-            require(declaration['kind'] == 'record' and
-                    re.sub(r'\s+', '', without_annotations(definition.read_text())) == re.sub(r'\s+', '', contract),
-                    'RenameSpec source constructor contract changed')
+        if name in ('io.tapstate.core.model.RenameSpec', 'io.tapstate.core.model.RenameSpec.Replacement') and target:
             values = [canonical_expression(v, root, source, sources, body, enum_context)
                       for v in split_values(constructor.group(2))]
-            require(len(values) == 4, 'invalid RenameSpec source constructor arity')
-            return ['record', name, list(zip(('map', 'caseMode', 'prefix', 'suffix'), values))]
+            return rename_record(*target, values)
     call = re.fullmatch(r'(List\.of|Map\.of|new Document|TableRef\.literal|TableRef\.regex)\s*\(([\s\S]*)\)', expression)
     if call:
         values = [canonical_expression(v, root, source, sources, body, enum_context) for v in split_values(call.group(2))]
